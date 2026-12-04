@@ -8,6 +8,9 @@
 
 const FIT = '[data-fit-layer]';
 
+// The rich text editor's demo word picked through the page's own selection.
+const RTE_PICK = "const b = document.querySelector('[contenteditable] strong'); const e = b.closest('[contenteditable]'); e.focus(); const r = document.createRange(); r.selectNodeContents(b); const s = getSelection(); s.removeAllRanges(); s.addRange(r); document.dispatchEvent(new Event('selectionchange'))";
+
 const btn = (cls) => `button[class*="${cls}"]`;
 
 export const CASES = {
@@ -128,6 +131,33 @@ export const CASES = {
       {
         id: 'disabled', find: { sel: btn('hold-to-confirm_button') }, steps: [{ attr: ['data-tone', 'danger'] }, { attr: ['disabled', ''] }],
         forced: 'data-tone="danger", disabled attribute',
+      },
+    ],
+  },
+  'rich-text-editor': {
+    // The whole preview in each state (take it with --cell 627.5x786.5): at rest, "Thursday" picked (the floating
+    // toolbar over it), its link face, and the slash menu on a new line after the quote. The picks and the caret are
+    // set through the page's own selection (forced: no pointer path is replayed).
+    rules: ['rich-text-editor_'],
+    cases: [
+      { id: 'rest', find: { within: 'body', sel: '#preview-canvas' } },
+      {
+        // Under a scripted selection the preview places its toolbar but leaves it hidden (it shows for a person's
+        // pick): shown where it was placed.
+        id: 'toolbar', find: { within: 'body', sel: '#preview-canvas' }, forced: 'selection set by script, toolbar shown in place',
+        steps: [{ eval: RTE_PICK }, { wait: 900 }, { eval: "document.querySelector('[role=toolbar]').style.visibility = 'visible'" }, { wait: 300 }],
+      },
+      {
+        id: 'link', find: { within: 'body', sel: '#preview-canvas' }, forced: 'selection set by script',
+        steps: [{ eval: RTE_PICK }, { wait: 700 }, { eval: "document.querySelector('[role=toolbar] button[aria-label=Link]').click()" }, { wait: 900 }],
+      },
+      {
+        id: 'slash', find: { within: 'body', sel: '#preview-canvas' }, forced: 'caret set by script',
+        steps: [
+          { eval: "const q = document.querySelector('[contenteditable] blockquote'); const r = document.createRange(); r.selectNodeContents(q); r.collapse(false); q.closest('[contenteditable]').focus(); const s = getSelection(); s.removeAllRanges(); s.addRange(r)" },
+          { wait: 200 }, { key: ['Enter', 'Enter', 13, '\r'] }, { wait: 200 }, { key: ['Enter', 'Enter', 13, '\r'] }, { wait: 300 },
+          { insert: '/' }, { wait: 900 },
+        ],
       },
     ],
   },

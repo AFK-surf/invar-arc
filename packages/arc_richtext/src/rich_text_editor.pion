@@ -1,0 +1,686 @@
+// RichTextEditor: a light rich text editor on Invar's own document kernel (`editor::RichDocCore`), with Markdown
+// shortcuts, a floating selection toolbar that turns into a link field, a slash menu for blocks, its own undo, and
+// Markdown plus HTML out. The surface is a key catcher (the keyboard's words, keys and input method go to the
+// kernel), each laid-out line a row of words in pieces (`View::words_runs` over the kernel's `block_runs`), and the
+// caret, selection, composition underline and the anchors the floating layers stand beside are placed by the same
+// measures (layout.pion). The caret blinks only while the editor has the focus; nothing runs while it is idle.
+
+import "arc_parts"
+import "arc_tokens"
+import "editor"
+import "hostapi"
+import "motion"
+import "paint"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+/// What the editor hands back after each edit: clean HTML, Markdown, plain text, and whether it is empty.
+#derive(Eq)
+pub struct ArcRichTextValue {
+  pub html : String
+  pub markdown : String
+  pub text : String
+  pub empty : Bool
+}
+
+/// The value of `st` now (followed).
+pub fn ArcRichText::value(self : ArcRichText) -> ArcRichTextValue {
+  let bs = self.doc.blocks()
+  ArcRichTextValue::{ html: blocks_html(bs), markdown: self.doc.to_markdown(), text: blocks_text(bs), empty: blocks_empty(bs) }
+}
+
+/// The runs of words from byte `a` to `b` of `runs` (pieces cut where the range cuts them), in the editor's look:
+/// bold at 600, struck words in the secondary ink.
+fn runs_between(runs : Array[text::Run], a : Int, b : Int, strike_ink : Int64, link_ink : Int64) -> Array[text::Run] {
+  let out : Array[text::Run] = []
+  let mut pos = 0
+  for r in runs {
+    let n = r.text.length()
+    let lo = if a > pos { a - pos } else { 0 }
+    let hi = if b < pos + n { b - pos } else { n }
+    if hi > lo {
+      let piece = editor::str_slice(r.text, lo, hi)
+      let weight = if r.weight >= 600 { 600 } else { r.weight }
+      let color = if r.color != 0L {
+        r.color
+      } else if r.link != "" {
+        link_ink
+      } else if r.strike {
+        strike_ink
+      } else {
+        0L
+      }
+      out.push(text::Run::{ ..r, text: piece, weight, color, underline: r.underline || r.link != "" })
+    }
+    pos = pos + n
+    if pos >= b {
+      break
+    }
+  }
+  out
+}
+
+/// One laid-out line as the editor draws it.
+#derive(Eq)
+struct LineItem {
+  key : String
+  block : Int
+  start : Int
+  end : Int
+  x : Double
+  y : Double
+  w : Double
+  h : Double
+  look : BlockType
+  quote : Bool
+}
+
+fn line_items(d : DocBox) -> Array[LineItem] {
+  let out : Array[LineItem] = []
+  for b in d.blocks {
+    let quote = b.kind == editor::RichBlockKind::Blockquote
+    for i, ln in b.lines {
+      out.push(LineItem::{
+        key: "\{b.id}:\{i}",
+        block: b.index,
+        start: ln.start,
+        end: ln.end,
+        x: b.x,
+        y: b.y + ln.y,
+        w: b.w,
+        h: ln.h,
+        look: b.kind_type,
+        quote,
+      })
+    }
+  }
+  out
+}
+
+/// What is drawn beside a block, keyed by the block and what it is.
+#derive(Eq)
+struct DecoItem {
+  key : String
+  deco : Deco
+}
+
+fn deco_items(d : DocBox) -> Array[DecoItem] {
+  let out : Array[DecoItem] = []
+  for b in d.blocks {
+    for k in b.decos {
+      let tag = match k {
+        Bullet(_, _, _) => "b"
+        Number(_, _, _, _) => "n"
+        Check(_, _, _, _, _) => "c"
+        QuoteBar(_, _, _, _) => "q"
+        CodeGround(_, _, _, _) => "g"
+        Rule(_, _, _) => "r"
+      }
+      out.push(DecoItem::{ key: "\{b.id}:\{tag}", deco: k })
+    }
+  }
+  out
+}
+
+/// The words look of a line.
+fn line_look(t : BlockType) -> view::WordsLook {
+  view::WordsLook::of(t.size, weight=t.weight, line=t.line, wrap=false, tracking=view::Spacing::Points(t.tracking))
+}
+
+/// The union of a selection's boxes (left, top, width, height); none for none.
+fn union_box(bs : Array[(Double, Double, Double, Double)]) -> Option[(Double, Double, Double, Double)] {
+  if bs.length() == 0 {
+    return None
+  }
+  let (x0, y0, w0, h0) = bs[0]
+  let mut l = x0
+  let mut t = y0
+  let mut r = x0 + w0
+  let mut b = y0 + h0
+  for q in bs {
+    let (x, y, w, h) = q
+    l = if x < l { x } else { l }
+    t = if y < t { y } else { t }
+    r = if x + w > r { x + w } else { r }
+    b = if y + h > b { y + h } else { b }
+  }
+  Some((l, t, r - l, b - t))
+}
+
+/// The editor in `parent` on `state`. `placeholder` shows while it is empty, `block_hint` on an empty line holding the
+/// caret; `read_only` turns off editing, the toolbar and the shortcuts; `auto_focus` gives it the focus as it is made,
+/// the caret at the end. `on_change` is told the value after each edit, `on_history_change` whether undo and redo can
+/// step. Its node (the text box).
+pub fn rich_text_editor_node(
+  parent : view::View,
+  state~ : ArcRichText = ArcRichText::new(),
+  label~ : () -> String = fn() -> String { "Editor" },
+  placeholder~ : () -> String = fn() -> String { "Start writing" },
+  block_hint~ : () -> String = fn() -> String { "Type / for blocks" },
+  read_only~ : () -> Bool = fn() -> Bool { false },
+  auto_focus~ : Bool = false,
+  min_height~ : Double = 128.0,
+  on_change~ : (ArcRichTextValue) -> Unit = fn(_v : ArcRichTextValue) -> Unit { () },
+  on_history_change~ : (Bool, Bool) -> Unit = fn(_u : Bool, _r : Bool) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let st = state
+  st.readonly.v = read_only
+  let doc = st.doc
+  let surface_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  let catcher = ui::key_catcher_node(
+    parent,
+    signals::untracked(label),
+    fn(k : ui::KeyIn) -> Unit {
+      let now = match st.catcher.v {
+        Some(c) => c.cause_at()
+        None => 0.0
+      }
+      st.key_in(k, platform=ui::keys_system(), now=now)
+    },
+    fn(k : view::View) -> Unit {
+      st.catcher.v = Some(k)
+      let _ = k
+      .fills_across(view::Live::Is(true))
+      .cursor(view::Live::Is(Some(view::Cursor::IBeam)))
+      .says(
+        view::Live::By(fn() -> Option[view::Said] {
+          Some(view::said(.TextField, label=label(), value=st.text(), description=if read_only() { "read only, multiline" } else { "multiline" }))
+        }),
+      )
+      // what the input method composes, shown in place
+      k.reacts(fn() -> String { ui::key_catcher_composing(k) }, fn(m : String) -> Unit { st.compose(m) }, at_start=false)
+      // the value after each edit, and whether undo and redo can step
+      k.reacts(fn() -> Array[editor::RichBlock] { doc.blocks() }, fn(_b : Array[editor::RichBlock]) -> Unit {
+        on_change(signals::untracked(fn() -> ArcRichTextValue { st.value() }))
+      }, at_start=false)
+      k.reacts(fn() -> (Bool, Bool) { (doc.can_undo(), doc.can_redo()) }, fn(h : (Bool, Bool)) -> Unit {
+        let (u, r) = h
+        on_history_change(u, r)
+      }, at_start=false)
+      // the slash menu closed and the link face left as the focus leaves the editor and its toolbar
+      k.reacts(fn() -> Bool { ui::key_catcher_focused(k) || (st.focus_bar_in.v)() }, fn(f : Bool) -> Unit {
+        if !f {
+          st.slash.set(None)
+          st.link_open.set(false)
+        }
+      }, at_start=false)
+      editor_surface(k, st, placeholder, block_hint, read_only, min_height, surface_ref)
+    },
+    paste=fn(s : String) -> Unit { st.paste(s) },
+    loc=loc,
+  )
+  floating_toolbar(catcher, st, read_only)
+  slash_menu(catcher, st)
+  if auto_focus {
+    let bs = doc.blocks()
+    let last = bs.length() - 1
+    let _ = doc.set_caret(last, bs[last].text.length())
+    st.focus()
+  }
+  catcher
+}
+
+/// The drawn document: blocks laid out at the width the editor is given, the selection under the words, the
+/// marks beside them, the caret over them.
+fn editor_surface(
+  k : view::View,
+  st : ArcRichText,
+  placeholder : () -> String,
+  block_hint : () -> String,
+  read_only : () -> Bool,
+  min_height : Double,
+  surface_ref : signals::Ref[Option[view::View]],
+) -> Unit {
+  let doc = st.doc
+  let _ = k.by_room(fn(held : view::View, room : view::Room) -> Unit {
+    let cache : Map[Int, (editor::RichBlock, Double, Array[LineBox])] = Map::new()
+    let laid = held.memo_by(
+      fn() -> DocBox {
+        let d = lay_out(doc.blocks(), room.width(), arc_tokens::tokens(held).scale, cache)
+        st.laid.v = Some(d)
+        d
+      },
+      fn(a : DocBox, b : DocBox) -> Bool { a == b },
+    )
+    let focused = fn() -> Bool { ui::key_catcher_focused(k) }
+    let _ = held.box(fn(s : view::View) -> Unit {
+      surface_ref.v = Some(s)
+      let _ = s
+      .fills_across(view::Live::Is(true))
+      .height(view::Live::By(fn() -> Option[Double] { Some(arc_parts::dmax(laid().h, min_height)) }))
+      // the selection, under the words
+      let _ = s.box(fn(sel : view::View) -> Unit {
+        let _ = sel
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .rects(
+          view::Live::By(fn() -> Array[paint::Rect] {
+            let selection = doc.selection()
+            if selection.is_collapsed() {
+              return []
+            }
+            let (a, z) = selection.ordered()
+            let ink = arc_tokens::faded(arc_tokens::tokens(sel).palette.accent, 0.22)
+            let out : Array[paint::Rect] = []
+            for q in selection_boxes(laid(), doc.blocks(), a.block, a.offset, z.block, z.offset) {
+              let (x, y, w, h) = q
+              out.push(paint::rect(x, y, w, h, color=ink))
+            }
+            out
+          }),
+        )
+      })
+      // the marks beside the words
+      s.each(
+        fn() -> Array[DecoItem] { deco_items(laid()) },
+        fn(it : DecoItem) -> String { it.key },
+        fn(dv : view::View, item : signals::Signal[DecoItem]) -> Unit { deco_node(dv, item, st) },
+        at_once=true,
+      )
+      // the words, a row a line
+      s.each(
+        fn() -> Array[LineItem] { line_items(laid()) },
+        fn(it : LineItem) -> String { it.key },
+        fn(lv : view::View, item : signals::Signal[LineItem]) -> Unit {
+          let _ = lv
+          .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
+            let l = item.get()
+            (Some(l.x), Some(l.y), None, None)
+          }))
+          .width(view::Live::By(fn() -> Option[Double] { Some(item.get().w) }))
+          .height(view::Live::By(fn() -> Option[Double] { Some(item.get().h) }))
+          .points(view::Live::Is(false))
+          .words_runs(
+            view::Live::By(fn() -> Array[text::Run] {
+              let l = item.get()
+              let p = arc_tokens::tokens(lv).palette
+              runs_between(doc.block_runs(l.block), l.start, l.end, p.text_secondary, p.accent_strong)
+            }),
+          )
+          .words_look(view::Live::By(fn() -> view::WordsLook { line_look(item.get().look) }))
+          .ink(
+            view::Live::By(fn() -> Int64 {
+              let p = arc_tokens::tokens(lv).palette
+              if item.get().quote { p.text_secondary } else { p.foreground }
+            }),
+          )
+          .runs_look(
+            view::Live::By(fn() -> view::RunsLook {
+              let p = arc_tokens::tokens(lv).palette
+              {
+                ..view::runs_plain,
+                link: p.accent_strong,
+                code_ink: p.foreground,
+                code_ground: p.surface_muted,
+                code_scale: code_scale,
+              }
+            }),
+          )
+        },
+        at_once=true,
+      )
+      // the placeholder while empty, the block hint on an empty line holding the caret
+      s.show(
+        fn() -> Bool { st.is_empty() && !doc.is_composing() },
+        fn(ph : view::View) -> Unit { hint_words(ph, laid, 0, placeholder, fn() -> Int { 0 }) },
+        at_once=true,
+      )
+      s.show(
+        fn() -> Bool {
+          if read_only() || !focused() || st.is_empty() || st.slash.get() is Some(_) || doc.is_composing() {
+            return false
+          }
+          let sel = doc.selection()
+          let bs = doc.blocks()
+          sel.is_collapsed() && bs[sel.focus.block].kind == editor::RichBlockKind::Paragraph && bs[sel.focus.block].text.length() == 0
+        },
+        fn(ph : view::View) -> Unit { hint_words(ph, laid, -1, block_hint, fn() -> Int { doc.selection().focus.block }) },
+        at_once=true,
+      )
+      // what the input method composes, underlined
+      let _ = s.box(fn(u : view::View) -> Unit {
+        let _ = u
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .rects(
+          view::Live::By(fn() -> Array[paint::Rect] {
+            let m = doc.marked_text()
+            if m.length() == 0 {
+              return []
+            }
+            let f = doc.selection().focus
+            let start = if f.offset >= m.length() { f.offset - m.length() } else { 0 }
+            // under each line the composition runs over
+            let ink = arc_tokens::tokens(u).palette.foreground
+            let out : Array[paint::Rect] = []
+            for q in selection_boxes(laid(), doc.blocks(), f.block, start, f.block, f.offset) {
+              let (x, y, w, h) = q
+              out.push(paint::rect(x, y + h - 4.0, arc_parts::dmax(w, 1.0), 1.0, color=ink))
+            }
+            out
+          }),
+        )
+      })
+      // the caret, blinking only while the editor has the focus
+      s.show(
+        fn() -> Bool { focused() && !read_only() && doc.selection().is_collapsed() },
+        fn(c : view::View) -> Unit { caret_node(c, st, laid) },
+      )
+      // where the floating layers stand: the selection's box, the slash's place
+      let sel_anchor = s.box(fn(a : view::View) -> Unit {
+        let _ = a
+        .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
+          let (x, y, _, _) = selection_anchor(st, laid())
+          (Some(x), Some(y), None, None)
+        }))
+        .width(view::Live::By(fn() -> Option[Double] { let (_, _, w, _) = selection_anchor(st, laid()); Some(w) }))
+        .height(view::Live::By(fn() -> Option[Double] { let (_, _, _, h) = selection_anchor(st, laid()); Some(h) }))
+        .points(view::Live::Is(false))
+      })
+      st.sel_anchor.v = Some(sel_anchor)
+      let slash_anchor = s.box(fn(a : view::View) -> Unit {
+        let _ = a
+        .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
+          let (x, y, _, _) = slash_anchor_box(st, laid())
+          (Some(x), Some(y), None, None)
+        }))
+        .width(view::Live::Is(Some(1.0)))
+        .height(view::Live::By(fn() -> Option[Double] { let (_, _, _, h) = slash_anchor_box(st, laid()); Some(h) }))
+        .points(view::Live::Is(false))
+      })
+      st.slash_anchor.v = Some(slash_anchor)
+      // the input method's windows by the caret
+      s.reacts(
+        fn() -> (Int, Int, Bool) {
+          let f = doc.selection().focus
+          (f.block, f.offset, focused())
+        },
+        fn(c : (Int, Int, Bool)) -> Unit {
+          let (b, o, f) = c
+          if f {
+            let d = signals::untracked(laid)
+            let (x, y, h) = caret_box(d, signals::untracked(fn() -> Array[editor::RichBlock] { doc.blocks() }), b, o)
+            let (wx, wy, _, _) = s.laid_window_now()
+            ui::key_catcher_place(k, wx + x, wy + y, h)
+          }
+        },
+        at_start=false,
+      )
+      pointer(s, k, st, laid)
+    })
+  })
+}
+
+/// Where the toolbar stands: the selection's box (a 1 pt sliver at the caret while nothing is picked).
+fn selection_anchor(st : ArcRichText, d : DocBox) -> (Double, Double, Double, Double) {
+  let doc = st.doc
+  let sel = doc.selection()
+  let bs = doc.blocks()
+  if d.blocks.length() != bs.length() {
+    return (0.0, 0.0, 1.0, 1.0)
+  }
+  if !sel.is_collapsed() {
+    let (a, z) = sel.ordered()
+    match union_box(selection_boxes(d, bs, a.block, a.offset, z.block, z.offset)) {
+      Some(b) => return b
+      None => ()
+    }
+  }
+  let (x, y, h) = caret_box(d, bs, sel.focus.block, sel.focus.offset)
+  (x, y, 1.0, arc_parts::dmax(h, 1.0))
+}
+
+/// Where the slash menu stands: the `/`'s line, from the `/` (the caret where it is closed).
+fn slash_anchor_box(st : ArcRichText, d : DocBox) -> (Double, Double, Double, Double) {
+  let doc = st.doc
+  let bs = doc.blocks()
+  if d.blocks.length() != bs.length() {
+    return (0.0, 0.0, 1.0, 1.0)
+  }
+  let f = doc.selection().focus
+  let off = match st.slash.get() {
+    Some(s) => s.start
+    None => f.offset
+  }
+  let (x, y, h) = caret_box(d, bs, f.block, off)
+  (x, y, 1.0, arc_parts::dmax(h, 1.0))
+}
+
+/// Muted words at block `at`'s first line (-1: the caret's block): the placeholder or the block hint.
+fn hint_words(ph : view::View, laid : () -> DocBox, at : Int, words : () -> String, st_focus_block : () -> Int) -> Unit {
+  let place = fn() -> (Double, Double, BlockType) {
+    let d = laid()
+    let i = if at >= 0 { at } else { st_focus_block() }
+    if d.blocks.length() == 0 {
+      return (0.0, 0.0, BlockType::{ size: 15.0, weight: 400, line: 24.75, tracking: -0.15, mono: false })
+    }
+    let b = d.blocks[if i < d.blocks.length() { i } else { 0 }]
+    (b.x, b.y, b.kind_type)
+  }
+  let _ = ph
+  .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
+    let (x, y, _) = place()
+    (Some(x), Some(y), None, None)
+  }))
+  .points(view::Live::Is(false))
+  .words(view::Live::By(words), look=line_look(signals::untracked(fn() -> BlockType { let (_, _, t) = place(); t })))
+  .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(ph).palette.text_muted }))
+}
+
+/// The caret: 1.5 pt in the accent, as tall as its line, solid for a moment after each move and blinking after.
+fn caret_node(c : view::View, st : ArcRichText, laid : () -> DocBox) -> Unit {
+  let doc = st.doc
+  let solid = motion::NodeWay::new(1.0)
+  c.reacts(
+    fn() -> (Int, Int, Int) {
+      let f = doc.selection().focus
+      (f.block, f.offset, doc.blocks().length())
+    },
+    fn(_p : (Int, Int, Int)) -> Unit {
+      solid.put(1.0)
+      solid.go(c, 0.0, motion::tween(530.0, ease=ui::Ease::Linear))
+    },
+  )
+  let _ = c
+  .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
+    let f = doc.selection().focus
+    let (x, y, _) = caret_box(laid(), doc.blocks(), f.block, f.offset)
+    (Some(x - 0.75), Some(y), None, None)
+  }))
+  .width(view::Live::Is(Some(1.5)))
+  .height(view::Live::By(fn() -> Option[Double] {
+    let f = doc.selection().focus
+    let (_, _, h) = caret_box(laid(), doc.blocks(), f.block, f.offset)
+    Some(h)
+  }))
+  .radius(view::Live::Is(0.75))
+  .points(view::Live::Is(false))
+  .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(c).palette.accent }))
+  .alpha(
+    view::Live::By(fn() -> Double {
+      let phase = c.cycle(1060.0)
+      if solid.shown(c) > 0.0 {
+        1.0
+      } else if phase < 0.5 {
+        1.0
+      } else {
+        0.0
+      }
+    }),
+  )
+}
+
+/// A mark beside a block: a bullet, a number, a task's box, the quote's bar, the code block's ground, a rule.
+fn deco_node(dv : view::View, item : signals::Signal[DecoItem], st : ArcRichText) -> Unit {
+  let at = fn() -> (Double, Double, Double, Double) {
+    match item.get().deco {
+      Bullet(cx, cy, r) => (cx - r, cy - r, r * 2.0, r * 2.0)
+      Number(n, x, y, h) => {
+        let w = ui::measure_text_width(n, 15.0, style_bits=hostapi::style_tabular, tracking=-0.15) + 1.0
+        (x - w, y, w, h)
+      }
+      Check(x, y, side, _, _) => (x, y, side, side)
+      QuoteBar(x, y, w, h) => (x, y, w, h)
+      CodeGround(x, y, w, h) => (x, y, w, h)
+      Rule(x, y, w) => (x, y, w, 1.0)
+    }
+  }
+  let _ = dv
+  .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
+    let (x, y, _, _) = at()
+    (Some(x), Some(y), None, None)
+  }))
+  .width(view::Live::By(fn() -> Option[Double] { let (_, _, w, _) = at(); Some(w) }))
+  .height(view::Live::By(fn() -> Option[Double] { let (_, _, _, h) = at(); Some(h) }))
+  .points(view::Live::Is(false))
+  match signals::untracked(fn() -> Deco { item.get().deco }) {
+    Bullet(_, _, _) => {
+      let _ = dv.radius(view::Live::Is(9999.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(dv).palette.text_muted }))
+    }
+    Number(_, _, _, _) => {
+      let _ = dv
+      .words(
+        view::Live::By(fn() -> String {
+          match item.get().deco {
+            Number(s, _, _, _) => s
+            _ => ""
+          }
+        }),
+        look=view::WordsLook::of(15.0, line=24.75, wrap=false, tracking=view::Spacing::Points(-0.15), tabular=Some(true)),
+      )
+      .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(dv).palette.text_muted }))
+    }
+    Check(_, _, side, _, _) => {
+      let on = fn() -> Bool {
+        match item.get().deco {
+          Check(_, _, _, c, _) => c
+          _ => false
+        }
+      }
+      let _ = dv
+      .radius(view::Live::Is(4.0))
+      .ground(view::Live::By(fn() -> Int64 { let p = arc_tokens::tokens(dv).palette; if on() { p.accent } else { p.surface } }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { let p = arc_tokens::tokens(dv).palette; (1.0, if on() { p.accent } else { p.border_strong }) }))
+      let drawn = arc_parts::draws_in(dv, on, ms=200.0)
+      dv.show(on, fn(m : view::View) -> Unit {
+        let _ = m.over(view::Live::Is(true)).center()
+        let _ = arc_parts::check_mark(
+          m,
+          side - 2.0,
+          fn() -> Int64 { arc_tokens::tokens(m).palette.accent_foreground },
+          arc_parts::stroke_drawn(m, drawn),
+          width=2.5,
+        )
+      })
+      ignore(st)
+    }
+    QuoteBar(_, _, _, _) => {
+      let _ = dv.ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(dv).palette.border_strong }))
+    }
+    CodeGround(_, _, _, _) => {
+      let _ = dv
+      .radius(view::Live::Is(14.0))
+      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(dv).palette.surface_muted }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(dv).palette.border_subtle) }))
+    }
+    Rule(_, _, _) => {
+      let _ = dv.ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(dv).palette.border }))
+    }
+  }
+}
+
+/// The pointer on the surface: down puts the caret (and gives the editor the focus), a drag picks, a double press
+/// picks a word, a press on a task's box ticks it.
+fn pointer(s : view::View, k : view::View, st : ArcRichText, laid : () -> DocBox) -> Unit {
+  let doc = st.doc
+  let last : signals::Ref[(Int, Int)] = ui::ref_new((0, 0))
+  // the last press's moment and place: a second one soon after on the same place picks the word
+  let last_down : signals::Ref[(Double, Double, Double)] = ui::ref_new((-1000.0, 0.0, 0.0))
+  let _ = s.on_drag(fn(d : view::Drag) -> Unit {
+    let lay = laid()
+    let bs = doc.blocks()
+    match d.kind {
+      view::DragIs::Down => {
+        ui::key_catcher_focus_set(k, true)
+        // a task's box
+        for b in lay.blocks {
+          for dc in b.decos {
+            match dc {
+              Check(x, y, side, _, idx) =>
+              if d.x >= x - 10.0 && d.x <= x + side + 10.0 && d.y >= b.y && d.y <= b.y + side + (b.kind_type.line - side) {
+                st.toggle_check(idx)
+                return
+              }
+              _ => ()
+            }
+          }
+        }
+        let (bi, off) = hit(lay, bs, d.x, d.y)
+        last.v = (bi, off)
+        let (t0, x0, y0) = last_down.v
+        last_down.v = (d.at, d.x, d.y)
+        if d.at - t0 < 350.0 && (d.x - x0).abs() < 4.0 && (d.y - y0).abs() < 4.0 {
+          st.pick_word(bi, off)
+          last_down.v = (-1000.0, 0.0, 0.0)
+        } else {
+          st.point_at(bi, off)
+        }
+      }
+      view::DragIs::Moved => {
+        let (bi, off) = hit(lay, bs, d.x, d.y)
+        if (bi, off) != last.v {
+          last.v = (bi, off)
+          st.point_at(bi, off, extend=true)
+        }
+      }
+      _ => ()
+    }
+  })
+  let _ = s.on_double_press(fn() -> Unit {
+    let (bi, off) = last.v
+    st.pick_word(bi, off)
+  })
+}
+
+/// `<RichTextEditor default_markdown="# Notes" placeholder="Write your update" on_change={...} />`. `state`: a handle
+/// kept by the caller (its `markdown()`, `html()`, `undo()`, `set_markdown()`), made from `default_markdown` where none
+/// is given.
+pub fn RichTextEditor(
+  parent : view::View,
+  state? : ArcRichText,
+  default_markdown~ : String = "",
+  into label~ : view::Live[String] = .Is("Editor"),
+  label_by? : () -> String,
+  into placeholder~ : view::Live[String] = .Is("Start writing"),
+  placeholder_by? : () -> String,
+  into block_hint~ : view::Live[String] = .Is("Type / for blocks"),
+  block_hint_by? : () -> String,
+  into read_only~ : view::Live[Bool] = .Is(false),
+  read_only_by? : () -> Bool,
+  auto_focus~ : Bool = false,
+  min_height~ : Double = 128.0,
+  on_change~ : (ArcRichTextValue) -> Unit = fn(_v : ArcRichTextValue) -> Unit { () },
+  on_history_change~ : (Bool, Bool) -> Unit = fn(_u : Bool, _r : Bool) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let st = match state {
+    Some(s) => s
+    None => ArcRichText::new(markdown=default_markdown)
+  }
+  rich_text_editor_node(
+    parent,
+    state=st,
+    label=arc_parts::live_getter(label, label_by),
+    placeholder=arc_parts::live_getter(placeholder, placeholder_by),
+    block_hint=arc_parts::live_getter(block_hint, block_hint_by),
+    read_only=arc_parts::live_getter(read_only, read_only_by),
+    auto_focus=auto_focus,
+    min_height=min_height,
+    on_change=on_change,
+    on_history_change=on_history_change,
+    loc=loc,
+  )
+}
