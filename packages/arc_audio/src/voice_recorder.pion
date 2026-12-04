@@ -1,0 +1,630 @@
+// VoiceRecorder: a voice note composer and its thread. Tap the mic to record into a live bar (a blinking dot, the
+// time in tenths and a waveform scrolling in from the right, a sample every 60 ms), stop into a review you can play
+// and scrub, then send the take into the thread as a voice bubble; the bin (or Escape) discards it. Recording reads a
+// real microphone (`ui::MicStream`: its RMS, peak and bands make each bar; `mic=false` records a simulated voice,
+// `level_by` the caller's levels); a refused or missing microphone is said in the composer and nothing records. The
+// stream opens as a take starts, shuts as it stops and is released with the recorder. Every bubble plays (one at a
+// time) with its bars filling left to right and scrubs by a tap on its bars. Focus follows the take from mic to stop
+// to send and back. Reduced motion keeps the dot still and steps the waveform. Timers wake only while a take records
+// or a bubble plays: at rest, paused or in review nothing reads the clock.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// A voice message: how long it is (seconds), its bar heights (0..1), and who sent it (`from` empty: you).
+#derive(Eq)
+pub struct ArcVoiceMessage {
+  pub id : String
+  pub duration : Double
+  pub peaks : Array[Double]
+  pub from : String
+  pub avatar : String
+  pub meta : String
+}
+
+/// A voice message `id`, `duration` seconds long with `peaks` (see `voice_peaks`); `from` (and its `avatar`) mark
+/// an incoming one.
+pub fn voice_message(id : String, duration : Double, peaks : Array[Double], from~ : String = "", avatar~ : String = "", meta~ : String = "") -> ArcVoiceMessage {
+  ArcVoiceMessage::{ id, duration, peaks, from, avatar, meta }
+}
+
+/// Where the composer is.
+#derive(Eq)
+pub enum ArcRecorderPhase {
+  Ready
+  Recording
+  Review
+}
+
+/// `levels` resampled to `n` bars (each the loudest of what it covers).
+fn resample(levels : Array[Double], n : Int) -> Array[Double] {
+  let out : Array[Double] = []
+  let m = levels.length()
+  if m == 0 || n <= 0 {
+    for _i in 0..<arc_parts::imax(n, 0) {
+      out.push(0.0)
+    }
+    return out
+  }
+  for i in 0..<n {
+    let lo = (i * m) / n
+    let hi = arc_parts::imax(lo + 1, ((i + 1) * m) / n)
+    let mut best = 0.0
+    for k in lo..<hi {
+      if k < m && levels[k] > best {
+        best = levels[k]
+      }
+    }
+    out.push(best)
+  }
+  out
+}
+
+/// What the composer says of a microphone that cannot record.
+fn mic_trouble(r : arc_parts::ArcMicReach) -> String {
+  match r {
+    arc_parts::MicBlocked => "Microphone access is blocked"
+    arc_parts::MicFailed => "The microphone stopped working"
+    _ => "No microphone is available"
+  }
+}
+
+/// The player each message and the review share: where it is (0..1 of its length) and whether it plays. One plays at
+/// a time; playing moves on a tween over the time left, never reading the clock while paused.
+struct Player {
+  key : String
+  at : motion::NodeWay
+  playing : signals::Signal[String]
+  due : signals::Ref[() -> Unit]
+}
+
+fn Player::new(key : String, playing : signals::Signal[String]) -> Player {
+  Player::{ key, at: motion::NodeWay::new(0.0), playing, due: ui::ref_new(fn() -> Unit { () }) }
+}
+
+/// Stops it where it is as another starts playing (one plays at a time): bound to `v`.
+fn Player::follow(self : Player, v : view::View) -> Unit {
+  v.reacts(fn() -> String { self.playing.get() }, fn(k : String) -> Unit {
+    if k != self.key {
+      let here = signals::untracked(fn() -> Double { self.at.shown(v) })
+      self.at.put(here)
+      (self.due.v)()
+      self.due.v = fn() -> Unit { () }
+    }
+  }, at_start=false)
+  let _ = v.owns(fn() -> Unit { (self.due.v)() })
+}
+
+/// Whether it plays (followed).
+fn Player::on(self : Player) -> Bool {
+  self.playing.get() == self.key
+}
+
+/// How far it is (followed).
+fn Player::share(self : Player, v : view::View) -> Double {
+  arc_parts::clamp01(self.at.shown(v))
+}
+
+/// Stop where it is.
+fn Player::pause(self : Player, v : view::View) -> Unit {
+  let here = signals::untracked(fn() -> Double { self.at.shown(v) })
+  self.at.put(here)
+  (self.due.v)()
+  self.due.v = fn() -> Unit { () }
+  if self.playing.untracked() == self.key {
+    self.playing.set("")
+  }
+}
+
+/// Play from where it is (from the start once it has ended) over the rest of `seconds`.
+fn Player::play(self : Player, v : view::View, seconds : Double) -> Unit {
+  let from0 = signals::untracked(fn() -> Double { self.at.shown(v) })
+  let from = if from0 >= 0.999 { 0.0 } else { from0 }
+  let ms = arc_parts::dmax(1.0, (1.0 - from) * seconds * 1000.0)
+  self.at.put(from)
+  self.at.go(v, 1.0, motion::tween(ms, ease=ui::Ease::Linear))
+  self.playing.set(self.key)
+  (self.due.v)()
+  self.due.v = after(v, ms, fn() -> Unit {
+    self.at.put(0.0)
+    if self.playing.untracked() == self.key {
+      self.playing.set("")
+    }
+  })
+}
+
+/// Jump to `share` of its length (playing on if it was playing).
+fn Player::seek(self : Player, v : view::View, share : Double, seconds : Double) -> Unit {
+  let was = self.playing.untracked() == self.key
+  self.pause(v)
+  self.at.put(arc_parts::clamp01(share))
+  if was {
+    self.play(v, seconds)
+  }
+}
+
+/// A bubble's or the review's bars in `parent`, `h` tall: the track at 28 % of `ink`, what has played in `ink`; a
+/// tap on them seeks there. `w`: their width, none to share out the room left (`flex` bars between 1.5 and 3 pt).
+fn wave(parent : view::View, peaks : () -> Array[Double], player : Player, seconds : () -> Double, h : Double, ink : (view::View) -> Int64, flex~ : Bool = false) -> view::View {
+  parent.box(fn(wv : view::View) -> Unit {
+    let n = signals::untracked(peaks).length()
+    let fixed_w = arc_parts::dmax(0.0, (n * 5 - 2).to_double())
+    let _ = wv.height(view::Live::Is(Some(h))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+    if flex {
+      let _ = wv.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0)))
+    } else {
+      let _ = wv.width(view::Live::Is(Some(fixed_w)))
+    }
+    // A tap (or a drag) on the bars seeks there.
+    let _ = wv.on_drag(fn(d : view::Drag) -> Unit {
+      match d.kind {
+        view::DragIs::Down | view::DragIs::Moved => if d.w > 0.0 { player.seek(wv, d.x / d.w, signals::untracked(seconds)) }
+        _ => ()
+      }
+    })
+    let _ = wv.rects(view::Live::By(fn() -> Array[paint::Rect] {
+      let c = ink(wv)
+      let w = match wv.laid_size_told() {
+        Some((lw, _)) => lw
+        None => fixed_w
+      }
+      let ps = peaks()
+      let played = player.share(wv)
+      if flex {
+        // Bars flex between 1.5 and 3 pt with even 2 pt gaps, spread across the width.
+        let m = ps.length()
+        if m == 0 {
+          return []
+        }
+        let fits = ((w + 2.0) / 3.5).floor().to_int()
+        // (the take stretched or squeezed to as many bars as the width holds)
+        let shown = resample(ps, arc_parts::imax(fits, 1))
+        let k = shown.length()
+        let bw = arc_parts::clampd((w - (k - 1).to_double() * 2.0) / k.to_double(), 1.5, 3.0)
+        let pitch = if k > 1 { (w - bw) / (k - 1).to_double() } else { 0.0 }
+        let out : Array[paint::Rect] = []
+        for i in 0..<k {
+          let bh = arc_parts::dmax(bw * 0.88, arc_parts::dmax(0.12, shown[i]) * h)
+          let col = if i.to_double() + 0.5 <= played * k.to_double() { c } else { fade(c, 0.28) }
+          out.push(paint::rect(i.to_double() * pitch, (h - bh) * 0.5, bw, bh, color=col, corners=(bw * 0.5, bw * 0.5, bw * 0.5, bw * 0.5)))
+        }
+        out
+      } else {
+        bar_rects(ps, w, h, 3.0, 2.0, c, fade(c, 0.28), played=played)
+      }
+    }))
+  })
+}
+
+/// A play / pause disk `d` across in `parent`, `ground` filled with the play mark in `mark`.
+fn play_disk(parent : view::View, label : () -> String, player : Player, seconds : () -> Double, d : Double, ground : (view::View) -> Int64, mark : (view::View) -> Int64) -> view::View {
+  round_button(
+    parent,
+    label,
+    fn() -> String { if player.on() { "pause-fill" } else { "play-fill" } },
+    fn() -> Unit { if signals::untracked(fn() -> Bool { player.on() }) { player.pause(parent) } else { player.play(parent, signals::untracked(seconds)) } },
+    disk=d,
+    glyph_size=14.0,
+    fill=ground,
+    ink=mark,
+  )
+}
+
+/// The voice recorder in `parent`.
+pub fn voice_recorder_node(
+  parent : view::View,
+  default_messages~ : Array[ArcVoiceMessage] = [],
+  on_send~ : (ArcVoiceMessage) -> Unit = fn(_m : ArcVoiceMessage) -> Unit { () },
+  on_cancel~ : () -> Unit = fn() -> Unit { () },
+  max_duration~ : Double = 60.0,
+  sent_meta~ : String = "Just now",
+  label~ : String = "Voice messages",
+  mic~ : Bool = true,
+  level? : () -> Double,
+  loc~ : String = "",
+) -> view::View {
+  let messages = signals::signal(default_messages)
+  let phase = signals::signal(ArcRecorderPhase::Ready)
+  let history : signals::Signal[Array[Double]] = signals::signal([])
+  let took_ms = signals::signal(0.0)
+  let take_peaks : signals::Signal[Array[Double]] = signals::signal([])
+  let playing = signals::signal("")
+  let told = signals::signal("")
+  let hint = signals::signal("")
+  let sent_n = ui::ref_new(0)
+  // Where the focus goes once the composer has its next face (a press of ours while the keyboard showed it).
+  let focus_next = ui::ref_new("")
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let sm = arc_parts::tokens_now(root).scale.text_sm
+    let xs = arc_parts::tokens_now(root).scale.text_xs
+    let stream = ui::MicStream::new(bands=8, smoothing=0.45)
+    stream.bind(root)
+    let review = Player::new("review", playing)
+    review.follow(root)
+    let sc = view::Scroll::new()
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .grow(view::Live::Is(1.0))
+    .min_height(view::Live::Is(Some(0.0)))
+    .gap(view::Live::Is(12.0))
+    .says(view::Live::Is(Some(view::said(view::Role::Region, label=label))))
+    let reach = fn() -> arc_parts::ArcMicReach { arc_parts::mic_reach(stream) }
+    // The level now while recording: the caller's, the microphone's (its RMS and peak, the bands' mean as a floor),
+    // or a simulated voice where `mic=false`.
+    let level_now = fn() -> Double {
+      match level {
+        Some(f) => return arc_parts::clamp01(signals::untracked(f))
+        None => ()
+      }
+      if !mic {
+        return simulated_level(took_ms.untracked(), seed=4)
+      }
+      signals::untracked(fn() -> Double {
+        if !stream.is_active() {
+          return 0.0
+        }
+        let b = stream.bands()
+        let mut s = 0.0
+        for x in b {
+          s = s + x
+        }
+        let mean = if b.length() > 0 { s / b.length().to_double() } else { 0.0 }
+        arc_parts::dmax(arc_parts::mic_level(stream), mean * 0.8)
+      })
+    }
+    let go_ready = fn() -> Unit {
+      stream.stop()
+      review.pause(root)
+      review.at.put(0.0)
+      signals::batch(fn() -> Unit {
+        phase.set(ArcRecorderPhase::Ready)
+        history.set([])
+        took_ms.set(0.0)
+        take_peaks.set([])
+      })
+    }
+    let stop = fn() -> Unit {
+      if phase.untracked() != ArcRecorderPhase::Recording {
+        return
+      }
+      stream.stop()
+      let secs = took_ms.untracked() / 1000.0
+      let h = history.untracked()
+      signals::batch(fn() -> Unit {
+        take_peaks.set(h)
+        phase.set(ArcRecorderPhase::Review)
+        told.set("Recorded " + voice_spoken(secs) + ". Review your voice message.")
+      })
+    }
+    let record = fn() -> Unit {
+      if phase.untracked() != ArcRecorderPhase::Ready {
+        return
+      }
+      playing.set("")
+      hint.set("")
+      if mic && level is None {
+        let _ = stream.start()
+        let r = signals::untracked(reach)
+        if r == arc_parts::MicBlocked || r == arc_parts::MicMissing || r == arc_parts::MicFailed {
+          let why = mic_trouble(r)
+          hint.set(why)
+          told.set(why)
+          focus_next.v = ""
+          return
+        }
+      }
+      signals::batch(fn() -> Unit {
+        history.set([])
+        took_ms.set(0.0)
+        phase.set(ArcRecorderPhase::Recording)
+        told.set("Recording. " + (if mic && level is None { "The microphone is on." } else { "" }))
+      })
+    }
+    let discard = fn() -> Unit {
+      let p = phase.untracked()
+      if p == ArcRecorderPhase::Ready {
+        return
+      }
+      go_ready()
+      told.set("Voice message discarded")
+      on_cancel()
+    }
+    let send = fn() -> Unit {
+      if phase.untracked() != ArcRecorderPhase::Review {
+        return
+      }
+      let secs = arc_parts::dmax(1.0, (took_ms.untracked() / 1000.0).round())
+      sent_n.v = sent_n.v + 1
+      let n = 14 + (secs * 4.0 / 3.0).floor().to_int()
+      let m = voice_message("sent-" + sent_n.v.to_string(), secs, resample(history.untracked(), n), meta=sent_meta)
+      let all = messages.untracked().copy()
+      all.push(m)
+      messages.set(all)
+      go_ready()
+      told.set("Voice message sent, " + voice_spoken(secs))
+      on_send(m)
+      // The thread to its foot once the new bubble is laid out.
+      let _ = after(root, 32.0, fn() -> Unit { sc.put(sc.most()) })
+    }
+    // While recording: a sample every 60 ms (the time counted from them), the take stopping itself at the limit.
+    every(root, fn() -> Bool { phase.get() == ArcRecorderPhase::Recording }, 60.0, fn() -> Unit {
+      let next = took_ms.untracked() + 60.0
+      let h = history.untracked().copy()
+      h.push(level_now())
+      signals::batch(fn() -> Unit {
+        took_ms.set(next)
+        history.set(h)
+      })
+      if next >= max_duration * 1000.0 {
+        // (the keyboard's focus, held in the recorder, follows the take to send)
+        focus_next.v = if keyed_here(root) { "send" } else { "" }
+        stop()
+      }
+    })
+    // A refusal while recording drops the take and says so.
+    // A microphone refused, lost or failing while recording (hosts tell it after the start, or mid-take) drops the take
+    // and says so; the focus, where the keyboard held it in the recorder, goes back to the mic.
+    root.reacts(reach, fn(r : arc_parts::ArcMicReach) -> Unit {
+      if (r == arc_parts::MicBlocked || r == arc_parts::MicMissing || r == arc_parts::MicFailed) && phase.untracked() == ArcRecorderPhase::Recording {
+        let why = mic_trouble(r)
+        focus_next.v = if keyed_here(root) { "mic" } else { "" }
+        go_ready()
+        hint.set(why)
+        told.set(why + ". Recording stopped.")
+      }
+    }, at_start=false)
+    // Escape discards the take (keys stay with the recorder: only while the focus is in it).
+    let _ = root.on_key(fn(k : view::Key) -> Bool {
+      if !signals::untracked(fn() -> Bool { arc_parts::focus_in(root) }) {
+        return false
+      }
+      if k.code == ui::key_escape && phase.untracked() != ArcRecorderPhase::Ready {
+        if signals::untracked(fn() -> Bool { arc_parts::focus_shown_in(root) }) {
+          focus_next.v = "mic"
+        }
+        discard()
+        true
+      } else {
+        false
+      }
+    })
+    // The polite region.
+    let _ = root.box(fn(st : view::View) -> Unit {
+      let _ = st.over(view::Live::Is(true)).size(1.0, 1.0).points(view::Live::Is(false))
+      .says(view::Live::By(fn() -> Option[view::Said] { if told.get() == "" { None } else { Some(view::said(view::Role::Status, label=told.get())) } }))
+    })
+    // The thread.
+    let _ = ui::scroll_box(root, scroll=sc, fill=true, bar=false, fn(body : view::View) -> Unit {
+      let _ = body
+      .fills_across(view::Live::Is(true))
+      .padding(view::Live::Is((2.0, 4.0, 2.0, 4.0)))
+      .gap(view::Live::Is(12.0))
+      .lies_along(view::Live::Is(view::Lies::End))
+      .says(view::Live::Is(Some(view::said(view::Role::Group, label=label + " thread"))))
+      .min_height(view::Live::By(fn() -> Option[Double] { match root.laid_size_told() { Some((_, h)) => Some(arc_parts::dmax(0.0, h - 61.0 - 12.0)); None => None } }))
+      body.each(fn() -> Array[ArcVoiceMessage] { messages.get() }, fn(m : ArcVoiceMessage) -> String { m.id }, fn(row : view::View, m : signals::Signal[ArcVoiceMessage]) -> Unit {
+        bubble_row(row, m.untracked(), playing, xs)
+      })
+    })
+    // The composer.
+    let _ = root.box(fn(cp : view::View) -> Unit {
+      let _ = cp
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(8.0))
+      .fills_across(view::Live::Is(true))
+      .shrink(view::Live::Is(0.0))
+      .height(view::Live::Is(Some(61.0)))
+      .padding(view::Live::Is((0.0, 13.0, 0.0, 0.0)))
+      let _ = cp.box(fn(line : view::View) -> Unit {
+        let _ = line.over(view::Live::Is(true)).height(view::Live::Is(Some(1.0))).fills_across(view::Live::Is(true)).points(view::Live::Is(false))
+        .ground(view::Live::By(fn() -> Int64 { pal(line).border }))
+      })
+      cp.switch_by(fn() -> ArcRecorderPhase { phase.get() }, fn(face : view::View, ph : ArcRecorderPhase) -> Unit {
+        let came = arc_parts::fades_in(face, ms=180.0)
+        let _ = face
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(8.0))
+        .grow(view::Live::Is(1.0))
+        .min_width(view::Live::Is(Some(0.0)))
+        .height(view::Live::Is(Some(48.0)))
+        .alpha(view::Live::By(came))
+        let focus_here = fn(name : String) -> (view::View) -> Unit {
+          fn(b : view::View) -> Unit {
+            if focus_next.v == name {
+              focus_next.v = ""
+              focus_soon(b)
+            }
+          }
+        }
+        let keyed = fn(name : String) -> Unit {
+          focus_next.v = if keyed_here(root) { name } else { "" }
+        }
+        match ph {
+          ArcRecorderPhase::Ready => {
+            let _ = face.box(fn(hw : view::View) -> Unit {
+              let _ = hw.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+              hw.switch_by(fn() -> String { hint.get() }, fn(hb : view::View, why : String) -> Unit {
+                let _ = hb.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                if why == "" {
+                  let _ = words(hb, fn() -> String { "Tap the mic to record a voice note" }, sm, fn() -> Int64 { pal(hb).text_muted }, grow=true)
+                } else {
+                  let _ = glyph(hb, "mic-off", 16.0, fn() -> Int64 { pal(hb).danger })
+                  let _ = words(hb, fn() -> String { why }, sm, fn() -> Int64 { pal(hb).text_secondary }, grow=true)
+                }
+              })
+            })
+            let _ = round_button(face, fn() -> String { "Record voice message" }, fn() -> String { "mic" }, fn() -> Unit {
+              keyed("stop")
+              record()
+              if phase.untracked() != ArcRecorderPhase::Recording {
+                focus_next.v = ""
+              }
+            }, disk=48.0, glyph_size=20.0, fill=fn(v : view::View) -> Int64 { pal(v).foreground }, ink=fn(v : view::View) -> Int64 { pal(v).background }, made=focus_here("mic"))
+          }
+          ArcRecorderPhase::Recording => {
+            let _ = round_button(face, fn() -> String { "Discard recording" }, fn() -> String { "trash-2" }, fn() -> Unit {
+              keyed("mic")
+              discard()
+            }, disk=40.0, glyph_size=20.0, ink=fn(v : view::View) -> Int64 { pal(v).text_secondary })
+            let _ = face.box(fn(cap : view::View) -> Unit {
+              let _ = cap
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .gap(view::Live::Is(10.0))
+              .height(view::Live::Is(Some(48.0)))
+              .grow(view::Live::Is(1.0))
+              .basis(view::Live::Is(Some(0.0)))
+              .min_width(view::Live::Is(Some(0.0)))
+              .padding(view::Live::Is((16.0, 0.0, 14.0, 0.0)))
+              .radius(view::Live::Is(24.0))
+              .clips(view::Live::Is(true))
+              .ground(view::Live::By(fn() -> Int64 { arc_tokens::mix(pal(cap).accent, 0.07, pal(cap).surface_muted) }))
+              // The dot: blinking while it records (still where motion is reduced).
+              let _ = cap.box(fn(dot : view::View) -> Unit {
+                let _ = dot
+                .size(8.0, 8.0)
+                .shrink(view::Live::Is(0.0))
+                .radius(view::Live::Is(4.0))
+                .points(view::Live::Is(false))
+                .ground(view::Live::By(fn() -> Int64 { pal(dot).danger }))
+                .alpha(view::Live::By(fn() -> Double {
+                  if reduced_of(dot) {
+                    1.0
+                  } else {
+                    let c = took_ms.get() / 1200.0
+                    let ph = c - c.floor()
+                    0.55 + 0.45 * (0.5 + 0.5 * (ph * arc_parts::tau).cos())
+                  }
+                }))
+              })
+              let _ = words(cap, fn() -> String { voice_clock_tenths(took_ms.get()) }, sm, fn() -> Int64 { pal(cap).foreground }, tabular=true)
+              let _ = cap.box(fn(live : view::View) -> Unit {
+                let _ = live.height(view::Live::Is(Some(28.0))).grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).points(view::Live::Is(false))
+                .rects(view::Live::By(fn() -> Array[paint::Rect] {
+                  let w = match live.laid_size_told() {
+                    Some((lw, _)) => lw
+                    None => 0.0
+                  }
+                  let c = pal(live).foreground
+                  bar_rects(history.get(), w, 28.0, 3.0, 2.0, c, c, right=true, least=0.1)
+                }))
+              })
+            })
+            let _ = round_button(face, fn() -> String { "Stop recording at " + voice_clock(took_ms.get() / 1000.0) }, fn() -> String { "square-fill" }, fn() -> Unit {
+              keyed("send")
+              stop()
+            }, disk=48.0, glyph_size=20.0, fill=fn(v : view::View) -> Int64 { pal(v).accent }, ink=fn(v : view::View) -> Int64 { pal(v).accent_foreground }, made=focus_here("stop"))
+          }
+          ArcRecorderPhase::Review => {
+            let secs = fn() -> Double { took_ms.get() / 1000.0 }
+            let _ = round_button(face, fn() -> String { "Discard recording" }, fn() -> String { "trash-2" }, fn() -> Unit {
+              keyed("mic")
+              discard()
+            }, disk=40.0, glyph_size=20.0, ink=fn(v : view::View) -> Int64 { pal(v).text_secondary })
+            let _ = face.box(fn(cap : view::View) -> Unit {
+              let _ = cap
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .gap(view::Live::Is(10.0))
+              .height(view::Live::Is(Some(48.0)))
+              .grow(view::Live::Is(1.0))
+              .basis(view::Live::Is(Some(0.0)))
+              .min_width(view::Live::Is(Some(0.0)))
+              .padding(view::Live::Is((8.0, 0.0, 14.0, 0.0)))
+              .radius(view::Live::Is(24.0))
+              .ground(view::Live::By(fn() -> Int64 { pal(cap).surface_muted }))
+              let _ = play_disk(cap, fn() -> String { (if review.on() { "Pause" } else { "Play" }) + " your recording, " + voice_clock(secs()) }, review, secs, 32.0, fn(v : view::View) -> Int64 { pal(v).foreground }, fn(v : view::View) -> Int64 { pal(v).background })
+              let _ = wave(cap, fn() -> Array[Double] { take_peaks.get() }, review, secs, 24.0, fn(v : view::View) -> Int64 { pal(v).foreground }, flex=true)
+              let _ = words(cap, fn() -> String { voice_clock(secs()) }, sm, fn() -> Int64 { pal(cap).foreground }, tabular=true)
+            })
+            let _ = round_button(face, fn() -> String { "Send voice message, " + voice_clock(took_ms.get() / 1000.0) }, fn() -> String { "arrow-up" }, fn() -> Unit {
+              keyed("mic")
+              send()
+            }, disk=48.0, glyph_size=20.0, fill=fn(v : view::View) -> Int64 { pal(v).accent }, ink=fn(v : view::View) -> Int64 { pal(v).accent_foreground }, made=focus_here("send"))
+          }
+        }
+      })
+    })
+  })
+}
+
+/// One message of the thread in `row`: an incoming one with its sender's avatar on the left, yours on the right in
+/// the foreground ink; the bubble (play, bars, time) and the meta line under it.
+fn bubble_row(row : view::View, m : ArcVoiceMessage, playing : signals::Signal[String], xs : Double) -> Unit {
+  let mine = m.from == ""
+  let player = Player::new(m.id, playing)
+  player.follow(row)
+  let secs = fn() -> Double { m.duration }
+  let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(8.0)).fills_across(view::Live::Is(true))
+  if mine {
+    let _ = row.lies_along(view::Live::Is(view::Lies::End))
+  } else {
+    let _ = row.box(fn(av : view::View) -> Unit {
+      let _ = av.size(28.0, 28.0).shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, 0.0, 0.0, 20.0))).radius(view::Live::Is(14.0)).clips(view::Live::Is(true))
+      .ground(view::Live::By(fn() -> Int64 { pal(av).surface_muted })).center()
+      if m.avatar != "" {
+        let _ = av.box(fn(img : view::View) -> Unit {
+          let _ = img.size(28.0, 28.0).image(view::Live::Is(Some((m.avatar, "", 256)))).image_covers(view::Live::Is(true))
+        })
+      } else {
+        let _ = words(av, fn() -> String { arc_parts::initials(m.from) }, 11.0, fn() -> Int64 { pal(av).text_secondary }, weight=500)
+      }
+    })
+  }
+  let _ = row.box(fn(body : view::View) -> Unit {
+    let _ = body.gap(view::Live::Is(4.0)).min_width(view::Live::Is(Some(0.0))).shrink(view::Live::Is(1.0))
+    .lines_up(view::Live::Is(Some(if mine { view::Along::End } else { view::Along::Start })))
+    let _ = body.box(fn(b : view::View) -> Unit {
+      let _ = b
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(10.0))
+      .height(view::Live::Is(Some(44.0)))
+      .padding(view::Live::Is((6.0, 6.0, 14.0, 6.0)))
+      .radius(view::Live::Is(22.0))
+      .shrink(view::Live::Is(1.0))
+      .min_width(view::Live::Is(Some(0.0)))
+      .ground(view::Live::By(fn() -> Int64 { if mine { pal(b).foreground } else { pal(b).surface_muted } }))
+      let ink = fn(v : view::View) -> Int64 { if mine { pal(v).background } else { pal(v).foreground } }
+      let ground = fn(v : view::View) -> Int64 { if mine { pal(v).background } else { pal(v).foreground } }
+      let mark = fn(v : view::View) -> Int64 { if mine { pal(v).foreground } else { pal(v).background } }
+      let who = if mine { "your voice message" } else { "voice message from " + m.from }
+      let _ = play_disk(b, fn() -> String { (if player.on() { "Pause " } else { "Play " }) + who + ", " + voice_clock(m.duration) }, player, secs, 32.0, ground, mark)
+      let _ = wave(b, fn() -> Array[Double] { m.peaks }, player, secs, 22.0, ink)
+      let _ = b.box(fn(tw : view::View) -> Unit {
+        let _ = tw.shrink(view::Live::Is(0.0)).min_width(view::Live::Is(Some(xs * 0.62 * 3.4))).lies_along(view::Live::Is(view::Lies::End)).row(view::Live::Is(true))
+        let _ = words(tw, fn() -> String { voice_clock(m.duration) }, xs, fn() -> Int64 { ink(tw) }, tabular=true, alpha=fn() -> Double { 0.8 })
+      })
+    })
+    if m.meta != "" {
+      let _ = body.box(fn(mt : view::View) -> Unit {
+        let _ = mt.padding(view::Live::Is((6.0, 0.0, 6.0, 0.0)))
+        let _ = words(mt, fn() -> String { m.meta }, xs, fn() -> Int64 { pal(mt).text_muted }, tabular=true)
+      })
+    }
+  })
+}
+
+/// `<VoiceRecorder default_messages={[voice_message("m1", 7.0, voice_peaks(1, 7.0), from="Sam")]} />`
+pub fn VoiceRecorder(
+  parent : view::View,
+  default_messages~ : Array[ArcVoiceMessage] = [],
+  on_send~ : (ArcVoiceMessage) -> Unit = fn(_m : ArcVoiceMessage) -> Unit { () },
+  on_cancel~ : () -> Unit = fn() -> Unit { () },
+  max_duration~ : Double = 60.0,
+  sent_meta~ : String = "Just now",
+  label~ : String = "Voice messages",
+  mic~ : Bool = true,
+  level_by? : () -> Double,
+  loc~ : String = "",
+) -> view::View {
+  voice_recorder_node(parent, default_messages~, on_send~, on_cancel~, max_duration~, sent_meta~, label~, mic~, level?=level_by, loc~)
+}

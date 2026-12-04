@@ -80,6 +80,7 @@ WAVES = {
     ]),
     "w7c1": ("content", ["holo-card", "cover-flow", "page-curl"]),
     "w7c2": ("content", ["ink-fluid", "gradient-mesh", "black-hole", "spoiler-dust", "sand-text"]),
+    "w7c3": ("content", ["voice-orb", "voice-recorder"]),
     "w7a": ("content", [
         "share-sheet", "action-morph", "morph-nav", "dock", "liquid-tab-bar", "orbit-menu", "gooey-menu",
         "glass-menu", "glass-segmented", "glass-card", "glass-tabbar", "sheet-stack", "wallet-stack",
@@ -90,13 +91,20 @@ WAVES = {
     ]),
 }
 
+# Slugs compared in several states: each state's reference is the capture_uiarc_ref.mjs cell of the whole preview
+# (<slug>/<theme>-neutral/<case>.png, taken with --cell 640x560), its candidate px-<slug>-<case>-<theme>.png.
+PX_CASES = {
+    "voice-orb": ["rest", "live"],
+    "voice-recorder": ["rest", "recording", "review"],
+}
+
 INSET = 24  # pixels kept off the preview frame's edge when looking for content
 
 
-def content_box(img, bg, tol=10):
+def content_box(img, bg, tol=10, inset=INSET):
     x0, y0, x1, y1 = img.w, img.h, -1, -1
-    for y in range(INSET, img.h - INSET, 2):
-        for x in range(INSET, img.w - INSET, 2):
+    for y in range(inset, img.h - inset, 2):
+        for x in range(inset, img.w - inset, 2):
             if pc.delta(img.get(x, y), bg) > tol:
                 x0, y0, x1, y1 = min(x0, x), min(y0, y), max(x1, x), max(y1, y)
     return None if x1 < 0 else (x0, y0, x1, y1)
@@ -129,11 +137,11 @@ def halve(img):
     return out
 
 
-def one(ref_path, cand_path, sbs):
+def one(ref_path, cand_path, sbs, inset=INSET):
     ref = pc.Img.load(ref_path)
     cand = pc.Img.load(cand_path, ground=ref.corner())
-    bg_r, bg_c = ref.get(ref.w // 2, INSET), cand.get(cand.w // 2, INSET)
-    br, bc = content_box(ref, bg_r), content_box(cand, bg_c)
+    bg_r, bg_c = ref.get(ref.w // 2, inset), cand.get(cand.w // 2, inset)
+    br, bc = content_box(ref, bg_r, inset=inset), content_box(cand, bg_c, inset=inset)
     dx = dy = 0
     if br and bc:
         dx, dy = br[0] - bc[0], br[1] - bc[1]
@@ -236,15 +244,18 @@ def run_content(a, slugs):
     os.makedirs(a.out, exist_ok=True)
     rows = {}
     for slug in slugs:
-        for theme in a.themes.split(","):
-            ref = os.path.join(a.ref, slug, f"{theme}-neutral", "preview.png")
-            cand = os.path.join(a.cand, f"px-{slug}-{theme}.png")
-            if not (os.path.exists(ref) and os.path.exists(cand)):
-                print(f"{slug} {theme}: missing {'reference' if not os.path.exists(ref) else 'candidate'}")
-                continue
-            r = one(ref, cand, os.path.join(a.out, f"{slug}-{theme}.png"))
-            rows.setdefault(slug, {})[theme] = r
-            print(f"{slug:24} {theme:5} changed>24: {r['changed_pct']['t24']:6.2f} %  rmse {r['rmse']:6.2f}  offset {r['offset']}")
+        for case in PX_CASES.get(slug, [None]):
+            name = slug if case is None else f"{slug}-{case}"
+            for theme in a.themes.split(","):
+                ref = os.path.join(a.ref, slug, f"{theme}-neutral", "preview.png" if case is None else f"{case}.png")
+                cand = os.path.join(a.cand, f"px-{name}-{theme}.png")
+                if not (os.path.exists(ref) and os.path.exists(cand)):
+                    print(f"{name} {theme}: missing {'reference' if not os.path.exists(ref) else 'candidate'}")
+                    continue
+                # (a state's cell holds the page round the preview's frame: look for content past the frame's corners)
+                r = one(ref, cand, os.path.join(a.out, f"{name}-{theme}.png"), inset=INSET if case is None else 56)
+                rows.setdefault(name, {})[theme] = r
+                print(f"{name:24} {theme:5} changed>24: {r['changed_pct']['t24']:6.2f} %  rmse {r['rmse']:6.2f}  offset {r['offset']}")
     if a.json:
         with open(a.json, "w") as f:
             json.dump(rows, f, indent=1)

@@ -1,8 +1,11 @@
 // DictationButton: a composer with voice input: the field, a model label, the dictation pill and send. Pressing the
 // mic starts the recognizer; while it listens the pill grows into Cancel, live level bars, the elapsed time and a
 // check that inserts, words stream into the field (interim guesses muted until they settle) and the toolbar shows
-// the Enter (insert) and Escape (cancel) keys. A refused microphone or an error says so in place. The level bars move
-// as the recognizer reports levels (and a timeout a quarter second counts the time); at rest nothing reads the clock.
+// the Enter (insert) and Escape (cancel) keys. A refused microphone or an error says so in place. While it listens the
+// microphone itself is opened (`ui::MicStream`, `mic=false` leaves it shut): the level bars follow what it hears, a
+// sample entering on the right every 60 ms, and a refusal stops the dictation as blocked; where the host has no
+// microphone the bars follow the levels the recognizer reports. The stream stops as dictation ends and is released with
+// the composer. A timeout a quarter second counts the time; at rest nothing reads the clock and the microphone is shut.
 // `DictationControl` is the mic and pill alone for a composer of your own.
 
 import "arc_parts"
@@ -130,6 +133,7 @@ fn dictation_pill(
   off : () -> Bool,
   clock : () -> Double,
   label : String,
+  mic_on : Bool,
   keys_in? : view::View,
 ) -> view::View {
   // `keys_in`: where the focus must be for its keys (the composer around it; the pill itself alone).
@@ -147,11 +151,35 @@ fn dictation_pill(
       (limit_due.v)()
       (d.cancel.v)()
     })
+    // The microphone: opened while it listens, shut as it stops, released with the pill.
+    let mic = ui::MicStream::new(bands=8, smoothing=0.5)
+    mic.bind(root)
+    let last_sample = ui::ref_new(-1000000.0)
+    // A level enters on the right every 60 ms; between samples the newest bar rises to the loudest reading.
+    let push_level = fn(x : Double) -> Unit {
+      let cur = d.levels.untracked()
+      let now = signals::untracked(clock)
+      let next : Array[Double] = []
+      if now - last_sample.v < 60.0 && cur.length() > 0 {
+        for k in 0..<cur.length() {
+          next.push(if k == cur.length() - 1 { arc_parts::dmax(cur[k], arc_parts::clamp01(x)) } else { cur[k] })
+        }
+      } else {
+        last_sample.v = now
+        let from = if cur.length() >= 23 { cur.length() - 23 } else { 0 }
+        for k in from..<cur.length() {
+          next.push(cur[k])
+        }
+        next.push(arc_parts::clamp01(x))
+      }
+      d.levels.set(next)
+    }
     let finish = fn() -> Unit {
       (limit_due.v)()
       if d.state.untracked() != Listening && d.state.untracked() != Processing {
         return
       }
+      mic.stop()
       d.epoch.v = d.epoch.v + 1
       (d.stop.v)()
       let text = (d.settled.untracked() + (if d.interim.untracked() == "" { "" } else { " " + d.interim.untracked() })).trim(" ").to_string()
@@ -165,12 +193,28 @@ fn dictation_pill(
     }
     let cancel = fn() -> Unit {
       (limit_due.v)()
+      mic.stop()
       d.epoch.v = d.epoch.v + 1
       (d.cancel.v)()
       d.settled.set("")
       d.interim.set("")
       d.levels.set([])
       set(MicIdle)
+    }
+    // The microphone refused while it listens: the dictation stops as blocked (what was heard is dropped).
+    let blocked = fn() -> Unit {
+      let s = d.state.untracked()
+      if s != Listening && s != Starting && s != Processing {
+        return
+      }
+      (limit_due.v)()
+      mic.stop()
+      d.epoch.v = d.epoch.v + 1
+      (d.cancel.v)()
+      d.settled.set("")
+      d.interim.set("")
+      d.levels.set([])
+      set(ArcDictation::Denied)
     }
     let start = fn() -> Unit {
       d.epoch.v = d.epoch.v + 1
@@ -193,14 +237,10 @@ fn dictation_pill(
             if d.state.untracked() == Starting {
               set(Listening)
             }
-            let cur = d.levels.untracked()
-            let next : Array[Double] = []
-            let from = if cur.length() >= 23 { cur.length() - 23 } else { 0 }
-            for k in from..<cur.length() {
-              next.push(cur[k])
+            // (the microphone's own levels win while it is live)
+            if !signals::untracked(fn() -> Bool { mic.is_active() }) {
+              push_level(x)
             }
-            next.push(arc_parts::clamp01(x))
-            d.levels.set(next)
           }
         },
         on_end: fn() -> Unit {
@@ -211,6 +251,9 @@ fn dictation_pill(
         },
         on_fail: fn(denied : Bool) -> Unit {
           if d.epoch.v == mine {
+            // (a new epoch: a failure reported from inside `start` leaves nothing for it to open or schedule)
+            d.epoch.v = d.epoch.v + 1
+            mic.stop()
             (limit_due.v)()
             d.settled.set("")
             d.interim.set("")
@@ -220,8 +263,19 @@ fn dictation_pill(
       })
       d.stop.v = stop
       d.cancel.v = cancel_r
-      if max_s > 0.0 {
+      // (only while this dictation still runs: the recognizer may have failed or ended from inside its start)
+      let still = fn() -> Bool {
+        let s = d.state.untracked()
+        d.epoch.v == mine && (s == Listening || s == Starting || s == Processing)
+      }
+      if max_s > 0.0 && still() {
         limit_due.v = after(root, max_s * 1000.0, finish)
+      }
+      if mic_on && still() {
+        let _ = mic.start()
+        if signals::untracked(fn() -> arc_parts::ArcMicReach { arc_parts::mic_reach(mic) }) == arc_parts::MicBlocked {
+          blocked()
+        }
       }
     }
     let listening = fn() -> Bool {
@@ -229,6 +283,20 @@ fn dictation_pill(
       s == Listening || s == Starting || s == Processing
     }
     let now = ticking(root, listening, clock)
+    // What the microphone hears, each reading as it comes (only while it is live), and a refusal as it comes.
+    root.reacts(fn() -> Int { mic.level().seq }, fn(_seq : Int) -> Unit {
+      if signals::untracked(fn() -> Bool { mic.is_active() }) && signals::untracked(listening) {
+        if d.state.untracked() == Starting {
+          set(Listening)
+        }
+        push_level(signals::untracked(fn() -> Double { arc_parts::mic_level(mic) }))
+      }
+    }, at_start=false)
+    root.reacts(fn() -> arc_parts::ArcMicReach { arc_parts::mic_reach(mic) }, fn(r : arc_parts::ArcMicReach) -> Unit {
+      if r == arc_parts::MicBlocked {
+        blocked()
+      }
+    }, at_start=false)
     // (first: while it listens, Escape and Enter are the dictation's, before the field's own)
     let _ = root.on_key_first(fn(k : view::Key) -> Bool {
       // (keys stay with their control)
@@ -320,6 +388,7 @@ pub fn dictation_button_node(
   disabled~ : () -> Bool = fn() -> Bool { false },
   label~ : String = "Message",
   clock~ : () -> Double = ui::wall_ms,
+  mic~ : Bool = true,
   loc~ : String = "",
 ) -> view::View {
   let field = ui::Field::new(text=match value_by {
@@ -400,7 +469,7 @@ pub fn dictation_button_node(
         field.set(next)
         on_value_change(next)
         on_commit(text)
-      }, on_status_change, on_transcript, max_duration_s, disabled, clock, "Dictate", keys_in=root)
+      }, on_status_change, on_transcript, max_duration_s, disabled, clock, "Dictate", mic, keys_in=root)
       // Send.
       let _ = headless::button(bar, fn() -> String { "Send" }, fn(_v : view::View) -> Unit {
         let text = field.text()
@@ -461,6 +530,7 @@ pub fn DictationButton(
   disabled_by? : () -> Bool,
   label~ : String = "Message",
   clock~ : () -> Double = ui::wall_ms,
+  mic~ : Bool = true,
   loc~ : String = "",
 ) -> view::View {
   let held : signals::Ref[Option[ArcRecognizer]] = ui::ref_new(recognizer)
@@ -493,6 +563,7 @@ pub fn DictationButton(
     disabled=arc_parts::live_getter(disabled, disabled_by),
     label=label,
     clock=clock,
+    mic=mic,
     loc=loc,
   )
   made.v = node
@@ -509,8 +580,9 @@ pub fn DictationControl(
   max_duration_s~ : Double = 120.0,
   label~ : String = "Dictate",
   clock~ : () -> Double = ui::wall_ms,
+  mic~ : Bool = true,
 ) -> view::View {
-  dictation_pill(parent, Dictation::new(), fn() -> ArcRecognizer { recognizer }, on_commit, on_status_change, on_transcript, max_duration_s, fn() -> Bool { false }, clock, label)
+  dictation_pill(parent, Dictation::new(), fn() -> ArcRecognizer { recognizer }, on_commit, on_status_change, on_transcript, max_duration_s, fn() -> Bool { false }, clock, label, mic)
 }
 
 /// Whether `s` ends in a space.
