@@ -23,6 +23,7 @@ components are done; the other 221 are tracked in [`catalog/components.json`](ca
 | Package | What it holds |
 | --- | --- |
 | [`arc_tokens`](packages/arc_tokens) | Theme mode, 8 accents, density, the semantic palette (light and dark × 8 accents), type / space / radius scale, motion presets (`motion::Spec`), and the `theme_ctx` (`ui::Context[ArcTokens]`) with `<ArcProvider>` |
+| [`arc_parts`](packages/arc_parts) | The parts every micro-package shares: number helpers, `live_getter`, `tokens_now`, label text and its measure, `focus_outline`, `press_scale`, fades and springs, `spinner`, `check_mark`, and `ArcTask` (what async handlers are handed) |
 | [`arc_actions`](packages/arc_actions) | `Button`, `ActionButton`, `SplitButton`, `ButtonGroup`, `FloatingButtonGroup`, `ExpandingButtonGroup`, `CopyButton`, `ActionSwap`, `IconMorph`, `ConfirmMorph`, `HoldToConfirm`, `SwipeActions`, `Reactions`, `DropdownMenu`, `ContextMenu`, `UserMenu`, `ThemeSwitch` (+ `Eclipse`, `Split`, `Rise`, `ThemeTransition`) |
 | [`arc_text`](packages/arc_text) | `TextReveal`, `InViewTitle`, `TextMorph`, `TextShimmer`, `WaveText`, `SlotText` |
 | [`arc_feedback`](packages/arc_feedback) | `Alert`, `Toast`, `ToastStack` (+ `ToastStackProvider`, `ArcToaster`), `AnnouncementBar`, `CookieConsent`, `UndoToast` (+ `UndoToastRow`, `UndoToastRowAction`), `Progress`, `Skeleton`, `Stepper`, `Countdown`, `UsageMeter`, `OnboardingChecklist` |
@@ -56,7 +57,7 @@ pub fn settings(root : view::View, saving : () -> Bool, save : () -> Unit) -> Un
 }
 ```
 
-`<ConfirmMorph>` can also be controlled: `state_by=>{ state.get() }` plus `on_state` to grant each change. Async handlers are handed an `ArcTask` to settle: `on_action={fn(task) { start(fn(ok) { if ok { task.resolve() } else { task.reject() } }) }}`.
+`<ConfirmMorph>` can also be controlled: `state_by=>{ state.get() }` plus `on_state` to grant each change. Async handlers are handed an `arc_parts::ArcTask` to settle: `on_action={fn(task) { start(fn(ok) { if ok { task.resolve() } else { task.reject() } }) }}`.
 
 ## Develop
 
