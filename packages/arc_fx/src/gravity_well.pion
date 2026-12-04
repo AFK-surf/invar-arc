@@ -1,9 +1,13 @@
-// Gravity well: a grid of tiles that bends toward the pointer like spacetime round a mass. Tiles near the well lean
-// in, shrink and dim (deeper in the well, more so); a press sends a shockwave rolling outward at 900 pt a second that
-// rings each tile once as it passes. The well follows the pointer on a critically damped spring and fades in and out
-// with it. Keys: focusing the grid puts the well on the current tile, arrows move it tile to tile, Home / End to the
-// first or last, Space / Enter sends a shockwave from it. Tiles keep their grid slots (only drawn moved), so reading
-// order never changes. Only a running shockwave reads the clock. Reduced motion leaves the grid still.
+// Gravity well: a grid of tiles that bends toward the pointer like spacetime round a mass. The well follows the
+// pointer on a critically damped spring and fades in and out with it; the field it makes is a gaussian of its reach:
+// tiles near it are pulled toward it, shrink and dim (deeper in the well, more so). Every tile follows the field on an
+// underdamped spring of its own (place and scale), so a fast pointer leaves a jelly wake that wobbles and settles. A
+// press sends a shockwave rolling outward at 900 pt a second that kicks each tile once as its front passes (a push
+// outward and a squash, both rung out by the tile's own spring, and a ring round the tile fading as it settles). Keys:
+// focusing the grid puts the well on the current tile, arrows move it tile to tile, Home / End to the first or last,
+// Space / Enter sends a shockwave from it. Tiles keep their grid slots (only drawn moved), so reading order never
+// changes. The springs are stepped frame by frame only while something moves (`SimClock`): once every tile has
+// settled, no clock is read and the tree goes idle. Reduced motion leaves the grid still.
 
 import "arc_parts"
 import "arc_tokens"
@@ -12,26 +16,31 @@ import "signals"
 import "ui"
 import "view"
 
-/// How deep a tile `d` points from the well sits in it (0..1, radius `r`, strength `k`).
-pub fn well_depth(d : Double, r : Double, k : Double) -> Double {
-  if d >= r || r <= 0.0 {
+/// How strongly the well is felt `d` points from it (reach `r`, strength `k`): the pull (a gaussian twice as wide as the
+/// sink) and the sink (how much a tile shrinks and dims), both 1 at the well's middle at full strength.
+pub fn well_field(d : Double, r : Double, k : Double) -> (Double, Double) {
+  if r <= 0.0 {
+    return (0.0, 0.0)
+  }
+  let w = d * d / (r * r)
+  ((-w * 0.5).exp() * k, (-w).exp() * arc_parts::dmin(1.2, k))
+}
+
+/// How hard a shockwave kicks a tile `d` points from where it started (reach `r`): 1 at its origin, fading with
+/// distance.
+pub fn shock_kick(d : Double, r : Double) -> Double {
+  if r <= 0.0 {
     0.0
   } else {
-    let u = 1.0 - d / r
-    arc_parts::clamp01(u * u * k)
+    (-d / (3.2 * r)).exp()
   }
 }
 
-/// How far a shockwave `t` ms old pushes a tile `d` points from where it started.
-pub fn shock_push(d : Double, t : Double) -> Double {
-  if t < 0.0 || t > 1400.0 {
-    return 0.0
-  }
-  let front = 900.0 * t / 1000.0
-  let x = (d - front) / 70.0
-  let fade = 1.0 - t / 1400.0
-  // eased in over its first frames and out to rest: it rings each tile once and never jumps
-  8.0 * (-x * x).exp() * fade * fade * smooth01(t / 160.0)
+/// One step `u` (s) of a tile's spring along one axis from `x` going `v` toward `to` (stiffness 190, damping 15 a
+/// second: underdamped, it overshoots a little and rings out in about half a second): its place and speed after.
+pub fn tile_spring(x : Double, v : Double, to : Double, u : Double) -> (Double, Double) {
+  let nv = v + ((to - x) * 190.0 - 15.0 * v) * u
+  (x + nv * u, nv)
 }
 
 /// A gravity well in `parent` with one tile for each of `tiles` (each draws its own content).
@@ -52,8 +61,17 @@ pub fn gravity_well_node(
   let wy = motion::NodeWay::new(-1000.0)
   let well = motion::NodeWay::new(0.0)
   let at_tile = signals::signal(0)
-  let pulses : signals::Ref[Array[(Double, Double, Double)]] = ui::ref_new([])
-  let pulsing = signals::signal(false)
+  // shockwaves: where, when (on the frame clock) and which tiles they have kicked
+  let pulses : signals::Ref[Array[(Double, Double, Double, FixedArray[Bool])]] = ui::ref_new([])
+  // each tile's spring: place off its slot and speed, scale and its speed, and its ring
+  let sim = SimClock::new()
+  let ox = FixedArray::make(n, 0.0)
+  let oy = FixedArray::make(n, 0.0)
+  let vx = FixedArray::make(n, 0.0)
+  let vy = FixedArray::make(n, 0.0)
+  let sc = FixedArray::make(n, 1.0)
+  let vs = FixedArray::make(n, 0.0)
+  let ring = FixedArray::make(n, 0.0)
   parent.box(loc=loc, fn(grid : view::View) -> Unit {
     let m_now = fn() -> arc_tokens::ArcMotion { arc_parts::tokens_now(grid).motion }
     // the grid's width, followed once here (every tile reads this, not the layout itself)
@@ -80,27 +98,28 @@ pub fn gravity_well_node(
         wx.put(x)
         wy.put(y)
       } else {
-        wx.go(grid, x, motion::spring(ratio=1.0, stiffness=260.0))
-        wy.go(grid, y, motion::spring(ratio=1.0, stiffness=260.0))
+        wx.go(grid, x, motion::spring(ratio=1.0, stiffness=320.0))
+        wy.go(grid, y, motion::spring(ratio=1.0, stiffness=320.0))
       }
+      sim.wake()
+    }
+    let feel = fn(to : Double, ms : Double) -> Unit {
+      if m_now().reduced {
+        well.put(to)
+      } else {
+        well.go(grid, to, motion::tween(ms, ease=ui::Ease::Out))
+      }
+      sim.wake()
     }
     let pulse = fn(x : Double, y : Double) -> Unit {
       on_pulse(x, y)
       if m_now().reduced {
         return
       }
-      let now = grid.cause_at()
-      let live = kept(pulses.v, fn(p : (Double, Double, Double)) -> Bool { now - p.2 < 1400.0 })
-      live.push((x, y, now))
+      let live = pulses.v
+      live.push((x, y, grid.cause_at(), FixedArray::make(n, false)))
       pulses.v = live
-      pulsing.set(true)
-      let _ = grid.at_moment(now + 1420.0, fn() -> Unit {
-        let t = grid.cause_at()
-        pulses.v = kept(pulses.v, fn(p : (Double, Double, Double)) -> Bool { t - p.2 < 1400.0 })
-        if pulses.v.length() == 0 {
-          pulsing.set(false)
-        }
-      })
+      sim.wake()
     }
     let _ = grid
     .fills_across(view::Live::Is(true))
@@ -110,78 +129,150 @@ pub fn gravity_well_node(
     }))
     .focusable(view::Live::Is(true), keys=0)
     .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Group, label=label(), description="Arrow keys move the well, Space sends a shockwave.")) }))
-    // How a tile is drawn now: (dx, dy, scale, alpha).
-    let field = fn(i : Int) -> (Double, Double, Double, Double) {
-      let t = arc_tokens::tokens(grid)
-      if t.motion.reduced {
-        return (0.0, 0.0, 1.0, 1.0)
-      }
-      let (cx, cy) = centre(i)
+    // One driver steps every tile's spring and hands each tile its look (where, how big, scale, alpha, ring): the
+    // well's springs, the clock and the grid's width are followed once here, never by every binding of every tile.
+    let looks : Array[signals::Signal[(Double, Double, Double, Double, Double, Double)]] = []
+    for _i in 0..<n {
+      looks.push(signals::signal((0.0, 0.0, 0.0, 1.0, 1.0, 0.0)))
+    }
+    grid.reacts(fn() -> Array[(Double, Double, Double, Double, Double, Double)] {
+      let reduced = arc_tokens::tokens(grid).motion.reduced
+      let s = tile()
       let px = wx.shown(grid)
       let py = wy.shown(grid)
       let k = arc_parts::clamp01(well.shown(grid))
-      let dx = px - cx
-      let dy = py - cy
-      let d = (dx * dx + dy * dy).sqrt()
-      let depth = well_depth(d, radius, strength) * k
-      // pulled toward the well, gently so where the well passes over it (the pull eases to nothing at its middle)
-      let lean = if d > 0.001 { 18.0 * depth * smooth01(d / 60.0) / d } else { 0.0 }
-      let mut ox = dx * lean
-      let mut oy = dy * lean
-      let mut sc = 1.0 - 0.2 * depth
-      if pulsing.get() {
-        let now = clock_ms(grid)
-        for p in pulses.v {
-          let (sx, sy, st) = p
-          let ex = cx - sx
-          let ey = cy - sy
-          let ed = (ex * ex + ey * ey).sqrt()
-          let a = shock_push(ed, now - st)
-          if a > 0.01 && ed > 0.001 {
-            ox = ox + ex / ed * a
-            oy = oy + ey / ed * a
-            sc = sc + a * 0.006
-          }
+      let dt = if reduced { 0.0 } else { sim.tick(grid, most=1000.0 / 30.0) }
+      if reduced {
+        // nothing steps: the clock sleeps at once (no frames asked for by `shakes_while`)
+        sim.rest()
+        for i in 0..<n {
+          ox[i] = 0.0
+          oy[i] = 0.0
+          vx[i] = 0.0
+          vy[i] = 0.0
+          sc[i] = 1.0
+          vs[i] = 0.0
+          ring[i] = 0.0
         }
+        pulses.v = []
       }
-      (ox, oy, sc, 1.0 - 0.4 * depth)
-    }
-    // One driver works out every tile's look (where, how big, scale, alpha) and hands each tile its own: the well's
-    // springs, the clock and the grid's width are followed once here, never by every binding of every tile.
-    let looks : Array[signals::Signal[(Double, Double, Double, Double, Double)]] = []
-    for _i in 0..<n {
-      looks.push(signals::signal((0.0, 0.0, 0.0, 1.0, 1.0)))
-    }
-    grid.reacts(fn() -> Array[(Double, Double, Double, Double, Double)] {
-      let out : Array[(Double, Double, Double, Double, Double)] = []
-      let s = tile()
+      let out : Array[(Double, Double, Double, Double, Double, Double)] = []
+      let now = sim.now()
+      let u = dt / 1000.0
+      if u > 0.0 {
+        // a shockwave lives until it has passed every tile (or gone twelve reaches out)
+        pulses.v = kept(pulses.v, fn(p : (Double, Double, Double, FixedArray[Bool])) -> Bool {
+          let mut left = false
+          for h in p.3 {
+            if !h {
+              left = true
+            }
+          }
+          left && 0.9 * (now - p.2) < 12.0 * radius
+        })
+      }
+      let mut moving = pulses.v.length() > 0 || wx.goes_at(now) || wy.goes_at(now) || well.goes_at(now)
       for i in 0..<n {
         let (cx, cy) = centre(i)
-        let (ox, oy, sc, a) = field(i)
-        out.push((cx - s * 0.5 + ox, cy - s * 0.5 + oy, s, sc, a))
+        let dx = px - cx
+        let dy = py - cy
+        let (pull, sink) = if reduced { (0.0, 0.0) } else { well_field((dx * dx + dy * dy).sqrt(), radius, strength) }
+        let tx = 0.36 * dx * pull * k
+        let ty = 0.36 * dy * pull * k
+        let deep = sink * k
+        let ts = 1.0 - 0.46 * deep
+        if u > 0.0 {
+          for p in pulses.v {
+            let (sx, sy, st, hit) = p
+            if hit[i] {
+              continue
+            }
+            let ex = cx - sx
+            let ey = cy - sy
+            let ed = arc_parts::dmax((ex * ex + ey * ey).sqrt(), 1.0)
+            if 0.9 * (now - st) < ed {
+              continue
+            }
+            hit[i] = true
+            let h = shock_kick(ed, radius)
+            vx[i] = vx[i] + ex / ed * 720.0 * h
+            vy[i] = vy[i] + ey / ed * 720.0 * h
+            vs[i] = vs[i] - 3.2 * h
+            ring[i] = arc_parts::dmax(ring[i], arc_parts::dmin(1.0, 1.4 * h))
+          }
+          let (nx, nvx) = tile_spring(ox[i], vx[i], tx, u)
+          let (ny, nvy) = tile_spring(oy[i], vy[i], ty, u)
+          let (ns, nvs) = tile_spring(sc[i], vs[i], ts, u)
+          ox[i] = nx
+          oy[i] = ny
+          vx[i] = nvx
+          vy[i] = nvy
+          sc[i] = ns
+          vs[i] = nvs
+          ring[i] = if ring[i] < 0.01 { 0.0 } else { ring[i] * (-5.0 * u).exp() }
+          if nvx.abs() + nvy.abs() > 0.02 || (tx - nx).abs() + (ty - ny).abs() > 0.02 || nvs.abs() > 0.001 || (ts - ns).abs() > 0.0005 || ring[i] > 0.0 {
+            moving = true
+          }
+        } else if !sim.awake() && !reduced {
+          // asleep: every tile sits where the field puts it
+          ox[i] = tx
+          oy[i] = ty
+          sc[i] = ts
+        }
+        out.push((cx - s * 0.5 + ox[i], cy - s * 0.5 + oy[i], s, sc[i], 1.0 - 0.38 * deep, ring[i]))
+      }
+      if u > 0.0 && !moving {
+        // every spring at rest: exactly where the field puts it, and no clock read from the next frame
+        for i in 0..<n {
+          vx[i] = 0.0
+          vy[i] = 0.0
+          vs[i] = 0.0
+        }
+        sim.rest()
       }
       out
-    }, fn(all : Array[(Double, Double, Double, Double, Double)]) -> Unit {
+    }, fn(all : Array[(Double, Double, Double, Double, Double, Double)]) -> Unit {
       for i in 0..<all.length() {
         looks[i].set(all[i])
       }
     }, at_start=true)
+    // each tile's side, handed to it on its own (only the grid's width changes it): the springs never touch the layout
+    let sides : Array[signals::Signal[Double]] = []
+    for _i in 0..<n {
+      sides.push(signals::signal(signals::untracked(tile)))
+    }
+    grid.reacts(tile, fn(s : Double) -> Unit {
+      for sd in sides {
+        sd.set(s)
+      }
+    }, at_start=false)
     for idx in 0..<n {
       let i = idx
       let _ = grid.box(fn(tl : view::View) -> Unit {
-        let look = fn() -> (Double, Double, Double, Double, Double) { looks[i].get() }
+        let look = fn() -> (Double, Double, Double, Double, Double, Double) { looks[i].get() }
+        let side = fn() -> Double { sides[i].get() }
         let _ = tl
         .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
         .points(view::Live::Is(false))
-        .width(view::Live::By(fn() -> Option[Double] { Some(look().2) }))
-        .height(view::Live::By(fn() -> Option[Double] { Some(look().2) }))
-        .shakes_while(fn(t : Double) -> Bool { wx.goes_at(t) || wy.goes_at(t) || well.goes_at(t) || pulsing.untracked() })
-        .offset(view::Live::By(fn() -> (Double, Double) { let (x, y, _, _, _) = look(); (x, y) }))
+        // (size and corners follow the grid's width alone: the springs move only paint, never the layout)
+        .width(view::Live::By(fn() -> Option[Double] { Some(side()) }))
+        .height(view::Live::By(fn() -> Option[Double] { Some(side()) }))
+        .shakes_while(fn(t : Double) -> Bool { wx.goes_at(t) || wy.goes_at(t) || well.goes_at(t) || sim.awake() })
+        .offset(view::Live::By(fn() -> (Double, Double) { let (x, y, _, _, _, _) = look(); (x, y) }))
         .scale(view::Live::By(fn() -> Double { look().3 }))
         .alpha(view::Live::By(fn() -> Double { look().4 }))
-        .radius(view::Live::By(fn() -> Double { arc_parts::dmin(16.0, look().2 * 0.2) }))
+        .radius(view::Live::By(fn() -> Double { arc_parts::dmin(16.0, side() * 0.2) }))
         .clips(view::Live::Is(true))
         (tiles[i])(tl)
+        // the ring a shockwave leaves as it passes, fading as the tile settles
+        let _ = tl.box(fn(rg : view::View) -> Unit {
+          let _ = rg
+          .over(view::Live::Is(true))
+          .points(view::Live::Is(false))
+          .fill()
+          .radius(view::Live::By(fn() -> Double { arc_parts::dmin(16.0, side() * 0.2) }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (2.0, arc_tokens::faded(arc_tokens::tokens(rg).palette.accent, look().5)) }))
+        })
       })
     }
     // the keyboard's well: a ring on the current tile while the grid has the keyboard
@@ -204,7 +295,7 @@ pub fn gravity_well_node(
           let fresh = well.target() <= 0.0
           move_well(x, y, fresh)
           if fresh {
-            well.go(grid, 1.0, motion::tween(240.0, ease=ui::Ease::Out))
+            feel(1.0, 240.0)
           }
         }
         None => ()
@@ -212,14 +303,14 @@ pub fn gravity_well_node(
     })
     grid.reacts(fn() -> Bool { grid.pointed_in() }, fn(p : Bool) -> Unit {
       if !p && !grid.focused() {
-        well.go(grid, 0.0, motion::tween(320.0, ease=ui::Ease::Out))
+        feel(0.0, 320.0)
       }
     }, at_start=false)
     let _ = grid.on_drag(fn(d : view::Drag) -> Unit {
       match d.kind {
         .Down => {
           move_well(d.x, d.y, well.target() <= 0.0)
-          well.go(grid, 1.0, motion::tween(160.0, ease=ui::Ease::Out))
+          feel(1.0, 160.0)
           pulse(d.x, d.y)
         }
         .Moved => move_well(d.x, d.y, false)
@@ -233,13 +324,13 @@ pub fn gravity_well_node(
       let (cx, cy) = signals::untracked(fn() -> (Double, Double) { centre(k) })
       // (where the well is not yet felt it is put there, then fades in: nothing jumps)
       move_well(cx, cy, well.target() <= 0.0)
-      well.go(grid, 1.0, motion::tween(200.0, ease=ui::Ease::Out))
+      feel(1.0, 200.0)
     }
     grid.reacts(fn() -> Bool { grid.focused() }, fn(f : Bool) -> Unit {
       if f {
         to_tile(at_tile.untracked())
       } else {
-        well.go(grid, 0.0, motion::tween(320.0, ease=ui::Ease::Out))
+        feel(0.0, 320.0)
       }
     }, at_start=false)
     let _ = grid.on_key(fn(k : view::Key) -> Bool {

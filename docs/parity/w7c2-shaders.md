@@ -47,6 +47,7 @@ the ink stirred, two mails falling into the hole, a spoiler blown open, the sand
 | Spoiler lines | 1.5 line height | the tokens' 1.4 |
 | Spoiler photo | the frosted photo's corners square (the blur escaped the clip), dust as dense as on text; revealed, the photo stayed 24 pt too large each way (cut by the clip) | the blur inside the rounded clip; half the grains on a photo; the photo grown past the clip only while frosted, shown whole once revealed |
 | Inbox | the Delete button 36 pt | the small 32 pt button |
+| Spoiler reveal | blown grains faded out within 8 pt of their homes (the shader's cell search) | each grain flies out from the tap at its own speed under drag and fades over 0.42 … 0.92 s: 11 … 33 pt off words, 20 … 63 pt off a photo (found by tracing the flight backwards); the canvas reaches 44 pt past its boxes, the clock stops when the last grain is gone. A pixel first finds the boxes near it (a pixel near none is clear at once); resting grains are looked for in the 5 × 5 cells round it (was 11 × 11) and only for those boxes; the flight pass runs only in the ring a box's blown grains can be in now |
 
 ## Kept on purpose
 

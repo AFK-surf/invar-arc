@@ -24,8 +24,8 @@ Share of pixels differing by more than 24 / 255, first draw → after the fixes:
 | `<CelebrateButton>` | 0.27 % → 0.07 % | 0.27 % → 0.06 % |
 | `<SlideToConfirm>` | 1.88 % → 1.88 % | 1.86 % → 1.86 % |
 | `<ChargeSession>` | 3.38 % → 3.41 % | 3.20 % → 3.33 % |
-| `<ArmingSwitch>` | 15.14 % → 11.71 % | 23.41 % → 16.11 % |
-| `<PadlockToggle>` | 2.58 % → 2.51 % | 3.47 % → 3.39 % |
+| `<ArmingSwitch>` | 15.14 % → 11.71 % → 11.13 % (shader metal) | 23.41 % → 16.11 % → 8.93 % (shader metal) |
+| `<PadlockToggle>` | 2.58 % → 2.51 % → 1.84 % (shader metal) | 3.47 % → 3.39 % → 1.73 % (shader metal) |
 | `<DotMatrixLoader>` | 2.17 % → 2.43 % | 2.12 % → 2.35 % |
 | `<StickerPeel>` | 5.98 % → 0.84 % | 6.57 % → 2.01 % |
 | `<TicketTear>` | 2.79 % → 2.23 % | 4.48 % → 4.25 % |
@@ -48,6 +48,9 @@ Overview: `shots/w7b-light.png`, `shots/w7b-dark.png` (every effect in its frame
 | Where | Before | Now (as the reference) |
 | --- | --- | --- |
 | Celebrate button | 15 pt label, 16 pt side padding (119 pt wide) | the small type size (13 pt) with 21 pt sides: 110 × 40 pt |
+| Dot grid, gravity well | every dot or tile placed analytically from the lens or well: no wake | each dot (and each tile, place and scale) rides a damped spring of its own, so a fast pointer leaves a jelly wake that wobbles and settles; the springs are stepped only while something moves and the tree goes idle once all have settled |
+| Padlock, arming switch metal | rows of flat streaks over flat shapes (36 on the padlock, 28 on the plate); the padlock's parts rebuilt as polygons every frame it moved | drawn by fragment shaders: continuous anisotropic brushed steel and aluminium, a round shaded shackle that lifts and swivels, the keyhole sunk in its well with its glow, the plate's screws and engraving; uniforms change as it moves, nothing rebuilt on the CPU. Without a GPU (headless) a plain drawing of a few parts, no streaks; nothing left on the GPU once unmounted |
+| Padlock, arming switch hover | no hover light | a specular streak glides across the metal from the side the pointer came in and follows it, the panel leans toward it, a closed arming cover lifts off its seat; only while hovered or settling back, nothing at rest, none with reduced motion |
 | Sticker peel | upright stickers (a node turns what it draws, not what it holds); the whole surface collapsed in a centring frame | every part of a sticker turns with it (die cut, face, words, fold); the surface fills its frame |
 | Sticker faces | the logo sticker dark in both themes | the accent face, light in the dark theme |
 | Orbit | six logos on the inner ring, rings in phase | five inner and nine outer, the outer ring a third of a step back; the panel 20 pt lower; the hint centred |
@@ -67,11 +70,10 @@ Overview: `shots/w7b-light.png`, `shots/w7b-dark.png` (every effect in its frame
 | Glyph shapes and advances | the words in every row | Invar draws with the platform UI face; the reference with its web font. Sizes, weights and line heights match. |
 | Photographs (gravity well tiles, image trail, onboarding avatars, slide avatar) | gravity well 42 %, image trail 33–45 % | The repository carries no photographs: the demos draw gradients in their place. Tile and photo geometry (61 pt tiles 9 pt apart, 168 × 210 pt photos, 14 pt corners) match; the heat map is the pictures' content. |
 | Brand marks (orbit logos) | ~2 % | The demo draws generic icons in the brands' colours instead of trademarked marks. |
-| Brushed metal, chrome and lens textures (arming switch, padlock, wheel hub) | arming 12–16 %, wheel 6–9 % | Drawn as flat shapes with a few highlights and grain streaks: no noise textures, blurs or gradients on paths in Invar's drawing set. Geometry (plate, screws, cover, bat, lamp, shackle, keyhole) follows the reference. |
+| Brushed metal grain (arming switch, padlock) and the wheel hub's chrome | arming 9–11 %, wheel 6–9 % | The metal is a shader's noise, not the reference's texture image: the grain differs pixel by pixel while its direction, contrast and shading match. The wheel hub stays flat shapes. Geometry (plate, screws, cover, bat, lamp, shackle, keyhole) follows the reference. |
 | Concentric corners | charge session card r 34, arming card r 35, onboarding card r 33.5 (reference 24) | Invar's craft gate: a corner holding a round control is the control's radius plus its inset. |
 | Captured mid-motion | celebrate (rest), image trail (intro sweep), cursor board (an intro stroke) | Ours are drawn at rest or at a fixed pose so the pictures are deterministic. |
-| Per-dot and per-tile springs (dot grid, gravity well) | — | The lens and the well follow the pointer on springs and every dot or tile is placed from them analytically, so a field of hundreds of dots costs one node and nothing runs at rest; the jelly wake of tiles lagging one another is not reproduced. |
-| Hover streaks and idle drift (padlock, arming plate, wheel before the first spin) | — | Decorative motion that would keep the frame clock running at rest; the wheel's drift is implemented (off when `paused`, after a spin and with reduced motion). |
+| Idle drift (wheel before the first spin) | — | Implemented, off when `paused`, after a spin and with reduced motion. |
 | Ready light beat, lamp breath | — | Kept still at rest for the same reason; the lamp lights, holds and changes colour as specified. |
 | Arming cover colour | neutral accent: the foreground, translucent | The reference preview draws the neutral cover in the theme's ink; other accents get the specified safety red. |
 | Gesture onboarding step pitch | 36 pt between dots (reference 24) | Each dot is a 36 pt pointer target; on the reference's pitch the targets would be drawn over each other. |

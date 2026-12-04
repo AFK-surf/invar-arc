@@ -277,3 +277,200 @@ pub fn kept[T](xs : Array[T], f : (T) -> Bool) -> Array[T] {
   }
   out
 }
+
+/// The clock of a simulation stepped frame by frame (springs of their own for each dot or tile): read only while it
+/// is awake, so a field at rest costs nothing and its tree goes idle. Input wakes it (`wake`); the binding that draws
+/// the field asks `tick` for the step since the frame before and puts it to sleep (`rest`) once every spring has
+/// settled: the next frame then reads no clock at all.
+pub struct SimClock {
+  kick : signals::Signal[Int]
+  awake : signals::Ref[Bool]
+  last : signals::Ref[Double]
+}
+
+/// A simulation's clock, asleep.
+pub fn SimClock::new() -> SimClock {
+  SimClock::{ kick: signals::signal(0), awake: ui::ref_new(false), last: ui::ref_new(-1.0) }
+}
+
+/// Wake it (input moved something): the field is stepped again from the next frame.
+pub fn SimClock::wake(self : SimClock) -> Unit {
+  if !self.awake.v {
+    self.awake.v = true
+    self.last.v = -1.0
+  }
+  self.kick.set(self.kick.untracked() + 1)
+}
+
+/// In the binding that draws the field: the time since the frame before (ms, at most `most`; a frame's worth on
+/// waking; 0 for the same frame again) while it is awake, reading the frame clock; 0 and no clock read while asleep.
+pub fn SimClock::tick(self : SimClock, v : view::View, most~ : Double = 1000.0 / 24.0) -> Double {
+  let _ = self.kick.get()
+  if !self.awake.v {
+    return 0.0
+  }
+  let now = clock_ms(v)
+  let dt = if self.last.v < 0.0 { 1000.0 / 60.0 } else { now - self.last.v }
+  self.last.v = now
+  if dt <= 0.0 { 0.0 } else if dt > most { most } else { dt }
+}
+
+/// The frame clock's moment as the binding reads it (the moment of the last `tick`).
+pub fn SimClock::now(self : SimClock) -> Double {
+  self.last.v
+}
+
+/// Whether it is awake.
+pub fn SimClock::awake(self : SimClock) -> Bool {
+  self.awake.v
+}
+
+/// Put it to sleep: every spring has settled; the next frame reads no clock.
+pub fn SimClock::rest(self : SimClock) -> Unit {
+  self.awake.v = false
+}
+
+/// A band of light across a part whose outline is `shape` (convex, clockwise, as `rbox_pts` gives it) spanning `top`
+/// to `bottom`: `width` wide, its middle at `at` on the top edge and leaning by `skew` (how far right it has gone at the
+/// bottom edge), cut to the outline; no points where it misses it.
+pub fn band_in(shape : Array[Double], top : Double, bottom : Double, at : Double, width : Double, skew : Double) -> Array[Double] {
+  let mut pts : Array[(Double, Double)] = [
+    (at - width * 0.5, top),
+    (at + width * 0.5, top),
+    (at + width * 0.5 + skew, bottom),
+    (at - width * 0.5 + skew, bottom),
+  ]
+  let m = shape.length() / 2
+  // cut by each edge of the outline in turn (clockwise on screen: inside is to the right of each edge)
+  for e in 0..<m {
+    if pts.length() < 3 {
+      break
+    }
+    let ax = shape[e * 2]
+    let ay = shape[e * 2 + 1]
+    let bx = shape[(e + 1) % m * 2]
+    let by = shape[(e + 1) % m * 2 + 1]
+    if (bx - ax).abs() + (by - ay).abs() < 0.000001 {
+      continue
+    }
+    let side = fn(p : (Double, Double)) -> Double { (bx - ax) * (p.1 - ay) - (by - ay) * (p.0 - ax) }
+    let out : Array[(Double, Double)] = []
+    for i in 0..<pts.length() {
+      let p = pts[i]
+      let q = pts[(i + 1) % pts.length()]
+      let sp = side(p)
+      let sq = side(q)
+      if sp >= 0.0 {
+        out.push(p)
+      }
+      if (sp >= 0.0) != (sq >= 0.0) {
+        let t = sp / (sp - sq)
+        out.push((p.0 + (q.0 - p.0) * t, p.1 + (q.1 - p.1) * t))
+      }
+    }
+    pts = out
+  }
+  if pts.length() < 3 {
+    []
+  } else {
+    flat(pts)
+  }
+}
+
+/// The light a hover throws on a metal part (the padlock's body, the arming plate): a streak of light (`at`, a share of
+/// the part's width; `glow`, how bright) that glides in from the side the pointer came from and follows it across,
+/// and the lean toward the pointer (`lean_x`, `lean_y` in degrees). Driven only while the pointer is over the part (or
+/// the part shows keyboard focus) and on its way back after: at rest every way is still and no clock is read.
+pub struct HoverSheen {
+  at : motion::NodeWay
+  glow : motion::NodeWay
+  lean_x : motion::NodeWay
+  lean_y : motion::NodeWay
+  over : signals::Ref[Bool]
+}
+
+/// A hover sheen at rest: the streak in the middle at `rest_glow`, no lean.
+pub fn HoverSheen::new(rest_glow~ : Double = 0.42) -> HoverSheen {
+  HoverSheen::{
+    at: motion::NodeWay::new(0.5),
+    glow: motion::NodeWay::new(rest_glow),
+    lean_x: motion::NodeWay::new(0.0),
+    lean_y: motion::NodeWay::new(0.0),
+    over: ui::ref_new(false),
+  }
+}
+
+/// Follow the pointer over `v` (its own size), leaning at most `tilt_x` / `tilt_y` degrees each way; `lit` (keyboard
+/// focus) brightens the streak too. Touch (no hover) leaves it still; so does reduced motion, but for the brightening.
+pub fn HoverSheen::attach(
+  self : HoverSheen,
+  v : view::View,
+  lit~ : () -> Bool = fn() -> Bool { false },
+  tilt_x~ : Double = 11.0,
+  tilt_y~ : Double = 16.0,
+  rest_glow~ : Double = 0.42,
+) -> Unit {
+  // the streak on a soft spring (stiffness 80, damping 15), the lean on a firmer one (140, 18)
+  let streak = motion::spring(ratio=0.84, stiffness=80.0)
+  let lean = motion::spring(ratio=0.76, stiffness=140.0)
+  let follow = fn(x : Double, y : Double) -> Unit {
+    let (w, h) = v.laid_size()
+    if w <= 0.0 || h <= 0.0 || arc_parts::tokens_now(v).motion.reduced {
+      return
+    }
+    let px = arc_parts::clamp01(x / w)
+    let py = arc_parts::clamp01(y / h)
+    if !self.over.v {
+      // coming in: the streak starts past the edge the pointer crossed
+      self.over.v = true
+      self.at.put(if px < 0.5 { -0.4 } else { 1.4 })
+    }
+    self.at.go(v, px, streak)
+    self.lean_y.go(v, (px - 0.5) * tilt_y, lean)
+    self.lean_x.go(v, (0.5 - py) * tilt_x, lean)
+  }
+  let brighten = fn(on : Bool) -> Unit {
+    let m = arc_parts::tokens_now(v).motion
+    let to = if on { 1.0 } else { rest_glow }
+    if m.reduced {
+      self.glow.put(to)
+    } else {
+      self.glow.go(v, to, motion::tween(500.0, ease=ui::Ease::Out))
+    }
+  }
+  // (pointed at, never pressed for it: what takes presses over or under it takes them as ever)
+  let _ = v.points(view::Live::Is(true))
+  let _ = v.on_pointer_moved(fn() -> Unit {
+    match v.pointer_here() {
+      Some((x, y)) => follow(x, y)
+      None => ()
+    }
+  })
+  v.reacts(fn() -> Bool { v.pointed_in() }, fn(p : Bool) -> Unit {
+    if !p && self.over.v {
+      // gone: the streak drifts back to the middle and the lock levels (reduced motion: put back at once)
+      self.over.v = false
+      if arc_parts::tokens_now(v).motion.reduced {
+        self.at.put(0.5)
+        self.lean_x.put(0.0)
+        self.lean_y.put(0.0)
+      } else {
+        self.at.go(v, 0.5, streak)
+        self.lean_x.go(v, 0.0, lean)
+        self.lean_y.go(v, 0.0, lean)
+      }
+    }
+  }, at_start=false)
+  v.reacts(fn() -> Bool { v.pointed_in() || lit() }, brighten, at_start=false)
+}
+
+/// The lean as `ui::perspective_3d` takes it (radians), flat (and drawn in place, no layer) at rest.
+pub fn HoverSheen::lean3d(self : HoverSheen, v : view::View, perspective~ : Double = 720.0, scale~ : Double = 1.0, radius~ : Double = -1.0) -> ui::Perspective3D {
+  let rx = self.lean_x.shown(v) * arc_parts::tau / 360.0
+  let ry = self.lean_y.shown(v) * arc_parts::tau / 360.0
+  if rx == 0.0 && ry == 0.0 && scale == 1.0 {
+    ui::Perspective3D::of()
+  } else {
+    ui::Perspective3D::of(rotate_x=rx, rotate_y=ry, perspective~, scale_x=scale, scale_y=scale, radius~)
+  }
+}
