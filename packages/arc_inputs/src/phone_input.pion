@@ -1,0 +1,535 @@
+// PhoneInput: a phone number with a searchable country picker. The control (40 pt, the strong border, the control
+// radius; the foreground border while typing, the danger border for a wrong length once left) holds the country
+// button (34 pt, 11 pt corners concentric in the control: the flag, the calling code in 13 pt 500, a muted chevron) and the number, formatted by
+// the country's pattern as it is typed. The picker floats at the root from the button: a search field ("Country or
+// code"), then Suggested (`preferred_countries`) and All countries, 36 pt rows (flag, name 13 pt 500, the code muted,
+// a check at the chosen one), one highlight gliding between them, at most 280 pt before it scrolls. Typing + in the
+// number opens the picker searching calling codes; ↓ ↑ on the button open it; a letter on the button opens it searching
+// for that letter; Enter picks and goes back to the number; Escape closes back to the button. A pasted international
+// number ("+44 7400 123456", "0044…") picks its country. The value is E.164 ("+14155550132").
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "icons"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+/// A country of the phone table: ISO code, name, calling code, national number groups, and trunk prefix.
+#derive(Eq)
+pub struct ArcPhoneCountry {
+  pub iso : String
+  pub name : String
+  pub dial : String
+  pub groups : Array[Int]
+  pub trunk : String
+}
+
+fn pc(iso : String, name : String, dial : String, groups : Array[Int], trunk~ : String = "0") -> ArcPhoneCountry {
+  ArcPhoneCountry::{ iso: iso, name: name, dial: dial, groups: groups, trunk: trunk }
+}
+
+/// The built-in countries.
+pub let phone_countries : Array[ArcPhoneCountry] = [
+  pc("US", "United States", "1", [3, 3, 4], trunk="1"),
+  pc("CA", "Canada", "1", [3, 3, 4], trunk="1"),
+  pc("GB", "United Kingdom", "44", [4, 6]),
+  pc("AU", "Australia", "61", [3, 3, 3]),
+  pc("BR", "Brazil", "55", [2, 5, 4]),
+  pc("CN", "China", "86", [3, 4, 4]),
+  pc("DE", "Germany", "49", [3, 8]),
+  pc("ES", "Spain", "34", [3, 3, 3], trunk=""),
+  pc("FR", "France", "33", [1, 2, 2, 2, 2]),
+  pc("HK", "Hong Kong", "852", [4, 4], trunk=""),
+  pc("IE", "Ireland", "353", [2, 3, 4]),
+  pc("IN", "India", "91", [5, 5]),
+  pc("IT", "Italy", "39", [3, 3, 4], trunk=""),
+  pc("JP", "Japan", "81", [2, 4, 4]),
+  pc("KR", "South Korea", "82", [2, 4, 4]),
+  pc("MX", "Mexico", "52", [2, 4, 4], trunk=""),
+  pc("NL", "Netherlands", "31", [1, 8]),
+  pc("NZ", "New Zealand", "64", [2, 3, 4]),
+  pc("SE", "Sweden", "46", [2, 3, 2, 2]),
+  pc("SG", "Singapore", "65", [4, 4], trunk=""),
+  pc("CH", "Switzerland", "41", [2, 3, 2, 2]),
+  pc("TW", "Taiwan", "886", [3, 3, 3]),
+  pc("ZA", "South Africa", "27", [2, 3, 4]),
+]
+
+/// The flag of an ISO code (its two regional indicator letters).
+pub fn flag_of(iso : String) -> String {
+  if iso.length() != 2 {
+    return ""
+  }
+  let sb = StringBuilder::new()
+  for i in 0..<2 {
+    let c = iso.code_unit_at(i)
+    let up = if c >= 97 { c - 32 } else { c }
+    sb.write_char((0x1F1E6 + (up - 65)).unsafe_to_char())
+  }
+  sb.to_string()
+}
+
+/// The country of `iso` (the first of the table where none is).
+pub fn phone_country(iso : String) -> ArcPhoneCountry {
+  for c in phone_countries {
+    if c.iso == iso {
+      return c
+    }
+  }
+  phone_countries[0]
+}
+
+/// National `digits` formatted by `c`'s groups ((415) 555-0132 for the North American plan; groups spaced
+/// otherwise), a typed trunk prefix kept in front.
+pub fn format_national(c : ArcPhoneCountry, digits : String) -> String {
+  let mut d = digits
+  let mut lead = ""
+  if c.trunk != "" && c.dial != "1" && d.length() > 0 && starts_with_text(d, c.trunk) {
+    lead = c.trunk
+    d = d.view(c.trunk.length(), d.length()).to_string()
+  }
+  let parts : Array[String] = []
+  let mut at = 0
+  for g in c.groups {
+    if at >= d.length() {
+      break
+    }
+    let end = arc_parts::imax(at, if at + g < d.length() { at + g } else { d.length() })
+    parts.push(d.view(at, end).to_string())
+    at = end
+  }
+  if at < d.length() {
+    parts.push(d.view(at, d.length()).to_string())
+  }
+  if c.dial == "1" && parts.length() > 0 {
+    let sb = StringBuilder::new()
+    sb.write_string(if parts.length() > 1 || parts[0].length() == 3 { "(" + parts[0] + ")" } else { parts[0] })
+    if parts.length() > 1 {
+      sb.write_string(" " + parts[1])
+    }
+    if parts.length() > 2 {
+      sb.write_string("-" + parts[2])
+    }
+    for i in 3..<parts.length() {
+      sb.write_string(parts[i])
+    }
+    return lead + sb.to_string()
+  }
+  (if lead != "" { lead + " " } else { "" }) + parts.join(" ")
+}
+
+/// How many national digits `c` wants.
+fn wanted_digits(c : ArcPhoneCountry) -> Int {
+  let mut n = 0
+  for g in c.groups {
+    n = n + g
+  }
+  n
+}
+
+/// `input` read as an international number ("+44 …", "0044 …"): its country (among `pool`) and national digits.
+pub fn parse_phone_number(input : String, pool~ : Array[ArcPhoneCountry] = phone_countries) -> Option[(ArcPhoneCountry, String)] {
+  let t = arc_parts::trim_spaces(input)
+  let mut d = digits_of(t)
+  if t.length() > 0 && t.code_unit_at(0) == 43 {
+    ()
+  } else if starts_with_text(d, "00") {
+    d = d.view(2, d.length()).to_string()
+  } else {
+    return None
+  }
+  // The longest calling code that matches.
+  let mut best : Option[ArcPhoneCountry] = None
+  for c in pool {
+    if starts_with_text(d, c.dial) {
+      match best {
+        Some(b) if b.dial.length() >= c.dial.length() => ()
+        _ => best = Some(c)
+      }
+    }
+  }
+  match best {
+    Some(c) => {
+      let mut nat = d.view(c.dial.length(), d.length()).to_string()
+      // "(0)" after the code.
+      if c.trunk == "0" && starts_with_text(nat, "0") {
+        nat = nat.view(1, nat.length()).to_string()
+      }
+      Some((c, nat))
+    }
+    None => None
+  }
+}
+
+/// `national` digits of `c` written E.164 ("" where there are none).
+pub fn to_e164(c : ArcPhoneCountry, national : String) -> String {
+  let mut d = digits_of(national)
+  if d == "" {
+    return ""
+  }
+  if c.trunk != "" && starts_with_text(d, c.trunk) && d.length() > wanted_digits(c) {
+    d = d.view(c.trunk.length(), d.length()).to_string()
+  }
+  "+" + c.dial + d
+}
+
+/// An E.164 number formatted for reading ("+44 7400 123456"), or itself where it can not be read.
+pub fn format_phone_number(e164 : String) -> String {
+  match parse_phone_number(e164) {
+    Some((c, nat)) => "+" + c.dial + " " + format_national(c, nat)
+    None => e164
+  }
+}
+
+/// A phone input in `parent` (see the file's head). Its frame.
+pub fn phone_input_node(
+  parent : view::View,
+  label : () -> String,
+  value? : () -> String,
+  default_value~ : String = "",
+  on_value_change~ : (String, String) -> Unit = fn(_v : String, _iso : String) -> Unit { () },
+  country? : () -> String,
+  default_country~ : String = "US",
+  on_country_change~ : (String) -> Unit = fn(_c : String) -> Unit { () },
+  countries~ : Array[String] = [],
+  preferred_countries~ : Array[String] = ["US", "CA", "GB"],
+  hide_label~ : Bool = false,
+  description~ : () -> String = fn() -> String { "" },
+  error~ : () -> String = fn() -> String { "" },
+  validate~ : Bool = true,
+  disabled~ : () -> Bool = fn() -> Bool { false },
+  field? : ui::Field,
+  search_field? : ui::Field,
+  loc~ : String = "",
+) -> view::View {
+  let f = match field {
+    Some(x) => x
+    None => ui::Field::new()
+  }
+  let sf = match search_field {
+    Some(x) => x
+    None => ui::Field::new()
+  }
+  let pool : Array[ArcPhoneCountry] = if countries.length() == 0 {
+    phone_countries
+  } else {
+    let out : Array[ArcPhoneCountry] = []
+    for c in phone_countries {
+      if countries.contains(c.iso) {
+        out.push(c)
+      }
+    }
+    out
+  }
+  let (iso, set_iso) = arc_parts::owned_state(country, default_country, on_country_change)
+  let (get, set) = arc_parts::owned_state(value, default_value, fn(v : String) -> Unit { on_value_change(v, signals::untracked(iso)) })
+  let entry = fn() -> ArcPhoneCountry { phone_country(iso()) }
+  let is_open = signals::signal(false)
+  let query = signals::signal("")
+  let active = signals::signal("")
+  let left = signals::signal(false)
+  let national_of = fn(e : String) -> String {
+    match parse_phone_number(e, pool~) {
+      Some((_c, n)) => n
+      None => ""
+    }
+  }
+  let opts = fn() -> Array[ArcOption] {
+    let q = query.get()
+    let out : Array[ArcOption] = []
+    let qd = digits_of(q)
+    let matches = fn(c : ArcPhoneCountry) -> Bool {
+      if q == "" || q == "+" {
+        true
+      } else if qd != "" && digits_of(q).length() == q.length() - (if q.code_unit_at(0) == 43 { 1 } else { 0 }) {
+        starts_with_text(c.dial, qd)
+      } else {
+        has_text(c.name, q) || arc_parts::lower_ascii(c.iso) == arc_parts::lower_ascii(q)
+      }
+    }
+    if q == "" {
+      for p in preferred_countries {
+        for c in pool {
+          if c.iso == p {
+            out.push(choice("s:" + c.iso, c.name, meta="+ " + c.dial, group="Suggested", icon=""))
+          }
+        }
+      }
+    }
+    for c in pool {
+      if matches(c) {
+        out.push(choice(c.iso, c.name, meta="+ " + c.dial, group=if q == "" { "All countries" } else { "" }))
+      }
+    }
+    out
+  }
+  let iso_of = fn(v : String) -> String { if starts_with_text(v, "s:") { v.view(2, v.length()).to_string() } else { v } }
+  let btn : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  let close = fn(back_to_number : Bool) -> Unit {
+    is_open.set(false)
+    query.set("")
+    sf.set("")
+    if back_to_number {
+      f.focus()
+    } else {
+      match btn.v {
+        Some(b) => {
+          let _ = b.ask_focus(visible=true)
+        }
+        None => ()
+      }
+    }
+  }
+  let open_with = fn(q : String) -> Unit {
+    if signals::untracked(disabled) {
+      return
+    }
+    query.set(q)
+    sf.set(q)
+    let os = signals::untracked(opts)
+    active.set(if q == "" { signals::untracked(iso) } else { edge_value(os, true) })
+    if option_index(os, active.untracked()) < 0 {
+      active.set(edge_value(os, true))
+    }
+    is_open.set(true)
+    sf.focus()
+  }
+  let pick = fn(o : ArcOption) -> Unit {
+    let c = phone_country(iso_of(o.value))
+    set_iso(c.iso)
+    let nat = digits_of(f.text())
+    set(to_e164(c, nat))
+    f.set(format_national(c, nat))
+    close(true)
+  }
+  let edited = fn(s : String) -> Unit {
+    left.set(false)
+    // + opens the picker searching calling codes; a pasted international number picks its country.
+    if s.length() > 0 && s.code_unit_at(0) == 43 {
+      match parse_phone_number(s, pool~) {
+        Some((c, nat)) if nat.length() >= 4 => {
+          set_iso(c.iso)
+          set(to_e164(c, nat))
+          f.set(format_national(c, nat))
+        }
+        _ => {
+          f.set(digits_of(s))
+          open_with("+" + digits_of(s))
+        }
+      }
+      return
+    }
+    let c = signals::untracked(entry)
+    let d = digits_of(s)
+    let shown = format_national(c, d)
+    set(to_e164(c, d))
+    if shown != s {
+      f.set(shown)
+    }
+  }
+  let wrong = fn() -> String {
+    let e = error()
+    if e != "" {
+      e
+    } else if validate && left.get() {
+      let n = digits_of(f.text())
+      let c = entry()
+      let want = wanted_digits(c)
+      let have = if c.trunk != "" && starts_with_text(n, c.trunk) && n.length() > want { n.length() - c.trunk.length() } else { n.length() }
+      if n != "" && have != want { "Enter a " + want.to_string() + "-digit number for " + c.name + "." } else { "" }
+    } else {
+      ""
+    }
+  }
+  field_frame(parent, label, description, wrong, hide_label=hide_label, loc=loc, fn(col : view::View) -> Unit {
+    f.set(format_national(signals::untracked(entry), national_of(signals::untracked(get))))
+    col.reacts(get, fn(v : String) -> Unit {
+      let n = national_of(v)
+      if digits_of(signals::untracked(fn() -> String { f.text() })) != n && v != "" {
+        f.set(format_national(signals::untracked(entry), n))
+      } else if v == "" && signals::untracked(fn() -> String { f.text() }) != "" && !f.focused() {
+        f.set("")
+      }
+    }, at_start=false)
+    let sh = shell(col, fn(b : view::View) -> Unit {
+      let _ = headless::button(b, fn() -> String { "Country: " + entry().name + " +" + entry().dial }, fn(_v : view::View) -> Unit {
+        if is_open.untracked() {
+          close(false)
+        } else {
+          open_with("")
+        }
+      }, fn(tb : view::View, hb : headless::Button) -> Unit {
+        btn.v = Some(tb)
+        let _ = tb
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(6.0))
+        .height(view::Live::Is(Some(34.0)))
+        .min_width(view::Live::Is(Some(79.0)))
+        .padding(view::Live::Is((9.0, 0.0, 9.0, 0.0)))
+        .shrink(view::Live::Is(0.0))
+        .radius(view::Live::Is(11.0))
+        .ground(view::Live::By(fn() -> Int64 { if hb.hovered() || hb.pressed() || is_open.get() { arc_tokens::tokens(tb).palette.surface_muted } else { 0L } }))
+        let _ = words_node(tb, fn() -> String { flag_of(entry().iso) }, 17.0, fn() -> Int64 { arc_tokens::tokens(tb).palette.foreground }, line=17.0)
+        let _ = words_node(tb, fn() -> String { "+ " + entry().dial }, arc_parts::tokens_now(tb).scale.text_sm, fn() -> Int64 { arc_tokens::tokens(tb).palette.foreground }, weight=500)
+        let _ = tb.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+        let ch = icons::icon_node(tb, "chevron-down", size=16.0, ink=fn() -> Int64 { arc_tokens::tokens(tb).palette.text_muted })
+        let turn = arc_parts::follows(tb, fn() -> Bool { is_open.get() }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+        let _ = ch.turn(view::Live::By(fn() -> Double { turn() * 3.141592653589793 }))
+        arc_parts::focus_outline(tb, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 11.0 }, inset=true)
+        let _ = tb.on_key_first(fn(k : view::Key) -> Bool {
+          // Keys come to every handler, topmost first: this one only answers while the focus is in it.
+          if !signals::untracked(fn() -> Bool { arc_parts::focus_in(tb) }) {
+            return false
+          }
+          if is_open.untracked() {
+            return false
+          }
+          if k.code == ui::key_code_down || k.code == ui::key_code_up {
+            open_with("")
+            return true
+          }
+          let ch = key_char(k)
+          if ch != "" && ch != " " {
+            open_with(ch)
+            true
+          } else {
+            false
+          }
+        })
+      }, disabled=disabled)
+      // A hairline between the country and the number.
+      let _ = b.box(fn(d : view::View) -> Unit {
+        let _ = d.size(1.0, 20.0).shrink(view::Live::Is(0.0)).margin(view::Live::Is((3.0, 0.0, 12.0, 0.0))).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(d).palette.border }))
+      })
+      let ed = text_slot(b, f, label=signals::untracked(label), placeholder=fn() -> String { format_national(entry(), (if entry().dial == "1" { "201555012398765" } else { "740012345678901" }).view(0, arc_parts::imax(0, if wanted_digits(entry()) < 15 { wanted_digits(entry()) } else { 15 })).to_string()) }, edited=edited)
+      let _ = ed.focusable(view::Live::By(fn() -> Bool { !disabled() }))
+    }, focused=fn() -> Bool { f.focused() }, invalid=fn() -> Bool { wrong() != "" }, disabled=disabled, pad=(3.0, 12.0), gap=0.0)
+    let _ = sh
+    col.reacts(fn() -> Bool { f.focused() }, fn(on : Bool) -> Unit {
+      if !on && !is_open.untracked() {
+        left.set(true)
+      }
+    }, at_start=false)
+    float_panel(
+      col,
+      fn() -> Bool { is_open.get() },
+      fn() -> Option[view::View] { btn.v },
+      fn() -> Unit { close(false) },
+      fn(panel : view::View, shown : () -> Double) -> Unit {
+        list_panel(panel, shown, pad=6.0)
+        let _ = panel.width(view::Live::Is(Some(340.0)))
+        let _ = panel.box(fn(row : view::View) -> Unit {
+          let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).height(view::Live::Is(Some(38.0))).padding(view::Live::Is((7.0, 0.0, 2.0, 0.0))).fills_across(view::Live::Is(true))
+          let _ = icons::icon_node(row, "search", size=16.0, ink=fn() -> Int64 { arc_tokens::tokens(row).palette.text_muted })
+          let se = text_slot(row, sf, label="Country or code", placeholder=fn() -> String { "Country or code" }, edited=fn(s : String) -> Unit {
+            query.set(s)
+            let os = signals::untracked(opts)
+            if option_index(os, active.untracked()) < 0 {
+              active.set(edge_value(os, true))
+            }
+          }, submitted=fn(_s : String) -> Unit {
+            let os = signals::untracked(opts)
+            let i = option_index(os, active.untracked())
+            if i >= 0 {
+              pick(os[i])
+            }
+          })
+          let _ = se.says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Combobox, label="Country or code", value=query.get(), expanded=true)) }))
+          let _ = row.on_key_first(fn(k : view::Key) -> Bool {
+            // Keys come to every handler, topmost first: this one only answers while the focus is in it.
+            if !signals::untracked(fn() -> Bool { arc_parts::focus_in(row) }) {
+              return false
+            }
+            let os = signals::untracked(opts)
+            let a = active.untracked()
+            if k.code == ui::key_code_down {
+              active.set(step_value(os, a, 1, wrap=false))
+            } else if k.code == ui::key_code_up {
+              active.set(step_value(os, a, -1, wrap=false))
+            } else if k.code == ui::key_code_page_down {
+              active.set(page_value(os, a, 1))
+            } else if k.code == ui::key_code_page_up {
+              active.set(page_value(os, a, -1))
+            } else if k.code == ui::key_escape {
+              close(false)
+            } else {
+              return false
+            }
+            true
+          })
+        })
+        let _ = panel.box(fn(line : view::View) -> Unit {
+          let _ = line.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(1.0))).margin(view::Live::Is((8.0, 0.0, 8.0, 6.0))).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(line).palette.border_subtle }))
+        })
+        let _ = option_list(
+          panel,
+          fn() -> Array[ListRow] { option_rows(opts(), note="No countries match") },
+          fn() -> String { active.get() },
+          fn(v : String) -> Unit { active.set(v) },
+          fn(v : String) -> Bool { iso_of(v) == iso() },
+          pick,
+          label=fn() -> String { "Countries" },
+          radius=16.0,
+          pad_x=10.0,
+          max_h=280.0,
+          weight=500,
+          flag=flag_of,
+        )
+      },
+      offset=6.0,
+    )
+  })
+}
+
+/// `<PhoneInput label="Mobile number" default_value="+14155550132" />`
+pub fn PhoneInput(
+  parent : view::View,
+  into label~ : view::Live[String] = .Is(""),
+  label_by? : () -> String,
+  hide_label~ : Bool = false,
+  value? : String,
+  value_by? : () -> String,
+  default_value~ : String = "",
+  on_value_change~ : (String, String) -> Unit = fn(_v : String, _iso : String) -> Unit { () },
+  country? : String,
+  country_by? : () -> String,
+  default_country~ : String = "US",
+  on_country_change~ : (String) -> Unit = fn(_c : String) -> Unit { () },
+  countries~ : Array[String] = [],
+  preferred_countries~ : Array[String] = ["US", "CA", "GB"],
+  into description~ : view::Live[String] = .Is(""),
+  description_by? : () -> String,
+  into error~ : view::Live[String] = .Is(""),
+  error_by? : () -> String,
+  validate~ : Bool = true,
+  into disabled~ : view::Live[Bool] = .Is(false),
+  disabled_by? : () -> Bool,
+  field? : ui::Field,
+  search_field? : ui::Field,
+  loc~ : String = "",
+) -> view::View {
+  phone_input_node(
+    parent,
+    arc_parts::live_getter(label, label_by),
+    value?=arc_parts::opt_getter(value, value_by),
+    default_value=default_value,
+    on_value_change=on_value_change,
+    country?=arc_parts::opt_getter(country, country_by),
+    default_country=default_country,
+    on_country_change=on_country_change,
+    countries=countries,
+    preferred_countries=preferred_countries,
+    hide_label=hide_label,
+    description=arc_parts::live_getter(description, description_by),
+    error=arc_parts::live_getter(error, error_by),
+    validate=validate,
+    disabled=arc_parts::live_getter(disabled, disabled_by),
+    field?=field,
+    search_field?=search_field,
+    loc=loc,
+  )
+}

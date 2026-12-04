@@ -1,0 +1,447 @@
+// MentionInput: a growing text field with @ people and # channel mentions. The field (15 pt on a 24 pt line, 11 x 14
+// pt in; the plain border, the foreground border while typing; `min_rows` to `max_rows`, then it scrolls) draws each
+// mention as a token: its words in 500 in the accent's strong ink on the accent's subtle ground. Typing @ or # after a
+// space, the start of a line or an opening bracket or quote (`headless::TriggerMenu`) opens suggestions floating at the
+// root under the field: people (initials in a 24 pt circle, the name, the role) or channels (#, the name, the member
+// count), best matches first, at most `max_suggestions`, one highlight gliding between them. ↓ ↑ move, wrapping;
+// Enter or Tab turn the highlighted one into a mention; Escape dismisses them for this trigger. A mention is one unit:
+// Backspace or Delete beside it removes it whole, ← → step over it. `submit_on_enter`: Enter submits (Shift+Enter a
+// new line). The value is the plain text and the mentions with their offsets.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+/// What a mention names.
+#derive(Eq)
+pub enum ArcMentionKind {
+  Person
+  Channel
+}
+
+/// A mention in a text: its kind, the id and label of what it names, and where it stands (`start` .. `end`, UTF-16).
+#derive(Eq)
+pub struct ArcMention {
+  pub kind : ArcMentionKind
+  pub id : String
+  pub label : String
+  pub start : Int
+  pub end : Int
+}
+
+/// A mention input's value: the plain text and its mentions in order.
+#derive(Eq)
+pub struct ArcMentionValue {
+  pub text : String
+  pub mentions : Array[ArcMention]
+}
+
+/// An empty value.
+pub fn empty_mentions() -> ArcMentionValue {
+  ArcMentionValue::{ text: "", mentions: [] }
+}
+
+/// A person offered after @: id, name, role.
+#derive(Eq)
+pub struct ArcMentionPerson {
+  pub id : String
+  pub name : String
+  pub role : String
+}
+
+/// A person (see `ArcMentionPerson`).
+pub fn mention_person(id : String, name : String, role~ : String = "") -> ArcMentionPerson {
+  ArcMentionPerson::{ id: id, name: name, role: role }
+}
+
+/// A channel offered after #: id, name, description, members.
+#derive(Eq)
+pub struct ArcMentionChannel {
+  pub id : String
+  pub name : String
+  pub description : String
+  pub members : Int
+}
+
+/// A channel (see `ArcMentionChannel`).
+pub fn mention_channel(id : String, name : String, description~ : String = "", members~ : Int = 0) -> ArcMentionChannel {
+  ArcMentionChannel::{ id: id, name: name, description: description, members: members }
+}
+
+/// The visible text of a mention: @label or #label.
+pub fn mention_text(kind : ArcMentionKind, label : String) -> String {
+  (if kind == ArcMentionKind::Person { "@" } else { "#" }) + label
+}
+
+/// `v` as storage text: <@id> for people, <#id> for channels.
+pub fn serialize_mentions(v : ArcMentionValue) -> String {
+  let sb = StringBuilder::new()
+  let mut at = 0
+  for m in v.mentions {
+    if m.start >= at && m.end <= v.text.length() {
+      sb.write_string(v.text.view(at, m.start).to_string())
+      sb.write_string(if m.kind == ArcMentionKind::Person { "<@" + m.id + ">" } else { "<#" + m.id + ">" })
+      at = m.end
+    }
+  }
+  sb.write_string(v.text.view(at, v.text.length()).to_string())
+  sb.to_string()
+}
+
+/// The mentions of `old` moved or dropped to match `next` (one edit: what lies before its start stays, what lies after
+/// its end moves by how much it grew, what it touched goes).
+pub fn shift_mentions(old : String, next : String, ms : Array[ArcMention]) -> Array[ArcMention] {
+  let a = old.length()
+  let b = next.length()
+  let mut p = 0
+  while p < a && p < b && old.code_unit_at(p) == next.code_unit_at(p) {
+    p = p + 1
+  }
+  let mut s = 0
+  while s < a - p && s < b - p && old.code_unit_at(a - 1 - s) == next.code_unit_at(b - 1 - s) {
+    s = s + 1
+  }
+  let old_end = a - s
+  let delta = b - a
+  let out : Array[ArcMention] = []
+  for m in ms {
+    if m.end <= p {
+      out.push(m)
+    } else if m.start >= old_end {
+      out.push(ArcMention::{ ..m, start: m.start + delta, end: m.end + delta })
+    }
+  }
+  out
+}
+
+/// A row of suggestions: the value (`p:` or `c:` and the id), the label, and the line after it.
+fn suggest_rows(people : Array[ArcMentionPerson], channels : Array[ArcMentionChannel], trigger : String, q : String, most : Int) -> Array[ArcOption] {
+  let starts : Array[ArcOption] = []
+  let holds : Array[ArcOption] = []
+  if trigger == "@" {
+    for p in people {
+      let o = choice("p:" + p.id, p.name, meta=p.role)
+      if starts_with_text(p.name, q) {
+        starts.push(o)
+      } else if has_text(p.name, q) || has_text(p.role, q) {
+        holds.push(o)
+      }
+    }
+  } else {
+    for c in channels {
+      let o = choice("c:" + c.id, c.name, meta=if c.members > 0 { c.members.to_string() + " members" } else { c.description })
+      if starts_with_text(c.name, q) {
+        starts.push(o)
+      } else if has_text(c.name, q) || has_text(c.description, q) {
+        holds.push(o)
+      }
+    }
+  }
+  let out : Array[ArcOption] = []
+  for o in starts {
+    if out.length() < most {
+      out.push(o)
+    }
+  }
+  for o in holds {
+    if out.length() < most {
+      out.push(o)
+    }
+  }
+  out
+}
+
+/// The initials of a name (the first letters of its first two words).
+pub fn initials_of(name : String) -> String {
+  let sb = StringBuilder::new()
+  let mut take = true
+  let mut n = 0
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    if c == 32 {
+      take = true
+    } else if take && n < 2 {
+      sb.write_string(name.view(i, i + 1).to_string())
+      take = false
+      n = n + 1
+    } else {
+      take = false
+    }
+  }
+  sb.to_string()
+}
+
+/// A mention input in `parent` (see the file's head). Its root.
+pub fn mention_input_node(
+  parent : view::View,
+  label : () -> String,
+  value? : () -> ArcMentionValue,
+  default_value~ : ArcMentionValue = empty_mentions(),
+  on_change~ : (ArcMentionValue) -> Unit = fn(_v : ArcMentionValue) -> Unit { () },
+  people~ : Array[ArcMentionPerson] = [],
+  channels~ : Array[ArcMentionChannel] = [],
+  on_mention_add~ : (ArcMention) -> Unit = fn(_m : ArcMention) -> Unit { () },
+  on_submit~ : (ArcMentionValue) -> Unit = fn(_v : ArcMentionValue) -> Unit { () },
+  submit_on_enter~ : Bool = false,
+  placeholder~ : () -> String = fn() -> String { "" },
+  min_rows~ : Int = 1,
+  max_rows~ : Int = 8,
+  max_suggestions~ : Int = 6,
+  disabled~ : () -> Bool = fn() -> Bool { false },
+  field? : ui::Field,
+  loc~ : String = "",
+) -> view::View {
+  let f = match field {
+    Some(x) => x
+    None => ui::Field::new()
+  }
+  let (get, set) = arc_parts::owned_state(value, default_value, on_change)
+  let rules : Array[headless::TriggerRule] = []
+  if people.length() > 0 {
+    rules.push(headless::TriggerRule::{ trigger: "@", allow_spaces: false, start_only: false })
+  }
+  if channels.length() > 0 {
+    rules.push(headless::TriggerRule::{ trigger: "#", allow_spaces: false, start_only: false })
+  }
+  let menu : headless::TriggerMenu[String] = headless::TriggerMenu::new(rules)
+  // The match and its rows, as signals the look follows.
+  let matched : signals::Signal[Option[headless::TriggerMatch]] = signals::signal(None)
+  let rows : signals::Signal[Array[ArcOption]] = signals::signal([])
+  let active = signals::signal("")
+  let sync = fn() -> Unit {
+    let text = f.text()
+    let caret = f.caret()
+    let probe = headless::detect_trigger(text, caret, rules)
+    let rs = match probe {
+      Some(m) => suggest_rows(people, channels, m.trigger, m.query, max_suggestions)
+      None => []
+    }
+    let keys : Array[String] = []
+    for o in rs {
+      keys.push(o.value)
+    }
+    let m = menu.update(text, caret, keys)
+    let open = m is Some(_) && rs.length() > 0
+    matched.set(if open { m } else { None })
+    rows.set(if open { rs } else { [] })
+    if open {
+      if option_index(rs, active.untracked()) < 0 {
+        active.set(rs[0].value)
+      }
+    }
+  }
+  let choose = fn(o : ArcOption) -> Unit {
+    match matched.untracked() {
+      Some(m) => {
+        let kind = if m.trigger == "@" { ArcMentionKind::Person } else { ArcMentionKind::Channel }
+        let token = mention_text(kind, o.label)
+        let v = signals::untracked(get)
+        let (text, caret) = headless::apply_trigger(v.text, m, token, trailing_space=true)
+        let kept = shift_mentions(v.text, text, v.mentions)
+        let mention = ArcMention::{ kind: kind, id: o.value.view(2, o.value.length()).to_string(), label: o.label, start: m.start, end: m.start + token.length() }
+        let all : Array[ArcMention] = []
+        let mut placed = false
+        for x in kept {
+          if !placed && x.start >= mention.end {
+            all.push(mention)
+            placed = true
+          }
+          if x.end <= mention.start || x.start >= mention.end {
+            all.push(x)
+          }
+        }
+        if !placed {
+          all.push(mention)
+        }
+        set(ArcMentionValue::{ text: text, mentions: all })
+        f.set(text, caret=caret)
+        let _ = menu.choose()
+        matched.set(None)
+        rows.set([])
+        on_mention_add(mention)
+      }
+      None => ()
+    }
+  }
+  let edited = fn(s : String) -> Unit {
+    let v = signals::untracked(get)
+    if s != v.text {
+      set(ArcMentionValue::{ text: s, mentions: shift_mentions(v.text, s, v.mentions) })
+    }
+    sync()
+  }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    if signals::untracked(fn() -> String { f.text() }) != signals::untracked(get).text {
+      f.set(signals::untracked(get).text)
+    }
+    root.reacts(get, fn(v : ArcMentionValue) -> Unit {
+      if signals::untracked(fn() -> String { f.text() }) != v.text {
+        f.set(v.text)
+      }
+    }, at_start=false)
+    // Mentions drawn as tokens.
+    f.sets(fn(_t : String) -> Array[ui::WordsSet] {
+      let p = arc_tokens::tokens(root).palette
+      let out : Array[ui::WordsSet] = []
+      for m in get().mentions {
+        out.push(ui::WordsSet::{ from: m.start, to: m.end, weight: 500, style: 0, color: p.accent_strong, ground: p.accent_subtle, strike: false, leads: false })
+      }
+      out
+    })
+    let fld = root.box(fn(b : view::View) -> Unit {
+      let _ = b
+      .fills_across(view::Live::Is(true))
+      .padding(view::Live::Is((15.0, 12.0, 15.0, 12.0)))
+      .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(b).scale.radius_control }))
+      .ground(view::Live::By(fn() -> Int64 { if disabled() { arc_tokens::tokens(b).palette.surface_muted } else { arc_tokens::tokens(b).palette.surface } }))
+      .edge(
+        view::Live::By(fn() -> (Double, Int64) {
+          let p = arc_tokens::tokens(b).palette
+          (1.0, if f.focused() { p.foreground } else if b.pointed() { p.border_strong } else { p.border })
+        }),
+      )
+      .alpha(view::Live::By(fn() -> Double { if disabled() { 0.5 } else { 1.0 } }))
+      .presses(view::Live::By(fn() -> Bool { !disabled() }))
+      .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Group, label=label())) }))
+      .on_press(fn() -> Unit {
+        if !signals::untracked(disabled) {
+          f.focus()
+        }
+      })
+      let ed = text_slot(b, f, label=signals::untracked(label), placeholder=placeholder, size=15.0, line=24.0, min_lines=min_rows, lines=max_rows, edited=edited, submitted=fn(s : String) -> Unit {
+        if submit_on_enter && arc_parts::trim_spaces(s) != "" {
+          on_submit(signals::untracked(get))
+        }
+      }, enter_sends=submit_on_enter)
+      let _ = ed
+      .focusable(view::Live::By(fn() -> Bool { !disabled() }))
+      .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Combobox, label=label(), value=get().text, expanded=matched.get() is Some(_))) }))
+    })
+    let _ = fld.on_key_first(fn(k : view::Key) -> Bool {
+      // Keys come to every handler, topmost first: this one only answers while the focus is in it.
+      if !signals::untracked(fn() -> Bool { arc_parts::focus_in(fld) }) {
+        return false
+      }
+      let open = matched.untracked() is Some(_)
+      let rs = rows.untracked()
+      if open && (k.code == ui::key_code_down || k.code == ui::key_code_up) && k.mods == 0 {
+        active.set(step_value(rs, active.untracked(), if k.code == ui::key_code_down { 1 } else { -1 }))
+        return true
+      }
+      if open && (k.code == ui::key_code_enter || k.code == ui::key_tab) && k.mods == 0 {
+        let i = option_index(rs, active.untracked())
+        if i >= 0 {
+          choose(rs[i])
+        }
+        return true
+      }
+      if open && k.code == ui::key_escape {
+        menu.dismiss()
+        matched.set(None)
+        rows.set([])
+        return true
+      }
+      // A mention is one unit.
+      let caret = f.caret()
+      let v = signals::untracked(get)
+      for m in v.mentions {
+        if (k.code == ui::key_code_backspace && caret == m.end) || (k.code == ui::key_code_delete && caret == m.start) {
+          let text = v.text.view(0, m.start).to_string() + v.text.view(m.end, v.text.length()).to_string()
+          let kept = shift_mentions(v.text, text, v.mentions)
+          set(ArcMentionValue::{ text: text, mentions: kept })
+          f.set(text, caret=m.start)
+          sync()
+          return true
+        }
+        if k.code == ui::key_code_left && k.mods == 0 && caret == m.end {
+          f.set(v.text, caret=m.start)
+          return true
+        }
+        if k.code == ui::key_code_right && k.mods == 0 && caret == m.start {
+          f.set(v.text, caret=m.end)
+          return true
+        }
+      }
+      false
+    })
+    float_panel(
+      root,
+      fn() -> Bool { matched.get() is Some(_) },
+      fn() -> Option[view::View] { Some(fld) },
+      fn() -> Unit {
+        menu.dismiss()
+        matched.set(None)
+        rows.set([])
+      },
+      fn(panel : view::View, shown : () -> Double) -> Unit {
+        list_panel(panel, shown, pad=6.0)
+        let _ = panel.width(view::Live::Is(Some(300.0)))
+        let _ = option_list(
+          panel,
+          fn() -> Array[ListRow] { option_rows(rows.get()) },
+          fn() -> String { active.get() },
+          fn(v : String) -> Unit { active.set(v) },
+          fn(_v : String) -> Bool { false },
+          choose,
+          label=fn() -> String { if (match matched.get() { Some(m) => m.trigger == "@"; None => true }) { "People" } else { "Channels" } },
+          item_h=40.0,
+          radius=14.0,
+          pad_x=8.0,
+          check=false,
+          flag=fn(v : String) -> String { if starts_with_text(v, "c:") { "#" } else { "" } },
+          avatar=fn(v : String, l : String) -> String { if starts_with_text(v, "p:") { initials_of(l) } else { "" } },
+        )
+      },
+      offset=6.0,
+    )
+  })
+}
+
+/// `<MentionInput label="Update" people={team} channels={rooms} placeholder="Share an update, @ to mention" />`
+pub fn MentionInput(
+  parent : view::View,
+  into label~ : view::Live[String] = .Is("Message"),
+  label_by? : () -> String,
+  value? : ArcMentionValue,
+  value_by? : () -> ArcMentionValue,
+  default_value~ : ArcMentionValue = empty_mentions(),
+  on_change~ : (ArcMentionValue) -> Unit = fn(_v : ArcMentionValue) -> Unit { () },
+  people~ : Array[ArcMentionPerson] = [],
+  channels~ : Array[ArcMentionChannel] = [],
+  on_mention_add~ : (ArcMention) -> Unit = fn(_m : ArcMention) -> Unit { () },
+  on_submit~ : (ArcMentionValue) -> Unit = fn(_v : ArcMentionValue) -> Unit { () },
+  submit_on_enter~ : Bool = false,
+  into placeholder~ : view::Live[String] = .Is(""),
+  placeholder_by? : () -> String,
+  min_rows~ : Int = 1,
+  max_rows~ : Int = 8,
+  max_suggestions~ : Int = 6,
+  into disabled~ : view::Live[Bool] = .Is(false),
+  disabled_by? : () -> Bool,
+  field? : ui::Field,
+  loc~ : String = "",
+) -> view::View {
+  mention_input_node(
+    parent,
+    arc_parts::live_getter(label, label_by),
+    value?=arc_parts::opt_getter(value, value_by),
+    default_value=default_value,
+    on_change=on_change,
+    people=people,
+    channels=channels,
+    on_mention_add=on_mention_add,
+    on_submit=on_submit,
+    submit_on_enter=submit_on_enter,
+    placeholder=arc_parts::live_getter(placeholder, placeholder_by),
+    min_rows=min_rows,
+    max_rows=max_rows,
+    max_suggestions=max_suggestions,
+    disabled=arc_parts::live_getter(disabled, disabled_by),
+    field?=field,
+    loc=loc,
+  )
+}

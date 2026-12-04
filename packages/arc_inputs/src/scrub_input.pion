@@ -1,0 +1,573 @@
+// ScrubInput: a compact number field for inspectors. A 32 pt shell (30 pt `Sm`; the control radius less 6; the muted
+// ground in a clear edge, the surface in the strong edge while typing, the strong edge while scrubbing, the danger
+// edge for 900 ms after a refused entry) holds a quiet track fill showing where the value sits between `min` and `max`,
+// the label (13 pt 500 muted, at least 30 pt, 10 pt in; the foreground while scrubbing) that is the scrub handle, the
+// value (13 pt, typed into directly) and its unit (12 pt muted; a button cycling `units` where there are several).
+// Dragging the label sideways changes the value a step every `pixels_per_step` points; past a limit the field strains
+// with rubber-band resistance (up to 12 pt) and springs back when let go; a double press on the label goes back to
+// `reset_value`. Typing takes arithmetic (+ - * / and brackets, a comma read as a point) with a unit
+// (`evaluate_scrub_expression`); Enter or leaving commits it, Escape restores; a refused entry shakes. ↑ ↓ step
+// (Shift ten times coarser and on the coarse grid, Alt ten times finer). The track fill follows a drag one to one and
+// glides to typed or stepped values. Reduced motion drops the strain, shake and glide.
+
+import "arc_parts"
+import "arc_tokens"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+/// Where a scrub input's value came from.
+#derive(Eq)
+pub enum ArcScrubSource {
+  Scrub
+  Type
+  Key
+  Reset
+}
+
+/// A scrub input's size.
+#derive(Eq)
+pub enum ArcScrubSize {
+  Sm
+  Md
+}
+
+// A tiny recursive-descent reader of `+ - * /` and brackets over numbers.
+struct ExprReader {
+  s : String
+  at : signals::Ref[Int]
+}
+
+fn ExprReader::skip(self : ExprReader) -> Unit {
+  while self.at.v < self.s.length() && self.s.code_unit_at(self.at.v) == 32 {
+    self.at.v = self.at.v + 1
+  }
+}
+
+fn ExprReader::peek(self : ExprReader) -> Int {
+  self.skip()
+  if self.at.v < self.s.length() { self.s.code_unit_at(self.at.v) } else { -1 }
+}
+
+fn ExprReader::sum(self : ExprReader) -> Option[Double] {
+  let mut a = self.product()?
+  while true {
+    let c = self.peek()
+    if c == 43 || c == 45 {
+      self.at.v = self.at.v + 1
+      let b = self.product()?
+      a = if c == 43 { a + b } else { a - b }
+    } else {
+      break
+    }
+  }
+  Some(a)
+}
+
+fn ExprReader::product(self : ExprReader) -> Option[Double] {
+  let mut a = self.unary()?
+  while true {
+    let c = self.peek()
+    if c == 42 || c == 47 {
+      self.at.v = self.at.v + 1
+      let b = self.unary()?
+      if c == 47 && b == 0.0 {
+        return None
+      }
+      a = if c == 42 { a * b } else { a / b }
+    } else {
+      break
+    }
+  }
+  Some(a)
+}
+
+fn ExprReader::unary(self : ExprReader) -> Option[Double] {
+  let c = self.peek()
+  if c == 45 {
+    self.at.v = self.at.v + 1
+    return match self.unary() {
+      Some(x) => Some(-x)
+      None => None
+    }
+  }
+  if c == 43 {
+    self.at.v = self.at.v + 1
+    return self.unary()
+  }
+  if c == 40 {
+    self.at.v = self.at.v + 1
+    let v = self.sum()?
+    if self.peek() != 41 {
+      return None
+    }
+    self.at.v = self.at.v + 1
+    return Some(v)
+  }
+  let start = self.at.v
+  while self.at.v < self.s.length() {
+    let d = self.s.code_unit_at(self.at.v)
+    if (d >= 48 && d <= 57) || d == 46 {
+      self.at.v = self.at.v + 1
+    } else {
+      break
+    }
+  }
+  if self.at.v == start {
+    return None
+  }
+  parse_number(self.s.view(start, self.at.v).to_string(), grouping=false)
+}
+
+/// What a typed `text` comes to: its value and the unit it carries ("" where none), or None for anything but numbers,
+/// `+ - * /` and brackets, or a unit not among `units` (deg and ° are one).
+pub fn evaluate_scrub_expression(text : String, units : Array[String]) -> Option[(Double, String)] {
+  let sb = StringBuilder::new()
+  for i in 0..<text.length() {
+    let c = text.code_unit_at(i)
+    if c == 44 {
+      sb.write_string(".")
+    } else {
+      sb.write_string(text.view(i, i + 1).to_string())
+    }
+  }
+  let t0 = arc_parts::trim_spaces(sb.to_string())
+  // A unit at the end.
+  let mut unit = ""
+  let mut body = t0
+  let mut best = 0
+  let candidates : Array[String] = units.copy()
+  if units.contains("deg") {
+    candidates.push("°")
+  }
+  if units.contains("°") {
+    candidates.push("deg")
+  }
+  for u in candidates {
+    if u != "" && u.length() > best && body.length() >= u.length() && arc_parts::lower_ascii(body.view(body.length() - u.length(), body.length()).to_string()) == arc_parts::lower_ascii(u) {
+      best = u.length()
+      unit = u
+    }
+  }
+  if best > 0 {
+    body = arc_parts::trim_spaces(body.view(0, body.length() - best).to_string())
+    if unit == "°" && units.contains("deg") && !units.contains("°") {
+      unit = "deg"
+    } else if unit == "deg" && units.contains("°") && !units.contains("deg") {
+      unit = "°"
+    }
+  }
+  let r = ExprReader::{ s: body, at: ui::ref_new(0) }
+  match r.sum() {
+    Some(v) => if r.peek() == -1 { Some((v, unit)) } else { None }
+    None => None
+  }
+}
+
+/// `x` kept to `lo` .. `hi`, or wrapped round them where `wrap`.
+fn scrub_limit(x : Double, lo : Double, hi : Double, wrap : Bool) -> Double {
+  if wrap && lo > -1.0e300 && hi < 1.0e300 && hi > lo {
+    let span = hi - lo
+    let mut y = x
+    while y > hi {
+      y = y - span
+    }
+    while y < lo {
+      y = y + span
+    }
+    y
+  } else {
+    arc_parts::clampd(x, lo, hi)
+  }
+}
+
+/// `x` rounded to `places` decimals.
+fn round_to(x : Double, places : Int) -> Double {
+  let mut sc = 1.0
+  for _i in 0..<places {
+    sc = sc * 10.0
+  }
+  (x * sc).round() / sc
+}
+
+/// A scrub input in `parent` (see the file's head). Its root.
+pub fn scrub_input_node(
+  parent : view::View,
+  label : () -> String,
+  value? : () -> Double,
+  default_value~ : Double = 0.0,
+  on_value_change~ : (Double, ArcScrubSource) -> Unit = fn(_v : Double, _s : ArcScrubSource) -> Unit { () },
+  on_value_commit~ : (Double, ArcScrubSource) -> Unit = fn(_v : Double, _s : ArcScrubSource) -> Unit { () },
+  min~ : Double = -1.0e308,
+  max~ : Double = 1.0e308,
+  step~ : Double = 1.0,
+  fine_step~ : Double = 0.0,
+  coarse_step~ : Double = 0.0,
+  precision~ : Int = -1,
+  pixels_per_step~ : Double = 2.0,
+  wrap~ : Bool = false,
+  unit? : () -> String,
+  default_unit~ : String = "",
+  units~ : Array[String] = [],
+  on_unit_change~ : (String) -> Unit = fn(_u : String) -> Unit { () },
+  reset_value? : Double,
+  track? : Bool,
+  size~ : ArcScrubSize = ArcScrubSize::Md,
+  disabled~ : () -> Bool = fn() -> Bool { false },
+  field? : ui::Field,
+  loc~ : String = "",
+) -> view::View {
+  let f = match field {
+    Some(x) => x
+    None => ui::Field::new()
+  }
+  let fine = if fine_step > 0.0 { fine_step } else { step / 10.0 }
+  let coarse = if coarse_step > 0.0 { coarse_step } else { step * 10.0 }
+  let places = if precision >= 0 { precision } else { arc_parts::imax(places_of(step), places_of(fine)) }
+  let bounded = min > -1.0e300 && max < 1.0e300
+  let shows_track = match track {
+    Some(t) => t
+    None => bounded
+  }
+  let source = ui::ref_new(ArcScrubSource::Key)
+  let (get, set) = arc_parts::owned_state(value, default_value, fn(v : Double) -> Unit { on_value_change(v, source.v) })
+  let first_unit = if default_unit != "" { default_unit } else if units.length() > 0 { units[0] } else { "" }
+  let (unit_now, set_unit) = arc_parts::owned_state(unit, first_unit, on_unit_change)
+  let unit_list = if units.length() > 0 { units } else { [signals::untracked(unit_now)] }
+  let typing = signals::signal(false)
+  let scrubbing = signals::signal(false)
+  let invalid = signals::signal(false)
+  let shake = motion::NodeWay::new(0.0)
+  let strain = motion::NodeWay::new(0.0)
+  // The value written to the places kept, trailing zeros after the point dropped (120, 12.5).
+  let shown = fn(v : Double) -> String {
+    let t = fixed(v, places)
+    if places == 0 {
+      return t
+    }
+    let mut end = t.length()
+    while end > 0 && t.code_unit_at(end - 1) == 48 {
+      end = end - 1
+    }
+    if end > 0 && t.code_unit_at(end - 1) == 46 {
+      end = end - 1
+    }
+    t.view(0, end).to_string()
+  }
+  let put = fn(v : Double, src : ArcScrubSource, commit : Bool) -> Unit {
+    let next = round_to(scrub_limit(v, min, max, wrap), places)
+    source.v = src
+    if next != signals::untracked(get) {
+      set(next)
+    }
+    if commit {
+      on_value_commit(signals::untracked(get), src)
+    }
+    if !typing.untracked() {
+      f.set(shown(signals::untracked(get)))
+    }
+  }
+  let host : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  let refuse = fn() -> Unit {
+    invalid.set(true)
+    match host.v {
+      Some(h) => {
+        let m = arc_parts::tokens_now(h).motion
+        if !m.reduced {
+          shake.put(1.0)
+          shake.go(h, 0.0, m.snappy)
+        }
+        let _ = h.at_moment(h.cause_at() + 900.0, fn() -> Unit { invalid.set(false) })
+      }
+      None => ()
+    }
+  }
+  let commit_typed = fn() -> Unit {
+    if !typing.untracked() {
+      return
+    }
+    typing.set(false)
+    match evaluate_scrub_expression(signals::untracked(fn() -> String { f.text() }), unit_list) {
+      Some((v, u)) => {
+        if u != "" && u != signals::untracked(unit_now) {
+          set_unit(u)
+        }
+        put(v, ArcScrubSource::Type, true)
+      }
+      None => {
+        f.set(shown(signals::untracked(get)))
+        refuse()
+      }
+    }
+  }
+  let key_step = fn(k : view::Key) -> Bool {
+    let dir = if k.code == ui::key_code_up { 1.0 } else if k.code == ui::key_code_down { -1.0 } else { 0.0 }
+    if dir == 0.0 {
+      return false
+    }
+    commit_typed()
+    let v = signals::untracked(get)
+    let next = if (k.mods & ui::mod_shift_key) != 0 {
+      // Coarse steps land on the coarse grid.
+      let g = (v / coarse).floor() * coarse
+      if dir > 0.0 { g + coarse } else if g < v { g } else { g - coarse }
+    } else if (k.mods & ui::mod_alt) != 0 {
+      v + dir * fine
+    } else {
+      v + dir * step
+    }
+    if !wrap && ((dir > 0.0 && v >= max) || (dir < 0.0 && v <= min)) {
+      refuse()
+      invalid.set(false)
+    }
+    put(next, ArcScrubSource::Key, true)
+    true
+  }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    host.v = Some(root)
+    f.set(shown(signals::untracked(get)))
+    root.reacts(get, fn(v : Double) -> Unit {
+      if !typing.untracked() {
+        f.set(shown(v))
+      }
+    }, at_start=false)
+    let h = if size == ArcScrubSize::Sm { 30.0 } else { arc_parts::tokens_now(root).scale.control_sm }
+    let radius = fn() -> Double { if size == ArcScrubSize::Sm { 9.0 } else { arc_tokens::tokens(root).scale.radius_control - 6.0 } }
+    let share = fn() -> Double { if bounded && max > min { arc_parts::clamp01((get() - min) / (max - min)) } else { 0.0 } }
+    let glide = arc_parts::springs(root, share, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.smooth })
+    let _ = root
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .fills_across(view::Live::Is(true))
+    .height(view::Live::Is(Some(h)))
+    .radius(view::Live::By(radius))
+    .ground(view::Live::By(fn() -> Int64 { if typing.get() || f.focused() { arc_tokens::tokens(root).palette.surface } else { arc_tokens::tokens(root).palette.surface_muted } }))
+    .edge(
+      view::Live::By(fn() -> (Double, Int64) {
+        let p = arc_tokens::tokens(root).palette
+        if invalid.get() {
+          (1.0, p.danger)
+        } else if f.focused() || scrubbing.get() {
+          (1.0, p.border_strong)
+        } else {
+          (1.0, 0L)
+        }
+      }),
+    )
+    .alpha(view::Live::By(fn() -> Double { if disabled() { 0.5 } else { 1.0 } }))
+    .offset(
+      view::Live::By(fn() -> (Double, Double) {
+        let s = shake.shown(root)
+        ((strain.shown(root) + 6.0 * s * (s * 31.4).sin()), 0.0)
+      }),
+    )
+    .says(view::Live::Is(None))
+    // The track fill.
+    if shows_track {
+      let _ = root.box(fn(fill : view::View) -> Unit {
+        let _ = fill
+        .over(view::Live::Is(true), edges=(Some(1.0), Some(1.0), None, Some(1.0)))
+        .points(view::Live::Is(false))
+        .width(view::Live::By(fn() -> Option[Double] {
+          let w = match root.laid_size_told() {
+            Some((w, _)) => w - 2.0
+            None => 0.0
+          }
+          Some(w * (if scrubbing.get() || arc_tokens::tokens(fill).motion.reduced { share() } else { glide() }))
+        }))
+        .radius(view::Live::By(fn() -> Double { arc_parts::dmax(radius() - 1.0, 0.0) }))
+        .ground(view::Live::By(fn() -> Int64 { arc_parts::fade_ink(arc_tokens::tokens(fill).palette.foreground, if scrubbing.get() { 0.10 } else { 0.06 }) }))
+      })
+    }
+    // The handle.
+    let sc = arc_parts::tokens_now(root).scale
+    let ts = if size == ArcScrubSize::Sm { sc.text_xs } else { sc.text_sm }
+    let _ = root.box(fn(hd : view::View) -> Unit {
+      let from = ui::ref_new(0.0)
+      let x0 = ui::ref_new(0.0)
+      let last_press = ui::ref_new(-1.0e9)
+      let _ = hd
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .justify(view::Lies::Middle)
+      .min_width(view::Live::Is(Some(30.0)))
+      .height(view::Live::Is(Some(h)))
+      .padding(view::Live::Is((10.0, 0.0, 4.0, 0.0)))
+      .shrink(view::Live::Is(0.0))
+      .cursor(view::Live::Is(Some(view::Cursor::ResizeX)))
+      .on_drag(fn(d : view::Drag) -> Unit {
+        if signals::untracked(disabled) {
+          return
+        }
+        match d.kind {
+          view::DragIs::Down => {
+            commit_typed()
+            from.v = signals::untracked(get)
+            x0.v = d.wx
+            if d.at - last_press.v < 350.0 {
+              match reset_value {
+                Some(r) => put(r, ArcScrubSource::Reset, true)
+                None => ()
+              }
+            }
+            last_press.v = d.at
+          }
+          view::DragIs::Moved => {
+            if !scrubbing.untracked() && (d.wx - x0.v).abs() >= 2.0 {
+              scrubbing.set(true)
+            }
+            if scrubbing.untracked() {
+              let raw = from.v + ((d.wx - x0.v) / pixels_per_step).round() * step
+              let lim = scrub_limit(raw, min, max, wrap)
+              // Past a limit: strain with resistance, up to 12 pt.
+              if !wrap && raw != lim && !arc_parts::tokens_now(hd).motion.reduced {
+                let over = (raw - lim) / step * pixels_per_step
+                let sgn = if over > 0.0 { 1.0 } else { -1.0 }
+                strain.put(sgn * 12.0 * (1.0 - 1.0 / (1.0 + over.abs() / 40.0)))
+              } else {
+                strain.put(0.0)
+              }
+              put(lim, ArcScrubSource::Scrub, false)
+            }
+          }
+          view::DragIs::Up | view::DragIs::Off => {
+            if scrubbing.untracked() {
+              scrubbing.set(false)
+              strain.go(hd, 0.0, arc_parts::tokens_now(hd).motion.snappy)
+              on_value_commit(signals::untracked(get), ArcScrubSource::Scrub)
+            } else if d.kind == view::DragIs::Up {
+              f.focus()
+              f.pick(0, signals::untracked(fn() -> String { f.text() }).length())
+            }
+          }
+        }
+      })
+      let _ = words_node(hd, label, ts, fn() -> Int64 {
+        let p = arc_tokens::tokens(hd).palette
+        if scrubbing.get() { p.foreground } else { p.text_muted }
+      }, weight=500).says(view::Live::Is(None))
+    })
+    // The value and its unit.
+    let _ = root.box(fn(body : view::View) -> Unit {
+      let _ = body.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(2.0)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((4.0, 0.0, 10.0, 0.0)))
+      let ed = text_slot(body, f, label=signals::untracked(label), size=ts, edited=fn(_s : String) -> Unit {
+        if !typing.untracked() {
+          typing.set(true)
+        }
+      }, submitted=fn(_s : String) -> Unit { commit_typed() })
+      let _ = ed
+      .focusable(view::Live::By(fn() -> Bool { !disabled() }))
+      .says(
+        view::Live::By(fn() -> Option[view::Said] {
+          let u = unit_now()
+          let words = shown(get()) + (if u == "%" { " percent" } else if u == "deg" || u == "°" { " degrees" } else if u != "" { " " + u } else { "" })
+          Some(view::said(view::Role::Slider, label=label(), value=words, range=(if bounded { min } else { get() - step }, if bounded { max } else { get() + step }, get())))
+        }),
+      )
+      if unit_list.length() > 1 {
+        let _ = icon_button(body, fn() -> String { "Unit: " + unit_now() + ". Change unit" }, fn() -> String { "" }, fn() -> Unit {
+          let u = signals::untracked(unit_now)
+          let mut i = 0
+          for j in 0..<unit_list.length() {
+            if unit_list[j] == u {
+              i = j
+            }
+          }
+          set_unit(unit_list[(i + 1) % unit_list.length()])
+        }, visual=22.0, corner=6.0, disabled=disabled, draw=fn(disc : view::View, _ink : () -> Int64) -> Unit {
+          let _ = disc.width(view::Live::By(fn() -> Option[Double] { Some(arc_parts::dmax(18.0, words_w(unit_now(), sc.text_xs) + 8.0)) }))
+          disc.pick(unit_now, fn(w : view::View, u : String) -> Unit {
+            let k = arc_parts::fades_in(w, ms=160.0)
+            let _ = w.over(view::Live::Is(true)).center().alpha(view::Live::By(fn() -> Double { k() * (1.0 - arc_parts::clamp01(w.going())) })).offset(view::Live::By(fn() -> (Double, Double) { if arc_tokens::tokens(w).motion.reduced { (0.0, 0.0) } else { (0.0, 4.0 * (1.0 - k())) } }))
+            let _ = words_node(w, fn() -> String { u }, sc.text_xs, fn() -> Int64 { arc_tokens::tokens(w).palette.text_muted })
+          }, leave=120.0)
+        })
+      } else {
+        body.show(fn() -> Bool { unit_now() != "" }, fn(u : view::View) -> Unit {
+          let _ = u.height(view::Live::Is(Some(22.0))).min_width(view::Live::Is(Some(18.0))).padding(view::Live::Is((4.0, 0.0, 4.0, 0.0))).center().shrink(view::Live::Is(0.0)).says(view::Live::Is(None))
+          let _ = words_node(u, unit_now, sc.text_xs, fn() -> Int64 { arc_tokens::tokens(u).palette.text_muted })
+        })
+      }
+    })
+    let _ = root.on_key_first(fn(k : view::Key) -> Bool {
+      // Keys come to every handler, topmost first: this one only answers while the focus is in it.
+      if !signals::untracked(fn() -> Bool { arc_parts::focus_in(root) }) {
+        return false
+      }
+      if signals::untracked(disabled) {
+        return false
+      }
+      if k.code == ui::key_escape && typing.untracked() {
+        typing.set(false)
+        f.set(shown(signals::untracked(get)))
+        return true
+      }
+      key_step(k)
+    })
+    root.reacts(fn() -> Bool { f.focused() }, fn(on : Bool) -> Unit {
+      if !on {
+        commit_typed()
+      }
+    }, at_start=false)
+  })
+}
+
+/// `<ScrubInput label="W" default_value={176.0} min={0.0} max={400.0} unit="px" />`
+pub fn ScrubInput(
+  parent : view::View,
+  into label~ : view::Live[String] = .Is(""),
+  label_by? : () -> String,
+  value? : Double,
+  value_by? : () -> Double,
+  default_value~ : Double = 0.0,
+  on_value_change~ : (Double, ArcScrubSource) -> Unit = fn(_v : Double, _s : ArcScrubSource) -> Unit { () },
+  on_value_commit~ : (Double, ArcScrubSource) -> Unit = fn(_v : Double, _s : ArcScrubSource) -> Unit { () },
+  min~ : Double = -1.0e308,
+  max~ : Double = 1.0e308,
+  step~ : Double = 1.0,
+  fine_step~ : Double = 0.0,
+  coarse_step~ : Double = 0.0,
+  precision~ : Int = -1,
+  pixels_per_step~ : Double = 2.0,
+  wrap~ : Bool = false,
+  unit? : String,
+  unit_by? : () -> String,
+  default_unit~ : String = "",
+  units~ : Array[String] = [],
+  on_unit_change~ : (String) -> Unit = fn(_u : String) -> Unit { () },
+  reset_value? : Double,
+  track? : Bool,
+  size~ : ArcScrubSize = ArcScrubSize::Md,
+  into disabled~ : view::Live[Bool] = .Is(false),
+  disabled_by? : () -> Bool,
+  field? : ui::Field,
+  loc~ : String = "",
+) -> view::View {
+  scrub_input_node(
+    parent,
+    arc_parts::live_getter(label, label_by),
+    value?=arc_parts::opt_getter(value, value_by),
+    default_value=default_value,
+    on_value_change=on_value_change,
+    on_value_commit=on_value_commit,
+    min=min,
+    max=max,
+    step=step,
+    fine_step=fine_step,
+    coarse_step=coarse_step,
+    precision=precision,
+    pixels_per_step=pixels_per_step,
+    wrap=wrap,
+    unit?=arc_parts::opt_getter(unit, unit_by),
+    default_unit=default_unit,
+    units=units,
+    on_unit_change=on_unit_change,
+    reset_value?=reset_value,
+    track?=track,
+    size=size,
+    disabled=arc_parts::live_getter(disabled, disabled_by),
+    field?=field,
+    loc=loc,
+  )
+}
