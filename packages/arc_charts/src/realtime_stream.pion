@@ -1,0 +1,535 @@
+// RealtimeStream: one live measure scrolling as readings arrive. The view trails the newest reading by `interval`,
+// and its head moves linearly to each new reading over that interval, so points slide in rather than pop; when no
+// reading comes, the head lands and the chart stops asking for frames (idle: no clock). The value axis eases toward
+// the visible range; anomaly readings get a marker and tag that pop in as the head reaches them. Pointing at the
+// plot (with `pause_on_hover`) or the keyboard holds the view so a point can be read while new ones queue: ←/→ a
+// point, Page Up / Down ten, Home / End the oldest and newest visible, Space / Enter pause or resume, Escape clears
+// the reading and resumes. The status button says Live or Paused with a shape, never colour alone. Reduced motion
+// stops the scroll: the chart redraws only when a reading arrives.
+
+import "arc_parts"
+import "arc_tokens"
+import "dmath"
+import "headless"
+import "headless_core"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// One reading: its time `t` (ms), `value` and an anomaly tag (empty: none).
+#derive(Eq)
+pub struct ArcStreamPoint {
+  pub t : Double
+  pub value : Double
+  pub anomaly : String
+}
+
+/// A reading.
+pub fn stream_point(t : Double, value : Double, anomaly~ : String = "") -> ArcStreamPoint {
+  ArcStreamPoint::{ t, value, anomaly }
+}
+
+/// `t` (ms) as HH:MM:SS (UTC).
+pub fn fmt_clock(t : Double) -> String {
+  let s = (finite(t) / 1000.0).floor().to_int64()
+  let d = ((s % 86400L) + 86400L) % 86400L
+  let two = fn(n : Int64) -> String { if n < 10L { "0" + n.to_string() } else { n.to_string() } }
+  two(d / 3600L) + ":" + two(d % 3600L / 60L) + ":" + two(d % 60L)
+}
+
+let rs_gutter : Double = 44.0
+
+let rs_axis_h : Double = 24.0
+
+/// A realtime stream in `parent`.
+pub fn realtime_stream_node(
+  parent : view::View,
+  points : () -> Array[ArcStreamPoint],
+  label : () -> String,
+  unit~ : String = "",
+  window_ms~ : Double = 30000.0,
+  interval~ : Double = 1000.0,
+  height~ : Double = 200.0,
+  format_value~ : (Double) -> String = fn(v : Double) -> String { fmt_grouped(v) },
+  format_time~ : (Double) -> String = fmt_clock,
+  paused? : () -> Bool,
+  default_paused~ : Bool = false,
+  on_paused_change~ : (Bool) -> Unit = fn(_b : Bool) -> Unit { () },
+  pause_on_hover~ : Bool = true,
+  min? : Double,
+  max? : Double,
+  empty_label~ : String = "Waiting for data",
+  loc~ : String = "",
+) -> view::View {
+  let own_paused = signals::signal(default_paused)
+  let is_paused = fn() -> Bool {
+    match paused {
+      Some(f) => f()
+      None => own_paused.get()
+    }
+  }
+  let set_paused = fn(b : Bool) -> Unit {
+    if paused is None {
+      own_paused.set(b)
+    }
+    on_paused_change(b)
+  }
+  let latest = fn() -> Option[ArcStreamPoint] {
+    let ps = points()
+    if ps.length() == 0 { None } else { Some(ps[ps.length() - 1]) }
+  }
+  let summary = fn() -> String {
+    match latest() {
+      Some(pt) => "Latest " + with_unit(format_value(pt.value), unit) + " at " + format_time(pt.t)
+      None => empty_label
+    }
+  }
+  figure(parent, label, summary, gap=12.0, loc=loc, fn(fig : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { chart_pal(fig) }
+    let hovering : signals::Signal[Bool] = signals::signal(false)
+    let focused : signals::Signal[Bool] = signals::signal(false)
+    let reading : signals::Signal[Int] = signals::signal(-1)
+    // held: paused, the pointer over the plot (with pause_on_hover), the keyboard on it, or a point being read
+    let held = fn() -> Bool { is_paused() || pause_on_hover && hovering.get() || focused.get() || reading.get() >= 0 }
+    // The head: the newest reading's time, moved to over an interval (linear), held still while the view is held.
+    let head = motion::NodeWay::new(match signals::untracked(latest) {
+      Some(pt) => pt.t
+      None => 0.0
+    })
+    fig.reacts(fn() -> Double {
+      match latest() {
+        Some(pt) => pt.t
+        None => 0.0
+      }
+    }, fn(t : Double) -> Unit {
+      if signals::untracked(held) {
+        return
+      }
+      let m = arc_parts::tokens_now(fig).motion
+      if m.reduced || head.target() == 0.0 {
+        head.put(t)
+      } else {
+        head.go(fig, t, motion::tween(interval, ease=ui::Ease::Linear))
+      }
+    }, at_start=false)
+    // Holding stops the head where it is; letting go glides back to live.
+    fig.reacts(held, fn(h : Bool) -> Unit {
+      let now = head.shown(fig)
+      if h {
+        head.put(now)
+      } else {
+        match signals::untracked(latest) {
+          Some(pt) => {
+            let m = arc_parts::tokens_now(fig).motion
+            if m.reduced { head.put(pt.t) } else { head.go(fig, pt.t, m.smooth) }
+          }
+          None => ()
+        }
+      }
+    }, at_start=false)
+    let head_t = fn() -> Double { head.shown(fig) }
+    // Head row: the current value and the status button.
+    let _ = fig.box(fn(row : view::View) -> Unit {
+      let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(12.0))
+      let _ = row.box(fn(now : view::View) -> Unit {
+        let _ = now.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(6.0)).grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0)))
+        let shown = fn() -> String {
+          let r = reading.get()
+          let ps = points()
+          if r >= 0 && r < ps.length() {
+            format_value(ps[r].value)
+          } else {
+            match latest() {
+              Some(pt) => format_value(pt.value)
+              None => "–"
+            }
+          }
+        }
+        let _ = now.box(fn(v : view::View) -> Unit {
+          let _ = v.height(view::Live::Is(Some(38.0)))
+          let _ = motion::rolling_slots_node(
+            v,
+            shown,
+            fn() -> Double { 1.0 },
+            fn() -> ui::TextStyle { ui::text_style(size=ui::TextSize::Exact(34.0, 38.0), weight=ui::Weight::Normal, tabular=true) },
+            fn() -> Int64 { p().foreground },
+            rolls=fn() -> Bool { !chart_reduced(v) },
+          )
+        })
+        if unit != "" {
+          let _ = now.box(fn(u : view::View) -> Unit {
+            let _ = u.padding(view::Live::Is((0.0, 0.0, 0.0, 4.0)))
+            let _ = chart_words(u, fn() -> String { unit }, 15.0, fn() -> Int64 { p().text_muted })
+          })
+        }
+        live_region(now, fn() -> String {
+          match latest() {
+            Some(pt) => if pt.anomaly != "" { pt.anomaly + " at " + format_time(pt.t) + ", " + with_unit(format_value(pt.value), unit) } else { "" }
+            None => ""
+          }
+        })
+      })
+      let _ = headless::toggle(
+        row,
+        headless::ToggleKind::Button,
+        fn() -> String { if is_paused() { "Paused" } else { "Live" } },
+        is_paused,
+        fn(on : Bool) -> Unit { set_paused(on) },
+        fn(b : view::View, _t : headless::Toggle) -> Unit {
+          let _ = b
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(8.0))
+          .height(view::Live::Is(Some(36.0)))
+          .padding(view::Live::Is((10.0, 0.0, 12.0, 0.0)))
+          .radius(view::Live::Is(18.0))
+          .shrink(view::Live::Is(0.0))
+          .ground(view::Live::By(fn() -> Int64 { if b.pointed() { p().surface_muted } else { 0L } }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) }))
+          arc_parts::press_scale(b, fn() -> Bool { true })
+          arc_parts::focus_outline(b, fn() -> Bool { b.focus_shown() }, fn() -> Double { 18.0 })
+          let _ = b.box(fn(d : view::View) -> Unit {
+            let _ = d.size(10.0, 10.0).shrink(view::Live::Is(0.0)).rects(view::Live::By(fn() -> Array[paint::Rect] {
+              if is_paused() {
+                [paint::rect(1.0, 0.0, 3.0, 10.0, color=p().text_secondary, corners=(1.0, 1.0, 1.0, 1.0)), paint::rect(6.0, 0.0, 3.0, 10.0, color=p().text_secondary, corners=(1.0, 1.0, 1.0, 1.0))]
+              } else {
+                [paint::rect(0.0, 0.0, 10.0, 10.0, color=p().foreground, corners=(5.0, 5.0, 5.0, 5.0))]
+              }
+            }))
+          })
+          let _ = chart_words(b, fn() -> String { if is_paused() { "Paused" } else { "Live" } }, 13.0, fn() -> Int64 { p().text_secondary })
+        },
+      )
+    })
+    let _ = fig.by_room(fn(plot : view::View, room : view::Room) -> Unit {
+      let _ = plot.height(view::Live::Is(Some(height + rs_axis_h)))
+      let dw = fn() -> Double { arc_parts::dmax(room.width() - rs_gutter, 1.0) }
+      let t1 = fn() -> Double { head_t() }
+      let t0 = fn() -> Double { t1() - window_ms }
+      let x_of = fn(t : Double) -> Double { (t - t0()) / window_ms * dw() }
+      let visible = fn() -> (Int, Int) {
+        let ps = points()
+        let lo = t0() - interval
+        let hi = t1()
+        let mut a = -1
+        let mut b = -1
+        for i, pt in ps {
+          if pt.t >= lo && pt.t <= hi + 0.5 {
+            if a < 0 {
+              a = i
+            }
+            b = i
+          }
+        }
+        (a, b)
+      }
+      // The value range, eased: the visible readings padded to nice ticks (or the fixed bounds).
+      let range_target = fn() -> Array[Double] {
+        let ps = points()
+        let mut lo = 0.0
+        let mut hi = 1.0
+        let mut seen = false
+        // (by the newest window, not the moving head: the axis moves when readings do)
+        let last = match latest() {
+          Some(pt) => pt.t
+          None => 0.0
+        }
+        for pt in ps {
+          if pt.t >= last - window_ms - interval {
+            if !seen || pt.value < lo {
+              lo = pt.value
+            }
+            if !seen || pt.value > hi {
+              hi = pt.value
+            }
+            seen = true
+          }
+        }
+        let pad = arc_parts::dmax((hi - lo) * 0.15, 1.0)
+        let sc = nice_scale(match min { Some(m) => m; None => lo - pad }, match max { Some(m) => m; None => hi + pad }, 1.0, 0.0, count=3)
+        [sc.domain_min, sc.domain_max]
+      }
+      let rng = follow(plot, range_target)
+      let scale = fn() -> headless_core::LinearScale {
+        let r = rng.now(plot)
+        headless_core::LinearScale::new(r[0], arc_parts::dmax(r[1], r[0] + 0.000001), height, 8.0)
+      }
+      let tick_scale = fn() -> headless_core::LinearScale {
+        let r = range_target()
+        let s = scale()
+        headless_core::LinearScale::new(r[0], r[1], s.range_min, s.range_max)
+      }
+      let pick = fn(x : Double, y : Double) -> Int {
+        let (a, b) = signals::untracked(visible)
+        if a < 0 || y < 0.0 || y > height || x < 0.0 || x > signals::untracked(dw) {
+          return -1
+        }
+        let ps = signals::untracked(points)
+        // the reading nearest the pointer's time (a binary search over the ascending times), kept to those in view
+        let tm = signals::untracked(fn() -> Double { t0() + x / dw() * window_ms })
+        let i = nearest_x(map_d(ps, fn(pt : ArcStreamPoint) -> Double { pt.t }), tm)
+        if i < a { a } else if i > b { b } else { i }
+      }
+      let rd_ref : signals::Ref[Option[Reader]] = ui::ref_new(None)
+      let rd = reader(
+        plot,
+        pick,
+        fn(s : ArcStep, cur : Int, _shift : Bool) -> Option[Int] {
+          let (a, b) = signals::untracked(visible)
+          match s {
+            Act => {
+              set_paused(!signals::untracked(is_paused))
+              Some(cur)
+            }
+            Clear => {
+              set_paused(false)
+              Some(-1)
+            }
+            _ => {
+              if a < 0 {
+                return None
+              }
+              let rel = if cur < a || cur > b { -1 } else { cur - a }
+              match walk(s, rel, b - a + 1, page=10) {
+                Some(k) => Some(if k < 0 { -1 } else { a + k })
+                None => None
+              }
+            }
+          }
+        },
+        fn() -> view::Said {
+          let at = match rd_ref.v {
+            Some(r) => r.at()
+            None => -1
+          }
+          let ps = points()
+          let value = if at >= 0 && at < ps.length() {
+            format_time(ps[at].t) + ", " + with_unit(format_value(ps[at].value), unit) + (if ps[at].anomaly == "" { "" } else { ", " + ps[at].anomaly })
+          } else {
+            ""
+          }
+          view::said(view::Role::Group, label=label(), value=value)
+        },
+      )
+      rd_ref.v = Some(rd)
+      // The keyboard on the plot holds the view; the pointer over it too (pause_on_hover).
+      plot.reacts(fn() -> Int { rd.at() }, fn(i : Int) -> Unit { reading.set(i) })
+      if pause_on_hover {
+        plot.reacts(fn() -> Bool { plot.pointed() }, fn(on : Bool) -> Unit { hovering.set(on) })
+      }
+      plot.reacts(fn() -> Bool { plot.focused() }, fn(f : Bool) -> Unit { focused.set(f) })
+      let pts_now = fn() -> Array[(Double, Double)] {
+        let (a, b) = visible()
+        let ps = points()
+        let s = scale()
+        let out : Array[(Double, Double)] = []
+        if a < 0 {
+          return out
+        }
+        for i in a..=b {
+          out.push((x_of(ps[i].t), s.map(ps[i].value)))
+        }
+        // the head between the last reading and the next one: the line reaches the head's time
+        out
+      }
+      let _ = layer(plot, fn(g : view::View) -> Unit {
+        let _ = g.lines(view::Live::By(fn() -> Array[paint::Line] {
+          if points().length() == 0 {
+            []
+          } else {
+            let out = grid_lines(p(), tick_scale(), dw(), count=3)
+            // no strong baseline: the axis does not start at zero
+            if out.length() > 0 {
+              let _ = out.pop()
+            }
+            out
+          }
+        }))
+      })
+      let _ = layer(plot, fn(cl : view::View) -> Unit {
+        let _ = cl.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(rs_gutter - 6.0), Some(rs_axis_h))).clips(view::Live::Is(true))
+        let _ = layer(cl, fn(l : view::View) -> Unit {
+          let _ = l
+          .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+            let pts = smooth_through(pts_now(), per=6)
+            let out : Array[paint::Shape] = []
+            if pts.length() > 1 {
+              out.push(paint::shape_of([band_between(pts, [(pts[0].0, height), (pts[pts.length() - 1].0, height)])], fill=with_alpha(p().series_1, 0.09)))
+            }
+            // anomaly markers popping in as the head reaches them
+            let ps = points()
+            let (a, b) = visible()
+            if a >= 0 {
+              for i in a..=b {
+                if ps[i].anomaly != "" {
+                  let since = head_t() - ps[i].t
+                  let k = arc_parts::clamp01(since / arc_parts::dmax(interval * 0.4, 1.0))
+                  let pop = if chart_reduced(l) { 1.0 } else { 1.0 + 0.25 * dmath::sin(k * arc_parts::tau * 0.5) }
+                  out.push(disc(x_of(ps[i].t), scale().map(ps[i].value), 4.5 * k * pop, p().series_2, edge=p().surface, edge_w=2.0))
+                }
+              }
+            }
+            out
+          }))
+          .lines(view::Live::By(fn() -> Array[paint::Line] {
+            let pts = smooth_through(pts_now(), per=6)
+            if pts.length() < 2 { [] } else { [paint::line(pts, width=2.0, color=p().series_1)] }
+          }))
+        })
+      })
+      // The head dot at the newest reading.
+      let _ = layer(plot, fn(hd : view::View) -> Unit {
+        let _ = hd.shapes(view::Live::By(fn() -> Array[paint::Shape] {
+          let pts = pts_now()
+          let r = reading.get()
+          let ps = points()
+          let out : Array[paint::Shape] = []
+          if pts.length() > 0 && r < 0 {
+            let e = pts[pts.length() - 1]
+            out.push(disc(arc_parts::dmin(e.0, dw()), e.1, 4.0, p().series_1, edge=p().surface, edge_w=2.0))
+          }
+          if r >= 0 && r < ps.length() {
+            out.push(disc(x_of(ps[r].t), scale().map(ps[r].value), 4.0, p().series_1, edge=p().surface, edge_w=2.0))
+          }
+          out
+        }))
+        .lines(view::Live::By(fn() -> Array[paint::Line] {
+          let r = reading.get()
+          let ps = points()
+          if r >= 0 && r < ps.length() {
+            let x = x_of(ps[r].t).round() + 0.5
+            [paint::line([(x, 0.0), (x, height)], width=1.0, color=p().border_strong)]
+          } else {
+            []
+          }
+        }))
+      })
+      // Anomaly tags.
+      let _ = layer(plot, fn(tg : view::View) -> Unit {
+        tg.each_of(
+          fn() -> Array[ArcStreamPoint] {
+            let out : Array[ArcStreamPoint] = []
+            for pt in points() {
+              if pt.anomaly != "" {
+                out.push(pt)
+              }
+            }
+            out
+          },
+          fn(row : view::View, pt : ArcStreamPoint) -> Unit {
+            let _ = words_at(row, fn() -> String { pt.anomaly }, fn() -> (Double, Double) { (x_of(pt.t), arc_parts::dmax(10.0, scale().map(pt.value) - 16.0)) }, weight=500, ink=fn() -> Int64 { p().foreground }, h=Middle, alpha=fn() -> Double {
+              let x = x_of(pt.t)
+              if x < 20.0 || x > dw() - 10.0 || head_t() < pt.t { 0.0 } else { 1.0 }
+            })
+          },
+        )
+      })
+      let _ = layer(plot, fn(gut : view::View) -> Unit {
+        let _ = gut.offset(view::Live::By(fn() -> (Double, Double) { (dw() + 10.0, 0.0) }))
+        tick_labels(gut, tick_scale, fmt_compact, count=3, x=0.0)
+      })
+      // Time labels counted back from now, thinning as the plot narrows.
+      let _ = layer(plot, fn(ax : view::View) -> Unit {
+        ax.each_of(
+          fn() -> Array[Int] {
+            let secs = (window_ms / 1000.0).round().to_int()
+            let every = if dw() / arc_parts::dmax(1.0, secs.to_double() / 10.0) < 60.0 { 15 } else { 10 }
+            let out : Array[Int] = []
+            if points().length() == 0 {
+              return out
+            }
+            let mut k = 0
+            while k <= secs {
+              out.push(k)
+              k = k + every
+            }
+            out
+          },
+          fn(row : view::View, k : Int) -> Unit {
+            let txt = if k == 0 { "now" } else { "−" + k.to_string() + "s" }
+            let tw = arc_parts::text_w(txt, 12.0, weight=400, tracking=0.0)
+            let _ = words_at(row, fn() -> String { txt }, fn() -> (Double, Double) {
+              let x = dw() * (1.0 - k.to_double() * 1000.0 / window_ms)
+              (arc_parts::clampd(x - tw * 0.5, 0.0, dw() - tw), height + 13.0)
+            }, ink=fn() -> Int64 { p().text_muted }, tabular=true)
+          },
+        )
+      })
+      plot_message(plot, fn() -> Bool { points().length() == 0 }, fn() -> String { empty_label })
+      let _ = tooltip(
+        plot,
+        fn() -> Bool { reading.get() >= 0 },
+        fn() -> String {
+          let r = reading.get()
+          let ps = points()
+          if r >= 0 && r < ps.length() { format_time(ps[r].t) } else { "" }
+        },
+        fn() -> Array[TipRow] {
+          let r = reading.get()
+          let ps = points()
+          if r < 0 || r >= ps.length() {
+            return []
+          }
+          let out = [tip_row(label(), with_unit(format_value(ps[r].value), unit))]
+          if ps[r].anomaly != "" {
+            out.push(tip_row("Note", ps[r].anomaly, swatch=p().series_2))
+          }
+          out
+        },
+        fn(tw : Double, th : Double) -> (Double, Double) {
+          let r = reading.get()
+          let ps = points()
+          if r < 0 || r >= ps.length() {
+            return (0.0, 0.0)
+          }
+          tip_place(x_of(ps[r].t), scale().map(ps[r].value), tw, th, dw(), height)
+        },
+      )
+    })
+  })
+}
+
+/// `<RealtimeStream label="p95 latency" unit="ms" interval={500.0} points_by=>{ feed.get() } />`
+pub fn RealtimeStream(
+  parent : view::View,
+  into points~ : view::Live[Array[ArcStreamPoint]] = .Is([]),
+  points_by? : () -> Array[ArcStreamPoint],
+  into label~ : view::Live[String] = .Is(""),
+  label_by? : () -> String,
+  unit~ : String = "",
+  window_ms~ : Double = 30000.0,
+  interval~ : Double = 1000.0,
+  height~ : Double = 200.0,
+  format_value~ : (Double) -> String = fn(v : Double) -> String { fmt_grouped(v) },
+  format_time~ : (Double) -> String = fmt_clock,
+  paused_by? : () -> Bool,
+  default_paused~ : Bool = false,
+  on_paused_change~ : (Bool) -> Unit = fn(_b : Bool) -> Unit { () },
+  pause_on_hover~ : Bool = true,
+  min? : Double,
+  max? : Double,
+  empty_label~ : String = "Waiting for data",
+  loc~ : String = "",
+) -> view::View {
+  realtime_stream_node(
+    parent,
+    arc_parts::live_getter(points, points_by),
+    arc_parts::live_getter(label, label_by),
+    unit=unit,
+    window_ms=window_ms,
+    interval=interval,
+    height=height,
+    format_value=format_value,
+    format_time=format_time,
+    paused?=paused_by,
+    default_paused=default_paused,
+    on_paused_change=on_paused_change,
+    pause_on_hover=pause_on_hover,
+    min?=min,
+    max?=max,
+    empty_label=empty_label,
+    loc=loc,
+  )
+}

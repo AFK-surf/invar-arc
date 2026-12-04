@@ -1,0 +1,784 @@
+// BrushChart: a long daily (or hourly) series with an overview strip. The strip shows the whole history; a window on
+// it says what the main plot shows. Drag the window to pan, its handles to resize it, or across empty track to draw a
+// new one (the window logic is `headless_core::ChartBrushCore`); the window, each handle and the plot take the
+// keyboard (the window pans a tenth, Shift or Page keys half, + / - zoom about its middle, Home / End, Escape or 0
+// reset; a handle moves its edge a point, Shift ten; the plot's ←/→ step a crosshair through the points in view).
+// The value axis springs to the tallest point in view; zoomed far out, a seven point average with its band replaces
+// the raw line. Annotations mark events on both charts (the second series hue, with a label where it fits). The line
+// draws in once; dragging follows the pointer 1:1 and a controlled range glides there. Nothing reads the clock at rest.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless_core"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// One reading: `date` (epoch milliseconds, ascending) and `value`.
+#derive(Eq)
+pub struct ArcTimePoint {
+  pub date : Double
+  pub value : Double
+}
+
+/// A reading.
+pub fn time_point(date : Double, value : Double) -> ArcTimePoint {
+  ArcTimePoint::{ date, value }
+}
+
+/// An event drawn on both charts: its `date`, a short `label` and an optional `description`.
+#derive(Eq)
+pub struct ArcAnnotation {
+  pub date : Double
+  pub label : String
+  pub description : String
+}
+
+/// An event.
+pub fn annotation(date : Double, label : String, description~ : String = "") -> ArcAnnotation {
+  ArcAnnotation::{ date, label, description }
+}
+
+let br_gutter : Double = 44.0
+
+let br_axis_h : Double = 28.0
+
+let br_pad_top : Double = 12.0
+
+/// The seven point moving average of `v` and the band (low, high) around it.
+pub fn trend7(v : Array[Double]) -> (Array[Double], Array[Double], Array[Double]) {
+  let avg : Array[Double] = []
+  let lo : Array[Double] = []
+  let hi : Array[Double] = []
+  let n = v.length()
+  for i in 0..<n {
+    let a = arc_parts::imax(0, i - 3)
+    let b = if i + 3 >= n { n - 1 } else { i + 3 }
+    let mut s = 0.0
+    let mut mn = v[i]
+    let mut mx = v[i]
+    for k in a..=b {
+      s = s + v[k]
+      if v[k] < mn {
+        mn = v[k]
+      }
+      if v[k] > mx {
+        mx = v[k]
+      }
+    }
+    avg.push(s / (b - a + 1).to_double())
+    lo.push(mn)
+    hi.push(mx)
+  }
+  (avg, lo, hi)
+}
+
+/// Time ticks between `t0` and `t1` (ms) for `w` points: years, months, weeks or days, whichever fits, each with its
+/// label.
+pub fn time_ticks(t0 : Double, t1 : Double, w : Double) -> Array[(Double, String)] {
+  let out : Array[(Double, String)] = []
+  if t1 <= t0 || w <= 0.0 {
+    return out
+  }
+  let span_days = (t1 - t0) / day_ms
+  let fits = arc_parts::dmax(1.0, w / 80.0)
+  let (y0, m0, _d0) = ymd_of(t0)
+  if span_days / 365.0 > fits * 0.9 {
+    for y in y0..=(y0 + 200) {
+      let t = date_ms(y, 1, 1)
+      if t > t1 {
+        break
+      }
+      if t >= t0 {
+        out.push((t, y.to_string()))
+      }
+    }
+    return out
+  }
+  if span_days / 7.0 > fits {
+    let mut y = y0
+    let mut m = m0
+    let step = arc_parts::imax(1, (span_days / 30.4 / fits).ceil().to_int())
+    for _k in 0..<600 {
+      let t = date_ms(y, m, 1)
+      if t > t1 {
+        break
+      }
+      if t >= t0 && (m - 1) % step == 0 {
+        out.push((t, if m == 1 { y.to_string() } else { month_short(m) }))
+      }
+      m = m + 1
+      if m > 12 {
+        m = 1
+        y = y + 1
+      }
+    }
+    return out
+  }
+  let step_days = if span_days > fits { 7.0 * arc_parts::dmax(1.0, (span_days / 7.0 / fits).ceil()) } else { arc_parts::dmax(1.0, (span_days / fits).ceil()) }
+  let mut t = (t0 / day_ms).ceil() * day_ms
+  while t <= t1 && out.length() < 400 {
+    out.push((t, fmt_day(t)))
+    t = t + step_days * day_ms
+  }
+  out
+}
+
+/// A brush chart in `parent`.
+pub fn brush_chart_node(
+  parent : view::View,
+  data : () -> Array[ArcTimePoint],
+  label : () -> String,
+  unit~ : String = "",
+  format_value~ : (Double) -> String = fn(v : Double) -> String { fmt_grouped(v) },
+  format_tick~ : (Double) -> String = fmt_compact,
+  format_date~ : (Double) -> String = fmt_date,
+  annotations~ : () -> Array[ArcAnnotation] = fn() -> Array[ArcAnnotation] { [] },
+  range? : () -> (Double, Double),
+  default_range? : (Double, Double),
+  on_range_change~ : ((Double, Double)) -> Unit = fn(_r : (Double, Double)) -> Unit { () },
+  min_span~ : Double = 7.0 * day_ms,
+  height~ : Double = 240.0,
+  overview_height~ : Double = 52.0,
+  empty_label~ : String = "No data yet",
+  loc~ : String = "",
+) -> view::View {
+  let first = fn() -> Double {
+    let d = data()
+    if d.length() == 0 { 0.0 } else { d[0].date }
+  }
+  let last = fn() -> Double {
+    let d = data()
+    if d.length() == 0 { 1.0 } else { d[d.length() - 1].date }
+  }
+  let span = fn() -> Double { arc_parts::dmax(last() - first(), 1.0) }
+  let to_t = fn(ms : Double) -> Double { arc_parts::clamp01((ms - first()) / span()) }
+  let to_ms = fn(t : Double) -> Double { first() + t * span() }
+  let start_window = {
+    let r = match range {
+      Some(f) => Some(signals::untracked(f))
+      None => default_range
+    }
+    match r {
+      Some((a, b)) => (signals::untracked(fn() -> Double { to_t(a) }), signals::untracked(fn() -> Double { to_t(b) }))
+      None => (0.0, 1.0)
+    }
+  }
+  let ms_span = signals::untracked(span)
+  let brush = headless_core::ChartBrushCore::new(start=start_window.0, end=start_window.1, min_span=arc_parts::clampd(min_span / ms_span, 0.0001, 1.0))
+  let summary = fn() -> String {
+    let d = data()
+    if d.length() < 2 {
+      return empty_label
+    }
+    let (s, e) = brush.window()
+    "\{d.length()} readings from \{format_date(d[0].date)} to \{format_date(d[d.length() - 1].date)}. Showing \{format_date(to_ms(s))} to \{format_date(to_ms(e))}."
+  }
+  figure(parent, label, summary, gap=0.0, loc=loc, fn(fig : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { chart_pal(fig) }
+    // The window as drawn: following the pointer 1:1 while dragged, gliding to keys, resets and a controlled range.
+    let shown_win = follow(fig, fn() -> Array[Double] {
+      let (s, e) = brush.window()
+      [s, e]
+    }, spec_of=fn(m : arc_tokens::ArcMotion) -> motion::Spec { if brush.drag_mode() != headless_core::BrushDragMode::Idle { motion::Spec::Snap(0.0) } else { m.smooth } })
+    let win = fn() -> (Double, Double) {
+      let w = shown_win.now(fig)
+      if w.length() < 2 { (0.0, 1.0) } else { (w[0], w[1]) }
+    }
+    fig.reacts(fn() -> (Double, Double) { brush.window() }, fn(w : (Double, Double)) -> Unit {
+      on_range_change((signals::untracked(fn() -> Double { to_ms(w.0) }), signals::untracked(fn() -> Double { to_ms(w.1) })))
+    }, at_start=false)
+    match range {
+      Some(f) => fig.reacts(f, fn(r : (Double, Double)) -> Unit {
+        let a = signals::untracked(fn() -> Double { to_t(r.0) })
+        let b = signals::untracked(fn() -> Double { to_t(r.1) })
+        let (s, e) = brush.window()
+        if (a - s).abs() > 0.000001 || (b - e).abs() > 0.000001 {
+          brush.set_window(a, b)
+        }
+      }, at_start=false)
+      None => ()
+    }
+    // Indices of the points in view.
+    let in_view = fn() -> (Int, Int) {
+      let d = data()
+      let (s, e) = win()
+      let t0 = to_ms(s)
+      let t1 = to_ms(e)
+      let mut a = -1
+      let mut b = -1
+      for i, pt in d {
+        if pt.date >= t0 - 1.0 && pt.date <= t1 + 1.0 {
+          if a < 0 {
+            a = i
+          }
+          b = i
+        }
+      }
+      (a, b)
+    }
+    let first_draw = draw_in(fig, ms=900.0)
+    // The main plot.
+    let _ = fig.box(fn(plot : view::View) -> Unit {
+      let pick = fn(x : Double, y : Double) -> Int {
+        let (w, _h) = plot.laid_size()
+        let dw = w - br_gutter
+        if dw <= 0.0 || x < 0.0 || x > dw || y < 0.0 || y > height {
+          return -1
+        }
+        let (a, b) = signals::untracked(in_view)
+        if a < 0 {
+          return -1
+        }
+        let (s, e) = signals::untracked(win)
+        let tm = signals::untracked(fn() -> Double { to_ms(s + (e - s) * x / dw) })
+        let d = signals::untracked(data)
+        // the nearest reading by time (a binary search over the ascending dates), kept to those in view
+        let i = nearest_x(map_d(d, fn(pt : ArcTimePoint) -> Double { pt.date }), tm)
+        if i < a { a } else if i > b { b } else { i }
+      }
+      let rd_ref : signals::Ref[Option[Reader]] = ui::ref_new(None)
+      let rd = reader(
+        plot,
+        pick,
+        fn(s : ArcStep, cur : Int, _shift : Bool) -> Option[Int] {
+          let (a, b) = signals::untracked(in_view)
+          if a < 0 {
+            return match s {
+              Clear => Some(-1)
+              _ => None
+            }
+          }
+          let k = b - a + 1
+          let rel = if cur < a || cur > b { -1 } else { cur - a }
+          match walk(s, rel, k) {
+            Some(i) => Some(if i < 0 { -1 } else { a + i })
+            None => None
+          }
+        },
+        fn() -> view::Said {
+          let at = match rd_ref.v {
+            Some(r) => r.at()
+            None => -1
+          }
+          let d = data()
+          let ev = annotations()
+          let value = if at >= 0 && at < d.length() {
+            let mut note = ""
+            for a in ev {
+              if (a.date - d[at].date).abs() < day_ms * 0.5 {
+                note = ", " + a.label + (if a.description == "" { "" } else { ": " + a.description })
+              }
+            }
+            format_date(d[at].date) + ", " + with_unit(format_value(d[at].value), unit) + note
+          } else {
+            ""
+          }
+          view::said(view::Role::Group, label=label(), value=value)
+        },
+      )
+      rd_ref.v = Some(rd)
+      let active = fn() -> Int {
+        let a = rd.at()
+        if a >= data().length() { -1 } else { a }
+      }
+      let _ = plot.height(view::Live::Is(Some(height + br_axis_h))).min_width(view::Live::Is(Some(0.0)))
+      let top_target = fn() -> Double {
+        let (a, b) = in_view()
+        let d = data()
+        let mut m = 0.0
+        if a >= 0 {
+          for i in a..=b {
+            if d[i].value > m {
+              m = d[i].value
+            }
+          }
+        }
+        sig_ceil(m)
+      }
+      let top = glide(plot, top_target)
+      let scale = fn() -> headless_core::LinearScale { headless_core::LinearScale::new(0.0, arc_parts::dmax(top(), 0.000001), height, br_pad_top) }
+      let tick_scale = fn() -> headless_core::LinearScale {
+        let s = scale()
+        headless_core::LinearScale::new(0.0, top_target(), s.range_min, s.range_max)
+      }
+      let _ = plot.by_room(fn(inner : view::View, room : view::Room) -> Unit {
+        let _ = inner.height(view::Live::Is(Some(height + br_axis_h)))
+        let dw = fn() -> Double { arc_parts::dmax(room.width() - br_gutter, 1.0) }
+        let x_of = fn(ms : Double) -> Double {
+          let (s, e) = win()
+          let t = (ms - first()) / span()
+          (t - s) / arc_parts::dmax(e - s, 0.000001) * dw()
+        }
+        // Too many points for the width: the trend and its band instead of the raw line.
+        let dense = fn() -> Bool {
+          let (a, b) = in_view()
+          a >= 0 && (b - a + 1).to_double() > dw() / 3.0
+        }
+        let _ = layer(inner, fn(g : view::View) -> Unit {
+          let _ = g.lines(view::Live::By(fn() -> Array[paint::Line] { if data().length() < 2 { [] } else { grid_lines(p(), tick_scale(), dw(), ticks=thirds(top_target())) } }))
+        })
+        let _ = layer(inner, fn(cl : view::View) -> Unit {
+          let _ = cl.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(br_gutter), Some(br_axis_h))).clips(view::Live::Is(true))
+          let _ = layer(cl, fn(ar : view::View) -> Unit {
+            let _ = ar
+            .alpha(view::Live::By(first_draw))
+            .shapes(
+              view::Live::By(fn() -> Array[paint::Shape] {
+                let d = data()
+                let (a, b) = in_view()
+                if d.length() < 2 || a < 0 {
+                  return []
+                }
+                let lo = arc_parts::imax(0, a - 1)
+                let hi = if b + 1 >= d.length() { d.length() - 1 } else { b + 1 }
+                let s = scale()
+                let ink = p().series_1
+                if dense() {
+                  let vals : Array[Double] = []
+                  for pt in d {
+                    vals.push(pt.value)
+                  }
+                  let (_avg, mn, mx) = trend7(vals)
+                  let top_pts : Array[(Double, Double)] = []
+                  let bot_pts : Array[(Double, Double)] = []
+                  for i in lo..=hi {
+                    top_pts.push((x_of(d[i].date), s.map(mx[i])))
+                    bot_pts.push((x_of(d[i].date), s.map(mn[i])))
+                  }
+                  [paint::shape_of([band_between(top_pts, bot_pts)], fill=with_alpha(ink, 0.14))]
+                } else {
+                  let pts : Array[(Double, Double)] = []
+                  for i in lo..=hi {
+                    pts.push((x_of(d[i].date), s.map(d[i].value)))
+                  }
+                  let base = s.map(0.0)
+                  [paint::shape_of([band_between(pts, [(pts[0].0, base), (pts[pts.length() - 1].0, base)])], fill=with_alpha(ink, 0.1))]
+                }
+              }),
+            )
+            .lines(
+              view::Live::By(fn() -> Array[paint::Line] {
+                let d = data()
+                let (a, b) = in_view()
+                if d.length() < 2 || a < 0 {
+                  return []
+                }
+                let lo = arc_parts::imax(0, a - 1)
+                let hi = if b + 1 >= d.length() { d.length() - 1 } else { b + 1 }
+                let s = scale()
+                let vals : Array[Double] = []
+                for pt in d {
+                  vals.push(pt.value)
+                }
+                let src = if dense() {
+                  let (avg, _mn, _mx) = trend7(vals)
+                  avg
+                } else {
+                  vals
+                }
+                let pts : Array[(Double, Double)] = []
+                for i in lo..=hi {
+                  pts.push((x_of(d[i].date), s.map(src[i])))
+                }
+                [paint::line(pts, width=1.75, color=p().series_1, upto=first_draw())]
+              }),
+            )
+          })
+          // Events: a rule and a marker at the top, labelled where the words fit.
+          let _ = layer(cl, fn(ev : view::View) -> Unit {
+            let _ = ev
+            .lines(
+              view::Live::By(fn() -> Array[paint::Line] {
+                let out : Array[paint::Line] = []
+                for a in annotations() {
+                  let x = x_of(a.date)
+                  if x >= 0.0 && x <= dw() {
+                    let xx = x.round() + 0.5
+                    out.push(paint::line([(xx, 30.0), (xx, height)], width=1.0, color=with_alpha(p().series_2, 0.35)))
+                  }
+                }
+                out
+              }),
+            )
+            .shapes(
+              view::Live::By(fn() -> Array[paint::Shape] {
+                let out : Array[paint::Shape] = []
+                for a in annotations() {
+                  let x = x_of(a.date)
+                  if x >= 0.0 && x <= dw() {
+                    out.push(disc(x, 18.0, 4.0, p().series_2, edge=p().surface, edge_w=1.5))
+                  }
+                }
+                out
+              }),
+            )
+            ev.each_of(annotations, fn(row : view::View, a : ArcAnnotation) -> Unit {
+              let _ = words_at(
+                row,
+                fn() -> String { a.label },
+                fn() -> (Double, Double) { (x_of(a.date) + 10.0, 18.0) },
+                ink=fn() -> Int64 { p().text_secondary },
+                alpha=fn() -> Double {
+                  let x = x_of(a.date)
+                  let tw = arc_parts::text_w(a.label, 12.0, weight=400, tracking=0.0)
+                  if x < 0.0 || x + 10.0 + tw > dw() { 0.0 } else { 1.0 }
+                },
+              )
+            })
+          })
+        })
+        // The crosshair and its dot.
+        let _ = layer(inner, fn(c : view::View) -> Unit {
+          let _ = c
+          .lines(
+            view::Live::By(fn() -> Array[paint::Line] {
+              let a = active()
+              let d = data()
+              if a < 0 || a >= d.length() {
+                return []
+              }
+              let x = x_of(d[a].date).round() + 0.5
+              [paint::line([(x, br_pad_top), (x, height)], width=1.0, color=with_alpha(p().foreground, 0.45))]
+            }),
+          )
+          .shapes(
+            view::Live::By(fn() -> Array[paint::Shape] {
+              let a = active()
+              let d = data()
+              if a < 0 || a >= d.length() {
+                return []
+              }
+              [disc(x_of(d[a].date), scale().map(d[a].value), 4.0, p().series_1, edge=p().surface, edge_w=2.0)]
+            }),
+          )
+        })
+        let _ = layer(inner, fn(gut : view::View) -> Unit {
+          let _ = gut.offset(view::Live::By(fn() -> (Double, Double) { (dw() + 10.0, 0.0) }))
+          tick_labels(gut, tick_scale, format_tick, x=0.0, ticks=fn() -> Array[Double] { thirds(top_target()) })
+        })
+        let _ = layer(inner, fn(ax : view::View) -> Unit {
+          ax.each_of(
+            fn() -> Array[(Double, String)] {
+              let (s, e) = win()
+              time_ticks(to_ms(s), to_ms(e), dw())
+            },
+            fn(row : view::View, tk : (Double, String)) -> Unit {
+              let _ = words_at(
+                row,
+                fn() -> String { tk.1 },
+                fn() -> (Double, Double) { (x_of(tk.0), height + 15.0) },
+                ink=fn() -> Int64 { p().text_muted },
+                h=Middle,
+                alpha=fn() -> Double {
+                  let x = x_of(tk.0)
+                  let tw = arc_parts::text_w(tk.1, 12.0, weight=400, tracking=0.0)
+                  if x - tw * 0.5 < 0.0 || x + tw * 0.5 > dw() { 0.0 } else { 1.0 }
+                },
+              )
+            },
+          )
+        })
+        plot_message(inner, fn() -> Bool { data().length() < 2 }, fn() -> String { empty_label })
+        let _ = tooltip(
+          inner,
+          fn() -> Bool { active() >= 0 },
+          fn() -> String {
+            let a = active()
+            let d = data()
+            if a >= 0 && a < d.length() { format_date(d[a].date) } else { "" }
+          },
+          fn() -> Array[TipRow] {
+            let a = active()
+            let d = data()
+            if a < 0 || a >= d.length() {
+              return []
+            }
+            let out = [tip_row(label(), with_unit(format_value(d[a].value), unit))]
+            for ev in annotations() {
+              if (ev.date - d[a].date).abs() < day_ms * 0.5 {
+                out.push(tip_row(ev.label, ev.description, swatch=p().series_2))
+              }
+            }
+            out
+          },
+          fn(tw : Double, th : Double) -> (Double, Double) {
+            let a = active()
+            let d = data()
+            if a < 0 || a >= d.length() {
+              return (0.0, 0.0)
+            }
+            tip_place(x_of(d[a].date), scale().map(d[a].value), tw, th, dw(), height)
+          },
+        )
+      })
+    })
+    // The overview strip: the whole history, the window over it with a handle at each edge.
+    let _ = fig.box(fn(row : view::View) -> Unit {
+      let _ = row.padding(view::Live::Is((0.0, 0.0, br_gutter, 0.0)))
+      let _ = row.by_room(fn(strip : view::View, room : view::Room) -> Unit {
+        let w = fn() -> Double { arc_parts::dmax(room.width(), 1.0) }
+        let r = 12.0
+        let _ = strip
+        .height(view::Live::Is(Some(overview_height)))
+        .radius(view::Live::Is(r))
+        .ground(view::Live::By(fn() -> Int64 { p().surface_muted }))
+        let vals = fn() -> (Array[Double], Double) {
+          let d = data()
+          let out : Array[Double] = []
+          for pt in d {
+            out.push(pt.value)
+          }
+          let (avg, _lo, _hi) = trend7(out)
+          (avg, max_of(out))
+        }
+        let ov_pts = fn() -> Array[(Double, Double)] {
+          let d = data()
+          let (avg, m) = vals()
+          let out : Array[(Double, Double)] = []
+          let hh = overview_height - 10.0
+          for i, pt in d {
+            out.push((to_t(pt.date) * w(), overview_height - 2.0 - safe_div(avg[i], m) * hh))
+          }
+          out
+        }
+        let _ = layer(strip, fn(cl : view::View) -> Unit {
+          let _ = cl.clips(view::Live::Is(true)).radius(view::Live::Is(r))
+          let _ = layer(cl, fn(l : view::View) -> Unit {
+            let _ = l
+            .shapes(
+              view::Live::By(fn() -> Array[paint::Shape] {
+                let pts = ov_pts()
+                if pts.length() < 2 {
+                  return []
+                }
+                let (s, e) = win()
+                let inside : Array[(Double, Double)] = []
+                for pt in pts {
+                  if pt.0 >= s * w() - 1.0 && pt.0 <= e * w() + 1.0 {
+                    inside.push(pt)
+                  }
+                }
+                let base = [(pts[0].0, overview_height), (pts[pts.length() - 1].0, overview_height)]
+                let out = [paint::shape_of([band_between(pts, base)], fill=with_alpha(p().foreground, 0.04))]
+                if inside.length() > 1 {
+                  out.push(paint::shape_of([band_between(inside, [(inside[0].0, overview_height), (inside[inside.length() - 1].0, overview_height)])], fill=with_alpha(p().series_1, 0.12)))
+                }
+                for a in annotations() {
+                  let x = to_t(a.date) * w()
+                  let mut y = overview_height * 0.5
+                  for pt in pts {
+                    if pt.0 <= x {
+                      y = pt.1
+                    }
+                  }
+                  out.push(disc(x, y - 4.0, 3.0, p().series_2, edge=p().surface, edge_w=1.5))
+                }
+                out
+              }),
+            )
+            .lines(
+              view::Live::By(fn() -> Array[paint::Line] {
+                let pts = ov_pts()
+                if pts.length() < 2 {
+                  return []
+                }
+                let (s, e) = win()
+                let inside : Array[(Double, Double)] = []
+                for pt in pts {
+                  if pt.0 >= s * w() - 1.0 && pt.0 <= e * w() + 1.0 {
+                    inside.push(pt)
+                  }
+                }
+                let out = [paint::line(pts, width=1.0, color=mix(p().surface, p().foreground, 0.28))]
+                if inside.length() > 1 {
+                  out.push(paint::line(inside, width=1.0, color=p().series_1))
+                }
+                out
+              }),
+            )
+          })
+          // What is outside the window is veiled.
+          let _ = layer(cl, fn(sh : view::View) -> Unit {
+            let _ = sh.rects(
+              view::Live::By(fn() -> Array[paint::Rect] {
+                let (s, e) = win()
+                let veil = with_alpha(p().surface, 0.45)
+                [paint::rect(0.0, 0.0, s * w(), overview_height, color=veil), paint::rect(e * w(), 0.0, w() - e * w(), overview_height, color=veil)]
+              }),
+            )
+          })
+        })
+        // Dragging the strip: the window, a handle or empty track.
+        let _ = strip.on_drag(fn(d : view::Drag) -> Unit {
+          let t = arc_parts::clamp01(d.x / w())
+          match d.kind {
+            view::DragIs::Down => {
+              let (s, e) = brush.window()
+              let x = d.x
+              if (x - s * w()).abs() <= 12.0 {
+                brush.begin_resize_start(t)
+              } else if (x - e * w()).abs() <= 12.0 {
+                brush.begin_resize_end(t)
+              } else if x > s * w() && x < e * w() {
+                brush.begin_move(t)
+              } else {
+                brush.begin_create(t)
+              }
+            }
+            view::DragIs::Moved => brush.update(t)
+            _ => brush.end_drag()
+          }
+        }, captures=true)
+        let _ = strip.presses(view::Live::Is(true))
+        // The window: a slider over the strip.
+        let _ = strip.box(fn(wv : view::View) -> Unit {
+          let rr = 12.0
+          let _ = wv
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+          .width(view::Live::By(fn() -> Option[Double] {
+            let (s, e) = win()
+            Some(arc_parts::dmax(2.0, (e - s) * w()))
+          }))
+          .offset(view::Live::By(fn() -> (Double, Double) { (win().0 * w(), 0.0) }))
+          .radius(view::Live::Is(rr))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.5, with_alpha(p().series_1, 0.55)) }))
+          .points(view::Live::Is(false))
+          .focusable(view::Live::Is(true), keys=0)
+          .says(view::Live::By(fn() -> Option[view::Said] {
+            let (s, e) = brush.window()
+            Some(view::said(view::Role::Slider, label=label() + " window", value=format_date(to_ms(s)) + " to " + format_date(to_ms(e)), range=(0.0, s, 1.0)))
+          }))
+          .on_key(fn(k : view::Key) -> Bool {
+            if !wv.focused() {
+              return false
+            }
+            let (s, e) = brush.window()
+            let sp = e - s
+            let shift = k.mods == ui::key_in_shift
+            let c = k.code
+            if c == ui::key_code_left || c == ui::key_code_right {
+              brush.pan_by((if c == ui::key_code_left { -1.0 } else { 1.0 }) * sp * (if shift { 0.5 } else { 0.1 }))
+              true
+            } else if c == ui::key_code_page_up || c == ui::key_code_page_down {
+              brush.pan_by((if c == ui::key_code_page_up { -1.0 } else { 1.0 }) * sp * 0.5)
+              true
+            } else if c == ui::key_code_home {
+              brush.set_window(0.0, sp)
+              true
+            } else if c == ui::key_code_end {
+              brush.set_window(1.0 - sp, 1.0)
+              true
+            } else if c == ui::key_escape || c == 1048 {
+              brush.reset()
+              true
+            } else if c == 1043 || c == 1061 {
+              brush.zoom_around((s + e) * 0.5, 1.5)
+              true
+            } else if c == 1045 {
+              brush.zoom_around((s + e) * 0.5, 1.0 / 1.5)
+              true
+            } else {
+              false
+            }
+          })
+          arc_parts::focus_outline(wv, fn() -> Bool { wv.focus_shown() }, fn() -> Double { rr })
+        })
+        // The handles: a grip at each edge (28 by 44 to hit), each a slider of its edge.
+        for edge in [0, 1] {
+          let _ = strip.box(fn(h : view::View) -> Unit {
+            let _ = h
+            .over(view::Live::Is(true), edges=(Some(0.0), Some((overview_height - 44.0) * 0.5), None, None))
+            .size(28.0, 44.0)
+            .points(view::Live::Is(false))
+            .offset(view::Live::By(fn() -> (Double, Double) {
+              let (s, e) = win()
+              ((if edge == 0 { s } else { e }) * w() - 14.0, 0.0)
+            }))
+            .rects(
+              view::Live::By(fn() -> Array[paint::Rect] {
+                [paint::rect(9.0, 10.0, 10.0, 24.0, color=p().border_strong, corners=(5.0, 5.0, 5.0, 5.0)), paint::rect(10.0, 11.0, 8.0, 22.0, color=p().surface, corners=(4.0, 4.0, 4.0, 4.0))]
+              }),
+            )
+            .focusable(view::Live::Is(true), keys=0)
+            .says(view::Live::By(fn() -> Option[view::Said] {
+              let (s, e) = brush.window()
+              let at = if edge == 0 { s } else { e }
+              Some(view::said(view::Role::Slider, label=label() + (if edge == 0 { " start" } else { " end" }), value=format_date(to_ms(at)), range=(0.0, at, 1.0)))
+            }))
+            .on_key(fn(k : view::Key) -> Bool {
+              if !h.focused() {
+                return false
+              }
+              let n = signals::untracked(data).length()
+              let pt = if n > 1 { 1.0 / (n - 1).to_double() } else { 0.1 }
+              let shift = k.mods == ui::key_in_shift
+              let (s, e) = brush.window()
+              let mv = fn(by : Double) -> Unit {
+                if edge == 0 { brush.set_window(arc_parts::dmin(s + by, e - 0.0001), e) } else { brush.set_window(s, arc_parts::dmax(e + by, s + 0.0001)) }
+              }
+              let c = k.code
+              if c == ui::key_code_left || c == ui::key_code_right {
+                mv((if c == ui::key_code_left { -1.0 } else { 1.0 }) * pt * (if shift { 10.0 } else { 1.0 }))
+                true
+              } else if c == ui::key_code_home {
+                mv(-1.0)
+                true
+              } else if c == ui::key_code_end {
+                mv(1.0)
+                true
+              } else {
+                false
+              }
+            })
+            arc_parts::focus_outline(h, fn() -> Bool { h.focus_shown() }, fn() -> Double { 8.0 })
+          })
+        }
+      })
+    })
+  })
+}
+
+/// `<BrushChart label="Daily active users" unit="users" data={days} annotations={[annotation(launch, "v2")]} />`
+pub fn BrushChart(
+  parent : view::View,
+  into data~ : view::Live[Array[ArcTimePoint]] = .Is([]),
+  data_by? : () -> Array[ArcTimePoint],
+  into label~ : view::Live[String] = .Is(""),
+  label_by? : () -> String,
+  unit~ : String = "",
+  format_value~ : (Double) -> String = fn(v : Double) -> String { fmt_grouped(v) },
+  format_tick~ : (Double) -> String = fmt_compact,
+  format_date~ : (Double) -> String = fmt_date,
+  into annotations~ : view::Live[Array[ArcAnnotation]] = .Is([]),
+  annotations_by? : () -> Array[ArcAnnotation],
+  range_by? : () -> (Double, Double),
+  default_range? : (Double, Double),
+  on_range_change~ : ((Double, Double)) -> Unit = fn(_r : (Double, Double)) -> Unit { () },
+  min_span~ : Double = 7.0 * day_ms,
+  height~ : Double = 240.0,
+  overview_height~ : Double = 52.0,
+  empty_label~ : String = "No data yet",
+  loc~ : String = "",
+) -> view::View {
+  brush_chart_node(
+    parent,
+    arc_parts::live_getter(data, data_by),
+    arc_parts::live_getter(label, label_by),
+    unit=unit,
+    format_value=format_value,
+    format_tick=format_tick,
+    format_date=format_date,
+    annotations=arc_parts::live_getter(annotations, annotations_by),
+    range?=range_by,
+    default_range?=default_range,
+    on_range_change=on_range_change,
+    min_span=min_span,
+    height=height,
+    overview_height=overview_height,
+    empty_label=empty_label,
+    loc=loc,
+  )
+}

@@ -1,0 +1,576 @@
+// Ridgeline: the shapes of many distributions, one smoothed ridge (a Gaussian kernel density of the raw values) a
+// row, overlapping into the rows above like mountain ridges and tinted by median from a light tint to the first
+// series hue (a stepped scale under the axis says how). Pointing at a row (or ↑/↓, Home / End) lifts its ridge above
+// the others, 6 pt up on a spring, with its middle half shaded and its median marked; ←/→ move a reading cursor along
+// the values a tick at a time; Escape lowers it. The tooltip reads the median, the middle half, the range and the
+// count. Curves are sampled on a shared grid, so a new dataset or domain morphs every point in one spring; the first
+// reveal rolls the ridges in from the top. Reduced motion draws final shapes at once. Nothing reads the clock at rest.
+
+import "arc_parts"
+import "arc_tokens"
+import "dmath"
+import "headless_core"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// One ridge: `id`, `label` and its raw observations.
+#derive(Eq)
+pub struct ArcRidgeSeries {
+  pub id : String
+  pub label : String
+  pub values : Array[Double]
+}
+
+/// A ridge.
+pub fn ridge_series(id : String, label : String, values : Array[Double]) -> ArcRidgeSeries {
+  ArcRidgeSeries::{ id, label, values }
+}
+
+/// The summary of a distribution: (lowest, first quartile, median, third quartile, highest, count).
+pub fn five_numbers(values : Array[Double]) -> (Double, Double, Double, Double, Double, Int) {
+  let v : Array[Double] = []
+  for x in values {
+    if !dmath::is_nan(x) && !dmath::is_inf(x) {
+      v.push(x)
+    }
+  }
+  let n = v.length()
+  if n == 0 {
+    return (0.0, 0.0, 0.0, 0.0, 0.0, 0)
+  }
+  headless_core::array_sort_by(v, fn(a : Double, b : Double) -> Int { if a < b { -1 } else if a > b { 1 } else { 0 } })
+  let q = fn(t : Double) -> Double {
+    let f = t * (n - 1).to_double()
+    let k = f.floor().to_int()
+    let k1 = if k + 1 >= n { n - 1 } else { k + 1 }
+    lerp(v[k], v[k1], f - k.to_double())
+  }
+  (v[0], q(0.25), q(0.5), q(0.75), v[n - 1], n)
+}
+
+/// The Gaussian kernel density of `values` at each of `xs`, bandwidth `bw` (Silverman's rule where `bw` <= 0).
+pub fn density(values : Array[Double], xs : Array[Double], bw~ : Double = 0.0) -> Array[Double] {
+  let n = values.length()
+  let out : Array[Double] = []
+  if n == 0 {
+    for _x in xs {
+      out.push(0.0)
+    }
+    return out
+  }
+  let mut h = bw
+  if h <= 0.0 {
+    let mut mean = 0.0
+    for v in values {
+      mean = mean + v
+    }
+    mean = mean / n.to_double()
+    let mut s2 = 0.0
+    for v in values {
+      s2 = s2 + (v - mean) * (v - mean)
+    }
+    let sd = (s2 / arc_parts::dmax(1.0, (n - 1).to_double())).sqrt()
+    let (_lo, q1, _m, q3, _hi, _c) = five_numbers(values)
+    let iqr = (q3 - q1) / 1.34
+    let spread = if iqr > 0.0 && iqr < sd { iqr } else if sd > 0.0 { sd } else { 1.0 }
+    h = 0.9 * spread * dmath::pow(n.to_double(), -0.2)
+  }
+  let k = 1.0 / (n.to_double() * h * 2.5066282746310002)
+  for x in xs {
+    let mut s = 0.0
+    for v in values {
+      let u = (x - v) / h
+      s = s + dmath::exp(-0.5 * u * u)
+    }
+    out.push(s * k)
+  }
+  out
+}
+
+let rg_label_w : Double = 52.0
+
+let rg_samples : Int = 96
+
+/// A ridgeline in `parent`.
+pub fn ridgeline_node(
+  parent : view::View,
+  series : () -> Array[ArcRidgeSeries],
+  label : () -> String,
+  unit~ : String = "",
+  format_value? : (Double) -> String,
+  domain? : (Double, Double),
+  overlap~ : Double = 2.4,
+  row_height~ : Double = 30.0,
+  bandwidth~ : Double = 0.0,
+  tint~ : Bool = true,
+  active? : () -> String,
+  default_active~ : String = "",
+  on_active_change~ : (String) -> Unit = fn(_k : String) -> Unit { () },
+  empty_label~ : String = "No data yet",
+  loc~ : String = "",
+) -> view::View {
+  let fmt = fn(v : Double) -> String {
+    match format_value {
+      Some(f) => f(v)
+      None => (if v < 0.0 { "−" + fmt_grouped(-v, decimals=1) } else { fmt_grouped(v, decimals=1) }) + unit
+    }
+  }
+  let dom = fn() -> (Double, Double) {
+    match domain {
+      Some(d) => d
+      None => {
+        let mut lo = 0.0
+        let mut hi = 1.0
+        let mut seen = false
+        for s in series() {
+          for v in s.values {
+            if !seen || v < lo {
+              lo = v
+            }
+            if !seen || v > hi {
+              hi = v
+            }
+            seen = true
+          }
+        }
+        let pad = (hi - lo) * 0.1
+        let sc = nice_scale(lo - pad, hi + pad, 0.0, 1.0, count=6)
+        (sc.domain_min, sc.domain_max)
+      }
+    }
+  }
+  let any = fn() -> Bool {
+    for s in series() {
+      if s.values.length() > 0 {
+        return true
+      }
+    }
+    false
+  }
+  let summary = fn() -> String {
+    if !any() {
+      return empty_label
+    }
+    let parts : Array[String] = []
+    for s in series() {
+      let (lo, q1, m, q3, hi, c) = five_numbers(s.values)
+      parts.push(s.label + ": median " + fmt(m) + ", middle half " + fmt(q1) + " to " + fmt(q3) + ", range " + fmt(lo) + " to " + fmt(hi) + ", \{c} values")
+    }
+    parts.join("; ") + "."
+  }
+  figure(parent, label, summary, gap=12.0, loc=loc, fn(fig : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { chart_pal(fig) }
+    // How far a ridge rises: `overlap` rows into the rows above, and a little more for the tallest.
+    let amp = overlap * row_height + row_height * 0.6
+    let n = fn() -> Int { series().length() }
+    // Every ridge's density on the shared grid (normalised to the tallest), morphing together.
+    let target = fn() -> Array[Double] {
+      let (lo, hi) = dom()
+      let xs : Array[Double] = []
+      for i in 0..<rg_samples {
+        xs.push(lerp(lo, hi, i.to_double() / (rg_samples - 1).to_double()))
+      }
+      let all : Array[Array[Double]] = []
+      let mut peak = 0.0
+      for s in series() {
+        let d = density(s.values, xs, bw=bandwidth)
+        for y in d {
+          if y > peak {
+            peak = y
+          }
+        }
+        all.push(d)
+      }
+      let out : Array[Double] = []
+      for d in all {
+        for y in d {
+          out.push(safe_div(y, peak))
+        }
+      }
+      out
+    }
+    // The room above the first row: as much as the ridges reach above it.
+    let top = fn() -> Double {
+      let t = target()
+      let mut need = 4.0
+      for i in 0..<n() {
+        let mut peak = 0.0
+        for j in 0..<rg_samples {
+          let k = i * rg_samples + j
+          if k < t.length() && t[k] > peak {
+            peak = t[k]
+          }
+        }
+        let over = peak * amp - (i + 1).to_double() * row_height + 6.0
+        if over > need {
+          need = over
+        }
+      }
+      need.round()
+    }
+    let plot_h = fn() -> Double { top() + n().to_double() * row_height }
+    let start : Array[Double] = []
+    for _x in signals::untracked(target) {
+      start.push(0.0)
+    }
+    let dens = follow(fig, target, start=start)
+    let median_ink = fn(m : Double) -> Int64 {
+      if !tint {
+        return p().series_1
+      }
+      let (lo, hi) = dom()
+      let t = arc_parts::clamp01(safe_div(m - lo, hi - lo))
+      mix(mix(p().series_1, p().surface, 0.62), p().series_1, t)
+    }
+    let own_active = signals::signal(default_active)
+    let _ = fig.by_room(fn(plot : view::View, room : view::Room) -> Unit {
+      let _ = plot.height(view::Live::By(fn() -> Option[Double] { Some(plot_h() + 26.0 + (if tint { 29.0 } else { 0.0 })) }))
+      let x0 = rg_label_w
+      let pw = fn() -> Double { arc_parts::dmax(room.width() - x0, 1.0) }
+      let x_of = fn(v : Double) -> Double {
+        let (lo, hi) = dom()
+        x0 + safe_div(v - lo, hi - lo) * pw()
+      }
+      let base_of = fn(i : Int) -> Double { top() + (i + 1).to_double() * row_height }
+      let cursor : signals::Signal[Double] = signals::signal(-1.0)
+      let pick = fn(x : Double, y : Double) -> Int {
+        let k = signals::untracked(n)
+        if x < 0.0 || y < 0.0 || y > signals::untracked(plot_h) || k == 0 {
+          return -1
+        }
+        // the row whose baseline is next below the pointer
+        let r = ((y - signals::untracked(top)) / row_height).floor().to_int()
+        clampi(r, k)
+      }
+      let rd_ref : signals::Ref[Option[Reader]] = ui::ref_new(None)
+      let rd = reader(
+        plot,
+        pick,
+        fn(s : ArcStep, cur : Int, _shift : Bool) -> Option[Int] {
+          let k = signals::untracked(n)
+          match s {
+            Prev | Next => {
+              let (lo, hi) = signals::untracked(dom)
+              let ticks = ticks_of(headless_core::LinearScale::new(lo, hi, 0.0, 1.0), count=6)
+              let st = if ticks.length() > 1 { ticks[1] - ticks[0] } else { (hi - lo) / 5.0 }
+              let c = cursor.untracked()
+              let from = if c < lo { (lo + hi) * 0.5 } else { c }
+              cursor.set(arc_parts::clampd(from + (if s == Prev { -st } else { st }), lo, hi))
+              Some(if cur < 0 { 0 } else { cur })
+            }
+            Up => Some(if cur < 0 { 0 } else { arc_parts::imax(0, cur - 1) })
+            Down => Some(if cur < 0 { 0 } else { clampi(cur + 1, k) })
+            Clear => {
+              cursor.set(-1.0e300)
+              Some(-1)
+            }
+            Act => None
+            _ => walk(s, cur, k)
+          }
+        },
+        fn() -> view::Said {
+          let at = match rd_ref.v {
+            Some(r) => r.at()
+            None => -1
+          }
+          let ss = series()
+          let value = if at >= 0 && at < ss.length() {
+            let (lo, q1, m, q3, hi, c) = five_numbers(ss[at].values)
+            ss[at].label + ", median " + fmt(m) + ", middle half " + fmt(q1) + " to " + fmt(q3) + ", range " + fmt(lo) + " to " + fmt(hi) + ", \{c} values"
+          } else {
+            ""
+          }
+          view::said(view::Role::Group, label=label(), value=value)
+        },
+        radius=8.0,
+      )
+      rd_ref.v = Some(rd)
+      let lifted = fn() -> Int {
+        let ss = series()
+        match active {
+          Some(f) => {
+            let k = f()
+            for i, s in ss {
+              if s.id == k {
+                return i
+              }
+            }
+          }
+          None => ()
+        }
+        let a = rd.at()
+        if a >= 0 && a < ss.length() {
+          return a
+        }
+        let k = own_active.get()
+        for i, s in ss {
+          if s.id == k {
+            return i
+          }
+        }
+        -1
+      }
+      plot.reacts(lifted, fn(i : Int) -> Unit {
+        let ss = signals::untracked(series)
+        on_active_change(if i >= 0 && i < ss.length() { ss[i].id } else { "" })
+      }, at_start=false)
+      let rise = glide(plot, fn() -> Double { if lifted() >= 0 { 1.0 } else { 0.0 } }, spec_of=fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+      let reveal = draw_in(plot, ms=900.0)
+      let ridge_pts = fn(i : Int, lift : Double) -> Array[(Double, Double)] {
+        let d = dens.now(plot)
+        let (lo, hi) = dom()
+        let base = base_of(i) - lift
+        let local = arc_parts::clamp01(reveal() * (1.0 + 0.05 * n().to_double()) - 0.05 * i.to_double())
+        let out : Array[(Double, Double)] = []
+        for j in 0..<rg_samples {
+          let idx = i * rg_samples + j
+          let v = if idx < d.length() { d[idx] } else { 0.0 }
+          out.push((x_of(lerp(lo, hi, j.to_double() / (rg_samples - 1).to_double())), base - v * amp * local))
+        }
+        out
+      }
+      // Ticks: hairlines and their values under the plot.
+      let _ = layer(plot, fn(g : view::View) -> Unit {
+        let _ = g.lines(
+          view::Live::By(fn() -> Array[paint::Line] {
+            let (lo, hi) = dom()
+            let out : Array[paint::Line] = []
+            if !any() {
+              return out
+            }
+            for t in ticks_of(headless_core::LinearScale::new(lo, hi, 0.0, 1.0), count=6) {
+              let x = x_of(t).round() + 0.5
+              out.push(paint::line([(x, 0.0), (x, plot_h())], width=1.0, color=p().border_subtle))
+            }
+            out
+          }),
+        )
+        g.each_of(
+          fn() -> Array[Double] {
+            let (lo, hi) = dom()
+            if any() { ticks_of(headless_core::LinearScale::new(lo, hi, 0.0, 1.0), count=6) } else { [] }
+          },
+          fn(row : view::View, t : Double) -> Unit {
+            let _ = words_at(row, fn() -> String { fmt(t) }, fn() -> (Double, Double) { (x_of(t), plot_h() + 16.0) }, ink=fn() -> Int64 { p().text_muted }, h=Middle, tabular=true)
+          },
+        )
+      })
+      // Ridges from the top row down, each over the ones above it.
+      let _ = layer(plot, fn(rl : view::View) -> Unit {
+        let _ = rl
+        .shapes(
+          view::Live::By(fn() -> Array[paint::Shape] {
+            let out : Array[paint::Shape] = []
+            let lf = lifted()
+            for i, s in series() {
+              let pts = ridge_pts(i, 0.0)
+              let (_lo, _q1, m, _q3, _hi, _c) = five_numbers(s.values)
+              let ink = median_ink(m)
+              let dim = if lf >= 0 && lf != i { 0.38 } else { 1.0 }
+              let base = base_of(i)
+              if pts.length() > 1 {
+                out.push(paint::shape_of([band_between(pts, [(pts[0].0, base), (pts[pts.length() - 1].0, base)])], fill=with_alpha(mix(p().surface, ink, 0.24), dim)))
+              }
+            }
+            out
+          }),
+        )
+        .lines(
+          view::Live::By(fn() -> Array[paint::Line] {
+            let out : Array[paint::Line] = []
+            let lf = lifted()
+            for i, s in series() {
+              let pts = ridge_pts(i, 0.0)
+              let (_lo, _q1, m, _q3, _hi, _c) = five_numbers(s.values)
+              let ink = median_ink(m)
+              let dim = if lf >= 0 && lf != i { 0.38 } else { 1.0 }
+              out.push(paint::line(pts, width=1.5, color=with_alpha(ink, dim)))
+              if s.values.length() > 0 {
+                let mx = x_of(m)
+                let mut my = base_of(i)
+                for q in pts {
+                  if q.0 <= mx {
+                    my = q.1
+                  }
+                }
+                out.push(paint::line([(mx, base_of(i)), (mx, my)], width=1.0, color=with_alpha(mix(ink, p().surface, 0.45), dim)))
+              }
+            }
+            out
+          }),
+        )
+      })
+      // The lifted copy: raised, its middle half shaded, its median marked.
+      let _ = layer(plot, fn(lens : view::View) -> Unit {
+        let _ = lens
+        .shapes(
+          view::Live::By(fn() -> Array[paint::Shape] {
+            let i = lifted()
+            let ss = series()
+            if i < 0 || i >= ss.length() {
+              return []
+            }
+            let lift = 6.0 * rise()
+            let pts = ridge_pts(i, lift)
+            let base = base_of(i) - lift
+            let (_lo, q1, m, q3, _hi, _c) = five_numbers(ss[i].values)
+            let ink = median_ink(m)
+            let mid : Array[(Double, Double)] = []
+            for q in pts {
+              if q.0 >= x_of(q1) && q.0 <= x_of(q3) {
+                mid.push(q)
+              }
+            }
+            let out = [paint::shape_of([band_between(pts, [(pts[0].0, base), (pts[pts.length() - 1].0, base)])], fill=mix(p().surface, ink, 0.18))]
+            if mid.length() > 1 {
+              out.push(paint::shape_of([band_between(mid, [(mid[0].0, base), (mid[mid.length() - 1].0, base)])], fill=mix(p().surface, ink, 0.48)))
+            }
+            out
+          }),
+        )
+        .lines(
+          view::Live::By(fn() -> Array[paint::Line] {
+            let i = lifted()
+            let ss = series()
+            if i < 0 || i >= ss.length() {
+              return []
+            }
+            let lift = 6.0 * rise()
+            let pts = ridge_pts(i, lift)
+            let (_lo, _q1, m, _q3, _hi, _c) = five_numbers(ss[i].values)
+            let mx = x_of(m)
+            let mut my = base_of(i) - lift
+            for q in pts {
+              if q.0 <= mx {
+                my = q.1
+              }
+            }
+            let out = [paint::line(pts, width=2.25, color=median_ink(m)), paint::line([(mx, base_of(i) - lift), (mx, my)], width=1.5, color=p().foreground)]
+            let c = cursor.get()
+            let (lo, hi) = dom()
+            if c >= lo && c <= hi {
+              let cx = x_of(c).round() + 0.5
+              out.push(paint::line([(cx, 0.0), (cx, plot_h())], width=1.0, color=with_alpha(p().foreground, 0.35)))
+            }
+            out
+          }),
+        )
+      })
+      // Row labels.
+      let _ = layer(plot, fn(lb : view::View) -> Unit {
+        lb.each_of(
+          fn() -> Array[Int] {
+            let out : Array[Int] = []
+            for i in 0..<n() {
+              out.push(i)
+            }
+            out
+          },
+          fn(row : view::View, i : Int) -> Unit {
+            let _ = words_at(
+              row,
+              fn() -> String {
+                let ss = series()
+                if i < ss.length() { ss[i].label } else { "" }
+              },
+              fn() -> (Double, Double) { (0.0, base_of(i) - 9.0) },
+              ink=fn() -> Int64 { if lifted() == i { p().foreground } else { p().text_secondary } },
+            )
+          },
+        )
+      })
+      // The stepped median scale, in the plot so the tooltip passes over it.
+      if tint {
+        let _ = plot.box(fn(sc : view::View) -> Unit {
+          let _ = sc.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(17.0))).row(view::Live::Is(true)).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::End))
+          let _ = chart_words(sc, fn() -> String { "Median" }, 12.0, fn() -> Int64 { p().text_secondary })
+          let _ = chart_words(sc, fn() -> String { fmt(dom().0) }, 12.0, fn() -> Int64 { p().text_muted }, tabular=true)
+          let _ = sc.box(fn(st : view::View) -> Unit {
+            let _ = st.size(98.0, 10.0).rects(
+              view::Live::By(fn() -> Array[paint::Rect] {
+                let (lo, hi) = dom()
+                let out : Array[paint::Rect] = []
+                for k in 0..<5 {
+                  out.push(paint::rect(k.to_double() * 20.0, 0.0, 18.0, 10.0, color=median_ink(lerp(lo, hi, k.to_double() / 4.0)), corners=(3.0, 3.0, 3.0, 3.0)))
+                }
+                out
+              }),
+            )
+          })
+          let _ = chart_words(sc, fn() -> String { fmt(dom().1) }, 12.0, fn() -> Int64 { p().text_muted }, tabular=true)
+        })
+      }
+
+      plot_message(plot, fn() -> Bool { !any() }, fn() -> String { empty_label })
+      let _ = tooltip(
+        plot,
+        fn() -> Bool { lifted() >= 0 && rd.at() >= 0 },
+        fn() -> String {
+          let i = lifted()
+          let ss = series()
+          if i >= 0 && i < ss.length() { ss[i].label } else { "" }
+        },
+        fn() -> Array[TipRow] {
+          let i = lifted()
+          let ss = series()
+          if i < 0 || i >= ss.length() {
+            return []
+          }
+          let (lo, q1, m, q3, hi, c) = five_numbers(ss[i].values)
+          [tip_row("Median", fmt(m)), tip_row("Middle half", fmt(q1) + " – " + fmt(q3)), tip_row("Range", fmt(lo) + " – " + fmt(hi)), tip_row("Count", c.to_string())]
+        },
+        fn(tw : Double, th : Double) -> (Double, Double) {
+          let i = lifted()
+          let ss = series()
+          if i < 0 || i >= ss.length() {
+            return (0.0, 0.0)
+          }
+          let (_lo, _q1, m, _q3, _hi, _c) = five_numbers(ss[i].values)
+          tip_place(x_of(m), base_of(i) - row_height, tw, th, room.width(), plot_h() + 26.0 + (if tint { 29.0 } else { 0.0 }))
+        },
+      )
+    })
+  })
+}
+
+/// `<Ridgeline label="API latency by region" unit=" ms" series={regions} />`
+pub fn Ridgeline(
+  parent : view::View,
+  into series~ : view::Live[Array[ArcRidgeSeries]] = .Is([]),
+  series_by? : () -> Array[ArcRidgeSeries],
+  into label~ : view::Live[String] = .Is(""),
+  label_by? : () -> String,
+  unit~ : String = "",
+  format_value? : (Double) -> String,
+  domain? : (Double, Double),
+  overlap~ : Double = 2.4,
+  row_height~ : Double = 30.0,
+  bandwidth~ : Double = 0.0,
+  tint~ : Bool = true,
+  active_by? : () -> String,
+  default_active~ : String = "",
+  on_active_change~ : (String) -> Unit = fn(_k : String) -> Unit { () },
+  empty_label~ : String = "No data yet",
+  loc~ : String = "",
+) -> view::View {
+  ridgeline_node(
+    parent,
+    arc_parts::live_getter(series, series_by),
+    arc_parts::live_getter(label, label_by),
+    unit=unit,
+    format_value?=format_value,
+    domain?=domain,
+    overlap=overlap,
+    row_height=row_height,
+    bandwidth=bandwidth,
+    tint=tint,
+    active?=active_by,
+    default_active=default_active,
+    on_active_change=on_active_change,
+    empty_label=empty_label,
+    loc=loc,
+  )
+}

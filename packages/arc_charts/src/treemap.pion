@@ -1,0 +1,712 @@
+// Treemap: part-to-whole across a hierarchy. The node in focus (the root at first) fills the view; each of its
+// branches is a tinted panel in its own series hue with its name and total along the top, its children tiled inside
+// it (squarified to the measured width, so tiles stay close to square), each child deepening with the shading
+// measure when there is one. Press a branch (or Enter on the tile in focus) to drill in: the chosen tile grows to
+// fill the view in one affine zoom while its children open inside it; the breadcrumb (or Escape / Backspace) zooms
+// back out the same way. Arrows move to the nearest top-level tile that way, Home / End the first and last; the tile
+// in focus reads its path, value, share of its parent and measure. Labels appear only where they fit and never
+// scale. Reduced motion places tiles at once. Nothing reads the clock at rest.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "headless_core"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// A treemap node: `id`, `label`, its `value` (a branch sums its children), its shading measure `color` and
+/// `children`.
+pub struct ArcTreeNode {
+  pub id : String
+  pub label : String
+  pub value : Double
+  pub color : Double
+  pub children : Array[ArcTreeNode]
+}
+
+/// A leaf.
+pub fn tree_leaf(id : String, label : String, value : Double, color~ : Double = 0.0) -> ArcTreeNode {
+  ArcTreeNode::{ id, label, value, color, children: [] }
+}
+
+/// A branch.
+pub fn tree_branch(id : String, label : String, children : Array[ArcTreeNode]) -> ArcTreeNode {
+  ArcTreeNode::{ id, label, value: 0.0, color: 0.0, children }
+}
+
+/// A node's value: its own for a leaf, the sum of its children's for a branch (never below 0).
+pub fn ArcTreeNode::total(self : ArcTreeNode) -> Double {
+  if self.children.length() == 0 {
+    arc_parts::dmax(0.0, finite(self.value))
+  } else {
+    let mut s = 0.0
+    for c in self.children {
+      s = s + c.total()
+    }
+    s
+  }
+}
+
+/// The path from the root to node `id` (the nodes on the way, the root first); empty where it is not there.
+pub fn tree_path(root : ArcTreeNode, id : String) -> Array[ArcTreeNode] {
+  if root.id == id {
+    return [root]
+  }
+  for c in root.children {
+    let p = tree_path(c, id)
+    if p.length() > 0 {
+      let out = [root]
+      for x in p {
+        out.push(x)
+      }
+      return out
+    }
+  }
+  []
+}
+
+/// Squarified rectangles for `values` (largest first is best) in (`x`, `y`, `w`, `h`), in the same order as given.
+pub fn squarify(values : Array[Double], x : Double, y : Double, w : Double, h : Double) -> Array[(Double, Double, Double, Double)] {
+  let n = values.length()
+  let out : Array[(Double, Double, Double, Double)] = []
+  for _i in 0..<n {
+    out.push((x, y, 0.0, 0.0))
+  }
+  let total = sum_pos(values)
+  if n == 0 || total <= 0.0 || w <= 0.0 || h <= 0.0 {
+    return out
+  }
+  let order : Array[Int] = []
+  for i in 0..<n {
+    order.push(i)
+  }
+  // largest first (ties in the given order)
+  headless_core::array_sort_by(order, fn(a : Int, b : Int) -> Int { if values[a] > values[b] { -1 } else if values[a] < values[b] { 1 } else { a - b } })
+  let scale = w * h / total
+  let mut rx = x
+  let mut ry = y
+  let mut rw = w
+  let mut rh = h
+  let mut i = 0
+  while i < n {
+    let side = arc_parts::dmin(rw, rh)
+    // grow the row while the worst aspect improves
+    let row : Array[Int] = [order[i]]
+    let worst = fn(r : Array[Int]) -> Double {
+      let mut s = 0.0
+      let mut mx = 0.0
+      let mut mn = 1.0e300
+      for k in r {
+        let a = arc_parts::dmax(0.0, values[k]) * scale
+        s = s + a
+        if a > mx {
+          mx = a
+        }
+        if a < mn {
+          mn = a
+        }
+      }
+      if s <= 0.0 || mn <= 0.0 {
+        return 1.0e300
+      }
+      let s2 = s * s
+      let side2 = side * side
+      arc_parts::dmax(side2 * mx / s2, s2 / (side2 * mn))
+    }
+    let mut j = i + 1
+    while j < n {
+      let next = row.copy()
+      next.push(order[j])
+      if worst(next) <= worst(row) {
+        row.push(order[j])
+        j = j + 1
+      } else {
+        break
+      }
+    }
+    let mut rs = 0.0
+    for k in row {
+      rs = rs + arc_parts::dmax(0.0, values[k]) * scale
+    }
+    if rw >= rh {
+      // a column at the left
+      let cw = if rh > 0.0 { rs / rh } else { 0.0 }
+      let mut cy = ry
+      for k in row {
+        let a = arc_parts::dmax(0.0, values[k]) * scale
+        let ch = if cw > 0.0 { a / cw } else { 0.0 }
+        out[k] = (rx, cy, cw, ch)
+        cy = cy + ch
+      }
+      rx = rx + cw
+      rw = rw - cw
+    } else {
+      let chh = if rw > 0.0 { rs / rw } else { 0.0 }
+      let mut cx = rx
+      for k in row {
+        let a = arc_parts::dmax(0.0, values[k]) * scale
+        let cww = if chh > 0.0 { a / chh } else { 0.0 }
+        out[k] = (cx, ry, cww, chh)
+        cx = cx + cww
+      }
+      ry = ry + chh
+      rh = rh - chh
+    }
+    i = j
+  }
+  out
+}
+
+/// A tile as laid out: its node, depth (1 a branch of the focus, 2 inside it), top-level index (its hue) and rect.
+pub struct TreeTile {
+  pub node : ArcTreeNode
+  pub level : Int
+  pub top : Int
+  pub rect : (Double, Double, Double, Double)
+}
+
+/// Where a tile's words go.
+#derive(Eq)
+struct TileLabel {
+  key : String
+  name : String
+  value : String
+  x : Double
+  y : Double
+  w : Double
+  branch : Bool
+  room : Int
+}
+
+let tm_head : Double = 24.0
+
+let tm_pad : Double = 4.0
+
+/// The tiles of `focus` laid out in `w` by `h`: its children, and inside each branch its children under a header.
+pub fn treemap_layout(focus : ArcTreeNode, w : Double, h : Double) -> Array[TreeTile] {
+  let out : Array[TreeTile] = []
+  let kids = focus.children
+  let rects = squarify(map_d(kids, fn(c : ArcTreeNode) -> Double { c.total() }), 0.0, 0.0, w, h)
+  for i, c in kids {
+    let (x, y, rw, rh) = rects[i]
+    let r = (x + 2.0, y + 2.0, arc_parts::dmax(0.0, rw - 4.0), arc_parts::dmax(0.0, rh - 4.0))
+    out.push(TreeTile::{ node: c, level: 1, top: i, rect: r })
+    if c.children.length() > 0 {
+      let (bx, by, bw, bh) = r
+      let ih = arc_parts::dmax(0.0, bh - tm_head - tm_pad)
+      let inner = squarify(map_d(c.children, fn(g : ArcTreeNode) -> Double { g.total() }), bx + tm_pad, by + tm_head, arc_parts::dmax(0.0, bw - 2.0 * tm_pad), ih)
+      for k, g in c.children {
+        let (gx, gy, gw, gh) = inner[k]
+        out.push(TreeTile::{ node: g, level: 2, top: i, rect: (gx + 2.0, gy + 2.0, arc_parts::dmax(0.0, gw - 4.0), arc_parts::dmax(0.0, gh - 4.0)) })
+      }
+    }
+  }
+  out
+}
+
+/// A node's shading measure: its own for a leaf, the value-weighted mean of its leaves' for a branch.
+pub fn shade_of(n : ArcTreeNode) -> Double {
+  if n.children.length() == 0 {
+    return n.color
+  }
+  let mut s = 0.0
+  let mut w = 0.0
+  for c in n.children {
+    s = s + shade_of(c) * c.total()
+    w = w + c.total()
+  }
+  safe_div(s, w)
+}
+
+/// The shading measures of every leaf under `n`: (lowest, highest).
+fn color_range(n : ArcTreeNode) -> (Double, Double) {
+  if n.children.length() == 0 {
+    return (n.color, n.color)
+  }
+  let mut lo = 1.0e300
+  let mut hi = -1.0e300
+  for c in n.children {
+    let (a, b) = color_range(c)
+    if a < lo {
+      lo = a
+    }
+    if b > hi {
+      hi = b
+    }
+  }
+  (lo, hi)
+}
+
+/// A treemap in `parent`.
+pub fn treemap_node(
+  parent : view::View,
+  data : () -> ArcTreeNode,
+  label : () -> String,
+  format_value~ : (Double) -> String = fmt_compact,
+  color_label~ : String = "",
+  format_color~ : (Double) -> String = fn(v : Double) -> String { fmt_grouped(v, decimals=1) },
+  color_domain? : (Double, Double),
+  focus? : () -> String,
+  default_focus~ : String = "",
+  on_focus_change~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  height~ : Double = 420.0,
+  empty_label~ : String = "No data yet",
+  loc~ : String = "",
+) -> view::View {
+  let own_focus = signals::signal(default_focus)
+  let focus_id = fn() -> String {
+    let f = match focus {
+      Some(g) => g()
+      None => own_focus.get()
+    }
+    let root = data()
+    if f == "" || tree_path(root, f).length() == 0 { root.id } else { f }
+  }
+  let set_focus = fn(id : String) -> Unit {
+    if focus is None {
+      own_focus.set(id)
+    }
+    on_focus_change(id)
+  }
+  let path = fn() -> Array[ArcTreeNode] { tree_path(data(), focus_id()) }
+  let focused = fn() -> ArcTreeNode {
+    let pth = path()
+    if pth.length() == 0 { data() } else { pth[pth.length() - 1] }
+  }
+  let dom = fn() -> (Double, Double) {
+    match color_domain {
+      Some(d) => d
+      None => color_range(data())
+    }
+  }
+  let summary = fn() -> String {
+    let f = focused()
+    if f.total() <= 0.0 {
+      return empty_label
+    }
+    let parts : Array[String] = []
+    for c in f.children {
+      parts.push(c.label + " " + format_value(c.total()) + ", " + fmt_pct(safe_div(c.total(), f.total())))
+    }
+    f.label + " " + format_value(f.total()) + ": " + parts.join("; ") + "."
+  }
+  figure(parent, label, summary, gap=12.0, loc=loc, fn(fig : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { chart_pal(fig) }
+    // The breadcrumb and the total.
+    let _ = chart_row(fig, 12.0, fn(bar : view::View) -> Unit {
+      let _ = bar.box(fn(cr : view::View) -> Unit {
+        let _ = cr
+        .row(view::Live::Is(true))
+        .wrap_on(line_gap=0.0)
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .grow(view::Live::Is(1.0))
+        .basis(view::Live::Is(Some(0.0)))
+        .min_width(view::Live::Is(Some(0.0)))
+        .margin(view::Live::Is((-4.0, -2.0, 0.0, -2.0)))
+        .says(view::Live::Is(Some(view::said(view::Role::Navigation, label="Treemap levels"))))
+        cr.each_of(
+          fn() -> Array[(Int, ArcTreeNode, Bool)] {
+            let pth = path()
+            let out : Array[(Int, ArcTreeNode, Bool)] = []
+            for i, n in pth {
+              out.push((i, n, i == pth.length() - 1))
+            }
+            out
+          },
+          fn(row : view::View, it : (Int, ArcTreeNode, Bool)) -> Unit {
+            let (i, n, last) = it
+            let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            if i > 0 {
+              let _ = chart_words(row, fn() -> String { "/" }, 13.0, fn() -> Int64 { p().border_strong })
+            }
+            if last {
+              let _ = row.box(fn(c : view::View) -> Unit {
+                let _ = c.height(view::Live::Is(Some(36.0))).center().padding(view::Live::Is((4.0, 0.0, 4.0, 0.0)))
+                let _ = chart_words(c, fn() -> String { n.label }, 13.0, fn() -> Int64 { p().foreground }, weight=500)
+              })
+            } else {
+              let _ = headless::button(row, fn() -> String { n.label }, fn(_v : view::View) -> Unit { set_focus(n.id) }, fn(b : view::View, _s : headless::Button) -> Unit {
+                let _ = b
+                .height(view::Live::Is(Some(36.0)))
+                .center()
+                .padding(view::Live::Is((6.0, 0.0, 6.0, 0.0)))
+                .radius(view::Live::Is(10.0))
+                .ground(view::Live::By(fn() -> Int64 { if b.pointed() { with_alpha(p().foreground, 0.05) } else { 0L } }))
+                arc_parts::press_scale(b, fn() -> Bool { true })
+                arc_parts::focus_outline(b, fn() -> Bool { b.focus_shown() }, fn() -> Double { 10.0 })
+                let _ = chart_words(b, fn() -> String { n.label }, 13.0, fn() -> Int64 { if b.pointed() { p().foreground } else { p().text_secondary } })
+              })
+            }
+          },
+        )
+      })
+      let _ = chart_words(bar, fn() -> String { format_value(focused().total()) }, 13.0, fn() -> Int64 { p().foreground }, weight=500, tabular=true)
+    })
+    let _ = fig.by_room(fn(stage : view::View, room : view::Room) -> Unit {
+      let _ = stage.height(view::Live::Is(Some(height)))
+      let tiles = fn() -> Array[TreeTile] { treemap_layout(focused(), room.width(), height) }
+      // The zoom: a transform from where the change came from to the whole view.
+      let from_rect : signals::Ref[(Double, Double, Double, Double)] = ui::ref_new((0.0, 0.0, 0.0, 0.0))
+      let zoom = motion::NodeWay::new(1.0)
+      let prev_focus = ui::ref_new(signals::untracked(focus_id))
+      stage.reacts(focus_id, fn(id : String) -> Unit {
+        let w = room.width()
+        let old = prev_focus.v
+        prev_focus.v = id
+        // drilling in: the new focus came from its tile; zooming out: the old focus is a tile of the new layout
+        let mut r = (0.0, 0.0, w, height)
+        let mut inward = true
+        for t in signals::untracked(fn() -> Array[TreeTile] { treemap_layout(fold_last(tree_path(data(), old)), w, height) }) {
+          if t.node.id == id {
+            r = t.rect
+          }
+        }
+        for t in signals::untracked(tiles) {
+          if t.node.id == old {
+            r = t.rect
+            inward = false
+          }
+        }
+        from_rect.v = if inward {
+          r
+        } else {
+          // the inverse: the whole view lands where the old focus's tile is
+          let (x, y, rw, rh) = r
+          let sx = w / arc_parts::dmax(rw, 1.0)
+          let sy = height / arc_parts::dmax(rh, 1.0)
+          (-x * sx, -y * sy, w * sx, height * sy)
+        }
+        let m = arc_parts::tokens_now(stage).motion
+        if m.reduced {
+          zoom.put(1.0)
+        } else {
+          zoom.put(0.0)
+          zoom.go(stage, 1.0, m.smooth)
+        }
+      }, at_start=false)
+      let place = fn(r : (Double, Double, Double, Double)) -> (Double, Double, Double, Double) {
+        let t = arc_parts::clamp01(zoom.shown(stage))
+        if t >= 1.0 {
+          return r
+        }
+        let w = room.width()
+        let (fx, fy, fw, fh) = from_rect.v
+        let tx = lerp(fx, 0.0, t)
+        let ty = lerp(fy, 0.0, t)
+        let sx = lerp(fw, w, t) / arc_parts::dmax(w, 1.0)
+        let sy = lerp(fh, height, t) / arc_parts::dmax(height, 1.0)
+        let (x, y, rw, rh) = r
+        (tx + x * sx, ty + y * sy, rw * sx, rh * sy)
+      }
+      let fill_of = fn(t : TreeTile) -> Int64 {
+        let hue = series_ink(p(), t.top)
+        if t.level == 1 && t.node.children.length() > 0 {
+          mix(p().surface, hue, 0.09)
+        } else if color_label == "" {
+          mix(p().surface, hue, 0.25)
+        } else {
+          let (lo, hi) = dom()
+          let k = arc_parts::clamp01(safe_div(shade_of(t.node) - lo, hi - lo))
+          mix(p().surface, hue, (0.17 + 0.32 * k) * (if chart_dark(fig) { 0.8 } else { 1.0 }))
+        }
+      }
+      let pick = fn(x : Double, y : Double) -> Int {
+        let ts = signals::untracked(tiles)
+        let mut best = -1
+        for i, t in ts {
+          let (tx, ty, tw, th) = t.rect
+          if x >= tx && x <= tx + tw && y >= ty && y <= ty + th {
+            best = i
+          }
+        }
+        best
+      }
+      let rd_ref : signals::Ref[Option[Reader]] = ui::ref_new(None)
+      let rd = reader(
+        stage,
+        pick,
+        fn(s : ArcStep, cur : Int, _shift : Bool) -> Option[Int] {
+          let ts = signals::untracked(tiles)
+          let tops : Array[Int] = []
+          for i, t in ts {
+            if t.level == 1 {
+              tops.push(i)
+            }
+          }
+          if tops.length() == 0 {
+            return match s {
+              Clear | Back => {
+                let pth = signals::untracked(path)
+                if pth.length() > 1 {
+                  set_focus(pth[pth.length() - 2].id)
+                }
+                Some(-1)
+              }
+              _ => None
+            }
+          }
+          let from = if cur >= 0 && cur < ts.length() { cur } else { -1 }
+          match s {
+            Act => {
+              if from >= 0 && ts[from].node.children.length() > 0 {
+                set_focus(ts[from].node.id)
+                Some(-1)
+              } else {
+                Some(from)
+              }
+            }
+            Clear | Back => {
+              let pth = signals::untracked(path)
+              if pth.length() > 1 {
+                set_focus(pth[pth.length() - 2].id)
+              }
+              Some(-1)
+            }
+            First => Some(tops[0])
+            Last => Some(tops[tops.length() - 1])
+            PagePrev | PageNext => Some(if from < 0 { tops[0] } else { from })
+            _ => {
+              if from < 0 {
+                return Some(tops[0])
+              }
+              // the nearest top-level tile that way
+              let (fx, fy, fw, fh) = ts[from].rect
+              let cx = fx + fw * 0.5
+              let cy = fy + fh * 0.5
+              let mut best = from
+              let mut bd = 1.0e300
+              for i in tops {
+                let (x, y, w, h) = ts[i].rect
+                let dx = x + w * 0.5 - cx
+                let dy = y + h * 0.5 - cy
+                let ok = match s {
+                  Prev => dx < -1.0
+                  Next => dx > 1.0
+                  Up => dy < -1.0
+                  Down => dy > 1.0
+                  _ => false
+                }
+                let d = dx * dx + dy * dy
+                if ok && d < bd {
+                  bd = d
+                  best = i
+                }
+              }
+              Some(best)
+            }
+          }
+        },
+        fn() -> view::Said {
+          let at = match rd_ref.v {
+            Some(r) => r.at()
+            None => -1
+          }
+          let ts = tiles()
+          let f = focused()
+          let value = if at >= 0 && at < ts.length() {
+            let t = ts[at]
+            let parent_total = if t.level == 1 { f.total() } else { f.children[t.top].total() }
+            let names : Array[String] = []
+            for n in path() {
+              names.push(n.label)
+            }
+            if t.level == 2 {
+              names.push(f.children[t.top].label)
+            }
+            names.push(t.node.label)
+            names.join(" / ") + ", " + format_value(t.node.total()) + ", " + fmt_pct(safe_div(t.node.total(), parent_total)) + " of its parent" +
+            (if color_label == "" || t.node.children.length() > 0 { "" } else { ", " + color_label + " " + format_color(t.node.color) })
+          } else {
+            ""
+          }
+          view::said(view::Role::Group, label=label(), description="Arrow keys move between tiles, Enter zooms in, Escape zooms out.", value=value)
+        },
+        radius=10.0,
+      )
+      rd_ref.v = Some(rd)
+      let _ = stage.on_press(fn() -> Unit {
+        let i = signals::untracked(fn() -> Int { stage.pointer_piece(pick) })
+        let ts = signals::untracked(tiles)
+        if i >= 0 && i < ts.length() {
+          let t = ts[i]
+          // a branch drills in; a leaf inside a branch drills into its branch
+          if t.node.children.length() > 0 {
+            set_focus(t.node.id)
+          } else if t.level == 2 {
+            set_focus(signals::untracked(focused).children[t.top].id)
+          }
+        }
+      })
+      let _ = layer(stage, fn(tl : view::View) -> Unit {
+        let _ = tl.clips(view::Live::Is(true)).radius(view::Live::Is(10.0))
+        let _ = layer(tl, fn(rs : view::View) -> Unit {
+          let _ = rs.rects(
+            view::Live::By(fn() -> Array[paint::Rect] {
+              let out : Array[paint::Rect] = []
+              let a = rd.at()
+              for i, t in tiles() {
+                let (x, y, w, h) = place(t.rect)
+                let r = if t.level == 1 { 8.0 } else { 6.0 }
+                let rr = arc_parts::dmin(r, arc_parts::dmin(w, h) * 0.5)
+                let ink = fill_of(t)
+                if w > 0.5 && h > 0.5 {
+                  if a == i {
+                    out.push(paint::rect(x, y, w, h, color=p().foreground, corners=(rr, rr, rr, rr)))
+                    out.push(paint::rect(x + 2.0, y + 2.0, arc_parts::dmax(0.0, w - 4.0), arc_parts::dmax(0.0, h - 4.0), color=ink, corners=(rr - 1.0, rr - 1.0, rr - 1.0, rr - 1.0)))
+                  } else {
+                    out.push(paint::rect(x, y, w, h, color=ink, corners=(rr, rr, rr, rr)))
+                  }
+                }
+              }
+              out
+            }),
+          )
+        })
+        // Labels where they fit: a branch's name and total along its top, a tile's name and value at its corner.
+        // They wait out a zoom (text never scales) and each row follows only its own spot.
+        let settled = signals::signal(true)
+        tl.reacts(fn() -> Bool { zoom.shown(tl) >= 1.0 }, fn(b : Bool) -> Unit { settled.set(b) })
+        let _ = layer(tl, fn(lb : view::View) -> Unit {
+          lb.each(
+            fn() -> Array[TileLabel] {
+              let out : Array[TileLabel] = []
+              for t in tiles() {
+                let (x, y, w, h) = t.rect
+                let branch = t.level == 1 && t.node.children.length() > 0
+                let nw = arc_parts::text_w(t.node.label, 12.0, weight=500, tracking=0.0)
+                let room = if branch {
+                  if w < nw + 18.0 || h < 22.0 { 0 } else if w < nw + 90.0 { 1 } else { 2 }
+                } else if w < nw + 16.0 || h < 26.0 {
+                  0
+                } else if h < 46.0 {
+                  1
+                } else {
+                  2
+                }
+                out.push(TileLabel::{ key: t.node.id, name: t.node.label, value: format_value(t.node.total()), x, y, w, branch, room })
+              }
+              out
+            },
+            fn(l : TileLabel) -> String { l.key },
+            fn(row : view::View, spot : signals::Signal[TileLabel]) -> Unit {
+              let _ = row.alpha(view::Live::By(fn() -> Double { if settled.get() { 1.0 } else { 0.0 } }))
+              let _ = words_at(row, fn() -> String { spot.get().name }, fn() -> (Double, Double) {
+                let l = spot.get()
+                if l.branch { (l.x + 8.0, l.y + 11.0) } else { (l.x + 8.0, l.y + 14.0) }
+              }, size=12.0, weight=500, ink=fn() -> Int64 { p().foreground }, alpha=fn() -> Double { if spot.get().room >= 1 { 1.0 } else { 0.0 } })
+              let _ = words_at(row, fn() -> String { spot.get().value }, fn() -> (Double, Double) {
+                let l = spot.get()
+                (l.x + l.w - 8.0, l.y + 11.0)
+              }, size=12.0, ink=fn() -> Int64 { p().text_secondary }, h=End, alpha=fn() -> Double {
+                let l = spot.get()
+                if l.branch && l.room >= 2 { 1.0 } else { 0.0 }
+              }, tabular=true)
+              let _ = words_at(row, fn() -> String { spot.get().value }, fn() -> (Double, Double) {
+                let l = spot.get()
+                (l.x + 8.0, l.y + 30.0)
+              }, size=12.0, ink=fn() -> Int64 { p().text_secondary }, alpha=fn() -> Double {
+                let l = spot.get()
+                if !l.branch && l.room >= 2 { 1.0 } else { 0.0 }
+              }, tabular=true)
+            },
+          )
+        })
+      })
+      plot_message(stage, fn() -> Bool { focused().total() <= 0.0 }, fn() -> String { empty_label })
+      let _ = tooltip(
+        stage,
+        fn() -> Bool { rd.at() >= 0 && rd.by_pointer() },
+        fn() -> String {
+          let ts = tiles()
+          let a = rd.at()
+          if a >= 0 && a < ts.length() { ts[a].node.label } else { "" }
+        },
+        fn() -> Array[TipRow] {
+          let ts = tiles()
+          let a = rd.at()
+          if a < 0 || a >= ts.length() {
+            return []
+          }
+          let t = ts[a]
+          let f = focused()
+          let parent_total = if t.level == 1 { f.total() } else { f.children[t.top].total() }
+          let out = [tip_row("Value", format_value(t.node.total())), tip_row("Share", fmt_pct(safe_div(t.node.total(), parent_total)))]
+          if color_label != "" && t.node.children.length() == 0 {
+            out.push(tip_row(color_label, format_color(t.node.color)))
+          }
+          out
+        },
+        fn(tw : Double, th : Double) -> (Double, Double) {
+          let ts = tiles()
+          let a = rd.at()
+          if a < 0 || a >= ts.length() {
+            return (0.0, 0.0)
+          }
+          let (x, y, w, _h) = ts[a].rect
+          tip_place(x + w * 0.5, y + 20.0, tw, th, room.width(), height)
+        },
+      )
+    })
+    if color_label != "" {
+      let _ = chart_row(fig, 8.0, fn(sc : view::View) -> Unit {
+        let _ = chart_words(sc, fn() -> String { color_label }, 13.0, fn() -> Int64 { p().text_secondary })
+        let _ = chart_words(sc, fn() -> String { format_color(dom().0) }, 13.0, fn() -> Int64 { p().text_muted }, tabular=true)
+        let _ = sc.box(fn(st : view::View) -> Unit {
+          let _ = st.size(98.0, 10.0).rects(
+            view::Live::By(fn() -> Array[paint::Rect] {
+              let out : Array[paint::Rect] = []
+              for k in 0..<5 {
+                out.push(paint::rect(k.to_double() * 20.0, 0.0, 18.0, 10.0, color=mix(p().surface, p().foreground, 0.15 + 0.13 * k.to_double()), corners=(3.0, 3.0, 3.0, 3.0)))
+              }
+              out
+            }),
+          )
+        })
+        let _ = chart_words(sc, fn() -> String { format_color(dom().1) }, 13.0, fn() -> Int64 { p().text_muted }, tabular=true)
+      })
+    }
+  })
+}
+
+/// The last of a path (the node itself), or an empty branch.
+fn fold_last(nodes : Array[ArcTreeNode]) -> ArcTreeNode {
+  if nodes.length() == 0 { tree_branch("", "", []) } else { nodes[nodes.length() - 1] }
+}
+
+/// `<Treemap label="ARR" color_label="Growth" data={tree_branch("all", "All regions", [...])} />`
+pub fn Treemap(
+  parent : view::View,
+  into data~ : view::Live[ArcTreeNode] = .Is(tree_branch("", "", [])),
+  data_by? : () -> ArcTreeNode,
+  into label~ : view::Live[String] = .Is(""),
+  label_by? : () -> String,
+  format_value~ : (Double) -> String = fmt_compact,
+  color_label~ : String = "",
+  format_color~ : (Double) -> String = fn(v : Double) -> String { fmt_grouped(v, decimals=1) },
+  color_domain? : (Double, Double),
+  focus_by? : () -> String,
+  default_focus~ : String = "",
+  on_focus_change~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  height~ : Double = 420.0,
+  empty_label~ : String = "No data yet",
+  loc~ : String = "",
+) -> view::View {
+  treemap_node(
+    parent,
+    arc_parts::live_getter(data, data_by),
+    arc_parts::live_getter(label, label_by),
+    format_value=format_value,
+    color_label=color_label,
+    format_color=format_color,
+    color_domain?=color_domain,
+    focus?=focus_by,
+    default_focus=default_focus,
+    on_focus_change=on_focus_change,
+    height=height,
+    empty_label=empty_label,
+    loc=loc,
+  )
+}

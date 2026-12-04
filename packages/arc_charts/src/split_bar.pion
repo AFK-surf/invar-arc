@@ -1,0 +1,545 @@
+// SplitBar: one 100% bar split into shares (traffic sources, budgets, storage, votes). Each segment is a soft tint
+// of its series hue with a 3 pt cap of the hue at its end; its name and share sit inside where they fit (or the share
+// alone), and otherwise in a lane under the bar on S-curved leader lines, pushed apart so they never overlap. Resting
+// on a segment (or arrowing onto it with the bar focused) widens it by about 4.5% of the bar, or enough to show its
+// own words, while the others give way proportionally and dim; the readout above names it exactly: share, value and
+// unit (the total at rest). The legend switches segments off and on (the last visible one cannot go: it is told so);
+// Enter / Space on the bar switches off the highlighted one, Escape clears the highlight. A hidden segment collapses
+// in place and the rest reflow on springs. Reduced motion moves at once. Nothing reads the clock at rest.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// One share of a split bar: `id`, `label`, `value` (zero or less is left out) and its colour (0: by order).
+#derive(Eq)
+pub struct ArcSplitSegment {
+  pub id : String
+  pub label : String
+  pub value : Double
+  pub color : Int64
+}
+
+/// A share of a split bar.
+pub fn split_segment(id : String, label : String, value : Double, color~ : Int64 = 0L) -> ArcSplitSegment {
+  ArcSplitSegment::{ id, label, value, color }
+}
+
+/// Segment widths (shares of 1) for `values` with `active` (-1: none) widened by `grow` or to at least `need`, the
+/// others giving way in proportion.
+pub fn split_widths(values : Array[Double], active : Int, grow : Double, need : Double) -> Array[Double] {
+  let total = sum_pos(values)
+  let out : Array[Double] = []
+  for v in values {
+    out.push(if total > 0.0 { arc_parts::dmax(0.0, finite(v)) / total } else { 0.0 })
+  }
+  if active >= 0 && active < out.length() && out[active] > 0.0 && out[active] < 1.0 {
+    let want = arc_parts::dmin(0.9, arc_parts::dmax(out[active] + grow, need))
+    let rest = 1.0 - out[active]
+    let k = if rest > 0.0 { (1.0 - want) / rest } else { 0.0 }
+    for i in 0..<out.length() {
+      out[i] = if i == active { want } else { out[i] * k }
+    }
+  }
+  out
+}
+
+/// Lane positions (left edges) for labels `w` wide wishing to be centred at `wish`, at least `gap` apart, within
+/// 0 … `room`.
+pub fn lane_positions(wish : Array[Double], w : Array[Double], gap : Double, room : Double) -> Array[Double] {
+  let n = wish.length()
+  let out : Array[Double] = []
+  for i in 0..<n {
+    out.push(wish[i] - w[i] * 0.5)
+  }
+  for i in 0..<n {
+    let lo = if i == 0 { 0.0 } else { out[i - 1] + w[i - 1] + gap }
+    if out[i] < lo {
+      out[i] = lo
+    }
+  }
+  // pushed past the end: back from the right
+  let mut k = n - 1
+  while k >= 0 {
+    let hi = if k == n - 1 { room - w[k] } else { out[k + 1] - gap - w[k] }
+    if out[k] > hi {
+      out[k] = hi
+    }
+    k = k - 1
+  }
+  out
+}
+
+/// Where a segment's inside words go.
+#derive(Eq)
+struct SplitLabel {
+  id : String
+  name : String
+  share : String
+  x : Double
+  name_w : Double
+  room : Int
+  dim : Double
+}
+
+let sb_bar_h : Double = 44.0
+
+let sb_gap : Double = 2.0
+
+let sb_lane_h : Double = 48.0
+
+/// A split bar in `parent`.
+pub fn split_bar_node(
+  parent : view::View,
+  segments : () -> Array[ArcSplitSegment],
+  title~ : () -> String = fn() -> String { "" },
+  description~ : () -> String = fn() -> String { "" },
+  format_value~ : (Double) -> String = fn(v : Double) -> String { fmt_grouped(v) },
+  unit~ : String = "",
+  total_label~ : String = "Total",
+  hidden? : () -> Array[String],
+  default_hidden~ : Array[String] = [],
+  on_hidden_change~ : (Array[String]) -> Unit = fn(_h : Array[String]) -> Unit { () },
+  legend~ : Bool = true,
+  label? : () -> String,
+  loc~ : String = "",
+) -> view::View {
+  let name = fn() -> String {
+    match label {
+      Some(l) => l()
+      None => title()
+    }
+  }
+  let segs = fn() -> Array[ArcSplitSegment] {
+    let out : Array[ArcSplitSegment] = []
+    for s in segments() {
+      if finite(s.value) > 0.0 {
+        out.push(s)
+      }
+    }
+    out
+  }
+  let own_hidden = signals::signal(default_hidden)
+  let hidden_now = fn() -> Array[String] {
+    match hidden {
+      Some(h) => h()
+      None => own_hidden.get()
+    }
+  }
+  let said_change : signals::Signal[String] = signals::signal("")
+  let visible_total = fn() -> Double {
+    let h = hidden_now()
+    let mut t = 0.0
+    for s in segs() {
+      if !h.contains(s.id) {
+        t = t + s.value
+      }
+    }
+    t
+  }
+  let share_of = fn(s : ArcSplitSegment) -> Double { if hidden_now().contains(s.id) { 0.0 } else { safe_div(s.value, visible_total()) } }
+  let toggle = fn(id : String) -> Unit {
+    let cur = signals::untracked(hidden_now)
+    let all = signals::untracked(segs)
+    let mut visible = 0
+    for s in all {
+      if !cur.contains(s.id) {
+        visible = visible + 1
+      }
+    }
+    let was = cur.contains(id)
+    if !was && visible <= 1 {
+      said_change.set("The last segment stays shown")
+      return
+    }
+    let next : Array[String] = []
+    for h in cur {
+      if h != id {
+        next.push(h)
+      }
+    }
+    if !was {
+      next.push(id)
+    }
+    if hidden is None {
+      own_hidden.set(next)
+    }
+    on_hidden_change(next)
+    for s in all {
+      if s.id == id {
+        said_change.set(s.label + (if was { " shown" } else { " hidden" }))
+      }
+    }
+  }
+  let summary = fn() -> String {
+    let parts : Array[String] = []
+    for s in segs() {
+      if !hidden_now().contains(s.id) {
+        parts.push(s.label + " " + fmt_pct(share_of(s), decimals=1))
+      }
+    }
+    parts.join(", ") + ". Arrow keys read each segment."
+  }
+  figure(parent, name, summary, gap=12.0, loc=loc, fn(fig : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { chart_pal(fig) }
+    let ink_of = fn(s : ArcSplitSegment) -> Int64 {
+      if s.color != 0L {
+        return s.color
+      }
+      for i, x in segs() {
+        if x.id == s.id {
+          return match i {
+            0 | 1 | 2 | 3 => series_ink(p(), i)
+            4 => mix(p().text_muted, p().border_strong, 0.4)
+            _ => mix(p().border_strong, p().surface, 0.35)
+          }
+        }
+      }
+      p().text_muted
+    }
+    let active : signals::Signal[String] = signals::signal("")
+    let active_seg = fn() -> Option[ArcSplitSegment] {
+      let a = active.get()
+      for s in segs() {
+        if s.id == a && !hidden_now().contains(a) {
+          return Some(s)
+        }
+      }
+      None
+    }
+    // Head: the title and description, the readout.
+    let _ = fig.box(fn(head : view::View) -> Unit {
+      let _ = head.row(view::Live::Is(true)).wrap_on(line_gap=8.0).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(16.0))
+      let _ = head.box(fn(h : view::View) -> Unit {
+        let _ = h.gap(view::Live::Is(2.0)).grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(160.0)))
+        let _ = h.show(fn() -> Bool { title() != "" }, fn(t : view::View) -> Unit {
+          let _ = chart_words(t, title, 15.0, fn() -> Int64 { p().foreground }, weight=500)
+        })
+        let _ = h.show(fn() -> Bool { description() != "" }, fn(d : view::View) -> Unit {
+          let _ = chart_words(d, description, 13.0, fn() -> Int64 { p().text_muted })
+        })
+      })
+      let _ = head.box(fn(ro : view::View) -> Unit {
+        let _ = ro.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0)).height(view::Live::Is(Some(24.0)))
+        let _ = ro.show(fn() -> Bool { active_seg().is_some() }, fn(sw : view::View) -> Unit {
+          let _ = sw.size(8.0, 8.0).radius(view::Live::Is(2.0)).ground(view::Live::By(fn() -> Int64 {
+            match active_seg() {
+              Some(s) => ink_of(s)
+              None => 0L
+            }
+          }))
+        })
+        let _ = chart_words(ro, fn() -> String {
+          match active_seg() {
+            Some(s) => s.label
+            None => total_label
+          }
+        }, 13.0, fn() -> Int64 { p().text_secondary })
+        let _ = chart_words(ro, fn() -> String {
+          match active_seg() {
+            Some(s) => fmt_pct(share_of(s), decimals=1)
+            None => format_value(visible_total())
+          }
+        }, 17.0, fn() -> Int64 { p().foreground }, weight=500, tabular=true)
+        let _ = chart_words(ro, fn() -> String {
+          match active_seg() {
+            Some(s) => with_unit(format_value(s.value), unit)
+            None => unit
+          }
+        }, 13.0, fn() -> Int64 { p().text_muted }, tabular=true)
+      })
+    })
+    let _ = fig.by_room(fn(body : view::View, room : view::Room) -> Unit {
+      let w = fn() -> Double { room.width() }
+      let label_w = fn(s : ArcSplitSegment, with_name : Bool) -> Double {
+        let sh = arc_parts::text_w(fmt_pct(share_of(s), decimals=1), 12.0, weight=500, tracking=0.0)
+        (if with_name { arc_parts::text_w(s.label, 12.0, weight=400, tracking=0.0) + 4.0 } else { 0.0 }) + sh + 28.0
+      }
+      let target = fn() -> Array[Double] {
+        let ss = segs()
+        let a = active.get()
+        let mut ai = -1
+        let vals : Array[Double] = []
+        for i, s in ss {
+          if s.id == a {
+            ai = i
+          }
+          vals.push(if hidden_now().contains(s.id) { 0.0 } else { s.value })
+        }
+        let need = if ai >= 0 { label_w(ss[ai], true) / arc_parts::dmax(w(), 1.0) } else { 0.0 }
+        split_widths(vals, ai, 0.045, need)
+      }
+      let widths = follow(body, target)
+      // Each segment's (x, width) in points.
+      let spans = fn() -> Array[(Double, Double)] {
+        let ws = widths.now(body)
+        let out : Array[(Double, Double)] = []
+        let mut x = 0.0
+        let mut shown = 0
+        for v in ws {
+          if v > 0.0005 {
+            shown = shown + 1
+          }
+        }
+        let usable = w() - sb_gap * arc_parts::imax(0, shown - 1).to_double()
+        for v in ws {
+          let sw = v * usable
+          out.push((x, sw))
+          x = x + sw + (if v > 0.0005 { sb_gap } else { 0.0 })
+        }
+        out
+      }
+      // Which labels go inside (2 name and share, 1 share alone) and which go to the lane (0).
+      let fit = fn() -> Array[Int] {
+        let ss = segs()
+        let sp = spans()
+        let out : Array[Int] = []
+        for i, s in ss {
+          let sw = if i < sp.length() { sp[i].1 } else { 0.0 }
+          out.push(if hidden_now().contains(s.id) { -1 } else if sw >= label_w(s, true) { 2 } else if sw >= label_w(s, false) { 1 } else { 0 })
+        }
+        out
+      }
+      let any_outside = fn() -> Bool { fit().contains(0) }
+      let _ = body.height(view::Live::By(fn() -> Option[Double] { Some(sb_bar_h + (if any_outside() { sb_lane_h } else { 0.0 })) }))
+      let pick = fn(x : Double, y : Double) -> Int {
+        if y < 0.0 || y > sb_bar_h {
+          return -1
+        }
+        let sp = signals::untracked(spans)
+        for i, q in sp {
+          if q.1 > 0.5 && x >= q.0 - sb_gap * 0.5 && x <= q.0 + q.1 + sb_gap * 0.5 {
+            return i
+          }
+        }
+        -1
+      }
+      let rd = reader(
+        body,
+        pick,
+        fn(s : ArcStep, cur : Int, _shift : Bool) -> Option[Int] {
+          let ss = signals::untracked(segs)
+          let h = signals::untracked(hidden_now)
+          let vis : Array[Int] = []
+          for i, x in ss {
+            if !h.contains(x.id) {
+              vis.push(i)
+            }
+          }
+          let mut pos = -1
+          for k, i in vis {
+            if i == cur {
+              pos = k
+            }
+          }
+          match s {
+            Act => {
+              if cur >= 0 && cur < ss.length() {
+                toggle(ss[cur].id)
+              }
+              Some(-1)
+            }
+            Up => Some(if vis.length() == 0 { -1 } else { vis[clampi(if pos < 0 { 0 } else { pos - 1 }, vis.length())] })
+            Down => Some(if vis.length() == 0 { -1 } else { vis[clampi(if pos < 0 { 0 } else { pos + 1 }, vis.length())] })
+            _ =>
+            match walk(s, pos, vis.length(), rest_start=0) {
+              Some(k) => Some(if k < 0 { -1 } else { vis[k] })
+              None => None
+            }
+          }
+        },
+        fn() -> view::Said { view::said(view::Role::Group, label=name() + ", split bar", description=summary()) },
+        radius=12.0,
+      )
+      body.reacts(fn() -> Int { rd.at() }, fn(i : Int) -> Unit {
+        let ss = signals::untracked(segs)
+        active.set(if i >= 0 && i < ss.length() { ss[i].id } else { "" })
+      }, at_start=false)
+      let _ = layer(body, fn(bar : view::View) -> Unit {
+        let _ = bar
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+        .height(view::Live::Is(Some(sb_bar_h)))
+        .radius(view::Live::Is(12.0))
+        .clips(view::Live::Is(true))
+        let _ = layer(bar, fn(sg : view::View) -> Unit {
+          let _ = sg.rects(
+            view::Live::By(fn() -> Array[paint::Rect] {
+              let out : Array[paint::Rect] = []
+              let ss = segs()
+              let sp = spans()
+              let a = active.get()
+              for i, s in ss {
+                if i < sp.length() && sp[i].1 > 0.5 {
+                  let (x, sw) = sp[i]
+                  let base = ink_of(s)
+                  let dim = if a != "" && a != s.id { 0.5 } else { 1.0 }
+                  let fill = mix(p().surface, base, if a == s.id { 0.62 } else { 0.42 })
+                  out.push(paint::rect(x, 0.0, sw, sb_bar_h, color=with_alpha(fill, dim), corners=(2.0, 2.0, 2.0, 2.0)))
+                  let cap = arc_parts::dmin(3.0, sw)
+                  out.push(paint::rect(x + sw - cap, 0.0, cap, sb_bar_h, color=with_alpha(base, dim), corners=(0.0, 2.0, 2.0, 0.0)))
+                }
+              }
+              out
+            }),
+          )
+        })
+        // Inside labels, cut at their segment's edge: each row follows only its own spot.
+        let _ = layer(bar, fn(ins : view::View) -> Unit {
+          ins.each(
+            fn() -> Array[SplitLabel] {
+              let out : Array[SplitLabel] = []
+              let sp = spans()
+              let f = fit()
+              let a = active.get()
+              for i, s in segs() {
+                let room = if i < f.length() { f[i] } else { -1 }
+                let x = if i < sp.length() { sp[i].0 + 14.0 } else { 0.0 }
+                out.push(SplitLabel::{
+                  id: s.id,
+                  name: s.label,
+                  share: fmt_pct(share_of(s), decimals=1),
+                  x: x,
+                  name_w: arc_parts::text_w(s.label, 12.0, weight=400, tracking=0.0),
+                  room: room,
+                  dim: if a != "" && a != s.id { 0.5 } else { 1.0 },
+                })
+              }
+              out
+            },
+            fn(l : SplitLabel) -> String { l.id },
+            fn(row : view::View, spot : signals::Signal[SplitLabel]) -> Unit {
+              let _ = words_at(row, fn() -> String { spot.get().name }, fn() -> (Double, Double) { (spot.get().x, sb_bar_h * 0.5) }, ink=fn() -> Int64 { p().foreground }, alpha=fn() -> Double {
+                let l = spot.get()
+                if l.room == 2 { l.dim } else { 0.0 }
+              })
+              let _ = words_at(
+                row,
+                fn() -> String { spot.get().share },
+                fn() -> (Double, Double) {
+                  let l = spot.get()
+                  (l.x + (if l.room == 2 { l.name_w + 4.0 } else { 0.0 }), sb_bar_h * 0.5)
+                },
+                weight=500,
+                ink=fn() -> Int64 { p().foreground },
+                alpha=fn() -> Double {
+                  let l = spot.get()
+                  if l.room >= 1 { l.dim } else { 0.0 }
+                },
+                tabular=true,
+              )
+            },
+          )
+        })
+      })
+      // The lane: labels that do not fit inside, on S-curved leaders.
+      let lane = fn() -> Array[(Int, Double, Double)] {
+        let ss = segs()
+        let sp = spans()
+        let f = fit()
+        let idx : Array[Int] = []
+        let wish : Array[Double] = []
+        let ws : Array[Double] = []
+        for i, s in ss {
+          if i < f.length() && f[i] == 0 && i < sp.length() {
+            idx.push(i)
+            wish.push(sp[i].0 + sp[i].1 * 0.5)
+            ws.push(label_w(s, true) - 28.0)
+          }
+        }
+        let xs = lane_positions(wish, ws, 16.0, w())
+        let out : Array[(Int, Double, Double)] = []
+        for k, i in idx {
+          out.push((i, xs[k], ws[k]))
+        }
+        out
+      }
+      let _ = layer(body, fn(ld : view::View) -> Unit {
+        let _ = ld.lines(
+          view::Live::By(fn() -> Array[paint::Line] {
+            let sp = spans()
+            let out : Array[paint::Line] = []
+            let a = active.get()
+            let ss = segs()
+            for it in lane() {
+              let (i, x, lw) = it
+              let sx = sp[i].0 + sp[i].1 * 0.5
+              let tx = x + lw * 0.5
+              let y0 = sb_bar_h + 2.0
+              let y1 = sb_bar_h + 18.0
+              let dim = if a != "" && a != ss[i].id { 0.4 } else { 1.0 }
+              out.push(paint::line(bezier((sx, y0), (sx, (y0 + y1) * 0.5), (tx, (y0 + y1) * 0.5), (tx, y1), n=12), width=1.0, color=with_alpha(p().border_strong, dim)))
+            }
+            out
+          }),
+        )
+        ld.each_of(lane, fn(row : view::View, it : (Int, Double, Double)) -> Unit {
+          let (i, x, _lw) = it
+          let s = signals::untracked(segs)[i]
+          let nw = arc_parts::text_w(s.label, 12.0, weight=400, tracking=0.0)
+          let _ = words_at(row, fn() -> String { s.label }, fn() -> (Double, Double) { (x, sb_bar_h + 28.0) }, ink=fn() -> Int64 { p().text_secondary })
+          let _ = words_at(row, fn() -> String { fmt_pct(share_of(s), decimals=1) }, fn() -> (Double, Double) { (x + nw + 4.0, sb_bar_h + 28.0) }, weight=500, ink=fn() -> Int64 { p().foreground }, tabular=true)
+        })
+      })
+    })
+    if legend {
+      let _ = legend(
+        fig,
+        fn() -> Array[LegendItem] {
+          let out : Array[LegendItem] = []
+          for s in segs() {
+            let off = hidden_now().contains(s.id)
+            out.push(legend_item(s.id, s.label, ink_of(s), aside=if off { "Off" } else { fmt_pct(share_of(s), decimals=1) }))
+          }
+          out
+        },
+        fn(k : String) -> Bool { !hidden_now().contains(k) },
+        toggle,
+        lit=fn(k : String) -> Unit { active.set(k) },
+        swatch=ArcSwatch::Square,
+        label_of=fn(i : LegendItem) -> String { i.label + ", " + i.aside },
+      )
+    }
+    live_region(fig, fn() -> String { said_change.get() })
+  })
+}
+
+/// `<SplitBar title="Q4 budget" unit="USD" segments={[split_segment("payroll", "Payroll", 412000.0), ...]} />`
+pub fn SplitBar(
+  parent : view::View,
+  into segments~ : view::Live[Array[ArcSplitSegment]] = .Is([]),
+  segments_by? : () -> Array[ArcSplitSegment],
+  into title~ : view::Live[String] = .Is(""),
+  title_by? : () -> String,
+  into description~ : view::Live[String] = .Is(""),
+  description_by? : () -> String,
+  format_value~ : (Double) -> String = fn(v : Double) -> String { fmt_grouped(v) },
+  unit~ : String = "",
+  total_label~ : String = "Total",
+  hidden_by? : () -> Array[String],
+  default_hidden~ : Array[String] = [],
+  on_hidden_change~ : (Array[String]) -> Unit = fn(_h : Array[String]) -> Unit { () },
+  legend~ : Bool = true,
+  label_by? : () -> String,
+  loc~ : String = "",
+) -> view::View {
+  split_bar_node(
+    parent,
+    arc_parts::live_getter(segments, segments_by),
+    title=arc_parts::live_getter(title, title_by),
+    description=arc_parts::live_getter(description, description_by),
+    format_value=format_value,
+    unit=unit,
+    total_label=total_label,
+    hidden?=hidden_by,
+    default_hidden=default_hidden,
+    on_hidden_change=on_hidden_change,
+    legend=legend,
+    label?=label_by,
+    loc=loc,
+  )
+}
