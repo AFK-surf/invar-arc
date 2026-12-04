@@ -5,6 +5,9 @@
 // caller (`input_level_by`, `output_level_by`), or from a simulated voice where neither is given or the microphone is
 // refused or missing. Every shape parameter springs, so a change of state blends mid-motion. Reduced motion draws one
 // still frame per state. Only a live state (or a spring still settling) reads the frame clock; at rest nothing does.
+// The orb is drawn by one GPU pass (`orb_glsl`: the halo, the ripples, the wobbling body, its shading, its light and the
+// thinking band as smooth radial fields in one draw), redrawn only as a parameter changes; where no shader runs, a few
+// layered discs stand in for each field.
 //
 // `VoiceTranscript` is one line of live captions (two lines kept, words settling in, a new turn crossfading in);
 // `VoiceControls` the call controls in one pill (start, then mute, a running clock and end); `VoiceMode` the whole
@@ -12,6 +15,7 @@
 // a session is live and unmuted (and released as it ends or the view goes), a scripted conversation for the words.
 
 import "arc_parts"
+import "arc_shaders"
 import "arc_tokens"
 import "headless"
 import "motion"
@@ -165,16 +169,48 @@ pub fn voice_orb_node(
       },
       t: fn() -> Double { if reduced_of(host) { 1400.0 } else { clock() } },
     }
+    // One GPU pass draws the whole orb into a picture its size, redrawn as the look changes (every frame only while it
+    // lives or a spring settles); where no shader runs, layered discs and the band's arcs instead.
+    let pass = arc_shaders::gpu_pass(orb_glsl)
+    let gpu_on = signals::signal(false)
     let _ = host.box(fn(g : view::View) -> Unit {
-      let _ = g.size(size, size).points(view::Live::Is(false)).shapes(view::Live::By(fn() -> Array[paint::Shape] { orb_shapes(g, look, size) }))
+      let canvas = arc_shaders::gpu_canvas(g)
+      let _ = g.size(size, size).points(view::Live::Is(false))
+      let _ = g.box(fn(cv : view::View) -> Unit {
+        let _ = cv.over(view::Live::Is(true)).points(view::Live::Is(false))
+        let _ = canvas.show_in(cv)
+      })
+      g.reacts(fn() -> Array[Double] {
+        if signals::untracked(fn() -> Bool { pass.get(g) is None }) {
+          return []
+        }
+        // (while it lives the clock redraws it each frame: the level, eased on that same clock, read as it stands then,
+        // so a frame draws once, never again as the level's own ease moves on in it)
+        orb_uniforms(g, OrbLook::{ ..look, level: fn() -> Double { if live() { signals::untracked(look.level) } else { (look.level)() } } }, size)
+      }, fn(u : Array[Double]) -> Unit {
+        if u.length() == 0 {
+          return
+        }
+        match pass.get(g) {
+          Some(sh) =>
+          if canvas.draw(sh, size, size, u) && !gpu_on.untracked() {
+            gpu_on.set(true)
+          }
+          None => ()
+        }
+      }, at_start=true)
+      let _ = g.shapes(view::Live::By(fn() -> Array[paint::Shape] { if gpu_on.get() { [] } else { orb_shapes(g, look, size) } }))
     })
-    // The band of light that runs round the rim while thinking.
+    // The band of light that runs round the rim while thinking (drawn by the pass where one runs).
     let _ = host.box(fn(g : view::View) -> Unit {
       let _ = g
       .over(view::Live::Is(true))
       .size(size, size)
       .points(view::Live::Is(false))
       .lines(view::Live::By(fn() -> Array[paint::Line] {
+        if gpu_on.get() {
+          return []
+        }
         let k = look.think()
         if k < 0.01 {
           return []
@@ -226,64 +262,191 @@ fn orb_radius(look : OrbLook, size : Double) -> Double {
   size * 0.306 * k
 }
 
-/// The orb's filled layers: the halo, the ripples, the body (its outline wobbling with the voice), its shading and its
-/// light.
-fn orb_shapes(g : view::View, look : OrbLook, size : Double) -> Array[paint::Shape] {
+/// What the orb draws at a moment, from its look: the size, the sphere's radius and wobble, the inks and each layer's
+/// strength. The GPU pass and the stand-in discs draw the same thing from it.
+struct OrbFrame {
+  size : Double
+  r : Double
+  tm : Double
+  halo_a : Double
+  ripples : Array[(Double, Double)]
+  ripple_ink : Int64
+  body_ink : Int64
+  bands : (Double, Double, Double)
+  wob : Double
+  shade : Double
+  light_ink : Int64
+  la : Double
+  think : Double
+  glow : Int64
+  fg : Int64
+}
+
+fn orb_frame(g : view::View, look : OrbLook, size : Double) -> OrbFrame {
   let t = arc_tokens::tokens(g)
   let p = t.palette
   let dark = t.dark()
-  let c = size * 0.5
   let r = orb_radius(look, size)
   let lv = look.level()
   let tm = look.t()
   let listen = look.listen()
   let speak = look.speak()
   let calm = look.calm()
-  let out : Array[paint::Shape] = []
-  // The halo: discs of the ink, faint, growing out to 1.65 r.
-  let halo_a = 0.0052 + 0.006 * (listen + speak) * lv
-  for i in 0..<24 {
-    let k = 24 - i
-    out.push(disc(c, c, r * (1.0 + 0.65 * k.to_double() / 24.0), fade(p.foreground, halo_a * 14.0 / 24.0)))
-  }
   // Two ripple rings going out while it listens, stronger as the level rises.
+  let ripples : Array[(Double, Double)] = []
   if listen > 0.01 {
     for j in 0..<2 {
       let ph0 = tm / 1700.0 + j.to_double() * 0.5
       let ph = ph0 - ph0.floor()
       let a = (1.0 - ph) * (0.22 + 0.55 * lv) * listen * (1.0 - calm)
       if a > 0.005 {
-        out.push(ring(c, c, r * (1.06 + 0.3 * ph), fade(p.foreground, a * (if dark { 0.4 } else { 0.25 })), 1.5))
+        ripples.push((r * (1.06 + 0.3 * ph), a * (if dark { 0.4 } else { 0.25 })))
       }
     }
   }
-  // The body: the foreground ink lifted a fifth toward the ground, its outline wobbling with the voice (the bands
-  // weigh its lobes), desaturated toward the muted ink while muted.
-  let body_ink = arc_tokens::mix(arc_tokens::mix(p.foreground, 0.8, p.background), 1.0 - 0.3 * calm, p.text_muted)
-  let (b1, b2, b3) = look.bands()
-  let wob = (0.022 * listen + 0.018 * speak) * lv + 0.01 * look.think()
-  let ph = tm / 1000.0
+  OrbFrame::{
+    size,
+    r,
+    tm,
+    halo_a: (0.0052 + 0.006 * (listen + speak) * lv) * 14.0 / 24.0,
+    ripples,
+    ripple_ink: p.foreground,
+    // the foreground ink lifted a fifth toward the ground, desaturated toward the muted ink while muted
+    body_ink: arc_tokens::mix(arc_tokens::mix(p.foreground, 0.8, p.background), 1.0 - 0.3 * calm, p.text_muted),
+    bands: look.bands(),
+    wob: (0.022 * listen + 0.018 * speak) * lv + 0.01 * look.think(),
+    shade: if dark { 0.006 } else { 0.015 },
+    // the inner light takes the accent where the accent has a hue
+    light_ink: if t.accent == arc_tokens::ArcAccent::Neutral { 0xFFFFFFFFL } else { arc_tokens::mix(0xFFFFFFFFL, 0.4, p.accent) },
+    la: (0.031 + 0.013 * speak * lv) * (1.0 - 0.4 * calm),
+    think: look.think(),
+    glow: arc_tokens::mix(p.accent, 0.6, 0xFFFFFFFFL),
+    fg: p.foreground,
+  }
+}
+
+/// The pass's uniforms: (size, r, wobble, phase), (bands, halo alpha), (ripple 1 radius and alpha, ripple 2's),
+/// (body ink, light ink, light alpha, shade), (foreground, glow, think, band angle).
+fn orb_uniforms(g : view::View, look : OrbLook, size : Double) -> Array[Double] {
+  let f = orb_frame(g, look, size)
+  let (b1, b2, b3) = f.bands
+  let rip = fn(i : Int) -> (Double, Double) { if i < f.ripples.length() { f.ripples[i] } else { (0.0, 0.0) } }
+  let (r1, a1) = rip(0)
+  let (r2, a2) = rip(1)
+  let (_, _, _, ba) = arc_shaders::rgba01(f.body_ink)
+  [
+    size, f.r, f.wob, f.tm / 1000.0,
+    b1, b2, b3, f.halo_a,
+    r1, a1, r2, a2,
+    arc_shaders::pack_rgb(f.body_ink), arc_shaders::pack_rgb(f.light_ink), f.la, f.shade,
+    arc_shaders::pack_rgb(f.fg), arc_shaders::pack_rgb(f.glow), f.think, f.tm / 1600.0 * arc_parts::tau,
+    ba, 0.0, 0.0, 0.0,
+  ]
+}
+
+/// The orb as one GPU pass, every layer a smooth field of the distance from its centre (premultiplied out):
+/// - the halo: the ink at `halo_a` a layer, as many layers over a point as the 24 discs out to 1.65 r reach it;
+/// - two ripple rings 1.5 pt wide, antialiased;
+/// - the body: its outline r · (1 + wob · Σ bands · sin(lobe · angle + phase)), antialiased to the pixel;
+/// - its shading (14 white layers about (−0.08 r, −0.12 r) out to 0.85 r) and its light (28 layers about
+///   (−0.3 r, −0.34 r) out to 0.48 r + 1 pt), each a continuous count of the layers over the point;
+/// - the thinking band: two arcs round 0.84 r (1.3 rad, 0.14 r wide, the glow; 0.8 rad, 0.07 r wide, white).
+pub let orb_glsl : String =
+#|vec4 vo_over(vec4 d, vec3 c, float a) {
+#|  return vec4(c * a, a) + d * (1.0 - a);
+#|}
+#|float vo_layers(float a, float n) {
+#|  return 1.0 - pow(1.0 - a, max(n, 0.0));
+#|}
+#|float vo_arc(float d, float ang, float rad, float wid, float from, float sweep, float k) {
+#|  float mid = from + sweep * 0.5;
+#|  float da = abs(mod(ang - mid + 3.14159265, 6.28318531) - 3.14159265);
+#|  float along = (sweep * 0.5 - da) * rad;
+#|  float across = wid * 0.5 - abs(d - rad);
+#|  return clamp(min(along, across) * k + 0.5, 0.0, 1.0);
+#|}
+#|vec4 invar_frag(vec2 uv) {
+#|  vec4 u0 = invar_u(0);
+#|  vec4 u1 = invar_u(1);
+#|  vec4 u2 = invar_u(2);
+#|  vec4 u3 = invar_u(3);
+#|  vec4 u4 = invar_u(4);
+#|  vec4 u5 = invar_u(5);
+#|  float sz = u0.x;
+#|  float r = max(u0.y, 0.001);
+#|  float k = invar_res.x / max(sz, 1.0);
+#|  vec2 p = uv * sz;
+#|  vec2 c = vec2(sz * 0.5);
+#|  vec2 dv = p - c;
+#|  float d = length(dv);
+#|  float ang = atan(dv.y, dv.x);
+#|  if (ang < 0.0) { ang = ang + 6.283185307179586; }
+#|  vec3 fg = iv_unpack(u4.x);
+#|  vec4 o = vec4(0.0);
+#|  // the halo
+#|  float hn = clamp((1.65 - d / r) / 0.65 * 24.0, 0.0, 24.0);
+#|  o = vo_over(o, fg, vo_layers(u1.w, hn));
+#|  // the ripples
+#|  o = vo_over(o, fg, u2.y * clamp((0.75 - abs(d - u2.x)) * k + 0.5, 0.0, 1.0));
+#|  o = vo_over(o, fg, u2.w * clamp((0.75 - abs(d - u2.z)) * k + 0.5, 0.0, 1.0));
+#|  // the body
+#|  float ph = u0.w;
+#|  float w = 1.0 + u0.z * (u1.x * sin(2.0 * ang + ph * 1.7) + u1.y * sin(3.0 * ang - ph * 2.3) + u1.z * sin(5.0 * ang + ph * 3.1));
+#|  float body = clamp((r * w - d) * k + 0.5, 0.0, 1.0);
+#|  o = vo_over(o, iv_unpack(u3.x), body * u5.x);
+#|  // the shading
+#|  float ds = length(p - (c + vec2(-0.08, -0.12) * r)) / r;
+#|  o = vo_over(o, vec3(1.0), vo_layers(u3.w, min((0.85 - ds) / 0.55 * 14.0, 14.0)));
+#|  // the light
+#|  float dl = length(p - (c + vec2(-0.3, -0.34) * r));
+#|  o = vo_over(o, iv_unpack(u3.y), vo_layers(u3.z, min((1.0 - (dl - 1.0) / (0.48 * r)) * 28.0, 28.0)));
+#|  // the thinking band
+#|  if (u4.z > 0.01) {
+#|    float a0 = mod(u4.w, 6.283185307179586);
+#|    o = vo_over(o, iv_unpack(u4.y), 0.20 * u4.z * vo_arc(d, ang, r * 0.84, r * 0.14, a0, 1.3, k));
+#|    o = vo_over(o, vec3(1.0), 0.28 * u4.z * vo_arc(d, ang, r * 0.84, r * 0.07, a0 + 0.25, 0.8, k));
+#|  }
+#|  return o;
+#|}
+#|
+
+/// The orb's layers where no shader runs, each field a few discs standing in for the pass's smooth one (as dense in
+/// total): the halo, the ripples, the body (its outline wobbling with the voice), its shading and its light.
+fn orb_shapes(g : view::View, look : OrbLook, size : Double) -> Array[paint::Shape] {
+  let f = orb_frame(g, look, size)
+  let c = size * 0.5
+  let r = f.r
+  let out : Array[paint::Shape] = []
+  // (n discs at alpha a' stand for m at a: 1 − (1 − a')^n = 1 − (1 − a)^m)
+  let thin = fn(a : Double, m : Double, n : Double) -> Double { 1.0 - (1.0 - arc_parts::clamp01(a)).pow(m / n) }
+  let halo_n = 6
+  for i in 0..<halo_n {
+    let k = (halo_n - i).to_double() / halo_n.to_double()
+    out.push(disc(c, c, r * (1.0 + 0.65 * k), fade(f.fg, thin(f.halo_a, 24.0, halo_n.to_double()))))
+  }
+  for rp in f.ripples {
+    let (rr, a) = rp
+    out.push(ring(c, c, rr, fade(f.ripple_ink, a), 1.5))
+  }
+  let (b1, b2, b3) = f.bands
+  let ph = f.tm / 1000.0
   let pts : Array[Double] = []
   for i in 0..<96 {
     let a = i.to_double() * arc_parts::tau / 96.0
-    let w = 1.0 + wob * (b1 * (2.0 * a + ph * 1.7).sin() + b2 * (3.0 * a - ph * 2.3).sin() + b3 * (5.0 * a + ph * 3.1).sin())
+    let w = 1.0 + f.wob * (b1 * (2.0 * a + ph * 1.7).sin() + b2 * (3.0 * a - ph * 2.3).sin() + b3 * (5.0 * a + ph * 3.1).sin())
     pts.push(c + r * w * a.cos())
     pts.push(c + r * w * a.sin())
   }
-  out.push(paint::shape_of([(pts, true)], fill=body_ink))
-  // The shading: the middle and the lit side a touch lighter than the rim.
-  let shade = if dark { 0.006 } else { 0.015 }
-  for i in 0..<14 {
-    let k = 1.0 - i.to_double() / 14.0
-    out.push(disc(c - r * 0.08, c - r * 0.12, r * (0.3 + 0.55 * k), fade(0xFFFFFFFFL, shade)))
+  out.push(paint::shape_of([(pts, true)], fill=f.body_ink))
+  let shade_n = 4
+  for i in 0..<shade_n {
+    let k = 1.0 - i.to_double() / shade_n.to_double()
+    out.push(disc(c - r * 0.08, c - r * 0.12, r * (0.3 + 0.55 * k), fade(0xFFFFFFFFL, thin(f.shade, 14.0, shade_n.to_double()))))
   }
-  // The light: soft discs up and to the left, in white (the inner light takes the accent where the accent has a hue),
-  // brighter as it speaks.
-  let light_ink = if t.accent == arc_tokens::ArcAccent::Neutral { 0xFFFFFFFFL } else { arc_tokens::mix(0xFFFFFFFFL, 0.4, p.accent) }
-  let la = (0.031 + 0.013 * speak * lv) * (1.0 - 0.4 * calm)
-  for i in 0..<28 {
-    let k = 1.0 - i.to_double() / 28.0
-    out.push(disc(c - r * 0.3, c - r * 0.34, r * 0.48 * k + 1.0, fade(light_ink, la)))
+  let light_n = 7
+  for i in 0..<light_n {
+    let k = 1.0 - i.to_double() / light_n.to_double()
+    out.push(disc(c - r * 0.3, c - r * 0.34, r * 0.48 * k + 1.0, fade(f.light_ink, thin(f.la, 28.0, light_n.to_double()))))
   }
   out
 }

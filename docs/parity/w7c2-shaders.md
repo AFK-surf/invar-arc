@@ -59,7 +59,7 @@ the ink stirred, two mails falling into the hole, a spoiler blown open, the sand
 | Mesh inspector corners | bar 24 pt (reference 16), first and last swatch 14 pt in (reference 22), base button 17 pt | Invar's craft gate: a round 40 pt button 4 pt inside a corner wants a 24 pt corner, and the swatches sit concentric in it (40 pt cells spread across instead of flex cells). The bottom buttons take 8 pt corners, concentric 16 pt inside the card's 24. |
 | Mesh icons | a palette icon for the custom colour (reference: a pipette), refresh for Randomize (reference: shuffle) | `invar/icons` has neither glyph; adding them is an upstream change of its own. |
 | Mesh handles | clamped 22 pt inside the canvas (reference 14.5) | The dot's shadow must not be cut by the canvas's clip (craft gate). |
-| Save PNG | shown, disabled | A PNG needs the picture read back from the GPU, which Invar's shader targets do not offer; the reference also shows it disabled without WebGL. |
+| Save PNG | works where the mesh is drawn on the GPU | The design drawn once more 2400 pixels wide into a texture of its own, read back as a PNG (`ui::ShaderTarget::encode_png`, Wave 9B), saved as `gradient-mesh.png` and handed to `on_png`. Without GPU shaders it is disabled, as the reference's without WebGL. |
 | Hide all | 12 pt corner (reference 14) | Concentric 12 pt inside the card's 24 pt corner. |
 | Ink, black hole, sand | captured at rest | The references are WebGL-less fallbacks; our pictures are the GPU paths at rest. The running effects are in the overview. |
 

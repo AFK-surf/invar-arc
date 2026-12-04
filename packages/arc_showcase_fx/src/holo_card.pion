@@ -1,6 +1,8 @@
 // HoloCard: a collectible card that leans toward the pointer in real 3D (`ui::perspective_3d`: the whole card, its face
 // and the light on it drawn into one GPU layer and laid on the screen as one perspective-correct quad) with a
-// holographic foil, a glitter layer and a glare that follow the angle; with a back, a click or Enter / Space spins it
+// holographic foil, a glitter layer and a glare that follow the angle, blended on the face itself as the W3C model does
+// (`color-dodge` for the foil, `overlay` for the glitter and the glare) by one GPU pass over the face drawn offscreen
+// (`ui::capture_node_snapshot`; plain layers where no shader runs); with a back, a click or Enter / Space spins it
 // half a turn toward the side pressed to show the other face.
 //
 // The card keeps a 5:7 ratio inside at most `width` points (300 by default) and clips its faces to 22 pt corners with a
@@ -11,11 +13,15 @@
 // a spring with a little bounce and the foil sweeps across mid spin. At rest the card is flat and is drawn in place with
 // no layer at all. Reduced motion removes the tilt, the spin and the glitter: one face fades out and the other in (words
 // never fade over words). With no back it is
-// a tilt-only card, not a button. `intensity` (0 … 1) scales the foil, glitter and glare. `gyroscope` is kept for the
-// specification's surface: no host reports device tilt to a view, so touch screens tilt by the finger instead.
+// a tilt-only card, not a button. `intensity` (0 … 1) scales the foil, glitter and glare. With `gyroscope` the card
+// follows the device's tilt where the host reports one (`ui::TiltStream`: phones and tablets; asked again on a tap, where
+// permission comes with a gesture) whenever no pointer is over it, the lean at most `max_tilt` at 30° of device tilt;
+// elsewhere (desktops: the stream is unavailable) and with reduced motion it follows the pointer or a finger alone.
+// The stream is event driven: nothing reads the clock while the device is still.
 
 import "arc_fx"
 import "arc_parts"
+import "arc_shaders"
 import "arc_tokens"
 import "motion"
 import "paint"
@@ -57,6 +63,148 @@ pub fn holo_shine(tx : Double, ty : Double) -> Double {
   0.35 + 0.65 * m
 }
 
+/// The device tilt (radians) that leans the card all the way: 30°.
+let holo_tilt_rad : Double = 0.5235987755982988
+
+/// What the light pass is told for a face `w` × `h` points leaning `tx`, `ty` (shares of the most), lit at `lx`, `ly`
+/// (shares of the face), spun `spin` radians, with `shine` (intensity in) and the glitter on or off, as three vec4s:
+/// (w, h, shine, glitter), (light x, light y, foil x, foil y), (hue turn in degrees, glitter x, glitter y, 0). The foil
+/// slides with the light and half its box each half turn (so it sweeps across mid spin), its hue turns with the lean
+/// (±30°), and the glitter drifts 12 pt against the lean.
+pub fn holo_uniforms(w : Double, h : Double, tx : Double, ty : Double, lx : Double, ly : Double, spin : Double, shine : Double, glitter : Bool) -> Array[Double] {
+  let sweep = spin / (arc_parts::tau * 0.5) * 0.5
+  [w, h, shine, if glitter { 1.0 } else { 0.0 }, lx, ly, lx + sweep, ly, (tx - ty) * 30.0, -ty * 12.0, tx * 12.0, 0.0]
+}
+
+/// The holographic light on a face (`invar_tex0`: the face drawn offscreen, premultiplied), as the W3C compositing
+/// model blends it: a pastel foil (a repeating 118° gradient of five OKLCH stops every 35 %, mixed in OKLab, its box
+/// 260 % of the face, hue-rotated) by `color-dodge` at shine × 0.24 under a radial mask (whole to 10 % of the way to
+/// the farthest corner, 0.35 from 70 %); then 120 pt tiled glitter specks by `overlay` at shine × 0.55, gone by 55 %
+/// of the way from the light; then a glare (white 0.36 at the light, 0.1 at 32 %, black 0.14 at the farthest corner)
+/// by `overlay` at shine. Dark parts stay dark (a dodge of black is black), light ones open up. What it returns is that
+/// result as one layer over the face (alpha the layers' union): drawn over the live face it gives the blend exactly.
+pub let holo_glsl : String =
+#|vec3 hc_srgb(vec3 lab) {
+#|  float l1 = lab.x + 0.3963377774 * lab.y + 0.2158037573 * lab.z;
+#|  float m1 = lab.x - 0.1055613458 * lab.y - 0.0638541728 * lab.z;
+#|  float s1 = lab.x - 0.0894841775 * lab.y - 1.2914855480 * lab.z;
+#|  float l = l1 * l1 * l1;
+#|  float m = m1 * m1 * m1;
+#|  float s = s1 * s1 * s1;
+#|  vec3 lin = vec3(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s, -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s, -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s);
+#|  lin = clamp(lin, 0.0, 1.0);
+#|  vec3 lo = lin * 12.92;
+#|  vec3 hi = 1.055 * pow(lin, vec3(1.0 / 2.4)) - 0.055;
+#|  return mix(lo, hi, step(vec3(0.0031308), lin));
+#|}
+#|vec3 hc_stop(float i) {
+#|  if (i < 0.5) { return vec3(0.80, 0.046985, -0.017101); }
+#|  if (i < 1.5) { return vec3(0.86, 0.015391, 0.042286); }
+#|  if (i < 2.5) { return vec3(0.88, -0.038971, 0.0225); }
+#|  if (i < 3.5) { return vec3(0.84, -0.034472, -0.028925); }
+#|  if (i < 4.5) { return vec3(0.80, 0.017101, -0.046985); }
+#|  return vec3(0.80, 0.046985, -0.017101);
+#|}
+#|vec3 hc_hue(vec3 c, float deg) {
+#|  float a = deg * 0.017453292519943295;
+#|  float co = cos(a);
+#|  float si = sin(a);
+#|  return clamp(vec3(
+#|    c.x * (0.213 + co * 0.787 - si * 0.213) + c.y * (0.715 - co * 0.715 - si * 0.715) + c.z * (0.072 - co * 0.072 + si * 0.928),
+#|    c.x * (0.213 - co * 0.213 + si * 0.143) + c.y * (0.715 + co * 0.285 + si * 0.140) + c.z * (0.072 - co * 0.072 - si * 0.283),
+#|    c.x * (0.213 - co * 0.213 - si * 0.787) + c.y * (0.715 - co * 0.715 + si * 0.715) + c.z * (0.072 + co * 0.928 + si * 0.072)), 0.0, 1.0);
+#|}
+#|vec3 hc_dodge(vec3 b, vec3 s) {
+#|  vec3 d = min(vec3(1.0), b / max(vec3(1.0) - s, vec3(0.00001)));
+#|  d = mix(d, vec3(1.0), step(vec3(0.99999), s));
+#|  return mix(d, vec3(0.0), step(b, vec3(0.0)));
+#|}
+#|vec3 hc_overlay(vec3 b, vec3 s) {
+#|  vec3 lo = 2.0 * b * s;
+#|  vec3 hi = vec3(1.0) - 2.0 * (vec3(1.0) - b) * (vec3(1.0) - s);
+#|  return mix(lo, hi, step(vec3(0.5), b));
+#|}
+#|float hc_far(vec2 c, vec2 sz) {
+#|  vec2 d = max(c, sz - c);
+#|  return max(length(d), 0.001);
+#|}
+#|float hc_speck(vec2 q, vec2 c, float r, float k) {
+#|  vec2 d = mod(q - c + 60.0, 120.0) - 60.0;
+#|  return clamp((r - length(d)) * k + 0.5, 0.0, 1.0);
+#|}
+#|vec4 invar_frag(vec2 uv) {
+#|  vec4 u0 = invar_u(0);
+#|  vec4 u1 = invar_u(1);
+#|  vec4 u2 = invar_u(2);
+#|  vec2 sz = u0.xy;
+#|  vec2 p = uv * sz;
+#|  float k = invar_res.x / max(sz.x, 1.0);
+#|  float shine = u0.z;
+#|  vec4 face = invar_tex0(uv);
+#|  if (face.w < 0.002) { return vec4(0.0); }
+#|  vec3 b0 = face.xyz / face.w;
+#|  vec2 lp = u1.xy * sz;
+#|  // the foil
+#|  vec2 gsz = sz * 2.6;
+#|  vec2 gtl = (sz - gsz) * u1.zw;
+#|  vec2 dir = vec2(0.882948, 0.469472);
+#|  float glen = gsz.x * 0.882948 + gsz.y * 0.469472;
+#|  float t = dot(p - gtl - gsz * 0.5, dir) / glen + 0.5;
+#|  float st = fract(t / 0.35) * 5.0;
+#|  float si = floor(st);
+#|  vec3 foil = hc_hue(hc_srgb(mix(hc_stop(si), hc_stop(si + 1.0), st - si)), u2.x);
+#|  float fd = length(p - lp) / hc_far(lp, sz);
+#|  float fm = fd <= 0.1 ? 1.0 : (fd >= 0.7 ? 0.35 : mix(1.0, 0.35, (fd - 0.1) / 0.6));
+#|  float a1 = clamp(shine * 0.24 * fm, 0.0, 1.0);
+#|  vec3 b1 = mix(b0, hc_dodge(b0, foil), a1);
+#|  // the glitter
+#|  vec2 go = vec2(-24.0, -24.0) + u2.yz;
+#|  vec2 q = p - go;
+#|  float cov = 0.0;
+#|  cov = max(cov, hc_speck(q, vec2(7.0, 12.0), 0.8, k));
+#|  cov = max(cov, hc_speck(q, vec2(31.0, 5.0), 0.6, k));
+#|  cov = max(cov, hc_speck(q, vec2(52.0, 22.0), 1.0, k));
+#|  cov = max(cov, hc_speck(q, vec2(88.0, 9.0), 0.7, k));
+#|  cov = max(cov, hc_speck(q, vec2(109.0, 31.0), 0.9, k));
+#|  cov = max(cov, hc_speck(q, vec2(18.0, 44.0), 0.6, k));
+#|  cov = max(cov, hc_speck(q, vec2(44.0, 58.0), 0.8, k));
+#|  cov = max(cov, hc_speck(q, vec2(71.0, 41.0), 0.6, k));
+#|  cov = max(cov, hc_speck(q, vec2(96.0, 63.0), 1.0, k));
+#|  cov = max(cov, hc_speck(q, vec2(9.0, 79.0), 0.9, k));
+#|  cov = max(cov, hc_speck(q, vec2(36.0, 92.0), 0.6, k));
+#|  cov = max(cov, hc_speck(q, vec2(62.0, 81.0), 0.8, k));
+#|  cov = max(cov, hc_speck(q, vec2(82.0, 101.0), 0.6, k));
+#|  cov = max(cov, hc_speck(q, vec2(113.0, 88.0), 0.8, k));
+#|  cov = max(cov, hc_speck(q, vec2(24.0, 113.0), 0.7, k));
+#|  cov = max(cov, hc_speck(q, vec2(57.0, 111.0), 0.9, k));
+#|  cov = max(cov, hc_speck(q, vec2(100.0, 116.0), 0.6, k));
+#|  cov = max(cov, hc_speck(q, vec2(76.0, 70.0), 0.5, k));
+#|  vec2 gb = sz + 48.0;
+#|  vec2 gc = u1.xy * gb;
+#|  float gd = length(q - gc) / hc_far(gc, gb);
+#|  float a2 = clamp(u0.w * shine * 0.55 * cov * clamp(1.0 - gd / 0.55, 0.0, 1.0), 0.0, 1.0);
+#|  vec3 b2 = mix(b1, hc_overlay(b1, vec3(1.0)), a2);
+#|  // the glare
+#|  float d3 = clamp(length(p - lp) / hc_far(lp, sz), 0.0, 1.0);
+#|  float ga = 0.0;
+#|  float gl = 1.0;
+#|  if (d3 <= 0.32) {
+#|    ga = mix(0.36, 0.1, d3 / 0.32);
+#|  } else {
+#|    float f3 = (d3 - 0.32) / 0.68;
+#|    ga = mix(0.1, 0.14, f3);
+#|    gl = mix(0.1, 0.0, f3) / ga;
+#|  }
+#|  vec3 gcol = hc_srgb(vec3(gl, 0.0, 0.0));
+#|  float a3 = clamp(shine * ga, 0.0, 1.0);
+#|  vec3 b3 = mix(b2, hc_overlay(b2, gcol), a3);
+#|  // as one layer over the face: (1 - A) b0 + C = b3
+#|  float aa = 1.0 - (1.0 - a1) * (1.0 - a2) * (1.0 - a3);
+#|  vec3 c = clamp(b3 - (1.0 - aa) * b0, vec3(0.0), vec3(aa));
+#|  return vec4(c, aa) * face.w;
+#|}
+#|
+
 /// A holo card in `parent`: `front` draws the face (filling the card), `back` (if any) the other side.
 pub fn holo_card_node(
   parent : view::View,
@@ -72,7 +220,6 @@ pub fn holo_card_node(
   width~ : Double = 300.0,
   loc~ : String = "",
 ) -> view::View {
-  let _ = gyroscope
   let has_back = back is Some(_)
   let (is_flipped, set_flipped) = arc_parts::owned_state(flipped, default_flipped, on_flipped_change)
   // The lean (shares of `max_tilt`, -1 … 1), the light (shares of the card, 0 … 1), the spin (radians: whole half
@@ -86,8 +233,10 @@ pub fn holo_card_node(
   let fade = motion::NodeWay::new(if signals::untracked(is_flipped) { 1.0 } else { 0.0 })
   parent.box(loc=loc, fn(root : view::View) -> Unit {
     let m_now = fn() -> arc_tokens::ArcMotion { arc_parts::tokens_now(root).motion }
-    let tilt_spring = motion::motion_spring(0.45, bounce=0.18)
-    let light_spring = motion::motion_spring(0.7, bounce=0.0)
+    // (the lean and the light are shares, 0 … 1 of the card: they rest within a thousandth of one, a third of a point,
+    // never the spring's default hundredth, a jump of 3 pt in the glare as it settles)
+    let tilt_spring = motion::motion_spring(0.45, bounce=0.18, threshold=0.001)
+    let light_spring = motion::motion_spring(0.7, bounce=0.0, threshold=0.001)
     let size = fn() -> (Double, Double) { arc_fx::laid(root) }
     let _ = root
     .width(view::Live::Is(Some(width)))
@@ -129,11 +278,19 @@ pub fn holo_card_node(
     }
     let rest = fn() -> Unit {
       let m = m_now()
-      tilt_x.go(root, 0.0, tilt_spring)
-      tilt_y.go(root, 0.0, tilt_spring)
-      light_x.go(root, 0.5, light_spring)
-      light_y.go(root, 0.5, light_spring)
-      lift.go(root, 0.0, m.smooth)
+      if m.reduced {
+        tilt_x.put(0.0)
+        tilt_y.put(0.0)
+        light_x.put(0.5)
+        light_y.put(0.5)
+        lift.put(0.0)
+      } else {
+        tilt_x.go(root, 0.0, tilt_spring)
+        tilt_y.go(root, 0.0, tilt_spring)
+        light_x.go(root, 0.5, light_spring)
+        light_y.go(root, 0.5, light_spring)
+        lift.go(root, 0.0, m.smooth)
+      }
     }
     let _ = root.on_pointer_moved(fn() -> Unit {
       match root.pointer_here() {
@@ -146,8 +303,55 @@ pub fn holo_card_node(
         rest()
       }
     }, at_start=false)
+    // The device's tilt, where the host reports one: the lean and the light follow it while no pointer is over the
+    // card (no lift: nothing came near), and rest when it stops coming; started again on a press (a gesture may be what
+    // grants it). Reduced motion stops it.
+    let tilt : Option[ui::TiltStream] = if gyroscope { Some(ui::TiltStream::new(smoothing=0.5)) } else { None }
+    let ask_tilt = fn() -> Unit {
+      match tilt {
+        Some(ts) =>
+        if !m_now().reduced && !signals::untracked(fn() -> Bool { ts.is_active() }) {
+          let _ = ts.start()
+        }
+        None => ()
+      }
+    }
+    match tilt {
+      Some(ts) => {
+        ts.bind(root)
+        root.reacts(fn() -> Bool { arc_tokens::tokens(root).motion.reduced }, fn(reduced : Bool) -> Unit {
+          if reduced {
+            ts.stop()
+          } else {
+            let _ = ts.start()
+          }
+        }, at_start=true)
+        root.reacts(fn() -> Option[(Double, Double)] {
+          if !ts.is_active() || root.pointed() {
+            return None
+          }
+          let smp = ts.sample()
+          Some((smp.norm_x(max_rad=holo_tilt_rad), smp.norm_y(max_rad=holo_tilt_rad)))
+        }, fn(at : Option[(Double, Double)]) -> Unit {
+          match at {
+            Some((gx, gy)) => {
+              tilt_y.go(root, gx, tilt_spring)
+              tilt_x.go(root, gy, tilt_spring)
+              light_x.go(root, 0.5 + gx * 0.5, light_spring)
+              light_y.go(root, 0.5 - gy * 0.5, light_spring)
+            }
+            None =>
+            if !signals::untracked(fn() -> Bool { root.pointed() }) {
+              rest()
+            }
+          }
+        }, at_start=false)
+      }
+      None => ()
+    }
     // Flip half a turn toward the side pressed (`dir` 1: the right edge goes away).
     let flip = fn(dir : Double) -> Unit {
+      ask_tilt()
       if !has_back {
         return
       }
@@ -252,8 +456,9 @@ pub fn holo_card_node(
         (w * 0.05, h * 0.03, w * 0.05, h * 0.03)
       }))
       .radius(view::Live::Is(holo_radius))
-      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(sh).palette.surface_raised }))
-      .shadow_outside(view::Live::Is(true))
+      // (no ground of its own and the shadow under it too: as the card turns edge-on its soft shadow shows beside it,
+      // never a flat face)
+      .shadow_outside(view::Live::Is(false))
       .shadow(view::Live::By(fn() -> (Double, Double, Int64) {
         let dark = arc_tokens::tokens(sh).dark()
         (24.0, 18.0, arc_tokens::faded(0x000000FFL, if dark { 0.45 } else { 0.18 }))
@@ -264,6 +469,7 @@ pub fn holo_card_node(
       }))
     })
     // The card: one subtree drawn as one 3D quad while it leans, spins or lifts; in place when flat.
+    let pass = arc_shaders::gpu_pass(holo_glsl)
     let _ = root.box(fn(card : view::View) -> Unit {
       let _ = card.over(view::Live::Is(true)).points(view::Live::Is(false)).radius(view::Live::Is(holo_radius))
       ui::perspective_3d(card, fn() -> ui::Perspective3D {
@@ -278,40 +484,55 @@ pub fn holo_card_node(
         // (flat: the identity, drawn in place with no layer; else the quad's own corners cut at the faces' radius)
         ui::Perspective3D::of(rotate_x=rx, rotate_y=ry, translate_z=tz, perspective=holo_perspective, radius=if flat { -1.0 } else { holo_radius })
       })
+      // Whether face `is_back` shows now (alpha) and whether it is laid out at all: the reduced-motion cross fade (one
+      // face out, then the other in: words never fade over words), else the face toward the viewer.
+      let face_alpha = fn(v : view::View, is_back : Bool) -> Double {
+        if arc_tokens::tokens(v).motion.reduced {
+          let k = arc_parts::clamp01(fade.shown(root))
+          if is_back { arc_parts::clamp01(k * 2.0 - 1.0) } else { arc_parts::clamp01(1.0 - k * 2.0) }
+        } else if back_shows() == is_back {
+          1.0
+        } else {
+          0.0
+        }
+      }
+      let face_gone = fn(v : view::View, is_back : Bool) -> Bool {
+        if arc_tokens::tokens(v).motion.reduced {
+          let k = fade.shown(root)
+          if is_back { k <= 0.5 } else { k > 0.5 }
+        } else {
+          back_shows() != is_back
+        }
+      }
       let draw_face = fn(is_back : Bool, content : (view::View) -> Unit) -> Unit {
-        let _ = card.box(fn(f : view::View) -> Unit {
+        let shell = card.box(fn(f : view::View) -> Unit {
           let _ = f
+          .over(view::Live::Is(true))
+          .alpha(view::Live::By(fn() -> Double { face_alpha(f, is_back) }))
+          .laid_nowhere(view::Live::By(fn() -> Bool { face_gone(f, is_back) }))
+        })
+        let fv = shell.box(fn(c : view::View) -> Unit {
+          let _ = c
           .over(view::Live::Is(true))
           .clips(view::Live::Is(true))
           .radius(view::Live::Is(holo_radius))
-          .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(f).palette.surface_raised }))
-          .alpha(view::Live::By(fn() -> Double {
-            if arc_tokens::tokens(f).motion.reduced {
-              // one face out, then the other in: words never fade over words
-              let k = arc_parts::clamp01(fade.shown(root))
-              if is_back { arc_parts::clamp01(k * 2.0 - 1.0) } else { arc_parts::clamp01(1.0 - k * 2.0) }
-            } else if back_shows() == is_back {
-              1.0
-            } else {
-              0.0
-            }
-          }))
-          // The hidden face is neither drawn nor read out.
-          .laid_nowhere(view::Live::By(fn() -> Bool {
-            if arc_tokens::tokens(f).motion.reduced {
-              let k = fade.shown(root)
-              if is_back { k <= 0.5 } else { k > 0.5 }
-            } else {
-              back_shows() != is_back
-            }
-          }))
-          let _ = f.box(fn(c : view::View) -> Unit {
-            let _ = c.over(view::Live::Is(true))
-            content(c)
-          })
-          holo_light(f, root, lean, fn() -> (Double, Double) { (light_x.shown(root), light_y.shown(root)) }, fn() -> Double {
+          .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(c).palette.surface_raised }))
+          content(c)
+        })
+        // The light over it: a layer of its own beside the face, so the face can be drawn offscreen without it.
+        let _ = card.box(fn(lt : view::View) -> Unit {
+          let _ = lt
+          .over(view::Live::Is(true))
+          .points(view::Live::Is(false))
+          .clips(view::Live::Is(true))
+          .radius(view::Live::Is(holo_radius))
+          .alpha(view::Live::By(fn() -> Double { face_alpha(lt, is_back) }))
+          .laid_nowhere(view::Live::By(fn() -> Bool { face_gone(lt, is_back) }))
+          holo_light(lt, fv, root, lean, fn() -> (Double, Double) { (light_x.shown(root), light_y.shown(root)) }, fn() -> Double {
             arc_parts::clamp01(intensity())
-          }, spin, is_back)
+          }, spin, is_back, pass, fn() -> Bool { !face_gone(lt, is_back) }, fn() -> Bool { face_alpha(lt, is_back) == 1.0 }, fn() -> Bool {
+            tilt_x.goes(root) || tilt_y.goes(root) || light_x.goes(root) || light_y.goes(root) || spin.goes(root) || fade.goes(root)
+          })
         })
       }
       draw_face(false, front)
@@ -326,105 +547,196 @@ pub fn holo_card_node(
   })
 }
 
-/// The foil, the glitter and the glare over a face `f` of the card held by `root`, and its light rim.
+#derive(Eq)
+struct HoloCaptureKey {
+  w : Double
+  h : Double
+  scale : Double
+  dark : Bool
+  palette : arc_tokens::ArcPalette
+  density : arc_tokens::ArcDensity
+}
+
+/// The foil, the glitter and the glare over a face `fv` of the card held by `root`, drawn in `f` (a layer over the face,
+/// clipped like it), and its light rim. Where a shader runs: the face drawn offscreen (`ui::capture_node_snapshot`) and
+/// the three layers blended on it by `holo_glsl`. During motion each face reuses its source at the same size and
+/// palette. Once settled only the blended layer remains. Where the shader cannot draw, use the plain layers below.
 fn holo_light(
   f : view::View,
+  fv : view::View,
   root : view::View,
   lean : () -> (Double, Double),
   light : () -> (Double, Double),
   intensity : () -> Double,
   spin : motion::NodeWay,
   is_back : Bool,
+  pass : arc_parts::GpuPass,
+  visible : () -> Bool,
+  opaque : () -> Bool,
+  moving : () -> Bool,
 ) -> Unit {
   let size = fn() -> (Double, Double) { arc_fx::laid(f) }
   let shine = fn() -> Double {
     let (tx, ty) = lean()
     holo_shine(tx, ty) * intensity()
   }
-  // The foil: a pastel band sweeping across with the angle (and once more as the card spins), hue shifting.
-  let _ = f.box(fn(foil : view::View) -> Unit {
-    let _ = foil
-    .over(view::Live::Is(true))
-    .points(view::Live::Is(false))
-    // (a colour dodge lights the light parts and leaves the dark ones: drawn over, it is kept faint)
-    .alpha(view::Live::By(fn() -> Double { shine() * 0.07 }))
-    .gradient(
-      view::Live::By(fn() -> Option[paint::LinearGradient] {
-        let (tx, ty) = lean()
-        let sweep = spin.shown(root) / arc_parts::tau * 360.0
-        let hue = (tx - ty) * 0.5 + 0.5
-        let a = arc_fx::tint(0xF0BCD9FFL, hue, 0xB9E9C9FFL)
-        let b = arc_fx::tint(0xBFD3F2FFL, hue, 0xF2DDB7FFL)
-        Some(paint::linear_gradient(from=a, to=b, angle=118.0 + ty * 24.0 + sweep * 0.25))
-      }),
-    )
+  let canvas = arc_shaders::gpu_canvas(f)
+  let gpu_on = signals::signal(false)
+  let _ = f.box(fn(blend : view::View) -> Unit {
+    let _ = blend.over(view::Live::Is(true)).points(view::Live::Is(false))
+    let _ = canvas.show_in(blend)
   })
-  // The glitter: specks that sparkle round the light and drift against the lean (none where motion is reduced).
-  let _ = f.box(fn(g : view::View) -> Unit {
-    let _ = g
-    .over(view::Live::Is(true))
-    .points(view::Live::Is(false))
-    .shapes(
-      view::Live::By(fn() -> Array[paint::Shape] {
-        if arc_tokens::tokens(g).motion.reduced || is_back {
-          return []
-        }
-        let (w, h) = size()
-        if w <= 0.0 {
-          return []
-        }
-        let (tx, ty) = lean()
-        let (lx, ly) = light()
-        let gx = -ty * 12.0
-        let gy = tx * 12.0
-        // (gone by 55 % of the way to the corner farthest from the light)
-        let fx = arc_parts::dmax(lx, 1.0 - lx) * w
-        let fy = arc_parts::dmax(ly, 1.0 - ly) * h
-        let reach = arc_parts::dmax((fx * fx + fy * fy).sqrt() * 0.55, 1.0)
-        let k = shine() * 0.55
-        let out : Array[paint::Shape] = []
-        let mut oy = -24.0
-        while oy < h + 24.0 {
-          let mut ox = -24.0
-          while ox < w + 24.0 {
-            for s in glitter_tile {
-              let x = ox + s.0 + gx
-              let y = oy + s.1 + gy
-              if x >= 0.0 && y >= 0.0 && x <= w && y <= h {
-                let dx = x - lx * w
-                let dy = y - ly * h
-                let near = 1.0 - arc_parts::dmin((dx * dx + dy * dy).sqrt() / reach, 1.0)
-                let a = k * near
-                if a > 0.01 {
-                  out.push(dot_shape(x, y, s.2, arc_tokens::faded(0xFFFFFFFFL, a)))
+  let cached : signals::Ref[Option[ui::FrameSnapshot]] = ui::ref_new(None)
+  let cache_key : signals::Ref[Option[HoloCaptureKey]] = ui::ref_new(None)
+  let drop_face = fn() -> Unit {
+    if cached.v is Some(snap) {
+      snap.release()
+      cached.v = None
+    }
+  }
+  let _ = f.owns(drop_face)
+  let clear_light = fn() -> Unit {
+    canvas.drop()
+    if gpu_on.untracked() {
+      gpu_on.set(false)
+    }
+  }
+  f.reacts(fn() -> (Option[HoloCaptureKey], Bool, Bool, Array[Double]) {
+    if !visible() || signals::untracked(fn() -> Bool { pass.get(f) is None }) {
+      return (None, false, false, [])
+    }
+    let (w, h) = size()
+    if w < 1.0 || h < 1.0 {
+      return (None, false, false, [])
+    }
+    let (tx, ty) = lean()
+    let (lx, ly) = light()
+    let tokens = arc_tokens::tokens(f)
+    let key = HoloCaptureKey::{ w, h, scale: f.pixel_scale(), dark: tokens.dark(), palette: tokens.palette, density: tokens.density }
+    (Some(key), opaque(), moving(), holo_uniforms(w, h, tx, ty, lx, ly, spin.shown(root), shine(), !tokens.motion.reduced && !is_back))
+  }, fn(draw : (Option[HoloCaptureKey], Bool, Bool, Array[Double])) -> Unit {
+    let (key, opaque, moving, u) = draw
+    let invalid = match cached.v {
+      Some(snap) => !snap.is_live() || !snap.complete()
+      None => false
+    }
+    let changed = cache_key.v != key
+    if changed || invalid {
+      drop_face()
+      cache_key.v = key
+    }
+    if key is None || (!opaque && changed) {
+      clear_light()
+    }
+    // The mounted snapshot API inherits ancestor opacity. Keep the outgoing light during its fade,
+    // and use the plain incoming light until its face can be captured at full opacity.
+    if !opaque {
+      drop_face()
+      return
+    }
+    if cached.v is None {
+      cached.v = ui::capture_node_snapshot(fv)
+    }
+    let ok = match (pass.get(f), cached.v) {
+      (Some(sh), Some(snap)) => canvas.draw(sh, u[0], u[1], u, inputs=[snap.texture_id()])
+      _ => false
+    }
+    if !moving {
+      drop_face()
+    }
+    if !ok {
+      clear_light()
+    } else if !gpu_on.untracked() {
+      gpu_on.set(true)
+    }
+  }, at_start=true)
+  f.show(fn() -> Bool { !gpu_on.get() }, at_once=true, fn(fallback : view::View) -> Unit {
+    let _ = fallback.over(view::Live::Is(true)).points(view::Live::Is(false))
+    // The foil: a pastel band sweeping across with the angle (and once more as the card spins), hue shifting.
+    let _ = fallback.box(fn(foil : view::View) -> Unit {
+      let _ = foil
+      .over(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      // (a colour dodge lights the light parts and leaves the dark ones: drawn over, it is kept faint)
+      .alpha(view::Live::By(fn() -> Double { shine() * 0.07 }))
+      .gradient(
+        view::Live::By(fn() -> Option[paint::LinearGradient] {
+          let (tx, ty) = lean()
+          let sweep = spin.shown(root) / arc_parts::tau * 360.0
+          let hue = (tx - ty) * 0.5 + 0.5
+          let a = arc_fx::tint(0xF0BCD9FFL, hue, 0xB9E9C9FFL)
+          let b = arc_fx::tint(0xBFD3F2FFL, hue, 0xF2DDB7FFL)
+          Some(paint::linear_gradient(from=a, to=b, angle=118.0 + ty * 24.0 + sweep * 0.25))
+        }),
+      )
+    })
+    // The glitter: specks that sparkle round the light and drift against the lean (none where motion is reduced).
+    let _ = fallback.box(fn(g : view::View) -> Unit {
+      let _ = g
+      .over(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .shapes(
+        view::Live::By(fn() -> Array[paint::Shape] {
+          if arc_tokens::tokens(g).motion.reduced || is_back {
+            return []
+          }
+          let (w, h) = size()
+          if w <= 0.0 {
+            return []
+          }
+          let (tx, ty) = lean()
+          let (lx, ly) = light()
+          let gx = -ty * 12.0
+          let gy = tx * 12.0
+          // (gone by 55 % of the way to the corner farthest from the light)
+          let fx = arc_parts::dmax(lx, 1.0 - lx) * w
+          let fy = arc_parts::dmax(ly, 1.0 - ly) * h
+          let reach = arc_parts::dmax((fx * fx + fy * fy).sqrt() * 0.55, 1.0)
+          let k = shine() * 0.55
+          let out : Array[paint::Shape] = []
+          let mut oy = -24.0
+          while oy < h + 24.0 {
+            let mut ox = -24.0
+            while ox < w + 24.0 {
+              for s in glitter_tile {
+                let x = ox + s.0 + gx
+                let y = oy + s.1 + gy
+                if x >= 0.0 && y >= 0.0 && x <= w && y <= h {
+                  let dx = x - lx * w
+                  let dy = y - ly * h
+                  let near = 1.0 - arc_parts::dmin((dx * dx + dy * dy).sqrt() / reach, 1.0)
+                  let a = k * near
+                  if a > 0.01 {
+                    out.push(dot_shape(x, y, s.2, arc_tokens::faded(0xFFFFFFFFL, a)))
+                  }
                 }
               }
+              ox = ox + 120.0
             }
-            ox = ox + 120.0
+            oy = oy + 120.0
           }
-          oy = oy + 120.0
-        }
-        out
-      }),
-    )
-  })
-  // The glare: a soft light where the light is.
-  let _ = f.box(fn(gl : view::View) -> Unit {
-    let _ = gl
-    .over(view::Live::Is(true), edges=(None, None, None, None))
-    .points(view::Live::Is(false))
-    .radius(view::Live::By(fn() -> Double { let (w, _) = size(); w * 0.45 }))
-    .ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(0xFFFFFFFFL, shine() * 0.08) }))
-    .blur(view::Live::Is(40.0))
-    .over_at(
-      view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
-        let (w, h) = size()
-        let (lx, ly) = light()
-        (Some(lx * w - w * 0.45), Some(ly * h - w * 0.45), None, None)
-      }),
-    )
-    .width(view::Live::By(fn() -> Option[Double] { let (w, _) = size(); Some(w * 0.9) }))
-    .height(view::Live::By(fn() -> Option[Double] { let (w, _) = size(); Some(w * 0.9) }))
+          out
+        }),
+      )
+    })
+    // The glare: a soft light where the light is.
+    let _ = fallback.box(fn(gl : view::View) -> Unit {
+      let _ = gl
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+      .points(view::Live::Is(false))
+      .radius(view::Live::By(fn() -> Double { let (w, _) = size(); w * 0.45 }))
+      .ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(0xFFFFFFFFL, shine() * 0.08) }))
+      .blur(view::Live::Is(40.0))
+      .offset(
+        view::Live::By(fn() -> (Double, Double) {
+          let (w, h) = size()
+          let (lx, ly) = light()
+          (lx * w - w * 0.45, ly * h - w * 0.45)
+        }),
+      )
+      .width(view::Live::By(fn() -> Option[Double] { let (w, _) = size(); Some(w * 0.9) }))
+      .height(view::Live::By(fn() -> Option[Double] { let (w, _) = size(); Some(w * 0.9) }))
+    })
   })
   // The light rim inside the edge.
   let _ = f.box(fn(rim : view::View) -> Unit {
