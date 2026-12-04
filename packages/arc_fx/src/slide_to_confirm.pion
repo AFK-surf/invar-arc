@@ -1,0 +1,518 @@
+// Slide to confirm: a slider that confirms a deliberate action. The thumb pulls a liquid fill behind it: the fill's
+// tail follows on a softer spring and the bridge between them necks down as they pull apart, catching up as the thumb
+// slows. Pressing swells the thumb and the track round it; pulling past the end stretches the track on a rubber band.
+// Let go short of `threshold` and the thumb springs back with a small give; past it, the track draws into the thumb
+// from the left while the confirmed label slides in with the retreating edge, a spinner turns while the task is
+// pending, and the chevron's three points glide into a check as the thumb turns the success colour. A rejected task
+// puts the error label in the track in the danger colour until the next slide. Keys: arrows move a tenth, Page Up /
+// Down a quarter, Home returns, End confirms; holding Space or Enter glides the thumb to the end (let go early, it
+// springs back). Below 360 pt the track is 56 pt tall with the small type size, else 64 pt. An idle nudge teaches
+// the gesture (`hint`, never with reduced motion); reduced motion drops the liquid, the stretch and the morph.
+
+import "arc_parts"
+import "arc_tokens"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// Where a slide to confirm is.
+#derive(Eq)
+pub enum ArcSlidePhase {
+  Idle
+  Pending
+  Confirmed
+  Failed
+}
+
+/// How far the track stretches when pulled `over` points past its end (never past 28 pt).
+pub fn slide_rubber(over : Double) -> Double {
+  if over <= 0.0 { 0.0 } else { 28.0 * (1.0 - 1.0 / (over * 0.5 / 28.0 + 1.0)) }
+}
+
+/// The chevron's three points (of a 24 grid) glide into the check's as `k` goes 0 -> 1.
+pub fn chevron_to_check(k : Double) -> Array[(Double, Double)] {
+  let a = [(9.5, 6.0), (15.5, 12.0), (9.5, 18.0)]
+  let b = [(5.0, 12.5), (10.0, 17.0), (19.0, 7.0)]
+  let out : Array[(Double, Double)] = []
+  for i in 0..<3 {
+    out.push((a[i].0 + (b[i].0 - a[i].0) * k, a[i].1 + (b[i].1 - a[i].1) * k))
+  }
+  out
+}
+
+/// The liquid's outline from the track's start `x0` to the tail at `tail` (whole height `2r`), then a bridge necking
+/// down to the thumb at `head`: points round the shape, centre line at `cy`.
+pub fn liquid_outline(x0 : Double, tail : Double, head : Double, cy : Double, r : Double) -> Array[Double] {
+  let top : Array[(Double, Double)] = []
+  let bottom : Array[(Double, Double)] = []
+  let gap = head - tail
+  let pinch = arc_parts::clamp01(gap.abs() / 160.0) * 0.62
+  let n = 18
+  for i in 0..=n {
+    let u = i.to_double() / n.to_double()
+    let x = x0 + (head - x0) * u
+    let in_bridge = if gap > 1.0 && x > tail { arc_parts::clamp01((x - tail) / gap) } else { 0.0 }
+    let h = r * (1.0 - pinch * (in_bridge * 3.14159265).sin())
+    top.push((x, cy - h))
+    bottom.push((x, cy + h))
+  }
+  let out : Array[Double] = []
+  // The round end at the start, the top edge, the round head, the bottom edge back.
+  for i in 0..=8 {
+    let a = arc_parts::tau * 0.25 + arc_parts::tau * 0.5 * i.to_double() / 8.0
+    out.push(x0 + r * a.cos())
+    out.push(cy + r * a.sin())
+  }
+  for p in top {
+    out.push(p.0)
+    out.push(p.1)
+  }
+  for i in 1..<8 {
+    let a = -arc_parts::tau * 0.25 + arc_parts::tau * 0.5 * i.to_double() / 8.0
+    out.push(head + r * a.cos())
+    out.push(cy + r * a.sin())
+  }
+  for k in 0..<bottom.length() {
+    let p = bottom[bottom.length() - 1 - k]
+    out.push(p.0)
+    out.push(p.1)
+  }
+  out
+}
+
+/// A slide to confirm in `parent` named `label`. `on_confirm` is handed a task to settle (none: confirmed at once).
+pub fn slide_to_confirm_node(
+  parent : view::View,
+  label~ : () -> String = fn() -> String { "Slide to pay" },
+  confirmed_label~ : () -> String = fn() -> String { "Paid" },
+  pending_label~ : () -> String = fn() -> String { "Processing" },
+  error_label~ : () -> String = fn() -> String { "Payment failed, slide to retry" },
+  on_confirm? : (arc_parts::ArcTask) -> Unit,
+  on_phase~ : (ArcSlidePhase) -> Unit = fn(_p : ArcSlidePhase) -> Unit { () },
+  threshold~ : Double = 0.9,
+  reset_after~ : Double = 0.0,
+  hint~ : Bool = true,
+  disabled~ : () -> Bool = fn() -> Bool { false },
+  accent? : () -> Int64,
+  loc~ : String = "",
+) -> view::View {
+  let phase = signals::signal(ArcSlidePhase::Idle)
+  let failed_once = signals::signal(false)
+  let dragging = signals::signal(false)
+  let touched = ui::ref_new(false)
+  let epoch = ui::ref_new(0)
+  let due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+  // The thumb's place (0 .. travel, past it while stretched), the fill's tail, the press swell, the collapse.
+  let pos = motion::NodeWay::new(0.0)
+  let tail = motion::NodeWay::new(0.0)
+  let swell = motion::NodeWay::new(0.0)
+  let collapse = motion::NodeWay::new(0.0)
+  let morph = motion::NodeWay::new(0.0)
+  let size : signals::Ref[(Double, Double)] = ui::ref_new((0.0, 0.0))
+  let down_wx = ui::ref_new(0.0)
+  let down_at = ui::ref_new(0.0)
+  let said = signals::signal("")
+  let set_phase = fn(p : ArcSlidePhase) -> Unit {
+    if signals::untracked(fn() -> ArcSlidePhase { phase.get() }) != p {
+      phase.set(p)
+      on_phase(p)
+    }
+  }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let tall = fn() -> Double {
+      let (w, _) = laid(root)
+      if w > 0.0 && w < 360.0 { 56.0 } else { 64.0 }
+    }
+    let inset = 5.0
+    let thumb_d = fn() -> Double { tall() - inset * 2.0 }
+    let travel = fn() -> Double {
+      let (w, _) = laid(root)
+      arc_parts::dmax(w - thumb_d() - inset * 2.0, 1.0)
+    }
+    let reduced = fn() -> Bool { arc_tokens::tokens(root).motion.reduced }
+    let m_now = fn() -> arc_tokens::ArcMotion { arc_parts::tokens_now(root).motion }
+    let idle = fn() -> Bool { phase.get() == ArcSlidePhase::Idle || phase.get() == ArcSlidePhase::Failed }
+    let fill_ink = fn() -> Int64 {
+      match accent {
+        Some(f) => f()
+        None => arc_tokens::tokens(root).palette.control_fill
+      }
+    }
+    // Move the thumb to `x` (points from the start): the thumb on a stiff spring, the tail on a soft one.
+    let move_to = fn(x : Double, by_hand : Bool) -> Unit {
+      let m = m_now()
+      if m.reduced {
+        pos.put(x)
+        tail.put(x)
+      } else if by_hand {
+        pos.go(root, x, motion::spring(ratio=0.9, stiffness=1400.0))
+        tail.go(root, x, motion::spring(ratio=0.72, stiffness=260.0))
+      } else {
+        pos.go(root, x, m.snappy)
+        tail.go(root, x, motion::spring(ratio=0.7, stiffness=200.0))
+      }
+    }
+    let settle = fn(ok : Bool) -> Unit {
+      if ok {
+        set_phase(ArcSlidePhase::Confirmed)
+        said.set(signals::untracked(confirmed_label))
+        let m = m_now()
+        if m.reduced { morph.put(1.0) } else { morph.go(root, 1.0, m.gentle) }
+        if reset_after > 0.0 {
+          (due.v)()
+          due.v = root.at_moment(root.cause_at() + reset_after, fn() -> Unit {
+            due.v = fn() -> Unit { () }
+            set_phase(ArcSlidePhase::Idle)
+            said.set("")
+            let mm = m_now()
+            if mm.reduced {
+              collapse.put(0.0)
+              morph.put(0.0)
+            } else {
+              collapse.go(root, 0.0, mm.smooth)
+              morph.go(root, 0.0, mm.snappy)
+            }
+            move_to(0.0, false)
+          })
+        }
+      } else {
+        set_phase(ArcSlidePhase::Failed)
+        failed_once.set(true)
+        said.set(signals::untracked(error_label))
+        let m = m_now()
+        if m.reduced { collapse.put(0.0) } else { collapse.go(root, 0.0, m.smooth) }
+        move_to(0.0, false)
+      }
+    }
+    let confirm = fn() -> Unit {
+      if !signals::untracked(idle) {
+        return
+      }
+      let m = m_now()
+      let tr = signals::untracked(travel)
+      if m.reduced {
+        pos.put(tr)
+        tail.put(tr)
+        collapse.put(1.0)
+      } else {
+        pos.go(root, tr, m.snappy)
+        tail.go(root, tr, m.smooth)
+        collapse.go(root, 1.0, m.smooth)
+      }
+      match on_confirm {
+        None => settle(true)
+        Some(run) => {
+          set_phase(ArcSlidePhase::Pending)
+          said.set(signals::untracked(pending_label))
+          epoch.v = epoch.v + 1
+          run(arc_parts::task_for(epoch, settle))
+        }
+      }
+    }
+    let hold = fx_hold(fn() -> Double { 900.0 }, confirm)
+    hold.owned_by(root)
+    let _ = root.owns(fn() -> Unit { (due.v)() })
+    let shown_x = fn() -> Double {
+      if hold.held() || (hold.share(root) > 0.0 && !dragging.get() && idle()) {
+        hold.share(root) * travel()
+      } else {
+        pos.shown(root)
+      }
+    }
+    let p_now = fn() -> Double { arc_parts::clamp01(shown_x() / travel()) }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .min_width(view::Live::Is(Some(0.0)))
+    .height(view::Live::By(fn() -> Option[Double] { Some(tall()) }))
+    .alpha(view::Live::By(fn() -> Double { if disabled() { 0.5 } else { 1.0 } }))
+    .focusable(view::Live::By(fn() -> Bool { !disabled() }), keys=0)
+    .says(
+      view::Live::By(fn() -> Option[view::Said] {
+        let pct = (p_now() * 100.0).round()
+        let text = match phase.get() {
+          Pending => pending_label()
+          Confirmed => confirmed_label()
+          _ => pct.to_int().to_string() + "%"
+        }
+        Some(view::said(view::Role::Slider, label=label(), description="Slide the thumb to the end, or press End", value=text, range=(0.0, 100.0, 10.0)))
+      }),
+    )
+    root.reacts(fn() -> (Double, Double) { laid(root) }, fn(s : (Double, Double)) -> Unit { size.v = s }, at_start=true)
+    // The track: muted ground in a hairline, drawn in from the left as it confirms (the result pill round the thumb).
+    let result_w = fn() -> Double {
+      let s = arc_parts::tokens_now(root).scale
+      let words = if phase.get() == ArcSlidePhase::Pending { pending_label() } else { confirmed_label() }
+      thumb_d() + inset * 2.0 + arc_parts::text_w(words, if tall() < 64.0 { s.text_sm } else { s.text_base }) + 28.0
+    }
+    let left_edge = fn() -> Double {
+      let (w, _) = laid(root)
+      let k = arc_parts::clamp01(collapse.shown(root))
+      k * arc_parts::dmax(w - result_w(), 0.0)
+    }
+    let pressed_k = fn() -> Double { if reduced() { 0.0 } else { swell.shown(root) } }
+    let stretch = fn() -> Double {
+      let over = pos.shown(root) - travel()
+      if over > 0.0 && !reduced() { over } else { 0.0 }
+    }
+    let _ = root.box(fn(track : view::View) -> Unit {
+      let _ = track
+      .over(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .margin(
+        view::Live::By(fn() -> (Double, Double, Double, Double) {
+          let k = pressed_k() * 2.0
+          (left_edge() - k, -k, -stretch() - k, -k)
+        }),
+      )
+      .radius(view::Live::By(fn() -> Double { tall() * 0.5 + pressed_k() * 2.0 }))
+      .ground(
+        view::Live::By(fn() -> Int64 {
+          let p = arc_tokens::tokens(track).palette
+          let base = if arc_tokens::tokens(track).dark() { tint(p.surface, 0.5, p.surface_muted) } else { p.surface_muted }
+          if root.focus_shown() { tint(base, 0.06, p.foreground) } else { base }
+        }),
+      )
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.5, arc_tokens::tokens(track).palette.border) }))
+      arc_parts::focus_outline(track, fn() -> Bool { root.focus_shown() }, fn() -> Double { tall() * 0.5 })
+    })
+    // The liquid fill behind the thumb.
+    let _ = root.box(fn(liquid : view::View) -> Unit {
+      let _ = liquid
+      .over(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .alpha(view::Live::By(fn() -> Double { 1.0 - arc_parts::clamp01(collapse.shown(liquid)) }))
+      .shapes(
+        view::Live::By(fn() -> Array[paint::Shape] {
+          let r = thumb_d() * 0.5
+          let x0 = inset + r
+          let head = inset + r + shown_x()
+          if head - x0 < 0.5 {
+            return []
+          }
+          let tl = if reduced() || hold.held() { head } else { arc_parts::dmin(inset + r + tail.shown(liquid), head) }
+          let c = arc_tokens::faded(fill_ink(), if arc_tokens::tokens(liquid).dark() { 0.42 } else { 0.16 })
+          [fill_of(liquid_outline(x0, arc_parts::dmax(tl, x0), head, tall() * 0.5, r), c)]
+        }),
+      )
+    })
+    // The instruction (or the error) in the room right of the thumb; it fades as the thumb travels.
+    let _ = root.box(fn(words : view::View) -> Unit {
+      let _ = words
+      .over(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .center()
+      .margin(view::Live::By(fn() -> (Double, Double, Double, Double) { (inset + thumb_d() + 8.0, 0.0, 16.0, 0.0) }))
+      .alpha(
+        view::Live::By(fn() -> Double {
+          let k = 1.0 - arc_parts::clamp01(collapse.shown(words) * 2.0)
+          k * arc_parts::clamp01(1.0 - p_now() * 1.6)
+        }),
+      )
+      let _ = words.box(fn(t : view::View) -> Unit {
+        let _ = t
+        .words(
+          view::Live::By(fn() -> String { if phase.get() == ArcSlidePhase::Failed { error_label() } else { label() } }),
+          look=arc_parts::label_look(if signals::untracked(tall) < 64.0 { 13.0 } else { 15.0 }, weight=400),
+        )
+        .ink(
+          view::Live::By(fn() -> Int64 {
+            let p = arc_tokens::tokens(t).palette
+            if phase.get() == ArcSlidePhase::Failed { p.danger } else { p.text_secondary }
+          }),
+        )
+        .shrink(view::Live::Is(1.0))
+      })
+    })
+    // The result words beside the thumb once it confirms (pending or confirmed).
+    let _ = root.box(fn(res : view::View) -> Unit {
+      let _ = res
+      .over(view::Live::Is(true), edges=(None, Some(0.0), None, Some(0.0)))
+      .points(view::Live::Is(false))
+      .center()
+      .margin(view::Live::By(fn() -> (Double, Double, Double, Double) { (0.0, 0.0, 0.0, 0.0) }))
+      .offset(
+        view::Live::By(fn() -> (Double, Double) {
+          let k = arc_parts::clamp01(collapse.shown(res))
+          (left_edge() + 16.0 + (1.0 - k) * 24.0, 0.0)
+        }),
+      )
+      .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01((collapse.shown(res) - 0.4) / 0.6) }))
+      let _ = res.box(fn(t : view::View) -> Unit {
+        let _ = t
+        .words(
+          view::Live::By(fn() -> String { if phase.get() == ArcSlidePhase::Pending { pending_label() } else { confirmed_label() } }),
+          look=arc_parts::label_look(if signals::untracked(tall) < 64.0 { 13.0 } else { 15.0 }),
+        )
+        .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(t).palette.foreground }))
+        .shrink(view::Live::Is(0.0))
+      })
+    })
+    // The thumb: swells while pressed, the chevron morphing into the check as it confirms.
+    let _ = root.box(fn(thumb : view::View) -> Unit {
+      let _ = thumb
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+      .center()
+      .width(view::Live::By(fn() -> Option[Double] { Some(thumb_d()) }))
+      .height(view::Live::By(fn() -> Option[Double] { Some(thumb_d()) }))
+      .offset(view::Live::By(fn() -> (Double, Double) { (inset + shown_x(), inset) }))
+      .scale(view::Live::By(fn() -> Double { 1.0 + 0.06 * pressed_k() }))
+      .radius(view::Live::By(fn() -> Double { thumb_d() * 0.5 }))
+      .ground(
+        view::Live::By(fn() -> Int64 {
+          let p = arc_tokens::tokens(thumb).palette
+          tint(if arc_tokens::tokens(thumb).dark() { 0xF5F5F5FFL } else { 0xFFFFFFFFL }, arc_parts::clamp01(morph.shown(thumb)), p.success)
+        }),
+      )
+      .edge(view::Live::By(fn() -> (Double, Int64) { (0.5, arc_parts::fade_ink(arc_tokens::tokens(thumb).palette.foreground, 0.1)) }))
+      .shadow_outside(view::Live::Is(true))
+      .shadow(view::Live::By(fn() -> (Double, Double, Int64) { if arc_tokens::tokens(thumb).dark() { (8.0, 3.0, 0x00000099L) } else { (8.0, 3.0, 0x00000038L) } }))
+      let _ = thumb.box(fn(g : view::View) -> Unit {
+        let _ = g
+        .size(24.0, 24.0)
+        .points(view::Live::Is(false))
+        .alpha(view::Live::By(fn() -> Double { if phase.get() == ArcSlidePhase::Pending { 0.0 } else { 1.0 } }))
+        .lines(
+          view::Live::By(fn() -> Array[paint::Line] {
+            let k = arc_parts::clamp01(morph.shown(g))
+            let ink = tint(0x141414FFL, k, 0xFFFFFFFFL)
+            [paint::line(chevron_to_check(k), width=2.2, color=ink)]
+          }),
+        )
+      })
+      let _ = thumb.show(fn() -> Bool { phase.get() == ArcSlidePhase::Pending }, fn(sp : view::View) -> Unit {
+        let _ = sp.over(view::Live::Is(true)).center().points(view::Live::Is(false))
+        let _ = arc_parts::spinner(sp, 20.0, fn() -> Int64 { 0x141414FFL })
+      })
+      // The drag: horizontal travel from the press, stretching past the end; let go past the threshold confirms.
+      let _ = thumb.on_drag(
+        fn(d : view::Drag) -> Unit {
+          if signals::untracked(disabled) || !signals::untracked(idle) {
+            return
+          }
+          let tr = signals::untracked(travel)
+          match d.kind {
+            .Down => {
+              touched.v = true
+              dragging.set(true)
+              down_wx.v = d.wx - signals::untracked(fn() -> Double { pos.shown(root) })
+              down_at.v = d.at
+              let m = m_now()
+              if !m.reduced {
+                swell.go(root, 1.0, motion::spring(ratio=0.45, stiffness=520.0))
+              }
+            }
+            .Moved => {
+              let x = d.wx - down_wx.v
+              let over = x - tr
+              let at = if x < 0.0 { 0.0 } else if over > 0.0 { tr + slide_rubber(over) } else { x }
+              move_to(at, true)
+            }
+            _ => {
+              dragging.set(false)
+              let m = m_now()
+              swell.go(root, 0.0, if m.reduced { m.snappy } else { motion::spring(ratio=0.45, stiffness=420.0) })
+              let x = d.wx - down_wx.v
+              let fling = d.vx() * 120.0
+              if d.kind == view::DragIs::Up && (x + fling) / tr >= threshold && x / tr > 0.5 {
+                confirm()
+              } else {
+                move_to(0.0, false)
+              }
+            }
+          }
+        },
+        captures=true,
+      )
+    })
+    // Keys while focused.
+    let _ = root.on_key(fn(k : view::Key) -> Bool {
+      if !arc_parts::focus_in(root) || signals::untracked(disabled) || !signals::untracked(idle) {
+        return false
+      }
+      touched.v = true
+      let tr = signals::untracked(travel)
+      let cur = signals::untracked(fn() -> Double { pos.target() })
+      let step = fn(d : Double) -> Bool {
+        move_to(arc_parts::clampd(cur + d * tr, 0.0, tr), false)
+        true
+      }
+      if key_activates(k) {
+        hold.key(root, fn() -> motion::Spec { m_now().snappy })
+        true
+      } else if k.code == ui::key_code_right || k.code == ui::key_code_up {
+        step(0.1)
+      } else if k.code == ui::key_code_left || k.code == ui::key_code_down {
+        step(-0.1)
+      } else if k.code == ui::key_code_page_up {
+        step(0.25)
+      } else if k.code == ui::key_code_page_down {
+        step(-0.25)
+      } else if k.code == ui::key_code_home {
+        move_to(0.0, false)
+        true
+      } else if k.code == ui::key_code_end {
+        confirm()
+        true
+      } else {
+        false
+      }
+    })
+    // The idle nudge: every few seconds while untouched, the thumb steps out a little and springs back.
+    if hint {
+      let _ = root.while_active_every(4200.0, fn() -> Unit {
+        if touched.v || signals::untracked(disabled) || signals::untracked(fn() -> ArcSlidePhase { phase.get() }) != ArcSlidePhase::Idle {
+          return
+        }
+        let m = m_now()
+        if m.reduced {
+          return
+        }
+        pos.put(0.0)
+        pos.go(root, 0.0, m.gentle, velocity=0.12)
+        tail.go(root, 0.0, m.gentle, velocity=0.08)
+      }, later=true)
+    }
+    status_line(root, fn() -> String { said.get() })
+  })
+}
+
+/// `<SlideToConfirm label="Slide to send $240" pending_label="Sending" confirmed_label="Sent" on_confirm={send} />`
+pub fn SlideToConfirm(
+  parent : view::View,
+  into label~ : view::Live[String] = .Is("Slide to pay"),
+  label_by? : () -> String,
+  into confirmed_label~ : view::Live[String] = .Is("Paid"),
+  confirmed_label_by? : () -> String,
+  into pending_label~ : view::Live[String] = .Is("Processing"),
+  pending_label_by? : () -> String,
+  into error_label~ : view::Live[String] = .Is("Payment failed, slide to retry"),
+  error_label_by? : () -> String,
+  on_confirm? : (arc_parts::ArcTask) -> Unit,
+  on_phase~ : (ArcSlidePhase) -> Unit = fn(_p : ArcSlidePhase) -> Unit { () },
+  threshold~ : Double = 0.9,
+  reset_after~ : Double = 0.0,
+  hint~ : Bool = true,
+  into disabled~ : view::Live[Bool] = .Is(false),
+  disabled_by? : () -> Bool,
+  accent? : Int64,
+  accent_by? : () -> Int64,
+  loc~ : String = "",
+) -> view::View {
+  slide_to_confirm_node(
+    parent,
+    label=arc_parts::live_getter(label, label_by),
+    confirmed_label=arc_parts::live_getter(confirmed_label, confirmed_label_by),
+    pending_label=arc_parts::live_getter(pending_label, pending_label_by),
+    error_label=arc_parts::live_getter(error_label, error_label_by),
+    on_confirm?=on_confirm,
+    on_phase~,
+    threshold~,
+    reset_after~,
+    hint~,
+    disabled=arc_parts::live_getter(disabled, disabled_by),
+    accent?=arc_parts::opt_getter(accent, accent_by),
+    loc~,
+  )
+}

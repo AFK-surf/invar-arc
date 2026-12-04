@@ -1,0 +1,394 @@
+// Sticker peel: a surface of stickers. Hovering lifts the nearest corner a few points; pulling folds the sticker back
+// along a straight fold with its plain backing showing and one soft shade at the bend; pulled past the middle (sooner
+// on a quick tug, or once the hand has clearly carried it away) it comes off, rises 3 % on a soft shadow and follows
+// the hand at its own angle. Letting go lands it where it is and its shadow settles. Placements are fractions of the
+// surface, so the arrangement scales with it; carried stickers rubber-band at the edges and are clamped inside on
+// drop. Keys: Tab between stickers (leaving one you carry sticks it down), Enter / Space picks the focused sticker up
+// or sticks it down, arrows move a carried sticker 10 pt (40 with Shift), Escape puts it back. Reduced motion skips
+// the peel and the hover lift: a press picks the sticker up and it follows 1:1.
+
+import "arc_parts"
+import "arc_tokens"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// The die cut's outline.
+#derive(Eq)
+pub enum ArcStickerShape {
+  Circle
+  Rounded
+  Pill
+}
+
+/// One sticker: its id, name, printed face (`content` draws into a box `w` × `h`), starting centre (fractions of the
+/// surface), rotation in degrees and die cut.
+pub struct ArcSticker {
+  pub id : String
+  pub label : String
+  pub content : (view::View) -> Unit
+  pub w : Double
+  pub h : Double
+  pub x : Double
+  pub y : Double
+  pub rotate : Double
+  pub shape : ArcStickerShape
+}
+
+/// A sticker (`content` draws its `w` × `h` face).
+pub fn sticker(id : String, label : String, content : (view::View) -> Unit, w~ : Double, h~ : Double, x~ : Double, y~ : Double, rotate~ : Double = 0.0, shape~ : ArcStickerShape = .Rounded) -> ArcSticker {
+  ArcSticker::{ id, label, content, w, h, x, y, rotate, shape }
+}
+
+/// Where a sticker sits: its centre as fractions of the surface and its rotation in degrees.
+#derive(Eq)
+pub struct ArcStickerPlace {
+  pub x : Double
+  pub y : Double
+  pub rotate : Double
+}
+
+/// The white die cut round the printed face (pt).
+pub let sticker_edge : Double = 3.0
+
+/// How far a peel has folded `pulled` points along the diagonal of a `w` × `h` sticker, as a share of the most it can
+/// fold before it comes off (1: off).
+pub fn peel_share(pulled : Double, w : Double, h : Double) -> Double {
+  arc_parts::clamp01(pulled / arc_parts::dmax(arc_parts::dmin(w, h) * 0.5, 1.0))
+}
+
+fn corner_radius(s : ArcSticker) -> Double {
+  match s.shape {
+    Circle => (s.w + sticker_edge * 2.0) * 0.5
+    Pill => (s.h + sticker_edge * 2.0) * 0.5
+    Rounded => 16.0
+  }
+}
+
+/// `v` and everything it holds turned by `a()` radians, each about its own middle (content centred in a sticker turns
+/// about the sticker's).
+fn turn_all(v : view::View, a : () -> Double) -> Unit {
+  let _ = v.turn(view::Live::By(a))
+  for k in v.kids() {
+    turn_all(k, a)
+  }
+}
+
+/// A sticker surface in `parent`.
+pub fn sticker_peel_node(
+  parent : view::View,
+  stickers : Array[ArcSticker],
+  positions? : () -> Array[(String, ArcStickerPlace)],
+  on_positions_change~ : (Array[(String, ArcStickerPlace)]) -> Unit = fn(_p : Array[(String, ArcStickerPlace)]) -> Unit { () },
+  label~ : () -> String = fn() -> String { "Stickers" },
+  children~ : (view::View) -> Unit = fn(_v : view::View) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let own : Array[signals::Signal[ArcStickerPlace]] = []
+  for s in stickers {
+    own.push(signals::signal(ArcStickerPlace::{ x: s.x, y: s.y, rotate: s.rotate }))
+  }
+  let place_of = fn(i : Int) -> ArcStickerPlace {
+    match positions {
+      Some(f) => {
+        for e in f() {
+          if e.0 == stickers[i].id {
+            return e.1
+          }
+        }
+        own[i].get()
+      }
+      None => own[i].get()
+    }
+  }
+  let said = signals::signal("")
+  let all_places = fn() -> Array[(String, ArcStickerPlace)] {
+    let out : Array[(String, ArcStickerPlace)] = []
+    for i in 0..<stickers.length() {
+      out.push((stickers[i].id, signals::untracked(fn() -> ArcStickerPlace { place_of(i) })))
+    }
+    out
+  }
+  // The sticker carried.
+  let carried = signals::signal(-1)
+  parent.box(loc=loc, fn(surface : view::View) -> Unit {
+    let _ = surface
+    .fill()
+    .min_height(view::Live::Is(Some(200.0)))
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Group, label=label(), description="Tab to a sticker, Enter to pick it up, arrows to move it, Enter to stick it down, Escape to put it back.")) }))
+    children(surface)
+    let size = fn() -> (Double, Double) { laid(surface) }
+    let set_place = fn(i : Int, p : ArcStickerPlace) -> Unit {
+      own[i].set(p)
+      let all = all_places()
+      all[i] = (stickers[i].id, p)
+      on_positions_change(all)
+    }
+    for idx in 0..<stickers.length() {
+      let i = idx
+      let st = stickers[i]
+      let full_w = st.w + sticker_edge * 2.0
+      let full_h = st.h + sticker_edge * 2.0
+      let rad = corner_radius(st)
+      // While carried: the offset from its place (pt), the lift, the fold and its corner.
+      let dx = motion::NodeWay::new(0.0)
+      let dy = motion::NodeWay::new(0.0)
+      let lifted = motion::NodeWay::new(0.0)
+      let fold = motion::NodeWay::new(0.0)
+      let corner = signals::signal(0)
+      let start_wx = ui::ref_new(0.0)
+      let start_wy = ui::ref_new(0.0)
+      let picked_from = ui::ref_new(ArcStickerPlace::{ x: st.x, y: st.y, rotate: st.rotate })
+      let peeled = ui::ref_new(false)
+      let _ = surface.box(fn(sk : view::View) -> Unit {
+        let m_now = fn() -> arc_tokens::ArcMotion { arc_parts::tokens_now(sk).motion }
+        let is_carried = fn() -> Bool { carried.get() == i }
+        let pick_up = fn() -> Unit {
+          picked_from.v = signals::untracked(fn() -> ArcStickerPlace { place_of(i) })
+          peeled.v = true
+          carried.set(i)
+          let m = m_now()
+          if m.reduced {
+            lifted.put(1.0)
+            fold.put(0.0)
+          } else {
+            lifted.go(sk, 1.0, m.smooth)
+            fold.go(sk, 0.0, m.smooth)
+          }
+          said.set(st.label + " picked up")
+        }
+        // Stick it down where it is drawn now, held inside the surface.
+        let drop = fn() -> Unit {
+          let (sw, sh) = signals::untracked(size)
+          let p = signals::untracked(fn() -> ArcStickerPlace { place_of(i) })
+          let ox = dx.value_at(sk.cause_at())
+          let oy = dy.value_at(sk.cause_at())
+          let half_w = full_w * 0.5
+          let half_h = full_h * 0.5
+          let cx = arc_parts::clampd(p.x * sw + ox, half_w, arc_parts::dmax(sw - half_w, half_w))
+          let cy = arc_parts::clampd(p.y * sh + oy, half_h, arc_parts::dmax(sh - half_h, half_h))
+          let np = ArcStickerPlace::{ x: if sw > 0.0 { cx / sw } else { p.x }, y: if sh > 0.0 { cy / sh } else { p.y }, rotate: p.rotate }
+          dx.put(0.0)
+          dy.put(0.0)
+          set_place(i, np)
+          carried.set(-1)
+          peeled.v = false
+          let m = m_now()
+          if m.reduced { lifted.put(0.0) } else { lifted.go(sk, 0.0, motion::tween(200.0, ease=ui::Ease::Out)) }
+          said.set(st.label + " stuck down")
+        }
+        let put_back = fn() -> Unit {
+          dx.put(0.0)
+          dy.put(0.0)
+          set_place(i, picked_from.v)
+          carried.set(-1)
+          peeled.v = false
+          lifted.go(sk, 0.0, motion::tween(200.0, ease=ui::Ease::Out))
+          said.set(st.label + " put back")
+        }
+        let shown_offset = fn() -> (Double, Double) {
+          let (sw, sh) = size()
+          let p = place_of(i)
+          let ox = dx.shown(sk)
+          let oy = dy.shown(sk)
+          // rubber band at the edges while carried
+          let band = fn(c : Double, lo : Double, hi : Double) -> Double {
+            if c < lo { lo - motion::rubber_band(lo - c, 120.0) } else if c > hi { hi + motion::rubber_band(c - hi, 120.0) } else { c }
+          }
+          let cx = band(p.x * sw + ox, full_w * 0.5, sw - full_w * 0.5)
+          let cy = band(p.y * sh + oy, full_h * 0.5, sh - full_h * 0.5)
+          (cx - full_w * 0.5, cy - full_h * 0.5)
+        }
+        let _ = sk
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+        .size(full_w, full_h)
+        .offset(view::Live::By(shown_offset))
+        .scale(view::Live::By(fn() -> Double { 1.0 + 0.03 * arc_parts::clamp01(lifted.shown(sk)) }))
+        .focusable(view::Live::Is(true), keys=0)
+        .presses(view::Live::Is(true))
+        .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Button, label=st.label, pressed=is_carried())) }))
+        // The die cut: white edge, the face, and its shadow (larger while lifted).
+        let _ = sk.box(fn(cut : view::View) -> Unit {
+          let _ = cut
+          .fill()
+          .padding(view::Live::Is((sticker_edge, sticker_edge, sticker_edge, sticker_edge)))
+          .radius(view::Live::Is(rad))
+          .ground(view::Live::Is(0xFFFFFFFFL))
+          .points(view::Live::Is(false))
+          .shadow_outside(view::Live::Is(true))
+          .shadow(view::Live::By(fn() -> (Double, Double, Int64) {
+            let l = arc_parts::clamp01(lifted.shown(cut))
+            let dark = arc_tokens::tokens(cut).dark()
+            (3.0 + 15.0 * l, 1.0 + 9.0 * l, arc_tokens::faded(0x000000FFL, (if dark { 0.45 } else { 0.16 }) + 0.06 * l))
+          }))
+          let _ = cut.box(fn(face : view::View) -> Unit {
+            let _ = face.fill().radius(view::Live::Is(arc_parts::dmax(rad - sticker_edge, 0.0))).points(view::Live::Is(false))
+            (st.content)(face)
+          })
+          // (a node turns what it draws itself, not what it holds: every part of the sticker turns with it)
+          turn_all(cut, fn() -> Double { place_of(i).rotate * arc_parts::tau / 360.0 })
+        })
+        // The fold: the lifted corner hidden, its backing mirrored over the fold line, one shade at the bend.
+        let _ = sk.box(fn(fd : view::View) -> Unit {
+          let _ = fd
+          .over(view::Live::Is(true))
+          .points(view::Live::Is(false))
+          .turn(view::Live::By(fn() -> Double { place_of(i).rotate * arc_parts::tau / 360.0 }))
+          .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+            let f = fold.shown(fd)
+            if f <= 0.5 || arc_tokens::tokens(fd).motion.reduced {
+              return []
+            }
+            let ground = arc_tokens::tokens(fd).palette.surface_muted
+            let s = f * 1.41421356
+            let k = corner.get()
+            // corners: 0 top left, 1 top right, 2 bottom right, 3 bottom left
+            let (ox, oy, sx, sy) = match k {
+              0 => (0.0, 0.0, 1.0, 1.0)
+              1 => (full_w, 0.0, -1.0, 1.0)
+              2 => (full_w, full_h, -1.0, -1.0)
+              _ => (0.0, full_h, 1.0, -1.0)
+            }
+            let p1 = (ox + sx * s, oy)
+            let p2 = (ox, oy + sy * s)
+            let mir = (ox + sx * s, oy + sy * s)
+            [
+              fill_of(flat([(ox, oy), p1, p2]), ground),
+              fill_of(flat([p1, mir, p2]), arc_tokens::faded(0x000000FFL, 0.12)),
+              fill_of(flat([p1, (mir.0 - sx * 1.0, mir.1 - sy * 1.0), p2]), 0xF3F1ECFFL),
+              stroke_of(flat([p1, p2]), arc_tokens::faded(0x000000FFL, 0.18), 1.0),
+            ]
+          }))
+        })
+        // Hover: the nearest corner lifts a little.
+        let nearest = fn() -> Int {
+          match sk.pointer_here() {
+            Some((px, py)) => {
+              let right = px > full_w * 0.5
+              let below = py > full_h * 0.5
+              if !right && !below { 0 } else if right && !below { 1 } else if right && below { 2 } else { 3 }
+            }
+            None => 0
+          }
+        }
+        let _ = sk.on_pointer_moved(fn() -> Unit {
+          if signals::untracked(is_carried) {
+            return
+          }
+          let c = nearest()
+          let m = m_now()
+          if m.reduced {
+            return
+          }
+          if c != signals::untracked(fn() -> Int { corner.get() }) {
+            fold.put(0.0)
+            corner.set(c)
+          }
+          fold.go(sk, 7.0, m.smooth)
+        })
+        sk.reacts(fn() -> Bool { sk.pointed() }, fn(p : Bool) -> Unit {
+          if !p && !signals::untracked(is_carried) && !peeled.v {
+            fold.go(sk, 0.0, m_now().smooth)
+          }
+        }, at_start=false)
+        // The drag: peel, then carry.
+        let _ = sk.on_drag(fn(d : view::Drag) -> Unit {
+          let m = m_now()
+          match d.kind {
+            .Down => {
+              start_wx.v = d.wx
+              start_wy.v = d.wy
+              if m.reduced {
+                pick_up()
+              } else {
+                corner.set(nearest())
+                peeled.v = false
+              }
+            }
+            .Moved => {
+              let mx = d.wx - start_wx.v
+              let my = d.wy - start_wy.v
+              if signals::untracked(is_carried) {
+                dx.put(mx)
+                dy.put(my)
+              } else {
+                let pulled = (mx * mx + my * my).sqrt()
+                let fast = (d.vx() * d.vx() + d.vy() * d.vy()).sqrt() > 1.6
+                if peel_share(pulled, full_w, full_h) >= 1.0 || (fast && pulled > 14.0) || pulled > 60.0 {
+                  pick_up()
+                  dx.put(mx)
+                  dy.put(my)
+                } else {
+                  fold.go(sk, pulled * 0.7 + 7.0, motion::spring(ratio=1.0, stiffness=900.0))
+                }
+              }
+            }
+            _ => {
+              if signals::untracked(is_carried) {
+                drop()
+              } else {
+                fold.go(sk, 0.0, m.smooth)
+              }
+            }
+          }
+        }, captures=true)
+        let _ = sk.on_press(fn() -> Unit { () })
+        // Keys.
+        let _ = sk.on_key(fn(k : view::Key) -> Bool {
+          if !arc_parts::focus_in(sk) {
+            return false
+          }
+          let carrying = signals::untracked(is_carried)
+          let step = if (k.mods & ui::mod_shift_key) != 0 { 40.0 } else { 10.0 }
+          if key_activates(k) {
+            if carrying { drop() } else { pick_up() }
+            true
+          } else if k.code == ui::key_escape && carrying {
+            put_back()
+            true
+          } else if carrying && (k.code == ui::key_code_left || k.code == ui::key_code_right || k.code == ui::key_code_up || k.code == ui::key_code_down) {
+            let ddx = if k.code == ui::key_code_left { -step } else if k.code == ui::key_code_right { step } else { 0.0 }
+            let ddy = if k.code == ui::key_code_up { -step } else if k.code == ui::key_code_down { step } else { 0.0 }
+            dx.put(dx.target() + ddx)
+            dy.put(dy.target() + ddy)
+            true
+          } else {
+            false
+          }
+        })
+        sk.reacts(fn() -> Bool { sk.focused() }, fn(f : Bool) -> Unit {
+          if !f && signals::untracked(is_carried) {
+            drop()
+          }
+        }, at_start=false)
+        arc_parts::focus_outline(sk, fn() -> Bool { sk.focus_shown() }, fn() -> Double { rad })
+      })
+    }
+    status_line(surface, fn() -> String { said.get() })
+  })
+}
+
+/// `<StickerPeel stickers={[sticker("arc", "Arc logo sticker", logo, w=74.0, h=74.0, x=0.33, y=0.37, shape=.Circle)]} />`
+pub fn StickerPeel(
+  parent : view::View,
+  stickers~ : Array[ArcSticker] = [],
+  positions? : Array[(String, ArcStickerPlace)],
+  positions_by? : () -> Array[(String, ArcStickerPlace)],
+  on_positions_change~ : (Array[(String, ArcStickerPlace)]) -> Unit = fn(_p : Array[(String, ArcStickerPlace)]) -> Unit { () },
+  into label~ : view::Live[String] = .Is("Stickers"),
+  label_by? : () -> String,
+  children~ : (view::View) -> Unit = fn(_v : view::View) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  sticker_peel_node(
+    parent,
+    stickers,
+    positions?=arc_parts::opt_getter(positions, positions_by),
+    on_positions_change~,
+    label=arc_parts::live_getter(label, label_by),
+    children~,
+    loc~,
+  )
+}

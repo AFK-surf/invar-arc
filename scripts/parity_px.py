@@ -66,6 +66,11 @@ WAVES = {
         "ai-translate", "tldr-toggle", "connector-setup", "smart-form-fill", "enrich-column", "ticket-router",
         "ask-your-data", "agent-cursor",
     ]),
+    "w7b": ("content", [
+        "celebrate-button", "slide-to-confirm", "charge-session", "arming-switch", "padlock-toggle", "dot-matrix-loader",
+        "sticker-peel", "ticket-tear", "orbit-logos", "prize-wheel", "dot-grid", "image-trail", "gravity-well",
+        "gesture-onboarding", "cursor-trail-draw",
+    ]),
 }
 
 INSET = 24  # pixels kept off the preview frame's edge when looking for content

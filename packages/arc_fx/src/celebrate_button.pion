@@ -1,0 +1,383 @@
+// Celebrate button: a button that bursts confetti from its own outline when its action succeeds, while the label
+// morphs to the done face (a drawn check) and the width springs to the new label. Pending shows a spinner and the
+// pending label; a failure shows the error label without a burst. Pieces leave from points on the pill's outline,
+// outward and up, then fall under light gravity with air drag and a sideways flutter; ribbons and squares tumble by
+// squashing one axis, circles stay round, and each piece fades before it lands. The button kicks to 1.07 as the
+// burst leaves. Bursts are rate limited by `cooldown` and capped at 180 live pieces; the confetti layer reads the
+// clock only while pieces fly. Reduced motion skips the pieces and the kick and crossfades the label to the check.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// Where a celebrate button is.
+#derive(Eq)
+pub enum ArcCelebrateStatus {
+  Idle
+  Pending
+  Success
+  Error
+}
+
+/// How far the confetti layer reaches beside and above the button (pt).
+pub let confetti_side : Double = 150.0
+
+pub let confetti_above : Double = 190.0
+
+let confetti_below : Double = 80.0
+
+/// The most pieces in flight at once.
+pub let confetti_cap : Int = 180
+
+/// How long a piece lives at most (ms).
+let piece_life_most : Double = 2200.0
+
+/// One burst: when it left, its seed, how many pieces and the pill it left from (w, h).
+struct Burst {
+  at : Double
+  seed : Int
+  count : Int
+  w : Double
+  h : Double
+}
+
+/// Where piece `i` of a burst with `seed` is `t` ms after it left, from a `w` × `h` pill whose top left is (`ox`,
+/// `oy`): (x, y, turn, squash, alpha, kind, size). Kind 0 a ribbon, 1 a square, 2 a circle.
+pub fn confetti_piece(seed : Int, i : Int, t : Double, w : Double, h : Double, ox~ : Double = 0.0, oy~ : Double = 0.0) -> (Double, Double, Double, Double, Double, Int, Double) {
+  let r = fn(k : Int) -> Double { noise01(i * 7 + k, seed) }
+  // Leaves from the outline, mostly upward.
+  let theta = -arc_parts::tau * 0.25 + (r(1) - 0.5) * arc_parts::tau * 0.4
+  let cx = ox + w * 0.5
+  let cy = oy + h * 0.5
+  let x0 = cx + w * 0.5 * theta.cos()
+  let y0 = cy + h * 0.5 * theta.sin()
+  let speed = 260.0 + 300.0 * r(2)
+  let vx = theta.cos() * speed * 1.05
+  let vy = theta.sin() * speed - 120.0 - 140.0 * r(3)
+  let k = 2.4 + 1.2 * r(4)
+  let g = 900.0
+  let s = t / 1000.0
+  let e = 1.0 - (-k * s).exp()
+  let x = x0 + vx * e / k + 14.0 * (s * (5.0 + 4.0 * r(5)) + r(6) * 6.0).sin() * arc_parts::clamp01(s * 3.0)
+  let y = y0 + vy * e / k + g / k * (s - e / k)
+  let life = 1400.0 + 800.0 * r(7)
+  let fade_from = life * 0.62
+  let alpha = if t <= fade_from { 1.0 } else { arc_parts::clamp01(1.0 - (t - fade_from) / (life - fade_from)) }
+  let kind = if r(8) < 0.5 { 0 } else if r(8) < 0.82 { 1 } else { 2 }
+  let spin = (r(9) - 0.5) * 14.0
+  let flip = 6.0 + 10.0 * r(10)
+  let squash = if kind == 2 { 1.0 } else { (s * flip + r(11) * 6.0).cos() }
+  let size = 5.0 + 3.5 * r(12)
+  (x, y, r(13) * arc_parts::tau + spin * s, squash, alpha, kind, size)
+}
+
+/// The colours a burst is drawn in by default: the accent in three tones, a sunny yellow and a little ink.
+pub fn confetti_colors(t : arc_tokens::ArcTokens) -> Array[Int64] {
+  let p = t.palette
+  let a = p.accent
+  [a, a, tint(a, 0.45, 0xFFFFFFFFL), tint(a, 0.35, p.foreground), a, 0xF7C843FFL, 0xF7C843FFL, tint(a, 0.6, 0xFFFFFFFFL), p.foreground]
+}
+
+fn piece_shape(x : Double, y : Double, turn : Double, squash : Double, kind : Int, size : Double, c : Int64) -> paint::Shape {
+  match kind {
+    2 => fill_of(circle_pts(x, y, size * 0.42, n=10), c)
+    _ => {
+      let (hw, hh) = if kind == 0 { (size * 0.32, size * 0.95) } else { (size * 0.5, size * 0.5) }
+      let sq = arc_parts::dmax(0.12, squash.abs())
+      let pts : Array[(Double, Double)] = []
+      for corner in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        pts.push(turned(x + corner.0 * hw, y + corner.1 * hh * sq, x, y, turn))
+      }
+      fill_of(flat(pts), c)
+    }
+  }
+}
+
+/// A celebrate button in `parent` reading `label`. `on_action` is handed a task to settle (resolve for the burst,
+/// reject for the error face); without it a press succeeds at once. `status` makes it controlled: moving to Success
+/// plays the burst.
+pub fn celebrate_button_node(
+  parent : view::View,
+  label : () -> String,
+  on_action? : (arc_parts::ArcTask) -> Unit,
+  status? : () -> ArcCelebrateStatus,
+  on_status_change~ : (ArcCelebrateStatus) -> Unit = fn(_s : ArcCelebrateStatus) -> Unit { () },
+  success_label~ : () -> String = fn() -> String { "Done" },
+  pending_label? : () -> String,
+  error_label~ : () -> String = fn() -> String { "Try again" },
+  reset_after~ : Double = 2400.0,
+  cooldown~ : Double = 1200.0,
+  colors~ : Array[Int64] = [],
+  particles~ : Int = 44,
+  disabled~ : () -> Bool = fn() -> Bool { false },
+  loc~ : String = "",
+) -> view::View {
+  let (state, set_state) = arc_parts::owned_state(status, ArcCelebrateStatus::Idle, on_status_change)
+  let epoch = ui::ref_new(0)
+  let reset_due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+  let bursts : signals::Ref[Array[Burst]] = ui::ref_new([])
+  let flying = signals::signal(false)
+  let last_burst = ui::ref_new(-1.0e12)
+  let kick = motion::NodeWay::new(1.0)
+  let pending_text = fn() -> String {
+    match pending_label {
+      Some(f) => f()
+      None => label()
+    }
+  }
+  let face_text = fn() -> String {
+    match state() {
+      Idle => label()
+      Pending => pending_text()
+      Success => success_label()
+      Error => error_label()
+    }
+  }
+  let said = signals::signal("")
+  headless::button(
+    parent,
+    label,
+    fn(v : view::View) -> Unit {
+      let now = signals::untracked(state)
+      if signals::untracked(disabled) || now == ArcCelebrateStatus::Pending || now == ArcCelebrateStatus::Success {
+        return
+      }
+      match on_action {
+        None => set_state(ArcCelebrateStatus::Success)
+        Some(run) => {
+          set_state(ArcCelebrateStatus::Pending)
+          epoch.v = epoch.v + 1
+          let task = arc_parts::task_for(epoch, fn(ok : Bool) -> Unit {
+            set_state(if ok { ArcCelebrateStatus::Success } else { ArcCelebrateStatus::Error })
+          })
+          let _ = v
+          run(task)
+        }
+      }
+    },
+    fn(v : view::View, b : headless::Button) -> Unit {
+      // The pill's measures (the reference's): the control height, 21 pt of side padding, the small type size.
+      let t0 = arc_parts::tokens_now(v)
+      let h = t0.scale.control_md
+      let text = t0.scale.text_sm
+      let glyph = 16.0
+      let has_glyph = fn() -> Bool { state() != ArcCelebrateStatus::Idle && state() != ArcCelebrateStatus::Error }
+      let content_w = fn() -> Double {
+        let tw = arc_parts::text_w(face_text(), text)
+        21.0 * 2.0 + tw + (if has_glyph() { glyph + 8.0 } else { 0.0 })
+      }
+      let width = arc_parts::springs_to(v, content_w)
+      let words_in = arc_parts::arrives(v, face_text, ms=220.0)
+      let glyph_in = arc_parts::follows(v, has_glyph, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+      // Each change of state: the result line, the burst and kick, the return to rest.
+      v.reacts(
+        state,
+        fn(s : ArcCelebrateStatus) -> Unit {
+          (reset_due.v)()
+          reset_due.v = fn() -> Unit { () }
+          match s {
+            Success => {
+              said.set(signals::untracked(success_label))
+              let tk = arc_parts::tokens_now(v)
+              let at = v.cause_at()
+              if !tk.motion.reduced && at - last_burst.v >= cooldown {
+                last_burst.v = at
+                let (fw, fh) = laid(v)
+                let w = arc_parts::dmax(signals::untracked(width), fw * 0.5)
+                let live = kept(bursts.v, fn(x : Burst) -> Bool { at - x.at < piece_life_most })
+                let mut in_flight = 0
+                for x in live {
+                  in_flight = in_flight + x.count
+                }
+                let n = arc_parts::imax(0, if in_flight + particles > confetti_cap { confetti_cap - in_flight } else { particles })
+                if n > 0 {
+                  live.push(Burst::{ at, seed: epoch.v * 97 + live.length() * 13 + 5, count: n, w, h: arc_parts::dmin(fh, h) })
+                }
+                bursts.v = live
+                flying.set(true)
+                let _ = v.at_moment(at + piece_life_most + 32.0, fn() -> Unit {
+                  let now = v.cause_at()
+                  bursts.v = kept(bursts.v, fn(x : Burst) -> Bool { now - x.at < piece_life_most })
+                  if bursts.v.length() == 0 {
+                    flying.set(false)
+                  }
+                })
+                kick.put(1.07)
+                kick.go(v, 1.0, tk.motion.gentle)
+              }
+              if reset_after > 0.0 {
+                reset_due.v = v.at_moment(at + reset_after, fn() -> Unit {
+                  reset_due.v = fn() -> Unit { () }
+                  set_state(ArcCelebrateStatus::Idle)
+                })
+              }
+            }
+            Error => {
+              said.set(signals::untracked(error_label))
+              if reset_after > 0.0 {
+                reset_due.v = v.at_moment(v.cause_at() + reset_after, fn() -> Unit {
+                  reset_due.v = fn() -> Unit { () }
+                  set_state(ArcCelebrateStatus::Idle)
+                })
+              }
+            }
+            Pending => said.set("")
+            Idle => ()
+          }
+        },
+        at_start=false,
+      )
+      let _ = v.owns(fn() -> Unit { (reset_due.v)() })
+      arc_parts::press_scale(v, fn() -> Bool { !disabled() && state() != ArcCelebrateStatus::Pending })
+      let _ = v
+      .center()
+      .shrink(view::Live::Is(0.0))
+      .width(view::Live::By(fn() -> Option[Double] { Some(arc_parts::dmax(width(), arc_parts::hit_least)) }))
+      .height(view::Live::Is(Some(arc_parts::dmax(h, arc_parts::hit_least))))
+      .alpha(view::Live::By(fn() -> Double { if disabled() { 0.5 } else { 1.0 } }))
+      let _ = v.box(fn(frame : view::View) -> Unit {
+        let _ = frame
+        .width(view::Live::By(fn() -> Option[Double] { Some(width()) }))
+        .height(view::Live::Is(Some(h)))
+        .shrink(view::Live::Is(0.0))
+        .points(view::Live::Is(false))
+        .scale(view::Live::By(fn() -> Double { if arc_tokens::tokens(frame).motion.reduced { 1.0 } else { kick.shown(frame) } }))
+        let _ = frame.box(fn(pill : view::View) -> Unit {
+          let _ = pill
+          .row(view::Live::Is(true))
+          .center()
+          .gap(view::Live::Is(0.0))
+          .width(view::Live::By(fn() -> Option[Double] { Some(width()) }))
+          .height(view::Live::Is(Some(h)))
+          .radius(view::Live::Is(h * 0.5))
+          .clips(view::Live::Is(true))
+          .points(view::Live::Is(false))
+          .ground(
+            view::Live::By(fn() -> Int64 {
+              let p = arc_tokens::tokens(pill).palette
+              let base = if state() == ArcCelebrateStatus::Error { p.danger } else { p.accent }
+              if b.hovered() && !disabled() { tint(base, 0.09, p.background) } else { base }
+            }),
+          )
+          let ink = fn() -> Int64 { arc_parts::ink_on(arc_tokens::tokens(pill).palette.accent) }
+          // The glyph slot: a spinner while pending, a drawn check once done; it opens as the face takes it.
+          let _ = pill.box(fn(slot : view::View) -> Unit {
+            let _ = slot
+            .center()
+            .shrink(view::Live::Is(0.0))
+            .points(view::Live::Is(false))
+            .width(view::Live::By(fn() -> Option[Double] { Some((glyph + 8.0) * arc_parts::clamp01(glyph_in())) }))
+            .height(view::Live::Is(Some(glyph)))
+            .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(glyph_in()) }))
+            let _ = slot.show(fn() -> Bool { state() == ArcCelebrateStatus::Pending }, fn(s : view::View) -> Unit {
+              let _ = s.margin(view::Live::Is((0.0, 0.0, 8.0, 0.0)))
+              let _ = arc_parts::spinner(s, glyph, ink)
+            })
+            let _ = slot.show(fn() -> Bool { state() == ArcCelebrateStatus::Success }, fn(s : view::View) -> Unit {
+              let _ = s.margin(view::Live::Is((0.0, 0.0, 8.0, 0.0)))
+              let drawn = arc_parts::draws_in(s, fn() -> Bool { state() == ArcCelebrateStatus::Success })
+              let _ = arc_parts::check_mark(s, glyph, ink, arc_parts::stroke_drawn(s, drawn))
+            })
+          })
+          let _ = pill.box(fn(words : view::View) -> Unit {
+            let _ = words
+            .words(view::Live::By(face_text), look=arc_parts::label_look(text))
+            .ink(view::Live::By(ink))
+            .shrink(view::Live::Is(0.0))
+            .alpha(view::Live::By(fn() -> Double { words_in() }))
+            .offset(
+              view::Live::By(fn() -> (Double, Double) {
+                if arc_tokens::tokens(words).motion.reduced { (0.0, 0.0) } else { (0.0, 6.0 * (1.0 - words_in())) }
+              }),
+            )
+          })
+        })
+        arc_parts::focus_outline(frame, fn() -> Bool { b.focus_shown() }, fn() -> Double { h * 0.5 })
+      })
+      // The confetti layer: over the button and round it, taking no pointer, drawn only while pieces fly.
+      let _ = v.show(fn() -> Bool { flying.get() }, fn(layer : view::View) -> Unit {
+        let _ = layer
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .margin(view::Live::Is((-confetti_side, -confetti_above, -confetti_side, -confetti_below)))
+        .shapes(
+          view::Live::By(fn() -> Array[paint::Shape] {
+            let now = clock_ms(layer)
+            let tk = arc_tokens::tokens(layer)
+            let palette = if colors.length() > 0 { colors } else { confetti_colors(tk) }
+            let (lw, _) = laid(layer)
+            let bw = lw - confetti_side * 2.0
+            let out : Array[paint::Shape] = []
+            for burst in bursts.v {
+              let t = now - burst.at
+              if t < 0.0 || t > piece_life_most {
+                continue
+              }
+              let ox = confetti_side + (bw - burst.w) * 0.5
+              let oy = confetti_above
+              for i in 0..<burst.count {
+                let (x, y, turn, squash, alpha, kind, size) = confetti_piece(burst.seed, i, t, burst.w, burst.h, ox=ox, oy=oy)
+                if alpha <= 0.01 {
+                  continue
+                }
+                let c = palette[(i + burst.seed) % palette.length()]
+                out.push(piece_shape(x, y, turn, squash, kind, size, arc_tokens::faded(c, alpha)))
+              }
+            }
+            out
+          }),
+        )
+      })
+      status_line(v, fn() -> String { said.get() })
+    },
+    disabled=disabled,
+    value=fn() -> String { if state() == ArcCelebrateStatus::Pending { "Busy" } else { "" } },
+    loc=loc,
+  )
+}
+
+/// `<CelebrateButton label="Publish site" pending_label="Publishing" success_label="Published" on_action={publish} />`
+pub fn CelebrateButton(
+  parent : view::View,
+  into label~ : view::Live[String] = .Is(""),
+  label_by? : () -> String,
+  on_action? : (arc_parts::ArcTask) -> Unit,
+  status? : ArcCelebrateStatus,
+  status_by? : () -> ArcCelebrateStatus,
+  on_status_change~ : (ArcCelebrateStatus) -> Unit = fn(_s : ArcCelebrateStatus) -> Unit { () },
+  into success_label~ : view::Live[String] = .Is("Done"),
+  success_label_by? : () -> String,
+  pending_label? : String,
+  pending_label_by? : () -> String,
+  into error_label~ : view::Live[String] = .Is("Try again"),
+  error_label_by? : () -> String,
+  reset_after~ : Double = 2400.0,
+  cooldown~ : Double = 1200.0,
+  colors~ : Array[Int64] = [],
+  particles~ : Int = 44,
+  into disabled~ : view::Live[Bool] = .Is(false),
+  disabled_by? : () -> Bool,
+  loc~ : String = "",
+) -> view::View {
+  celebrate_button_node(
+    parent,
+    arc_parts::live_getter(label, label_by),
+    on_action?=on_action,
+    status?=arc_parts::opt_getter(status, status_by),
+    on_status_change~,
+    success_label=arc_parts::live_getter(success_label, success_label_by),
+    pending_label?=arc_parts::opt_getter(pending_label, pending_label_by),
+    error_label=arc_parts::live_getter(error_label, error_label_by),
+    reset_after~,
+    cooldown~,
+    colors~,
+    particles~,
+    disabled=arc_parts::live_getter(disabled, disabled_by),
+    loc~,
+  )
+}

@@ -1,0 +1,814 @@
+// Charge session: a live charging card for an EV or any device. Energy packets travel from a brushed metal charger
+// along the cable, through the pack's nub and on to the fill front, where each lands. The pack fills toward a
+// draggable charge limit (drag across the pack or the curve, or key the limit marker), the charge curve tapers past
+// `taper_at` with the live point riding on it, and power, energy added, time to the limit and cost follow every frame.
+// Stop charging drains the flow: power falls away, the packets fade and the point drops to the baseline. Raising the
+// limit past a full pack resumes charging; lowering it under the charge completes the session.
+//
+// The session is simulated: at `speed` 1 a second on screen is forty seconds of charging. The state of charge is a
+// pure function of the time since the session last changed (the time the curve takes to bring the pack from one charge
+// to another is integrated once into a table), so nothing is stepped per frame and only a running session reads the
+// clock (none when paused, stopped, complete, or with reduced motion: packets then sit evenly spaced to show the
+// direction, and values update at once).
+
+import "arc_actions"
+import "arc_parts"
+import "arc_tokens"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// What a charge session is doing.
+#derive(Eq)
+pub enum ArcChargeState {
+  Charging
+  Stopped
+  Complete
+}
+
+/// What a charge session reports as it changes: the charge (%), energy added (kWh), cost and limit (%).
+pub struct ArcChargeDetail {
+  pub charge : Double
+  pub energy : Double
+  pub cost : Double
+  pub limit : Double
+}
+
+/// The share of peak power the curve gives at charge `s` (%): a ramp from 62 % to full by 9 %, flat to `taper_at`,
+/// then falling away toward a tenth near full.
+pub fn charge_curve(s : Double, taper_at~ : Double = 50.0) -> Double {
+  if s < 9.0 {
+    0.62 + 0.38 * smooth01(s / 9.0)
+  } else if s <= taper_at {
+    1.0
+  } else {
+    let u = (s - taper_at) / arc_parts::dmax(100.0 - taper_at, 1.0)
+    0.1 + 0.9 * (-(u / 0.45).pow(1.7)).exp()
+  }
+}
+
+/// Seconds on screen (at speed 1) the pack takes from 0 % to each 0.25 % step: the table the charge is read from.
+fn charge_table(capacity : Double, max_power : Double, taper_at : Double) -> Array[Double] {
+  let out : Array[Double] = [0.0]
+  let step = 0.25
+  let mut acc = 0.0
+  for i in 0..<400 {
+    let s = i.to_double() * step + step * 0.5
+    let p = arc_parts::dmax(max_power * charge_curve(s, taper_at~), 0.001)
+    // hours of charging for this step, / 40 for screen time, in seconds
+    acc = acc + capacity * step / 100.0 / p * 3600.0 / 40.0
+    out.push(acc)
+  }
+  out
+}
+
+fn table_time(tab : Array[Double], s : Double) -> Double {
+  let x = arc_parts::clampd(s, 0.0, 100.0) / 0.25
+  let i = x.floor().to_int()
+  if i >= 400 {
+    return tab[400]
+  }
+  let f = x - i.to_double()
+  tab[i] + (tab[i + 1] - tab[i]) * f
+}
+
+fn table_charge(tab : Array[Double], t : Double) -> Double {
+  if t <= 0.0 {
+    return 0.0
+  }
+  if t >= tab[400] {
+    return 100.0
+  }
+  let mut lo = 0
+  let mut hi = 400
+  while hi - lo > 1 {
+    let mid = (lo + hi) / 2
+    if tab[mid] <= t { lo = mid } else { hi = mid }
+  }
+  let f = (t - tab[lo]) / arc_parts::dmax(tab[hi] - tab[lo], 0.000001)
+  (lo.to_double() + f) * 0.25
+}
+
+/// Minutes of real charging from `from` % to `to` % on the curve.
+pub fn charge_minutes(from : Double, to : Double, capacity~ : Double, max_power~ : Double, taper_at~ : Double = 50.0) -> Double {
+  if to <= from {
+    return 0.0
+  }
+  let n = 48
+  let ds = (to - from) / n.to_double()
+  let mut h = 0.0
+  for i in 0..<n {
+    let s = from + ds * (i.to_double() + 0.5)
+    h = h + capacity * ds / 100.0 / arc_parts::dmax(max_power * charge_curve(s, taper_at~), 0.001)
+  }
+  h * 60.0
+}
+
+/// A currency amount with two decimals: `$0.36` (USD), `0,36 €` (EUR in a comma locale), `12.40 GBP` otherwise.
+pub fn charge_money(v : Double, currency : String, locale : String) -> String {
+  let cents = (v * 100.0).round().to_int()
+  let whole = cents / 100
+  let frac = cents % 100
+  let f = (if frac < 10 { "0" } else { "" }) + frac.to_string()
+  let comma = locale.length() >= 2 && (locale.code_unit_at(0) == 'd'.to_int() || locale.code_unit_at(0) == 'f'.to_int() || locale.code_unit_at(0) == 'e'.to_int() && locale.code_unit_at(1) == 's'.to_int())
+  match currency {
+    "USD" => "$" + whole.to_string() + "." + f
+    "EUR" => if comma { whole.to_string() + "," + f + " €" } else { "€" + whole.to_string() + "." + f }
+    "GBP" => "£" + whole.to_string() + "." + f
+    _ => whole.to_string() + "." + f + " " + currency
+  }
+}
+
+fn one_decimal(v : Double) -> String {
+  let k = (v * 10.0).round().to_int()
+  (k / 10).to_string() + "." + (k % 10).to_string()
+}
+
+/// A charge session card in `parent`.
+pub fn charge_session_node(
+  parent : view::View,
+  title~ : () -> String = fn() -> String { "Fast charger 4" },
+  location~ : () -> String = fn() -> String { "Harbor Street hub, 150 kW" },
+  capacity~ : Double = 77.0,
+  max_power~ : Double = 150.0,
+  start_charge~ : Double = 34.0,
+  default_limit~ : Double = 80.0,
+  min_limit~ : Double = 50.0,
+  taper_at~ : Double = 50.0,
+  rate~ : Double = 0.42,
+  currency~ : String = "USD",
+  locale~ : String = "en-US",
+  speed~ : () -> Double = fn() -> Double { 1.0 },
+  paused~ : () -> Bool = fn() -> Bool { false },
+  accent? : () -> Int64,
+  on_state_change~ : (ArcChargeState, ArcChargeDetail) -> Unit = fn(_s : ArcChargeState, _d : ArcChargeDetail) -> Unit { () },
+  on_limit_change~ : (Double) -> Unit = fn(_l : Double) -> Unit { () },
+  label? : () -> String,
+  loc~ : String = "",
+) -> view::View {
+  let tab = charge_table(capacity, max_power, taper_at)
+  let state = signals::signal(ArcChargeState::Charging)
+  let limit = signals::signal(arc_parts::clampd(default_limit, min_limit, 100.0))
+  // The session's last fixed point: its charge, and the moment it was so (on the clock the scene reads).
+  let soc_at = signals::signal(start_charge)
+  let t0 = ui::ref_new(0.0)
+  let started = ui::ref_new(false)
+  let due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+  let avail = motion::NodeWay::new(1.0)
+  let said = signals::signal("")
+  let dragging = signals::signal(false)
+  // Running: charging, not paused and moving (a speed of 0 holds the scene still, off the clock).
+  let running = fn() -> Bool { state.get() == ArcChargeState::Charging && !paused() && speed() > 0.0 }
+  parent.box(loc=loc, fn(card : view::View) -> Unit {
+    let reduced = fn() -> Bool { arc_tokens::tokens(card).motion.reduced }
+    // The charge now (followed; reads the clock only while running).
+    let charge = fn() -> Double {
+      let base = soc_at.get()
+      if !running() || reduced() || !started.v {
+        return base
+      }
+      let now = clock_ms(card)
+      let dt = arc_parts::dmax(now - t0.v, 0.0) / 1000.0 * speed()
+      arc_parts::dmin(table_charge(tab, table_time(tab, base) + dt), limit.get())
+    }
+    let charge_now = fn() -> Double { signals::untracked(charge) }
+    let detail = fn() -> ArcChargeDetail {
+      let c = charge_now()
+      let e = arc_parts::dmax(c - start_charge, 0.0) / 100.0 * capacity
+      ArcChargeDetail::{ charge: c, energy: e, cost: e * rate, limit: signals::untracked(fn() -> Double { limit.get() }) }
+    }
+    let set_state = fn(s : ArcChargeState) -> Unit {
+      if signals::untracked(fn() -> ArcChargeState { state.get() }) != s {
+        state.set(s)
+        let d = detail()
+        on_state_change(s, d)
+        let pct = d.charge.round().to_int().to_string() + "%"
+        said.set(
+          match s {
+            Charging => "Charging resumed at " + pct
+            Stopped => "Charging stopped at " + pct + ", " + one_decimal(d.energy) + " kWh, " + charge_money(d.cost, currency, locale)
+            Complete => "Charged to limit, " + pct + ", " + charge_money(d.cost, currency, locale)
+          },
+        )
+      }
+    }
+    // Fix the charge where it is now and start a new segment from this moment; plan when it reaches the limit.
+    let replan = fn() -> Unit {
+      let c = charge_now()
+      soc_at.set(c)
+      t0.v = card.cause_at()
+      started.v = true
+      (due.v)()
+      due.v = fn() -> Unit { () }
+      if signals::untracked(fn() -> ArcChargeState { state.get() }) != ArcChargeState::Charging || signals::untracked(paused) {
+        return
+      }
+      let lim = signals::untracked(fn() -> Double { limit.get() })
+      let sp = signals::untracked(speed)
+      if c >= lim - 0.01 {
+        soc_at.set(lim)
+        set_state(ArcChargeState::Complete)
+        return
+      }
+      if sp <= 0.0 {
+        return
+      }
+      // Reduced motion keeps the session's own pace (the charge is shown still, then lands on the limit), never
+      // completing on the first frame.
+      let wait = (table_time(tab, lim) - table_time(tab, c)) / sp * 1000.0
+      if wait <= 0.0 {
+        soc_at.set(lim)
+        set_state(ArcChargeState::Complete)
+        return
+      }
+      due.v = card.at_moment(card.cause_at() + wait, fn() -> Unit {
+        due.v = fn() -> Unit { () }
+        soc_at.set(signals::untracked(fn() -> Double { limit.get() }))
+        t0.v = card.cause_at()
+        avail.go(card, 0.0, motion::tween(900.0, ease=ui::Ease::Out))
+        set_state(ArcChargeState::Complete)
+      })
+    }
+    card.reacts(fn() -> Bool { paused() }, fn(_p : Bool) -> Unit { replan() }, at_start=false)
+    card.reacts(fn() -> Double { speed() }, fn(_s : Double) -> Unit { replan() }, at_start=false)
+    let _ = card.at_moment(card.cause_at(), fn() -> Unit { replan() })
+    let _ = card.owns(fn() -> Unit { (due.v)() })
+    let set_limit = fn(l : Double, settled : Bool) -> Unit {
+      let v = arc_parts::clampd(l.round(), min_limit, 100.0)
+      let was = signals::untracked(fn() -> Double { limit.get() })
+      let c = charge_now()
+      if v != was {
+        soc_at.set(c)
+        t0.v = card.cause_at()
+        limit.set(v)
+        let st = signals::untracked(fn() -> ArcChargeState { state.get() })
+        if st == ArcChargeState::Complete && v > c + 0.01 {
+          avail.go(card, 1.0, motion::tween(500.0, ease=ui::Ease::Out))
+          set_state(ArcChargeState::Charging)
+        } else if v <= c && st == ArcChargeState::Charging {
+          soc_at.set(v)
+          set_state(ArcChargeState::Complete)
+        }
+        replan()
+      }
+      if settled {
+        on_limit_change(v)
+      }
+    }
+    let press_action = fn() -> Unit {
+      match signals::untracked(fn() -> ArcChargeState { state.get() }) {
+        Charging => {
+          soc_at.set(charge_now())
+          t0.v = card.cause_at()
+          (due.v)()
+          due.v = fn() -> Unit { () }
+          let m = arc_parts::tokens_now(card).motion
+          if m.reduced { avail.put(0.0) } else { avail.go(card, 0.0, motion::tween(1200.0, ease=ui::Ease::Out)) }
+          set_state(ArcChargeState::Stopped)
+        }
+        Stopped => {
+          avail.go(card, 1.0, motion::tween(600.0, ease=ui::Ease::Out))
+          set_state(ArcChargeState::Charging)
+          replan()
+        }
+        Complete => {
+          soc_at.set(start_charge)
+          avail.go(card, 1.0, motion::tween(600.0, ease=ui::Ease::Out))
+          t0.v = card.cause_at()
+          state.set(ArcChargeState::Charging)
+          on_state_change(ArcChargeState::Charging, detail())
+          said.set("New session started at " + start_charge.round().to_int().to_string() + "%")
+          replan()
+        }
+      }
+    }
+    let ink_fill = fn() -> Int64 {
+      match accent {
+        Some(f) => f()
+        None => arc_tokens::tokens(card).palette.accent
+      }
+    }
+    let power = fn() -> Double {
+      if state.get() == ArcChargeState::Complete && avail.shown(card) <= 0.001 {
+        return 0.0
+      }
+      max_power * charge_curve(charge(), taper_at~) * arc_parts::clamp01(if state.get() == ArcChargeState::Charging && !paused() { 1.0 } else { avail.shown(card) })
+    }
+    let s0 = arc_parts::tokens_now(card).scale
+    let _ = card
+    .fills_across(view::Live::Is(true))
+    .padding(view::Live::Is((20.0, 20.0, 20.0, 20.0)))
+    .gap(view::Live::Is(16.0))
+    .radius(view::Live::Is(34.0))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(card).palette.surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(card).palette.border) }))
+    .says(view::Live::By(fn() -> Option[view::Said] {
+      let name = match label {
+        Some(f) => f()
+        None => title()
+      }
+      Some(view::said(view::Role::Group, label=name))
+    }))
+    // The heading: title and place; the charge and what it is doing.
+    let _ = card.box(fn(head : view::View) -> Unit {
+      let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(12.0))
+      let _ = head.box(fn(c : view::View) -> Unit {
+        let _ = c.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+        let _ = arc_parts::label_text(c, title, s0.text_base, fn() -> Int64 { arc_tokens::tokens(c).palette.foreground }).says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Heading, label=title())) }))
+        let _ = c.show(fn() -> Bool { location() != "" }, fn(l : view::View) -> Unit {
+          let _ = arc_parts::body_text(l, location, s0.text_sm, fn() -> Int64 { arc_tokens::tokens(l).palette.text_secondary })
+        })
+      })
+      let _ = head.box(fn(r : view::View) -> Unit {
+        let _ = r.lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(2.0)).shrink(view::Live::Is(0.0))
+        let _ = r.box(fn(p : view::View) -> Unit {
+          let _ = p
+          .words(view::Live::By(fn() -> String { charge().floor().to_int().to_string() + "%" }), look=view::WordsLook::of(32.0, weight=400, wrap=false, tracking=view::Spacing::Points(-0.9)))
+          .words_tabular(view::Live::Is(Some(true)))
+          .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(p).palette.foreground }))
+        })
+        let _ = r.box(fn(st : view::View) -> Unit {
+          let _ = st.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let _ = st.switch_by(fn() -> Int { match state.get() { Charging => 0; Stopped => 1; Complete => 2 } }, fn(ic : view::View, k : Int) -> Unit {
+            let _ = fx_icon(ic, if k == 0 { "zap" } else if k == 1 { "pause" } else { "check-circle" }, 15.0, fn() -> Int64 { arc_tokens::tokens(ic).palette.text_secondary })
+          })
+          let _ = arc_parts::body_text(st, fn() -> String { match state.get() { Charging => "Charging"; Stopped => "Stopped"; Complete => "Charged to limit" } }, s0.text_sm, fn() -> Int64 { arc_tokens::tokens(st).palette.text_secondary })
+        })
+      })
+    })
+    // The scene: charger, cable, pack, limit marker. Drawn in a 478-unit wide design scaled to the card's width.
+    let _ = card.box(fn(scene : view::View) -> Unit {
+      let k = fn() -> Double {
+        let (w, _) = laid(scene)
+        if w <= 0.0 { 1.0 } else { w / 478.0 }
+      }
+      let _ = scene.fills_across(view::Live::Is(true)).height(view::Live::By(fn() -> Option[Double] { Some(140.0 * k()) }))
+      let px = fn() -> Double { 111.0 * k() }
+      let pw = fn() -> Double { 359.0 * k() }
+      let py = fn() -> Double { 40.0 * k() }
+      let ph = fn() -> Double { 96.0 * k() }
+      let inner = 5.5
+      let fill_x = fn(s : Double) -> Double { px() + inner * k() + (pw() - inner * 2.0 * k()) * s / 100.0 }
+      // charger, cable and the pack's body, drawn as shapes
+      let _ = scene.box(fn(art : view::View) -> Unit {
+        let _ = art
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+          let t = arc_tokens::tokens(art)
+          let p = t.palette
+          let dark = t.dark()
+          let u = k()
+          let out : Array[paint::Shape] = []
+          // charger: a brushed column with a screen and a slot
+          let metal = if dark { 0x3A3A3AFFL } else { 0xE9E9E9FFL }
+          out.push(fill_of(rbox_pts(6.0 * u, 24.0 * u, 34.0 * u, 87.0 * u, 8.0 * u), metal))
+          out.push(stroke_of(rbox_pts(6.0 * u, 24.0 * u, 34.0 * u, 87.0 * u, 8.0 * u), if dark { 0x4A4A4AFFL } else { 0xD4D4D4FFL }, 1.0, closed=true))
+          out.push(fill_of(rbox_pts(8.0 * u, 26.0 * u, 12.0 * u, 83.0 * u, 6.0 * u), if dark { 0x444444FFL } else { 0xF6F6F6FFL }))
+          out.push(fill_of(rbox_pts(14.0 * u, 33.0 * u, 18.0 * u, 11.0 * u, 3.0 * u), if dark { 0x111111FFL } else { 0x2A2A2AFFL }))
+          out.push(fill_of(rbox_pts(21.5 * u, 56.0 * u, 3.0 * u, 27.0 * u, 1.5 * u), if dark { 0xC8C8C8FFL } else { 0x2E2E2EFFL }))
+          // cable: from the plug at the charger's foot, sagging, up to the pack's nub
+          let cable : Array[(Double, Double)] = []
+          for i in 0..=24 {
+            let s = i.to_double() / 24.0
+            let (x, y) = cable_at(s, u)
+            cable.push((x, y))
+          }
+          out.push(stroke_of(flat(cable), if dark { 0x5A5A5AFFL } else { 0xCFCFCFFFL }, 5.0 * u))
+          out.push(stroke_of(flat(cable), tint(if dark { 0x2A2A2AFFL } else { 0x8A8A8AFFL }, arc_parts::clamp01(power() / max_power) * 0.7, ink_fill()), 1.6 * u))
+          out.push(fill_of(rbox_pts(38.0 * u, 90.0 * u, 8.0 * u, 8.0 * u, 2.0 * u), if dark { 0x111111FFL } else { 0x2A2A2AFFL }))
+          // nub
+          out.push(fill_of(rbox_pts(104.0 * u, 56.0 * u, 12.0 * u, 23.0 * u, 4.0 * u), p.surface))
+          out.push(stroke_of(rbox_pts(104.0 * u, 56.0 * u, 12.0 * u, 23.0 * u, 4.0 * u), p.border_strong, 1.0, closed=true))
+          // pack shell
+          out.push(fill_of(rbox_pts(px(), py(), pw(), ph(), 18.0 * u), p.surface))
+          out.push(stroke_of(rbox_pts(px(), py(), pw(), ph(), 18.0 * u), p.border_strong, 1.5, closed=true))
+          out
+        }))
+      })
+      // the pack's inside: empty cells, the area past the limit, the fill, cell lines
+      let _ = scene.box(fn(cells : view::View) -> Unit {
+        let _ = cells
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+        .points(view::Live::Is(false))
+        .offset(view::Live::By(fn() -> (Double, Double) { (px() + inner * k(), py() + inner * k()) }))
+        .width(view::Live::By(fn() -> Option[Double] { Some(pw() - inner * 2.0 * k()) }))
+        .height(view::Live::By(fn() -> Option[Double] { Some(ph() - inner * 2.0 * k()) }))
+        .radius(view::Live::By(fn() -> Double { 12.0 * k() }))
+        .clips(view::Live::Is(true))
+        .ground(view::Live::By(fn() -> Int64 { let t = arc_tokens::tokens(cells); if t.dark() { 0x2A2A2AFFL } else { 0xE8E8E8FFL } }))
+        .rects(view::Live::By(fn() -> Array[paint::Rect] {
+          let t = arc_tokens::tokens(cells)
+          let (w, h) = laid(cells)
+          let out : Array[paint::Rect] = []
+          let lx = w * limit.get() / 100.0
+          out.push(paint::rect(lx, 0.0, w - lx, h, color=if t.dark() { 0x333333FFL } else { 0xD9D9D9FFL }))
+          let fx = w * charge() / 100.0
+          out.push(paint::rect(0.0, 0.0, fx, h, color=ink_fill()))
+          for i in 1..<10 {
+            let x = w * i.to_double() / 10.0
+            let under = x < fx
+            out.push(paint::rect(x, h * 0.09, 1.0, h * 0.82, color=if under { arc_tokens::faded(arc_parts::ink_on(ink_fill()), 0.06) } else { arc_tokens::faded(t.palette.foreground, 0.07) }))
+          }
+          out.push(paint::rect(fx - 1.0, 0.0, 1.5, h, color=arc_tokens::faded(t.palette.foreground, 0.35)))
+          out
+        }))
+      })
+      // the packets along the cable and through the pack to the fill front
+      let _ = scene.box(fn(flow : view::View) -> Unit {
+        let _ = flow
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .alpha(view::Live::By(fn() -> Double { if state.get() == ArcChargeState::Charging && !paused() { 1.0 } else { arc_parts::clamp01(avail.shown(flow)) } }))
+        .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+          let u = k()
+          let front = fill_x(charge())
+          let live = running() && !reduced()
+          let phase = if live { clock_ms(flow) / 1000.0 * (0.25 + 0.55 * power() / max_power) } else { 0.0 }
+          let out : Array[paint::Shape] = []
+          let n = 12
+          let pack_from = px() + inner * u + 8.0 * u
+          let route = 1.0 + arc_parts::dmax(front - pack_from, 0.0) / (110.0 * u)
+          for i in 0..<n {
+            let f = phase + i.to_double() / n.to_double()
+            let s = (f - f.floor()) * route
+            let (x, y, on_pack) = if s < 1.0 {
+              let (cx, cy) = cable_at(s, u)
+              (cx, cy, false)
+            } else {
+              (pack_from + (s - 1.0) * 110.0 * u, py() + ph() * 0.5, true)
+            }
+            if on_pack && x > front - 6.0 * u {
+              continue
+            }
+            let c = if on_pack { arc_parts::ink_on(ink_fill()) } else { ink_fill() }
+            let fade = if on_pack { arc_parts::clamp01((front - x) / (40.0 * u)) } else { 1.0 }
+            out.push(fill_of(circle_pts(x, y, 2.6 * u, n=10), arc_tokens::faded(c, 0.35 + 0.65 * fade)))
+          }
+          out
+        }))
+      })
+      // the limit marker: a pill over the pack and a dashed line down through it; a slider for the keys
+      let _ = scene.box(fn(mk : view::View) -> Unit {
+        let _ = mk
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+        .points(view::Live::Is(false))
+        .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+          let x = fill_x(limit.get())
+          let out : Array[paint::Shape] = []
+          let c = arc_tokens::faded(arc_tokens::tokens(mk).palette.foreground, 0.55)
+          let mut y = 14.0 * k()
+          while y < py() + ph() - 3.0 {
+            out.push(fill_of(rbox_pts(x - 0.75, y, 1.5, if y < py() + 3.0 { arc_parts::dmin(5.0, py() + 3.0 - y) } else { 5.0 }, 0.0, seg=1), c))
+            y = y + (if y < py() + 3.0 { 5.0 } else { 8.0 })
+          }
+          out
+        }))
+      })
+      let _ = scene.box(fn(pill : view::View) -> Unit {
+        let lifted = arc_parts::follows(pill, fn() -> Bool { dragging.get() }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+        let _ = pill
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+        .center()
+        .size(48.0, 36.0)
+        .offset(view::Live::By(fn() -> (Double, Double) { (fill_x(limit.get()) - 24.0, -4.0 - 3.0 * lifted()) }))
+        .focusable(view::Live::Is(true), keys=0)
+        .says(view::Live::By(fn() -> Option[view::Said] {
+          let mins = charge_minutes(charge_now(), limit.get(), capacity~, max_power~, taper_at~)
+          Some(view::said(view::Role::Slider, label="Charge limit", value="Charge limit " + limit.get().to_int().to_string() + "%, about " + mins.round().to_int().to_string() + " minutes to go", range=(min_limit, 100.0, 1.0), description="Drag across the pack or the curve to set the charge limit."))
+        }))
+        let _ = pill.box(fn(face : view::View) -> Unit {
+          let _ = face
+          .center()
+          .padding(view::Live::Is((7.0, 0.0, 7.0, 0.0)))
+          .height(view::Live::Is(Some(24.0)))
+          .radius(view::Live::Is(12.0))
+          .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(face).palette.surface }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(face).palette.border_strong) }))
+          .shadow(view::Live::By(fn() -> (Double, Double, Int64) { (6.0 * lifted(), 2.0 * lifted(), 0x00000024L) }))
+          let _ = face.box(fn(t : view::View) -> Unit {
+            let _ = t
+            .words(view::Live::By(fn() -> String { limit.get().to_int().to_string() + "%" }), look=arc_parts::label_look(12.0))
+            .words_tabular(view::Live::Is(Some(true)))
+            .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(t).palette.foreground }))
+          })
+          arc_parts::focus_outline(face, fn() -> Bool { pill.focus_shown() }, fn() -> Double { 12.0 })
+        })
+        let _ = pill.on_key(fn(kk : view::Key) -> Bool {
+          if !arc_parts::focus_in(pill) {
+            return false
+          }
+          let cur = signals::untracked(fn() -> Double { limit.get() })
+          let shift = (kk.mods & ui::mod_shift_key) != 0
+          let step = if shift { 10.0 } else { 1.0 }
+          if kk.code == ui::key_code_right || kk.code == ui::key_code_up {
+            set_limit(cur + step, true)
+            true
+          } else if kk.code == ui::key_code_left || kk.code == ui::key_code_down {
+            set_limit(cur - step, true)
+            true
+          } else if kk.code == ui::key_code_page_up {
+            set_limit(cur + 10.0, true)
+            true
+          } else if kk.code == ui::key_code_page_down {
+            set_limit(cur - 10.0, true)
+            true
+          } else if kk.code == ui::key_code_home {
+            set_limit(min_limit, true)
+            true
+          } else if kk.code == ui::key_code_end {
+            set_limit(100.0, true)
+            true
+          } else {
+            false
+          }
+        })
+      })
+      // dragging across the scene sets the limit
+      let _ = scene.on_drag(fn(d : view::Drag) -> Unit {
+        let s = (d.x - px() - inner * k()) / arc_parts::dmax(pw() - inner * 2.0 * k(), 1.0) * 100.0
+        match d.kind {
+          .Down | .Moved => {
+            dragging.set(true)
+            set_limit(s, false)
+          }
+          _ => {
+            dragging.set(false)
+            on_limit_change(signals::untracked(fn() -> Double { limit.get() }))
+          }
+        }
+      })
+    })
+    // The charge curve and the stats: stacked, side by side from 640 pt.
+    let _ = card.box(fn(mid : view::View) -> Unit {
+      let wide = fn() -> Bool { laid(card).0 >= 640.0 }
+      let _ = mid.fills_across(view::Live::Is(true)).row(view::Live::By(wide)).gap(view::Live::Is(20.0)).lines_up(view::Live::Is(Some(view::Along::Start)))
+      let _ = mid.box(fn(plot_col : view::View) -> Unit {
+        let _ = plot_col.grow(view::Live::Is(1.0)).fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(6.0))
+        let _ = plot_col.box(fn(r : view::View) -> Unit {
+          let _ = r.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let _ = arc_parts::label_text(r, fn() -> String { "Charge curve" }, s0.text_sm, fn() -> Int64 { arc_tokens::tokens(r).palette.foreground })
+          let _ = r.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+          let _ = arc_parts::body_text(r, fn() -> String { power().round().to_int().to_string() + " kW at " + charge().floor().to_int().to_string() + "%" }, s0.text_sm, fn() -> Int64 { arc_tokens::tokens(r).palette.text_secondary })
+        })
+        let _ = plot_col.box(fn(plot : view::View) -> Unit {
+          let _ = plot.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(228.0)))
+          let _ = plot.box(fn(g : view::View) -> Unit {
+            let _ = g
+            .over(view::Live::Is(true))
+            .points(view::Live::Is(false))
+            .rects(view::Live::By(fn() -> Array[paint::Rect] {
+              let (w, h) = laid(g)
+              let p = arc_tokens::tokens(g).palette
+              let top = 34.0
+              let lx = w * limit.get() / 100.0
+              [
+                paint::rect(lx, 0.0, w - lx, h, color=tint(p.surface, 0.55, p.surface_muted)),
+                paint::rect(0.0, top, w, 1.0, color=p.border_subtle),
+                paint::rect(0.0, top + (h - top) * 0.5, w, 1.0, color=p.border_subtle),
+                paint::rect(0.0, h - 1.0, w, 1.0, color=p.border),
+              ]
+            }))
+            .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+              let (w, h) = laid(g)
+              let p = arc_tokens::tokens(g).palette
+              let top = 34.0
+              let y_of = fn(f : Double) -> Double { h - 1.0 - (h - 1.0 - top) * f }
+              let all : Array[(Double, Double)] = []
+              let done : Array[(Double, Double)] = []
+              let c = charge()
+              for i in 0..=100 {
+                let s = i.to_double()
+                let pt = (w * s / 100.0, y_of(charge_curve(s, taper_at~)))
+                all.push(pt)
+                if s <= c {
+                  done.push(pt)
+                }
+              }
+              done.push((w * c / 100.0, y_of(charge_curve(c, taper_at~))))
+              let out = [stroke_of(flat(all), tint(p.border_strong, 0.4, p.text_muted), 1.5)]
+              if done.length() > 1 {
+                out.push(stroke_of(flat(done), arc_tokens::faded(ink_fill(), 0.55), 1.5))
+              }
+              // the limit, dashed
+              let lx = w * limit.get() / 100.0
+              let mut y = 0.0
+              while y < h {
+                out.push(fill_of(rbox_pts(lx - 0.6, y, 1.2, 4.0, 0.0, seg=1), p.text_muted))
+                y = y + 7.0
+              }
+              out
+            }))
+          })
+          // the live point riding on the curve, with its fading stem
+          let _ = plot.box(fn(stem : view::View) -> Unit {
+            let _ = stem
+            .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+            .points(view::Live::Is(false))
+            .width(view::Live::Is(Some(4.0)))
+            .offset(view::Live::By(fn() -> (Double, Double) {
+              let (w, h) = laid(plot)
+              let f = power() / max_power
+              (w * charge() / 100.0 - 2.0, h - 1.0 - (h - 35.0) * f)
+            }))
+            .height(view::Live::By(fn() -> Option[Double] {
+              let (_, h) = laid(plot)
+              Some(arc_parts::dmax((h - 35.0) * power() / max_power, 0.0))
+            }))
+            .gradient(view::Live::By(fn() -> Option[paint::LinearGradient] {
+              let c = ink_fill()
+              Some(paint::linear_gradient(from=arc_tokens::faded(c, 0.22), to=arc_tokens::faded(c, 0.0)))
+            }))
+          })
+          let _ = plot.box(fn(dot : view::View) -> Unit {
+            let _ = dot
+            .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+            .points(view::Live::Is(false))
+            .size(10.0, 10.0)
+            .radius(view::Live::Is(5.0))
+            .offset(view::Live::By(fn() -> (Double, Double) {
+              let (w, h) = laid(plot)
+              (w * charge() / 100.0 - 5.0, h - 1.0 - (h - 35.0) * power() / max_power - 5.0)
+            }))
+            .ground(view::Live::By(ink_fill))
+            .edge(view::Live::By(fn() -> (Double, Int64) { (2.0, arc_tokens::tokens(dot).palette.surface) }))
+          })
+          let _ = plot.box(fn(lb : view::View) -> Unit {
+            let _ = lb.over(view::Live::Is(true), edges=(Some(0.0), Some(12.0), None, None)).points(view::Live::Is(false))
+            let _ = arc_parts::body_text(lb, fn() -> String { max_power.round().to_int().to_string() + " kW" }, 12.0, fn() -> Int64 { arc_tokens::tokens(lb).palette.text_secondary })
+          })
+          let _ = plot.on_drag(fn(d : view::Drag) -> Unit {
+            match d.kind {
+              .Down | .Moved => {
+                dragging.set(true)
+                set_limit(d.x / arc_parts::dmax(d.w, 1.0) * 100.0, false)
+              }
+              _ => {
+                dragging.set(false)
+                on_limit_change(signals::untracked(fn() -> Double { limit.get() }))
+              }
+            }
+          })
+        })
+        let _ = plot_col.box(fn(ax : view::View) -> Unit {
+          let _ = ax.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(16.0)))
+          for i in 0..<3 {
+            let _ = ax.box(fn(c : view::View) -> Unit {
+              let _ = c
+              .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+              .points(view::Live::Is(false))
+              .offset(view::Live::By(fn() -> (Double, Double) {
+                let (w, _) = laid(ax)
+                let (cw, _) = laid(c)
+                (if i == 0 { 0.0 } else if i == 1 { w * 0.5 - cw * 0.5 } else { w - cw }, 0.0)
+              }))
+              let _ = arc_parts::body_text(c, fn() -> String { (i * 50).to_string() + "%" }, 12.0, fn() -> Int64 { arc_tokens::tokens(c).palette.text_secondary })
+            })
+          }
+        })
+      })
+      // the stats: power, energy, time to limit, cost
+      let _ = mid.box(fn(stats : view::View) -> Unit {
+        let _ = stats
+        .fills_across(view::Live::By(fn() -> Bool { !wide() }))
+        .width(view::Live::By(fn() -> Option[Double] { if wide() { Some(240.0) } else { None } }))
+        .radius(view::Live::Is(14.0))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(stats).palette.border) }))
+        .clips(view::Live::Is(true))
+        let cell = fn(row : view::View, name : () -> String, value : () -> String, right : Bool, bottom : Bool) -> Unit {
+          let _ = row.box(fn(c : view::View) -> Unit {
+            let _ = c
+            .grow(view::Live::Is(1.0))
+            .basis(view::Live::Is(Some(0.0)))
+            .padding(view::Live::Is((16.0, 14.0, 16.0, 14.0)))
+            .gap(view::Live::Is(4.0))
+            .rects(view::Live::By(fn() -> Array[paint::Rect] {
+              let (w, h) = laid(c)
+              let b = arc_tokens::tokens(c).palette.border
+              let out : Array[paint::Rect] = []
+              if right {
+                out.push(paint::rect(w - 1.0, 0.0, 1.0, h, color=b))
+              }
+              if bottom {
+                out.push(paint::rect(0.0, h - 1.0, w, 1.0, color=b))
+              }
+              out
+            }))
+            let _ = arc_parts::body_text(c, name, 12.0, fn() -> Int64 { arc_tokens::tokens(c).palette.text_secondary })
+            let _ = c.box(fn(v : view::View) -> Unit {
+              let _ = v
+              .words(view::Live::By(value), look=arc_parts::label_look(17.0))
+              .words_tabular(view::Live::Is(Some(true)))
+              .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(v).palette.foreground }))
+            })
+          })
+        }
+        let _ = stats.box(fn(r : view::View) -> Unit {
+          let _ = r.row(view::Live::Is(true))
+          cell(r, fn() -> String { "Power" }, fn() -> String { power().round().to_int().to_string() + " kW" }, true, true)
+          cell(r, fn() -> String { "Energy added" }, fn() -> String { one_decimal(arc_parts::dmax(charge() - start_charge, 0.0) / 100.0 * capacity) + " kWh" }, false, true)
+        })
+        let _ = stats.box(fn(r : view::View) -> Unit {
+          let _ = r.row(view::Live::Is(true))
+          cell(r, fn() -> String { "Time to " + limit.get().to_int().to_string() + "%" }, fn() -> String {
+            match state.get() {
+              Complete => "Done"
+              Stopped => "Paused"
+              Charging => if paused() { "Paused" } else { charge_minutes(charge(), limit.get(), capacity~, max_power~, taper_at~).round().to_int().to_string() + " min" }
+            }
+          }, true, false)
+          cell(r, fn() -> String { "Cost" }, fn() -> String { charge_money(arc_parts::dmax(charge() - start_charge, 0.0) / 100.0 * capacity * rate, currency, locale) }, false, false)
+        })
+      })
+    })
+    // The foot: the hint and the action.
+    let _ = card.box(fn(foot : view::View) -> Unit {
+      let _ = foot
+      .fills_across(view::Live::Is(true))
+      .row(view::Live::Is(true))
+      .gap(view::Live::Is(16.0))
+      .lines_up(view::Live::Is(None))
+      .padding(view::Live::Is((0.0, 16.0, 0.0, 0.0)))
+      .rects(view::Live::By(fn() -> Array[paint::Rect] {
+        let (w, _) = laid(foot)
+        [paint::rect(0.0, 0.0, w, 1.0, color=arc_tokens::tokens(foot).palette.border_subtle)]
+      }))
+      let _ = foot.box(fn(h : view::View) -> Unit {
+        // the hint centred on the action; when it wraps taller, the action keeps to the card's corner
+        let _ = h.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).lies_along(view::Live::Is(view::Lies::Middle))
+        <ui::Text in={h} text="Drag across the pack or the curve to set the charge limit." size={13.0} wrap color_by=>{ arc_tokens::tokens(h).palette.text_secondary } />
+      })
+      let _ = foot.box(fn(b : view::View) -> Unit {
+        let _ = b.width(view::Live::Is(Some(174.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::End))).lies_along(view::Live::Is(view::Lies::End))
+        let _ = arc_actions::button_node(b, fn() -> String { match state.get() { Charging => "Stop charging"; Stopped => "Resume charging"; Complete => "Start new session" } }, press_action, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Secondary }, leading="square")
+      })
+    })
+    status_line(card, fn() -> String { said.get() })
+  })
+}
+
+/// Where the cable is at `s` (0 at the plug, 1 at the nub), in design units × `u`.
+fn cable_at(s : Double, u : Double) -> (Double, Double) {
+  // a cubic from the plug (42, 94) sagging under (60, 118) and (88, 120) up to the nub (104, 67)
+  let p0 = (42.0, 94.0)
+  let p1 = (58.0, 124.0)
+  let p2 = (86.0, 112.0)
+  let p3 = (104.0, 67.5)
+  let v = 1.0 - s
+  let x = v * v * v * p0.0 + 3.0 * v * v * s * p1.0 + 3.0 * v * s * s * p2.0 + s * s * s * p3.0
+  let y = v * v * v * p0.1 + 3.0 * v * v * s * p1.1 + 3.0 * v * s * s * p2.1 + s * s * s * p3.1
+  (x * u, y * u)
+}
+
+/// `<ChargeSession title="Bay 12, depot charger" capacity={98.0} max_power={350.0} />`
+pub fn ChargeSession(
+  parent : view::View,
+  into title~ : view::Live[String] = .Is("Fast charger 4"),
+  title_by? : () -> String,
+  into location~ : view::Live[String] = .Is("Harbor Street hub, 150 kW"),
+  location_by? : () -> String,
+  capacity~ : Double = 77.0,
+  max_power~ : Double = 150.0,
+  start_charge~ : Double = 34.0,
+  default_limit~ : Double = 80.0,
+  min_limit~ : Double = 50.0,
+  taper_at~ : Double = 50.0,
+  rate~ : Double = 0.42,
+  currency~ : String = "USD",
+  locale~ : String = "en-US",
+  into speed~ : view::Live[Double] = .Is(1.0),
+  speed_by? : () -> Double,
+  into paused~ : view::Live[Bool] = .Is(false),
+  paused_by? : () -> Bool,
+  accent? : Int64,
+  accent_by? : () -> Int64,
+  on_state_change~ : (ArcChargeState, ArcChargeDetail) -> Unit = fn(_s : ArcChargeState, _d : ArcChargeDetail) -> Unit { () },
+  on_limit_change~ : (Double) -> Unit = fn(_l : Double) -> Unit { () },
+  label? : String,
+  label_by? : () -> String,
+  loc~ : String = "",
+) -> view::View {
+  charge_session_node(
+    parent,
+    title=arc_parts::live_getter(title, title_by),
+    location=arc_parts::live_getter(location, location_by),
+    capacity~,
+    max_power~,
+    start_charge~,
+    default_limit~,
+    min_limit~,
+    taper_at~,
+    rate~,
+    currency~,
+    locale~,
+    speed=arc_parts::live_getter(speed, speed_by),
+    paused=arc_parts::live_getter(paused, paused_by),
+    accent?=arc_parts::opt_getter(accent, accent_by),
+    on_state_change~,
+    on_limit_change~,
+    label?=arc_parts::opt_getter(label, label_by),
+    loc~,
+  )
+}

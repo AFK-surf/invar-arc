@@ -239,6 +239,23 @@ export const CASES = {
   'ticket-router': { rules: ['ticket-router_'], cases: [{ id: 'rest', find: { within: 'body', sel: '#preview-canvas' }, steps: [{ wait: 1800 }] }] },
   'ask-your-data': { rules: ['ask-your-data_'], cases: [{ id: 'rest', find: { within: 'body', sel: '#preview-canvas' }, steps: [{ wait: 9000 }] }] },
   'agent-cursor': { rules: ['agent-cursor_'], cases: [{ id: 'rest', find: { within: 'body', sel: '#preview-canvas' }, steps: [{ wait: 1800 }] }] },
+  // Wave 7B (effects): the whole live preview of each (preview.png) is the reference; the audit frames are
+  // packages/arc_shots/src/w7b.pion (ARC_SHOTS_SET=w7b-px).
+  'celebrate-button': { rules: ['celebrate-button_'], cases: [] },
+  'slide-to-confirm': { rules: ['slide-to-confirm_'], cases: [] },
+  'charge-session': { rules: ['charge-session_'], cases: [] },
+  'arming-switch': { rules: ['arming-switch_'], cases: [] },
+  'padlock-toggle': { rules: ['padlock-toggle_'], cases: [] },
+  'dot-matrix-loader': { rules: ['dot-matrix-loader_'], cases: [] },
+  'sticker-peel': { rules: ['sticker-peel_'], cases: [] },
+  'ticket-tear': { rules: ['ticket-tear_'], cases: [] },
+  'orbit-logos': { rules: ['orbit-logos_'], cases: [] },
+  'prize-wheel': { rules: ['prize-wheel_'], cases: [] },
+  'dot-grid': { rules: ['dot-grid_'], cases: [] },
+  'image-trail': { rules: ['image-trail_'], cases: [] },
+  'gravity-well': { rules: ['gravity-well_'], cases: [] },
+  'gesture-onboarding': { rules: ['gesture-onboarding_'], cases: [] },
+  'cursor-trail-draw': { rules: ['cursor-trail-draw_'], cases: [] },
 };
 
 export { FIT };

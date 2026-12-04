@@ -1,0 +1,826 @@
+// Cursor trail draw: a whiteboard for quick sketches and walkthroughs. Ink trails the pointer by `smoothing` and is
+// shaped by speed (fast thins it) with a taper at both ends; a rough circle, ellipse, box, triangle or line snaps to a
+// clean shape on a lightly underdamped spring the moment the pen lifts (`snap`), and Keep as drawn springs it back. The
+// laser leaves a trail that thins from head to tail and fades over `laser_fade`. Keys on the board: arrows move a
+// cursor (Shift for slow), Space / Enter puts the pen down and lifts it, Escape cancels a stroke; P and L pick the pen
+// and the laser, S toggles snapping, Ctrl / Cmd + Z undoes. The toolbar holds the tools, the ink colours, snapping,
+// undo and clear. `on_change` gets every item in board units (the board is 1000 units wide). `intro` sketches a circle
+// and a box that snap clean, joined by a line, the first time; any pointer or key takes over at once. Only a laser
+// trail, a running snap and the intro read the clock; reduced motion or `paused` land snaps at once and show the laser
+// as its dot alone.
+
+import "arc_parts"
+import "arc_tokens"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// An ink colour of the toolbar: its id, its name and its colour (0: the foreground; 1: the accent).
+pub struct ArcInk {
+  pub id : String
+  pub label : String
+  pub color : Int64
+}
+
+/// An ink colour.
+pub fn ink(id : String, label : String, color~ : Int64 = 0L) -> ArcInk {
+  ArcInk::{ id, label, color }
+}
+
+/// The inks the toolbar holds by default: Ink, Accent, Red.
+pub fn default_inks() -> Array[ArcInk] {
+  [ink("ink", "Ink", color=0L), ink("accent", "Accent", color=1L), ink("red", "Red", color=0xC2305AFFL)]
+}
+
+/// What a stroke became.
+#derive(Eq)
+pub enum ArcSketchShape {
+  Free
+  Line
+  Circle
+  Ellipse
+  Box
+  Triangle
+}
+
+/// One item on the board: its shape, ink, width and centre line (board units).
+pub struct ArcSketchItem {
+  pub id : Int
+  pub shape : ArcSketchShape
+  pub ink : String
+  pub width : Double
+  pub points : Array[(Double, Double)]
+}
+
+/// `pts` resampled to `n` points evenly along their length.
+pub fn resample(pts : Array[(Double, Double)], n : Int) -> Array[(Double, Double)] {
+  if pts.length() < 2 {
+    return pts.copy()
+  }
+  let lens : Array[Double] = [0.0]
+  for i in 1..<pts.length() {
+    let dx = pts[i].0 - pts[i - 1].0
+    let dy = pts[i].1 - pts[i - 1].1
+    lens.push(lens[i - 1] + (dx * dx + dy * dy).sqrt())
+  }
+  let total = lens[lens.length() - 1]
+  let out : Array[(Double, Double)] = []
+  let mut j = 0
+  for k in 0..<n {
+    let d = total * k.to_double() / (n - 1).to_double()
+    while j < pts.length() - 2 && lens[j + 1] < d {
+      j = j + 1
+    }
+    let seg = arc_parts::dmax(lens[j + 1] - lens[j], 0.000001)
+    let f = arc_parts::clamp01((d - lens[j]) / seg)
+    out.push((pts[j].0 + (pts[j + 1].0 - pts[j].0) * f, pts[j].1 + (pts[j + 1].1 - pts[j].1) * f))
+  }
+  out
+}
+
+fn path_len(pts : Array[(Double, Double)]) -> Double {
+  let mut l = 0.0
+  for i in 1..<pts.length() {
+    let dx = pts[i].0 - pts[i - 1].0
+    let dy = pts[i].1 - pts[i - 1].1
+    l = l + (dx * dx + dy * dy).sqrt()
+  }
+  l
+}
+
+/// The points along a closed polygon `corners`, `n` of them evenly round it.
+fn polygon_pts(corners : Array[(Double, Double)], n : Int) -> Array[(Double, Double)] {
+  let ring = corners.copy()
+  ring.push(corners[0])
+  resample(ring, n)
+}
+
+/// The clean shape a rough stroke `raw` reads as, and its points matched one to one with `raw` resampled to 48:
+/// (shape, target points). Free when it reads as none.
+pub fn recognise(raw : Array[(Double, Double)]) -> (ArcSketchShape, Array[(Double, Double)]) {
+  let n = 48
+  if raw.length() < 4 {
+    return (ArcSketchShape::Free, [])
+  }
+  let pts = resample(raw, n)
+  let len = path_len(pts)
+  if len < 24.0 {
+    return (ArcSketchShape::Free, [])
+  }
+  let a = pts[0]
+  let b = pts[n - 1]
+  let gap = ((b.0 - a.0) * (b.0 - a.0) + (b.1 - a.1) * (b.1 - a.1)).sqrt()
+  // a line: everything within 6 % of its length of the chord
+  let chord = arc_parts::dmax(gap, 0.000001)
+  let mut dev = 0.0
+  for p in pts {
+    let d = ((b.0 - a.0) * (a.1 - p.1) - (a.0 - p.0) * (b.1 - a.1)).abs() / chord
+    dev = arc_parts::dmax(dev, d)
+  }
+  if gap > len * 0.8 && dev < len * 0.08 {
+    let line : Array[(Double, Double)] = []
+    for k in 0..<n {
+      let f = k.to_double() / (n - 1).to_double()
+      line.push((a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f))
+    }
+    return (ArcSketchShape::Line, line)
+  }
+  if gap > len * 0.22 {
+    return (ArcSketchShape::Free, [])
+  }
+  // closed: its box, its corners (sharp turns) decide the shape
+  let mut x0 = 1.0e9
+  let mut y0 = 1.0e9
+  let mut x1 = -1.0e9
+  let mut y1 = -1.0e9
+  for p in pts {
+    x0 = arc_parts::dmin(x0, p.0)
+    y0 = arc_parts::dmin(y0, p.1)
+    x1 = arc_parts::dmax(x1, p.0)
+    y1 = arc_parts::dmax(y1, p.1)
+  }
+  let cx = (x0 + x1) * 0.5
+  let cy = (y0 + y1) * 0.5
+  let rx = arc_parts::dmax((x1 - x0) * 0.5, 1.0)
+  let ry = arc_parts::dmax((y1 - y0) * 0.5, 1.0)
+  let mut turns = 0
+  let step = 4
+  let mut k = step
+  while k < n - step {
+    let (px, py) = pts[k - step]
+    let (qx, qy) = pts[k]
+    let (sx, sy) = pts[k + step]
+    let a1 = (qy - py).atan2(qx - px)
+    let a2 = (sy - qy).atan2(sx - qx)
+    let mut d = (a2 - a1).abs()
+    if d > 3.14159265 {
+      d = arc_parts::tau - d
+    }
+    if d > 1.0 {
+      turns = turns + 1
+      k = k + step
+    } else {
+      k = k + 1
+    }
+  }
+  // how far the points stray from the ellipse in the box
+  let mut off = 0.0
+  for p in pts {
+    let ex = (p.0 - cx) / rx
+    let ey = (p.1 - cy) / ry
+    off = off + ((ex * ex + ey * ey).sqrt() - 1.0).abs()
+  }
+  off = off / n.to_double()
+  let start = (pts[0].1 - cy).atan2(pts[0].0 - cx)
+  let ccw = {
+    // the way round it was drawn
+    let mut area = 0.0
+    for i in 1..<n {
+      area = area + pts[i - 1].0 * pts[i].1 - pts[i].0 * pts[i - 1].1
+    }
+    area < 0.0
+  }
+  // (the corner a closed stroke starts and ends on is not a turn along it: a triangle shows two, a box three)
+  if turns == 2 && off > 0.04 {
+    let corners = [(cx, y0), (x1, y1), (x0, y1)]
+    return (ArcSketchShape::Triangle, polygon_pts(if ccw { [corners[0], corners[2], corners[1]] } else { corners }, n))
+  }
+  if turns >= 3 && turns <= 6 && off > 0.04 {
+    let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    return (ArcSketchShape::Box, polygon_pts(if ccw { [corners[0], corners[3], corners[2], corners[1]] } else { corners }, n))
+  }
+  let round = (rx / ry - 1.0).abs() < 0.22
+  let r = (rx + ry) * 0.5
+  let out : Array[(Double, Double)] = []
+  for i in 0..<n {
+    let t = start + (if ccw { -1.0 } else { 1.0 }) * arc_parts::tau * i.to_double() / (n - 1).to_double()
+    out.push(if round { (cx + r * t.cos(), cy + r * t.sin()) } else { (cx + rx * t.cos(), cy + ry * t.sin()) })
+  }
+  (if round { ArcSketchShape::Circle } else { ArcSketchShape::Ellipse }, out)
+}
+
+/// A stroke's outline: its centre line `pts` widened to `w`, thinning with each point's speed (`widths`), tapered in
+/// and out.
+fn stroke_outline(pts : Array[(Double, Double)], widths : Array[Double]) -> Array[Double] {
+  let n = pts.length()
+  let left : Array[(Double, Double)] = []
+  let right : Array[(Double, Double)] = []
+  for i in 0..<n {
+    let a = pts[if i == 0 { 0 } else { i - 1 }]
+    let b = pts[if i == n - 1 { n - 1 } else { i + 1 }]
+    let dx = b.0 - a.0
+    let dy = b.1 - a.1
+    let l = arc_parts::dmax((dx * dx + dy * dy).sqrt(), 0.000001)
+    let taper = arc_parts::dmin(smooth01(i.to_double() / 4.0 + 0.25), smooth01((n - 1 - i).to_double() / 5.0 + 0.2))
+    let hw = widths[i] * 0.5 * taper
+    left.push((pts[i].0 - dy / l * hw, pts[i].1 + dx / l * hw))
+    right.push((pts[i].0 + dy / l * hw, pts[i].1 - dx / l * hw))
+  }
+  let out : Array[Double] = []
+  for p in left {
+    out.push(p.0)
+    out.push(p.1)
+  }
+  for k in 0..<right.length() {
+    let p = right[right.length() - 1 - k]
+    out.push(p.0)
+    out.push(p.1)
+  }
+  out
+}
+
+/// A whiteboard in `parent`.
+pub fn cursor_trail_draw_node(
+  parent : view::View,
+  label~ : () -> String = fn() -> String { "Whiteboard" },
+  colors~ : Array[ArcInk] = default_inks(),
+  default_laser~ : Bool = false,
+  default_snap~ : Bool = true,
+  size~ : Double = 4.0,
+  smoothing~ : Double = 0.5,
+  laser_fade~ : Double = 700.0,
+  intro~ : Bool = true,
+  speed~ : () -> Double = fn() -> Double { 1.0 },
+  paused~ : () -> Bool = fn() -> Bool { false },
+  accent? : () -> Int64,
+  hint~ : String = "Draw a rough circle, box or line. It snaps clean.",
+  on_change~ : (Array[ArcSketchItem]) -> Unit = fn(_i : Array[ArcSketchItem]) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let items : signals::Signal[Array[ArcSketchItem]] = signals::signal_by([], same=fn(_a : Array[ArcSketchItem], _b : Array[ArcSketchItem]) -> Bool { false })
+  let laser = signals::signal(default_laser)
+  let snap_on = signals::signal(default_snap)
+  let ink_at = signals::signal(0)
+  // the stroke being drawn: its points and widths (pt), and a tick that tells the drawing
+  let live_pts : signals::Ref[Array[(Double, Double)]] = ui::ref_new([])
+  let live_w : signals::Ref[Array[Double]] = ui::ref_new([])
+  let tick = signals::signal(0)
+  let drawing = signals::signal(false)
+  // the last snap: the item's place, its rough points, and the spring between them (0 rough … 1 clean)
+  let morph = motion::NodeWay::new(1.0)
+  let snapped = signals::signal(-1)
+  let rough : signals::Ref[Array[(Double, Double)]] = ui::ref_new([])
+  let clean : signals::Ref[Array[(Double, Double)]] = ui::ref_new([])
+  let laser_pts : signals::Ref[Array[(Double, Double, Double)]] = ui::ref_new([])
+  let lasering = signals::signal(false)
+  let cursor = signals::signal((-1.0, -1.0))
+  let next_id = ui::ref_new(1)
+  let said = signals::signal("")
+  let board_w = ui::ref_new(1.0)
+  let tip = ui::ref_new((0.0, 0.0, 0.0))
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let m_now = fn() -> arc_tokens::ArcMotion { arc_parts::tokens_now(root).motion }
+    let still = fn() -> Bool { m_now().reduced || signals::untracked(paused) }
+    let ink_of = fn(i : Int, p : arc_tokens::ArcPalette) -> Int64 {
+      let c = colors[arc_parts::imax(0, if i >= colors.length() { colors.length() - 1 } else { i })].color
+      if c == 0L { p.foreground } else if c == 1L { match accent { Some(f) => f(); None => p.accent } } else { c }
+    }
+    let ink_index = fn(id : String) -> Int {
+      for i in 0..<colors.length() {
+        if colors[i].id == id {
+          return i
+        }
+      }
+      0
+    }
+    let to_units = fn(pts : Array[(Double, Double)]) -> Array[(Double, Double)] {
+      let k = 1000.0 / arc_parts::dmax(board_w.v, 1.0)
+      let out : Array[(Double, Double)] = []
+      for p in pts {
+        out.push((p.0 * k, p.1 * k))
+      }
+      out
+    }
+    let from_units = fn(pts : Array[(Double, Double)]) -> Array[(Double, Double)] {
+      let k = arc_parts::dmax(board_w.v, 1.0) / 1000.0
+      let out : Array[(Double, Double)] = []
+      for p in pts {
+        out.push((p.0 * k, p.1 * k))
+      }
+      out
+    }
+    let changed = fn() -> Unit { on_change(items.untracked()) }
+    // Pen down, along, up.
+    let pen_down = fn(x : Double, y : Double, at : Double) -> Unit {
+      if laser.untracked() {
+        laser_pts.v = kept(laser_pts.v, fn(q : (Double, Double, Double)) -> Bool { at - q.2 < laser_fade })
+        laser_pts.v.push((x, y, at))
+        lasering.set(true)
+        tick.set(tick.untracked() + 1)
+        return
+      }
+      live_pts.v = [(x, y)]
+      live_w.v = [size]
+      tip.v = (x, y, at)
+      drawing.set(true)
+      tick.set(tick.untracked() + 1)
+    }
+    let pen_move = fn(x : Double, y : Double, at : Double) -> Unit {
+      if laser.untracked() {
+        laser_pts.v.push((x, y, at))
+        if !lasering.untracked() {
+          lasering.set(true)
+        }
+        tick.set(tick.untracked() + 1)
+        return
+      }
+      if !drawing.untracked() {
+        return
+      }
+      let (tx, ty, tt) = tip.v
+      // the tip eases toward the pointer; speed thins the ink
+      let f = 1.0 - arc_parts::clampd(smoothing, 0.0, 1.0) * 0.7
+      let nx = tx + (x - tx) * f
+      let ny = ty + (y - ty) * f
+      let dt = arc_parts::dmax(at - tt, 1.0)
+      let v = ((nx - tx) * (nx - tx) + (ny - ty) * (ny - ty)).sqrt() / dt
+      live_pts.v.push((nx, ny))
+      live_w.v.push(size * arc_parts::clampd(1.45 - v * 0.6, 0.55, 1.45))
+      tip.v = (nx, ny, at)
+      tick.set(tick.untracked() + 1)
+    }
+    let pen_up = fn() -> Unit {
+      if laser.untracked() {
+        // the trail shrinks away on its own
+        let _ = root.at_moment(root.cause_at() + laser_fade + 30.0, fn() -> Unit {
+          let t = root.cause_at()
+          laser_pts.v = kept(laser_pts.v, fn(q : (Double, Double, Double)) -> Bool { t - q.2 < laser_fade })
+          if laser_pts.v.length() == 0 {
+            lasering.set(false)
+          }
+        })
+        return
+      }
+      if !drawing.untracked() {
+        return
+      }
+      drawing.set(false)
+      let pts = live_pts.v
+      live_pts.v = []
+      live_w.v = []
+      if pts.length() < 2 {
+        tick.set(tick.untracked() + 1)
+        return
+      }
+      let (shape, target) = if snap_on.untracked() { recognise(pts) } else { (ArcSketchShape::Free, []) }
+      let id = next_id.v
+      next_id.v = id + 1
+      let ink_id = colors[ink_at.untracked()].id
+      let all = items.untracked().copy()
+      if shape == ArcSketchShape::Free {
+        all.push(ArcSketchItem::{ id, shape, ink: ink_id, width: size, points: to_units(pts) })
+        items.set(all)
+        said.set("Stroke added")
+      } else {
+        rough.v = resample(pts, 48)
+        clean.v = target
+        all.push(ArcSketchItem::{ id, shape, ink: ink_id, width: size, points: to_units(target) })
+        items.set(all)
+        snapped.set(all.length() - 1)
+        if still() {
+          morph.put(1.0)
+        } else {
+          morph.put(0.0)
+          morph.go(root, 1.0, motion::spring(ratio=0.62, stiffness=260.0 * arc_parts::dmax(signals::untracked(speed), 0.1)))
+        }
+        said.set(match shape { Line => "Snapped to a line"; Circle => "Snapped to a circle"; Ellipse => "Snapped to an ellipse"; Box => "Snapped to a box"; Triangle => "Snapped to a triangle"; Free => "" })
+      }
+      tick.set(tick.untracked() + 1)
+      changed()
+    }
+    let keep_as_drawn = fn() -> Unit {
+      let i = snapped.untracked()
+      if i < 0 || i >= items.untracked().length() {
+        return
+      }
+      let all = items.untracked().copy()
+      let it = all[i]
+      all[i] = ArcSketchItem::{ ..it, shape: ArcSketchShape::Free, points: to_units(rough.v) }
+      items.set(all)
+      let target = clean.v
+      clean.v = rough.v
+      rough.v = target
+      if still() { morph.put(1.0) } else {
+        morph.put(0.0)
+        morph.go(root, 1.0, motion::spring(ratio=0.62, stiffness=260.0))
+      }
+      snapped.set(-1)
+      said.set("Kept as drawn")
+      changed()
+    }
+    let undo = fn() -> Unit {
+      let all = items.untracked().copy()
+      if all.length() == 0 {
+        return
+      }
+      let _ = all.pop()
+      items.set(all)
+      snapped.set(-1)
+      said.set("Undone")
+      changed()
+    }
+    let clear = fn() -> Unit {
+      items.set([])
+      snapped.set(-1)
+      said.set("Board cleared")
+      changed()
+    }
+    let set_tool = fn(l : Bool) -> Unit {
+      laser.set(l)
+      said.set(if l { "Laser" } else { "Pen" })
+    }
+    // The intro: a rough circle and a rough box that snap clean, joined by a line.
+    let intro_on = signals::signal(intro)
+    let stop_intro = fn() -> Unit {
+      if intro_on.untracked() {
+        intro_on.set(false)
+      }
+    }
+    let s0 = arc_parts::tokens_now(root).scale
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .padding(view::Live::Is((8.0, 0.0, 8.0, 8.0)))
+    .gap(view::Live::Is(0.0))
+    .radius(view::Live::Is(32.0))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(root).palette.surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(root).palette.border) }))
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Region, label=label())) }))
+    let _ = root.box(fn(head : view::View) -> Unit {
+      let _ = head.fills_across(view::Live::Is(true)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(48.0))).padding(view::Live::Is((14.0, 0.0, 14.0, 0.0)))
+      let _ = arc_parts::label_text(head, label, s0.text_base, fn() -> Int64 { arc_tokens::tokens(head).palette.foreground }).says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Heading, label=label())) }))
+      let _ = head.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+      let _ = arc_parts::label_text(head, fn() -> String {
+        let n = items.get().length()
+        n.to_string() + (if n == 1 { " item" } else { " items" })
+      }, s0.text_sm, fn() -> Int64 { arc_tokens::tokens(head).palette.text_secondary }, weight=400)
+    })
+    // The board.
+    let _ = root.box(fn(board : view::View) -> Unit {
+      let narrow = fn() -> Bool { laid(root).0 > 0.0 && laid(root).0 < 560.0 }
+      let _ = board
+      .fills_across(view::Live::Is(true))
+      .aspect(view::Live::By(fn() -> Double { if narrow() { 4.0 / 5.0 } else { 16.0 / 10.0 } }))
+      .radius(view::Live::Is(24.0))
+      .clips(view::Live::Is(true))
+      .ground(view::Live::By(fn() -> Int64 { let p = arc_tokens::tokens(board).palette; tint(p.surface, 0.4, p.surface_muted) }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(board).palette.border_subtle) }))
+      .focusable(view::Live::Is(true), keys=0)
+      .says(view::Live::By(fn() -> Option[view::Said] {
+        let mut words = ""
+        for it in items.get() {
+          words = words + (match it.shape { Free => "stroke"; Line => "line"; Circle => "circle"; Ellipse => "ellipse"; Box => "box"; Triangle => "triangle" }) + ", "
+        }
+        Some(view::said(view::Role::Region, label=label() + " drawing surface", description=(if words == "" { "Empty. " } else { words }) + "Arrows move the cursor, Space puts the pen down and lifts it, P pen, L laser, S snapping, Ctrl Z undo."))
+      }))
+      board.reacts(fn() -> Double { laid(board).0 }, fn(w : Double) -> Unit { if w > 0.0 { board_w.v = w } }, at_start=true)
+      // the dot grid
+      let _ = board.box(fn(dots : view::View) -> Unit {
+        let _ = dots.over(view::Live::Is(true)).points(view::Live::Is(false)).rects(view::Live::By(fn() -> Array[paint::Rect] {
+          let (w, h) = laid(dots)
+          let c = arc_tokens::faded(arc_tokens::tokens(dots).palette.border_strong, 0.7)
+          let out : Array[paint::Rect] = []
+          let gap = 24.0
+          let mut y = gap * 0.5
+          while y < h {
+            let mut x = gap * 0.5
+            while x < w {
+              out.push(paint::rect(x - 0.8, y - 0.8, 1.6, 1.6, color=c, corners=(0.8, 0.8, 0.8, 0.8)))
+              x = x + gap
+            }
+            y = y + gap
+          }
+          out
+        }))
+      })
+      // the hint on an empty board
+      let _ = board.show(fn() -> Bool { hint != "" && items.get().length() == 0 && !drawing.get() && !intro_on.get() }, fn(h : view::View) -> Unit {
+        let _ = h.over(view::Live::Is(true)).points(view::Live::Is(false)).center().padding(view::Live::Is((40.0, 0.0, 40.0, 60.0)))
+        <ui::Text in={h} text={hint} size={14.0} wrap center color_by=>{ arc_tokens::tokens(h).palette.text_muted } />
+      })
+      // the ink: settled items, the snapping one on its spring, the stroke being drawn, the laser
+      let _ = board.box(fn(ink_layer : view::View) -> Unit {
+        let _ = ink_layer.over(view::Live::Is(true)).points(view::Live::Is(false)).shapes(view::Live::By(fn() -> Array[paint::Shape] {
+          let _ = tick.get()
+          let p = arc_tokens::tokens(ink_layer).palette
+          let all = items.get()
+          let sn = snapped.get()
+          let out : Array[paint::Shape] = []
+          for i in 0..<all.length() {
+            let it = all[i]
+            let c = ink_of(ink_index(it.ink), p)
+            let pts = if i == sn && morph.shown(ink_layer) < 0.999 {
+              let k = morph.shown(ink_layer)
+              let r = rough.v
+              let t = clean.v
+              let mid : Array[(Double, Double)] = []
+              for j in 0..<arc_parts::imax(0, if r.length() < t.length() { r.length() } else { t.length() }) {
+                mid.push((r[j].0 + (t[j].0 - r[j].0) * k, r[j].1 + (t[j].1 - r[j].1) * k))
+              }
+              mid
+            } else {
+              from_units(it.points)
+            }
+            if pts.length() >= 2 {
+              let ws : Array[Double] = []
+              for _p in pts {
+                ws.push(it.width)
+              }
+              if it.shape == ArcSketchShape::Free {
+                out.push(fill_of(stroke_outline(pts, ws), c))
+              } else {
+                out.push(stroke_of(flat(pts), c, it.width, closed=it.shape != ArcSketchShape::Line && i != sn))
+              }
+            }
+          }
+          if drawing.get() && live_pts.v.length() >= 2 {
+            out.push(fill_of(stroke_outline(live_pts.v, live_w.v), ink_of(ink_at.get(), p)))
+          }
+          if lasering.get() {
+            // followed here, so the trail stops (and the clock is let go) as soon as motion is reduced, the board is
+            // paused or its speed falls to 0
+            let laser_still = arc_tokens::tokens(ink_layer).motion.reduced || paused() || speed() <= 0.0
+            let now = if laser_still { 0.0 } else { clock_ms(ink_layer) }
+            let lp = laser_pts.v
+            let red = match accent { Some(f) => f(); None => 0xE5484DFFL }
+            if laser_still {
+              if lp.length() > 0 {
+                let (x, y, _) = lp[lp.length() - 1]
+                out.push(fill_of(circle_pts(x, y, 4.0, n=14), red))
+              }
+            } else {
+              for j in 1..<lp.length() {
+                let (ax, ay, at) = lp[j - 1]
+                let (bx, by, _) = lp[j]
+                let age = arc_parts::clamp01((now - at) / arc_parts::dmax(laser_fade / arc_parts::dmax(speed(), 0.1), 1.0))
+                if age < 1.0 {
+                  out.push(stroke_of([ax, ay, bx, by], arc_tokens::faded(red, 0.85 * (1.0 - age)), 5.0 * (1.0 - age) + 0.5))
+                }
+              }
+              if lp.length() > 0 {
+                let (x, y, at) = lp[lp.length() - 1]
+                if now - at < laser_fade {
+                  out.push(fill_of(circle_pts(x, y, 4.5, n=14), red))
+                }
+              }
+            }
+          }
+          // the keyboard cursor
+          let (cx, cy) = cursor.get()
+          if cx >= 0.0 && board.focus_shown() {
+            out.push(stroke_of(circle_pts(cx, cy, 6.0, n=16), p.foreground, 1.2, closed=true))
+          }
+          out
+        }))
+      })
+      let _ = board.on_drag(fn(d : view::Drag) -> Unit {
+        stop_intro()
+        match d.kind {
+          .Down => pen_down(d.x, d.y, d.at)
+          .Moved => pen_move(d.x, d.y, d.at)
+          _ => pen_up()
+        }
+      }, captures=true)
+      // keys: the cursor, the pen, the tools, undo
+      let _ = board.on_key(fn(k : view::Key) -> Bool {
+        if !arc_parts::focus_in(board) {
+          return false
+        }
+        stop_intro()
+        let (w, h) = laid(board)
+        let (cx0, cy0) = cursor.untracked()
+        let (cx, cy) = if cx0 < 0.0 { (w * 0.5, h * 0.5) } else { (cx0, cy0) }
+        let step = if (k.mods & ui::mod_shift_key) != 0 { 2.0 } else { 10.0 }
+        let mv = fn(nx : Double, ny : Double) -> Bool {
+          let x = arc_parts::clampd(nx, 0.0, w)
+          let y = arc_parts::clampd(ny, 0.0, h)
+          cursor.set((x, y))
+          pen_move(x, y, board.cause_at())
+          true
+        }
+        let undo_key = (k.code == 1000 + 'z'.to_int() || k.code == 1000 + 'Z'.to_int()) && (k.mods & (ui::mod_ctrl | ui::mod_cmd)) != 0
+        if k.code == ui::key_code_left {
+          mv(cx - step, cy)
+        } else if k.code == ui::key_code_right {
+          mv(cx + step, cy)
+        } else if k.code == ui::key_code_up {
+          mv(cx, cy - step)
+        } else if k.code == ui::key_code_down {
+          mv(cx, cy + step)
+        } else if key_activates(k) {
+          if drawing.untracked() {
+            pen_up()
+            said.set("Pen up")
+          } else {
+            cursor.set((cx, cy))
+            pen_down(cx, cy, board.cause_at())
+            said.set("Pen down")
+          }
+          true
+        } else if k.code == ui::key_escape && drawing.untracked() {
+          drawing.set(false)
+          live_pts.v = []
+          live_w.v = []
+          tick.set(tick.untracked() + 1)
+          said.set("Stroke cancelled")
+          true
+        } else if undo_key {
+          undo()
+          true
+        } else if key_is_letter(k, 'p'.to_int()) {
+          set_tool(false)
+          true
+        } else if key_is_letter(k, 'l'.to_int()) {
+          set_tool(true)
+          true
+        } else if key_is_letter(k, 's'.to_int()) {
+          snap_on.set(!snap_on.untracked())
+          said.set(if snap_on.untracked() { "Snapping on" } else { "Snapping off" })
+          true
+        } else {
+          false
+        }
+      })
+      arc_parts::focus_outline(board, fn() -> Bool { board.focus_shown() }, fn() -> Double { 24.0 }, inset=true)
+      // Keep as drawn, while a snap is fresh
+      let _ = board.show(fn() -> Bool { snapped.get() >= 0 }, fn(kp : view::View) -> Unit {
+        let _ = kp.over(view::Live::Is(true), edges=(None, None, None, Some(76.0))).center()
+        let _ = kp.box(fn(b : view::View) -> Unit {
+          let _ = b
+          .center()
+          .height(view::Live::Is(Some(36.0)))
+          .padding(view::Live::Is((16.0, 0.0, 16.0, 0.0)))
+          .radius(view::Live::Is(18.0))
+          .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(b).palette.surface }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(b).palette.border) }))
+          .presses(view::Live::Is(true))
+          .focusable(view::Live::Is(true))
+          .says(view::Live::Is(Some(view::said(view::Role::Button, label="Keep as drawn"))))
+          .on_press(keep_as_drawn)
+          let _ = arc_parts::label_text(b, fn() -> String { "Keep as drawn" }, 13.0, fn() -> Int64 { arc_tokens::tokens(b).palette.foreground })
+          arc_parts::focus_outline(b, fn() -> Bool { b.focus_shown() }, fn() -> Double { 18.0 })
+        })
+      })
+      // the toolbar: tools, inks, snapping, undo, clear
+      let _ = board.box(fn(barwrap : view::View) -> Unit {
+        let _ = barwrap.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(14.0))).center()
+        let _ = barwrap.box(fn(bar : view::View) -> Unit {
+          let _ = bar
+          .row(view::Live::Is(true))
+          .gap(view::Live::Is(1.0))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .padding(view::Live::Is((4.0, 4.0, 4.0, 4.0)))
+          .radius(view::Live::Is(24.0))
+          .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(bar).palette.surface }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(bar).palette.border_subtle) }))
+          .shadow_outside(view::Live::Is(true))
+          .shadow(view::Live::By(fn() -> (Double, Double, Int64) { if arc_tokens::tokens(bar).dark() { (5.0, 2.0, 0x00000080L) } else { (5.0, 2.0, 0x00000022L) } }))
+          .says(view::Live::Is(Some(view::said(view::Role::Toolbar, label="Drawing tools"))))
+          let tool = fn(name : String, icon : String, on : () -> Bool, act : () -> Unit, draw : Option[(view::View) -> Unit]) -> Unit {
+            let _ = bar.box(fn(b : view::View) -> Unit {
+              let _ = b
+              .size(40.0, 40.0)
+              .center()
+              .radius(view::Live::Is(20.0))
+              .ground(view::Live::By(fn() -> Int64 { let p = arc_tokens::tokens(b).palette; if on() { tint(p.surface_muted, 0.55, p.border) } else { 0L } }))
+              .presses(view::Live::Is(true))
+              .focusable(view::Live::Is(true))
+              .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Button, label=name, pressed=on())) }))
+              .on_press(fn() -> Unit {
+                stop_intro()
+                act()
+              })
+              match draw {
+                Some(f) => f(b)
+                None => {
+                  let _ = fx_icon(b, icon, 20.0, fn() -> Int64 { arc_tokens::tokens(b).palette.foreground })
+                }
+              }
+              arc_parts::focus_outline(b, fn() -> Bool { b.focus_shown() }, fn() -> Double { 20.0 })
+            })
+          }
+          let divider = fn() -> Unit {
+            let _ = bar.box(fn(d : view::View) -> Unit {
+              let _ = d.size(1.0, 24.0).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(d).palette.border })).margin(view::Live::Is((2.0, 0.0, 2.0, 0.0)))
+            })
+          }
+          tool("Pen", "pen", fn() -> Bool { !laser.get() }, fn() -> Unit { set_tool(false) }, None)
+          tool("Laser", "sparkles", fn() -> Bool { laser.get() }, fn() -> Unit { set_tool(true) }, None)
+          divider()
+          for idx in 0..<colors.length() {
+            let i = idx
+            tool(colors[i].label + " ink", "", fn() -> Bool { false }, fn() -> Unit {
+              ink_at.set(i)
+              set_tool(false)
+              said.set(colors[i].label + " ink")
+            }, Some(fn(b : view::View) -> Unit {
+              let _ = b.says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Button, label=colors[i].label + " ink", pressed=ink_at.get() == i)) }))
+              let _ = b.box(fn(sw : view::View) -> Unit {
+                let _ = sw
+                .size(22.0, 22.0)
+                .radius(view::Live::Is(11.0))
+                .ground(view::Live::By(fn() -> Int64 { ink_of(i, arc_tokens::tokens(sw).palette) }))
+                .edge(view::Live::By(fn() -> (Double, Int64) { if ink_at.get() == i { (2.5, arc_tokens::tokens(sw).palette.surface) } else { (0.0, 0L) } }))
+                .shadow_outside(view::Live::Is(true))
+              })
+              let _ = b.show(fn() -> Bool { ink_at.get() == i }, fn(ring : view::View) -> Unit {
+                let _ = ring.over(view::Live::Is(true)).points(view::Live::Is(false)).margin(view::Live::Is((7.0, 7.0, 7.0, 7.0))).radius(view::Live::Is(13.0)).edge(view::Live::By(fn() -> (Double, Int64) { (2.0, ink_of(i, arc_tokens::tokens(ring).palette)) }))
+              })
+            }))
+          }
+          divider()
+          tool("Snap shapes", "", fn() -> Bool { snap_on.get() }, fn() -> Unit {
+            snap_on.set(!snap_on.untracked())
+            said.set(if snap_on.untracked() { "Snapping on" } else { "Snapping off" })
+          }, Some(fn(b : view::View) -> Unit {
+            let _ = b.box(fn(ic : view::View) -> Unit {
+              let _ = ic.size(20.0, 20.0).shapes(view::Live::By(fn() -> Array[paint::Shape] {
+                let c = arc_tokens::tokens(ic).palette.foreground
+                [
+                  stroke_of(flat([(10.0, 2.5), (14.5, 9.0), (5.5, 9.0)]), c, 1.6, closed=true),
+                  stroke_of(rbox_pts(3.0, 11.5, 6.5, 6.5, 1.0, seg=2), c, 1.6, closed=true),
+                  stroke_of(circle_pts(14.0, 14.8, 3.3, n=16), c, 1.6, closed=true),
+                ]
+              }))
+            })
+          }))
+          tool("Undo", "undo", fn() -> Bool { false }, undo, None)
+          tool("Clear board", "trash", fn() -> Bool { false }, clear, None)
+        })
+      })
+    })
+    // The intro sketch, played once: a circle and a box drawn rough, snapping clean, then a line between them.
+    if intro {
+      let play = fn(pts : Array[(Double, Double)], at : Double) -> Unit {
+        let _ = root.at_moment(root.cause_at() + at, fn() -> Unit {
+          if !intro_on.untracked() || still() {
+            return
+          }
+          let w = board_w.v
+          let scaled : Array[(Double, Double)] = []
+          for p in pts {
+            scaled.push((p.0 * w / 1000.0, p.1 * w / 1000.0))
+          }
+          pen_down(scaled[0].0, scaled[0].1, root.cause_at())
+          for k in 1..<scaled.length() {
+            pen_move(scaled[k].0, scaled[k].1, root.cause_at() + k.to_double() * 16.0)
+          }
+          pen_up()
+        })
+      }
+      let circle : Array[(Double, Double)] = []
+      for i in 0..=36 {
+        let t = arc_parts::tau * i.to_double() / 34.0 - 1.4
+        circle.push((300.0 + 120.0 * t.cos() + 6.0 * (t * 3.0).sin(), 360.0 + 110.0 * t.sin()))
+      }
+      let box : Array[(Double, Double)] = [(560.0, 600.0), (790.0, 596.0), (796.0, 790.0), (566.0, 796.0), (562.0, 606.0)]
+      play(circle, 500.0)
+      play(resample(box, 40), 1700.0)
+      play([(410.0, 450.0), (480.0, 520.0), (560.0, 600.0)], 2900.0)
+      let _ = root.at_moment(root.cause_at() + 3800.0, fn() -> Unit { stop_intro() })
+    }
+    status_line(root, fn() -> String { said.get() })
+  })
+}
+
+/// `<CursorTrailDraw label="Checkout review" intro={false} on_change={save} />`
+pub fn CursorTrailDraw(
+  parent : view::View,
+  into label~ : view::Live[String] = .Is("Whiteboard"),
+  label_by? : () -> String,
+  colors~ : Array[ArcInk] = default_inks(),
+  default_laser~ : Bool = false,
+  default_snap~ : Bool = true,
+  size~ : Double = 4.0,
+  smoothing~ : Double = 0.5,
+  laser_fade~ : Double = 700.0,
+  intro~ : Bool = true,
+  into speed~ : view::Live[Double] = .Is(1.0),
+  speed_by? : () -> Double,
+  into paused~ : view::Live[Bool] = .Is(false),
+  paused_by? : () -> Bool,
+  accent? : Int64,
+  accent_by? : () -> Int64,
+  hint~ : String = "Draw a rough circle, box or line. It snaps clean.",
+  on_change~ : (Array[ArcSketchItem]) -> Unit = fn(_i : Array[ArcSketchItem]) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  cursor_trail_draw_node(
+    parent,
+    label=arc_parts::live_getter(label, label_by),
+    colors~,
+    default_laser~,
+    default_snap~,
+    size~,
+    smoothing~,
+    laser_fade~,
+    intro~,
+    speed=arc_parts::live_getter(speed, speed_by),
+    paused=arc_parts::live_getter(paused, paused_by),
+    accent?=arc_parts::opt_getter(accent, accent_by),
+    hint~,
+    on_change~,
+    loc~,
+  )
+}
