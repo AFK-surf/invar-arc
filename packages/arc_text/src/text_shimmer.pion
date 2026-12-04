@@ -1,0 +1,152 @@
+// TextShimmer: a calm light sweeping across a short status line while work goes on. A bell-shaped band in the text
+// colour passes linearly over a muted base (the same glyphs at a lower opacity: one node of words, nothing drawn over
+// it), pausing a little between passes; when `active` turns false the band fades off and the text settles to solid. A
+// new label rises in place out of a soft blur. The clock is read only while it sweeps or fades off: at rest (inactive,
+// settled, or reduced motion) nothing reads it and no frame is asked for. Reduced motion shows the line solid, and
+// swaps labels with a plain fade.
+
+import "arc_tokens"
+import "signals"
+import "ui"
+import "view"
+
+/// How strong the muted base is while it sweeps (the band lifts each glyph from it to the whole text colour).
+pub let shimmer_floor : Double = 0.59
+
+/// Half the band's width, in ems (a bell from the text colour at its middle to the base at its edges).
+pub let shimmer_band_em : Double = 2.2
+
+/// The pause after each pass, as a share of a pass.
+pub let shimmer_pause_share : Double = 0.32
+
+/// Where the band's middle is (points from the line's start) `phase` (0 to 1) into a cycle of a pass and its pause,
+/// over a line `wide` points with a band `band` wide: off the start at 0, off the end once the pass is over.
+pub fn shimmer_band_x(phase : Double, wide : Double, band : Double) -> Double {
+  let pass = 1.0 / (1.0 + shimmer_pause_share)
+  let p = clamp01(phase / pass)
+  -band + (wide + band * 2.0) * p
+}
+
+/// How strongly a glyph whose middle is `d` points from the band's middle is lit (a smooth bell, 0 beyond `band`).
+pub fn shimmer_bell(d : Double, band : Double) -> Double {
+  let u = clamp01(1.0 - (if d < 0.0 { -d } else { d }) / band)
+  u * u * (3.0 - 2.0 * u)
+}
+
+/// How wide a line of words is set in a face, worked out again only when the words or the face change.
+struct WidthMemo {
+  last : signals::Ref[(String, TextFace, Double)]
+}
+
+fn WidthMemo::new() -> WidthMemo {
+  WidthMemo::{ last: ui::ref_new(("", TextFace::{ size: -1.0, weight: 0, tracking: 0.0, leading: 0.0 }, 0.0)) }
+}
+
+/// The width of `s` set in `f` (kept from the last ask where both are the same).
+fn WidthMemo::get(self : WidthMemo, s : String, f : TextFace) -> Double {
+  let (ls, lf, w) = self.last.v
+  if ls == s && lf == f {
+    w
+  } else {
+    let now = face_w(s, f)
+    self.last.v = (s, f, now)
+    now
+  }
+}
+
+/// A shimmering status line in `parent` saying `text()`, set as `as_`, swept once every `duration_ms` (and its pause)
+/// while `active()`.
+pub fn text_shimmer_node(
+  parent : view::View,
+  text : () -> String,
+  active~ : () -> Bool = fn() -> Bool { true },
+  duration_ms~ : Double = 1800.0,
+  as_~ : ArcTextAs = Span,
+  size? : Double,
+  weight? : Int,
+  loc~ : String = "",
+) -> view::View {
+  let _ = loc
+  parent.box(fn(v : view::View) -> Unit {
+    let face = fn() -> TextFace { face_of(arc_tokens::tokens(v), as_, size, weight) }
+    let reduced = fn() -> Bool { arc_tokens::tokens(v).motion.reduced }
+    let sweeping = fn() -> Bool { active() && !reduced() }
+    // 1 while it sweeps, easing to 0 (solid) as it stops.
+    let lit = eases_way(v, sweeping, fn() -> Double { tokens_now(v).motion.considered_ms })
+    let muted = fn() -> Double { clamp01(lit.shown(v)) }
+    // A new label arrives: rising out of a soft blur, or a plain fade where motion is reduced.
+    let arrive = RunClock::new()
+    v.reacts(text, fn(_s : String) -> Unit { arrive.start(v, tokens_now(v).motion.considered_ms) }, at_start=false)
+    let arrived = fn() -> Double { ui::Ease::Out.at(clamp01(arrive.ms(v) / tokens_now(v).motion.considered_ms)) }
+    let _ = v
+    .says(
+      view::Live::By(fn() -> Option[view::Said] {
+        Some(view::said(if as_.heading() { view::Role::Heading } else { view::Role::Status }, label=text(), value=if active() { "busy" } else { "" }))
+      }),
+    )
+    .shrink(view::Live::Is(0.0))
+    // One line of words: the text colour, each glyph as strong as the band is near it over a muted floor while it
+    // sweeps, all of it whole once settled. The clock is read only while it sweeps or fades off.
+    let wide = WidthMemo::new()
+    let _ = v.box(fn(b : view::View) -> Unit {
+      let _ = b
+      .hides(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .words(view::Live::By(text))
+      .words_look(view::Live::By(fn() -> view::WordsLook { face_look(face()) }))
+      .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(b).palette.foreground }))
+      .alpha(view::Live::By(arrived))
+      .offset(
+        view::Live::By(fn() -> (Double, Double) {
+          if reduced() { (0.0, 0.0) } else { (0.0, face().size * 0.35 * (1.0 - arrived())) }
+        }),
+      )
+      .blur(view::Live::By(fn() -> Double { if reduced() { 0.0 } else { 4.0 * (1.0 - arrived()) } }))
+      .glyphs_by(
+        view::Live::By(fn() -> (Double, Double, Double) {
+          let k = muted()
+          if k <= 0.0 {
+            (0.0, 0.0, 0.0)
+          } else {
+            let f = face()
+            let w = wide.get(text(), f)
+            let band = f.size * shimmer_band_em
+            let period = duration_ms * (1.0 + shimmer_pause_share)
+            (shimmer_band_x(b.cycle(period), w, band), band, k)
+          }
+        }),
+        fn(s : (Double, Double, Double), at : view::GlyphAt) -> view::GlyphLook {
+          let (x, band, k) = s
+          let floor = 1.0 - (1.0 - shimmer_floor) * k
+          let lit = if k <= 0.0 { 0.0 } else { shimmer_bell(at.cx - x, band) }
+          view::GlyphLook::{ alpha: floor + (1.0 - floor) * lit, dx: 0.0, dy: 0.0, scale: 1.0, sx: 1.0 }
+        },
+      )
+    })
+  })
+}
+
+/// `<TextShimmer text_by=>{ if busy.get() { "Generating summary" } else { "Summary ready" } } active_by=>{ busy.get() } />`
+pub fn TextShimmer(
+  parent : view::View,
+  into text~ : view::Live[String] = .Is(""),
+  text_by? : () -> String,
+  into active~ : view::Live[Bool] = .Is(true),
+  active_by? : () -> Bool,
+  duration_ms~ : Double = 1800.0,
+  as_~ : ArcTextAs = .Span,
+  size? : Double,
+  weight? : Int,
+  loc~ : String = "",
+) -> view::View {
+  text_shimmer_node(
+    parent,
+    live_getter(text, text_by),
+    active=live_getter(active, active_by),
+    duration_ms=duration_ms,
+    as_=as_,
+    size?=size,
+    weight?=weight,
+    loc=loc,
+  )
+}

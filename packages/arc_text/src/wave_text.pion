@@ -1,0 +1,373 @@
+// WaveText: letters riding a travelling wave. A wave sets out from one letter and reaches each neighbour a stagger
+// later, so it visibly travels; each letter answers as a spring (wave, scatter) or a little body hopping on a bouncy
+// floor (bounce), worked out in closed form from when the wave reached it, so only paint changes and nothing asks for a
+// frame once every letter is home. Pointing at the text ripples it from the letter entered; moving along it pushes a
+// short swell after the pointer; a sweep runs once as it first comes into view; `WavePlayer::play` sends one from code.
+// A letter takes `color` at the top of its travel, fading back as it settles. Reduced motion sends no wave at all.
+
+import "arc_tokens"
+import "signals"
+import "ui"
+import "view"
+
+/// How the letters move.
+#derive(Eq)
+pub enum ArcWaveVariant {
+  /// Rise and settle on a spring.
+  Wave
+  /// Hop and land, stretching in flight and squashing on landing.
+  Bounce
+  /// Knocked loose each its own way and pulled home.
+  Scatter
+}
+
+/// What starts the motion.
+#derive(Eq)
+pub enum ArcWaveTrigger {
+  /// The pointer entering and moving along the text.
+  Hover
+  /// The text first coming into view.
+  InView
+  /// Both.
+  Both
+  /// Only `WavePlayer::play`.
+  Manual
+}
+
+/// A handle that sends a wave through the text it is given to (`player=` on the node or the tag).
+pub struct WavePlayer {
+  fire : signals::Ref[(Int, Double) -> Unit]
+}
+
+/// A handle not yet given to any text.
+pub fn WavePlayer::new() -> WavePlayer {
+  WavePlayer::{ fire: ui::ref_new(fn(_i : Int, _s : Double) -> Unit { () }) }
+}
+
+/// Send a wave outward from letter `from` (0 is the first).
+pub fn WavePlayer::play(self : WavePlayer, from~ : Int = 0) -> Unit {
+  (self.fire.v)(from, 1.0)
+}
+
+/// How far up its travel (0 to 1) a letter takes the tint.
+pub let wave_tint_lift : Double = 0.45
+
+/// How long a letter takes to come home after a wave reaches it (ms).
+pub let wave_settle_ms : Double = 1900.0
+
+/// How long a bounce's hop takes (ms).
+pub let bounce_hop_ms : Double = 265.0
+
+/// One wave: when it set out (a moment of the tree's), the letter it set out from, and how strong it is (1 a full
+/// wave, less a swell).
+#derive(Eq)
+pub struct Wave {
+  pub at : Double
+  pub from : Int
+  pub strength : Double
+}
+
+/// How letter `i` (of salt `salt`) answers `tau` ms after a wave of `strength` reaches it, `amp` points at full:
+/// (dx, dy, sx, scale, lift) where lift (0 to 1) is how near the top of its travel it is.
+pub fn wave_answer(variant : ArcWaveVariant, i : Int, tau : Double, strength : Double, amp : Double) -> (Double, Double, Double, Double, Double) {
+  if tau < 0.0 || tau >= wave_settle_ms {
+    return (0.0, 0.0, 1.0, 1.0, 0.0)
+  }
+  // (what is left of a spring fades out over the last quarter, so it comes home exactly at the end)
+  let home = {
+    let u = clamp01((tau / wave_settle_ms - 0.75) / 0.25)
+    1.0 - u * u * (3.0 - 2.0 * u)
+  }
+  match variant {
+    Wave => {
+      // An underdamped spring kicked upward (its velocity set, not added): e^(-t/416) sin(πt/650), peaking about 230 ms
+      // in, a small dip under its place after 650 ms, home by about 1.9 s (as uiarc.dev's letters measure).
+      let r = (-tau / 416.0).exp() * (tau * 3.141592653589793 / 650.0).sin() * 1.26 * home
+      let y = -amp * strength * r
+      (0.0, y, 1.0, 1.0, clamp01(r * strength))
+    }
+    Bounce => {
+      // One hop, a parabola 265 ms long peaking at 1.375 amplitudes, stretched (narrower) as fast as it moves, and
+      // squashed (wider) for 70 ms as it lands.
+      if tau < bounce_hop_ms {
+        let u = tau / bounce_hop_ms
+        let y = 4.0 * u * (1.0 - u) * 1.375
+        let speed = (1.0 - 2.0 * u).abs()
+        (0.0, -amp * strength * y, 1.0 - 0.08 * speed * strength, 1.0, clamp01(y / 1.375 * strength))
+      } else if tau < bounce_hop_ms + 70.0 {
+        (0.0, 0.0, 1.0 + 0.046 * strength * (1.0 - (tau - bounce_hop_ms) / 70.0), 1.0, 0.0)
+      } else {
+        (0.0, 0.0, 1.0, 1.0, 0.0)
+      }
+    }
+    Scatter => {
+      // Knocked loose upward each its own way, out to its farthest about 380 ms in, pulled home slowly.
+      let k = tau / 380.0
+      let r = k * (1.0 - k).exp() * home
+      let angle = -3.141592653589793 * (0.15 + 0.7 * glyph_salt(i, 11))
+      let reach = amp * strength * (0.5 + 0.3 * glyph_salt(i, 29))
+      (angle.cos() * reach * r, angle.sin() * reach * r, 1.0, 1.0 - 0.04 * r, clamp01(r * strength))
+    }
+  }
+}
+
+/// A steady value in [0, 1] for letter `i` and `salt` (each letter's own way to scatter).
+fn glyph_salt(i : Int, salt : Int) -> Double {
+  let mut h = (i * 374761393 + salt * 668265263).reinterpret_as_uint()
+  h = (h ^ (h >> 13)) * 1274126177U
+  h = h ^ (h >> 16)
+  (h & 0xFFFFU).reinterpret_as_int().to_double() / 65535.0
+}
+
+/// How letter `i` is drawn at moment `t` under `waves`, `stagger_ms` between neighbours: what each wave gives summed,
+/// held within one amplitude either way so lingering never pumps a letter higher. (dx, dy, sx, scale, lift)
+pub fn wave_letter(variant : ArcWaveVariant, waves : Array[Wave], i : Int, t : Double, stagger_ms : Double, amp : Double) -> (Double, Double, Double, Double, Double) {
+  let mut dx = 0.0
+  let mut dy = 0.0
+  let mut sx = 1.0
+  let mut scale = 1.0
+  let mut lift = 0.0
+  for w in waves {
+    let far = (i - w.from).abs().to_double()
+    let (x, y, s, k, l) = wave_answer(variant, i, t - w.at - far * stagger_ms, w.strength, amp)
+    dx = dx + x
+    dy = dy + y
+    sx = sx * s
+    scale = scale * k
+    lift = dmax(lift, l)
+  }
+  // (a bounce peaks at 1.375 amplitudes: its arc is never cut flat)
+  let lim = amp * (if variant == Bounce { 1.45 } else { 1.15 })
+  (
+    if dx > lim { lim } else if dx < -lim { -lim } else { dx },
+    if dy > lim { lim } else if dy < -lim { -lim } else { dy },
+    sx,
+    scale,
+    lift,
+  )
+}
+
+/// Wave text in `parent` saying `text()` set as `as_` (words wrap whole). `amplitude`: the peak lift as a share of the
+/// type size. `stagger_ms`: between neighbouring letters. `color`: what a letter takes at the top of its travel (the
+/// accent where None; give the text colour to keep one colour).
+pub fn wave_text_node(
+  parent : view::View,
+  text : () -> String,
+  as_~ : ArcTextAs = Span,
+  size? : Double,
+  weight? : Int,
+  variant~ : ArcWaveVariant = Wave,
+  trigger~ : ArcWaveTrigger = Both,
+  amplitude~ : Double = 0.4,
+  stagger_ms~ : Double = 32.0,
+  color? : () -> Int64,
+  player? : WavePlayer,
+  loc~ : String = "",
+) -> view::View {
+  let _ = loc
+  parent.box(fn(v : view::View) -> Unit {
+    let face = fn() -> TextFace { face_of(arc_tokens::tokens(v), as_, size, weight) }
+    let waves : signals::Signal[Array[Wave]] = signals::signal([])
+    let run = RunClock::new()
+    let started = ui::ref_new(0.0)
+    let send = fn(from : Int, strength : Double) -> Unit {
+      if tokens_now(v).motion.reduced {
+        return
+      }
+      let now = v.cause_at()
+      let n = glyph_chars(signals::untracked(text)).length()
+      let span = stagger_ms * (imax(n - 1, 0)).to_double() + wave_settle_ms
+      let live : Array[Wave] = []
+      for w in waves.untracked() {
+        if now - w.at < span {
+          live.push(w)
+        }
+      }
+      // (a few at once at most: the oldest let go)
+      let kept : Array[Wave] = []
+      for k in 0..<live.length() {
+        if live.length() - k < 6 {
+          kept.push(live[k])
+        }
+      }
+      kept.push(Wave::{ at: now, from: if from < 0 { 0 } else { from }, strength })
+      waves.set(kept)
+      started.v = now
+      run.start(v, span)
+    }
+    match player {
+      Some(p) => {
+        p.fire.v = send
+        let _ = v.owns(fn() -> Unit { p.fire.v = fn(_i : Int, _s : Double) -> Unit { () } })
+      }
+      None => ()
+    }
+    // The letter under the pointer, by where its middle is on the first line.
+    let letter_at = fn() -> Int {
+      match v.pointer_here() {
+        Some((x, _)) => {
+          let f = signals::untracked(face)
+          let cells = ui::glyph_cells(signals::untracked(text), face_look(f), v.words_scale())
+          let mut best = 0
+          let mut gap = 1.0e9
+          for i in 0..<cells.length() {
+            let d = (cells[i].0 - x).abs()
+            if d < gap {
+              gap = d
+              best = i
+            }
+          }
+          best
+        }
+        None => 0
+      }
+    }
+    if trigger == Hover || trigger == Both {
+      let last = ui::ref_new(-1)
+      let _ = v.points(view::Live::Is(true))
+      v.reacts(
+        fn() -> Bool { v.pointed() },
+        fn(on : Bool) -> Unit {
+          if on {
+            let i = letter_at()
+            last.v = i
+            send(i, 1.0)
+          } else {
+            last.v = -1
+          }
+        },
+        at_start=false,
+      )
+      let _ = v.on_pointer_moved(fn() -> Unit {
+        let i = letter_at()
+        if last.v >= 0 && i != last.v {
+          last.v = i
+          send(i, 0.55)
+        }
+      })
+    }
+    if trigger == InView || trigger == Both {
+      let seen = signals::signal(false)
+      let stop = watch_in_view(v, 0.5, seen)
+      v.reacts(
+        fn() -> Bool { seen.get() },
+        fn(now : Bool) -> Unit {
+          if now {
+            stop()
+            send(0, 1.0)
+          }
+        },
+        at_start=false,
+      )
+    }
+    let amp = fn() -> Double { face().size * amplitude }
+    let state = fn(n : view::View) -> (Array[Wave], Double, Double) {
+      let ws = waves.get()
+      if ws.length() == 0 {
+        (ws, 0.0, 0.0)
+      } else {
+        let ms = run.ms(n)
+        // (once the run is over every letter is home, whatever moment the last frame was drawn at)
+        (ws, if run.runs(n) { started.v + ms } else { 1.0e12 }, amp())
+      }
+    }
+    let lift_of = fn(s : (Array[Wave], Double, Double), at : view::GlyphAt) -> Double {
+      let (ws, t, a) = s
+      let (_, _, _, _, lift) = wave_letter(variant, ws, at.index, t, stagger_ms, a)
+      lift
+    }
+    let look_of = fn(s : (Array[Wave], Double, Double), at : view::GlyphAt) -> view::GlyphLook {
+      let (ws, t, a) = s
+      let (dx, dy, sx, scale, _) = wave_letter(variant, ws, at.index, t, stagger_ms, a)
+      view::GlyphLook::{ alpha: 1.0, dx, dy, scale, sx }
+    }
+    let _ = v
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(said_as(as_, text())) }))
+    .shrink(view::Live::Is(0.0))
+    let _ = v.box(fn(b : view::View) -> Unit {
+      let _ = b
+      .hides(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .words(view::Live::By(text))
+      .words_look(view::Live::By(fn() -> view::WordsLook { face_look(face(), wrap=true) }))
+      .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(b).palette.foreground }))
+      .glyphs_by(
+        view::Live::By(fn() -> (Array[Wave], Double, Double) { state(b) }),
+        fn(s : (Array[Wave], Double, Double), at : view::GlyphAt) -> view::GlyphLook {
+          let k = look_of(s, at)
+          // (a letter near the top of its travel is drawn by the tinted words instead)
+          if lift_of(s, at) >= wave_tint_lift { view::GlyphLook::{ ..k, alpha: 0.0 } } else { k }
+        },
+      )
+    })
+    // The colour a letter takes near the top of its travel: the same letters in the tint, each drawn there only while
+    // it is lifted past `wave_tint_lift` (and then not by the base: one of the two, never both, so no words are drawn
+    // over others). Made only while a wave runs.
+    let tint = match color {
+      Some(f) => f
+      None => fn() -> Int64 { arc_tokens::tokens(v).palette.accent }
+    }
+    v.show(
+      fn() -> Bool { run.runs(v) && waves.get().length() > 0 },
+      fn(o : view::View) -> Unit {
+        let _ = o
+        .over(view::Live::Is(true))
+        .hides(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .words(view::Live::By(text))
+        .words_look(view::Live::By(fn() -> view::WordsLook { face_look(face(), wrap=true) }))
+        .ink(view::Live::By(tint))
+        .glyphs_by(
+          view::Live::By(fn() -> (Array[Wave], Double, Double) { state(o) }),
+          fn(s : (Array[Wave], Double, Double), at : view::GlyphAt) -> view::GlyphLook {
+            let (ws, t, a) = s
+            let (dx, dy, sx, scale, lift) = wave_letter(variant, ws, at.index, t, stagger_ms, a)
+            view::GlyphLook::{ alpha: if lift >= wave_tint_lift { 1.0 } else { 0.0 }, dx, dy, scale, sx }
+          },
+        )
+      },
+      at_once=true,
+    )
+  })
+}
+
+/// `<WaveText text="Ride the wave" as_={.H2} variant={.Bounce} />`
+pub fn WaveText(
+  parent : view::View,
+  into text~ : view::Live[String] = .Is(""),
+  text_by? : () -> String,
+  as_~ : ArcTextAs = .Span,
+  size? : Double,
+  weight? : Int,
+  variant~ : ArcWaveVariant = .Wave,
+  trigger~ : ArcWaveTrigger = .Both,
+  amplitude~ : Double = 0.4,
+  stagger_ms~ : Double = 32.0,
+  color? : Int64,
+  color_by? : () -> Int64,
+  player? : WavePlayer,
+  loc~ : String = "",
+) -> view::View {
+  let tint = match color_by {
+    Some(f) => Some(f)
+    None =>
+    match color {
+      Some(c) => Some(fn() -> Int64 { c })
+      None => None
+    }
+  }
+  wave_text_node(
+    parent,
+    live_getter(text, text_by),
+    as_=as_,
+    size?=size,
+    weight?=weight,
+    variant=variant,
+    trigger=trigger,
+    amplitude=amplitude,
+    stagger_ms=stagger_ms,
+    color?=tint,
+    player?=player,
+    loc=loc,
+  )
+}

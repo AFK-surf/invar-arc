@@ -1,0 +1,502 @@
+// SlotText: text or a number where every character is a reel. On a change, digits count through the wheel in the
+// direction the number moved, letters shuffle through the alphabet, and the reels land left to right, each on a fast
+// start and a long soft landing that never passes its mark, blurred while they run fast and sharp as they land. Each
+// reel's width follows its new character on a critically damped spring; new reels grow in, removed ones collapse.
+// Reels are matched from the end for numbers (so 999 -> 1,000 spins only digits) and from the start for words; a
+// leading symbol (a currency sign) keeps its own reel. A change mid-spin carries on from the cell on screen. Digits use
+// tabular figures. Reduced motion swaps values at once.
+
+import "arc_tokens"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+/// Which end reels are matched from when the length changes.
+#derive(Eq)
+pub enum ArcSlotAlign {
+  Start
+  End
+}
+
+/// What one reel is told on a change: its key, the character it lands on ("" while it collapses), its turn among the
+/// reels that change (left to right), the way digits count (1 up, -1 down) and the change it belongs to.
+#derive(Eq)
+pub struct ReelPlan {
+  pub key : String
+  pub ch : String
+  pub turn : Int
+  pub dir : Int
+  pub change : Int
+}
+
+/// Whether `c` is one decimal digit.
+fn is_digit(c : String) -> Bool {
+  c.length() == 1 && c.code_unit_at(0) >= 48 && c.code_unit_at(0) <= 57
+}
+
+/// `n` grouped as en-US does (12,480; -3.5; at most three decimals).
+pub fn format_grouped(n : Double) -> String {
+  if n.is_nan() {
+    return "NaN"
+  }
+  let neg = n < 0.0
+  let a = if neg { -n } else { n }
+  let scaled = (a * 1000.0).round()
+  let whole = (scaled / 1000.0).floor()
+  let frac = (scaled - whole * 1000.0).to_int()
+  let digits = whole.to_int64().to_string()
+  let sb = StringBuilder()
+  if neg && (whole > 0.0 || frac > 0) {
+    sb.write_string("-")
+  }
+  let len = digits.length()
+  for i in 0..<len {
+    if i > 0 && (len - i) % 3 == 0 {
+      sb.write_string(",")
+    }
+    sb.write_substring(digits, i, i + 1)
+  }
+  if frac > 0 {
+    let f = (1000 + frac).to_string()
+    let mut end = 4
+    while end > 1 && f.code_unit_at(end - 1) == 48 {
+      end = end - 1
+    }
+    sb.write_string(".")
+    sb.write_substring(f, 1, end)
+  }
+  sb.to_string()
+}
+
+/// The keys of `chars`'s reels: from the start (`s0`, `s1`, ...), or from the end (`e0` the last) with any leading
+/// symbols keyed from the start (`p0`, ...) so they keep their own reels.
+pub fn reel_keys(chars : Array[String], align : ArcSlotAlign) -> Array[String] {
+  let out : Array[String] = []
+  match align {
+    Start => {
+      for i in 0..<chars.length() {
+        out.push("s\{i}")
+      }
+    }
+    End => {
+      let mut lead = 0
+      while lead < chars.length() && !is_digit(chars[lead]) && chars[lead] != "-" {
+        lead = lead + 1
+      }
+      // (a value with no digit at all is all body, keyed from the end)
+      if lead == chars.length() {
+        lead = 0
+      }
+      for i in 0..<lead {
+        out.push("p\{i}")
+      }
+      for i in lead..<chars.length() {
+        out.push("e\{chars.length() - 1 - i}")
+      }
+    }
+  }
+  out
+}
+
+/// Where a key stands among the others: its group (leading symbols first) and its place in it.
+fn key_rank(key : String) -> (Int, Int) {
+  let n = {
+    let mut x = 0
+    for i in 1..<key.length() {
+      x = x * 10 + (key.code_unit_at(i) - 48)
+    }
+    x
+  }
+  match key.code_unit_at(0) {
+    112 => (0, n) // p
+    101 => (1, -n) // e: the farthest from the end first
+    _ => (1, n)
+  }
+}
+
+/// The reels after a change from `was` (what each reel lands on now, collapsing ones included) to `now_chars`: every
+/// reel of the new value in order, and those of the old one it no longer has, collapsing in their places.
+pub fn reel_plans(was : Array[ReelPlan], now_chars : Array[String], align : ArcSlotAlign, dir : Int, change : Int) -> Array[ReelPlan] {
+  let keys = reel_keys(now_chars, align)
+  let all : Array[ReelPlan] = []
+  let mut turn = 0
+  for i in 0..<keys.length() {
+    let mut before = ""
+    for p in was {
+      if p.key == keys[i] {
+        before = p.ch
+      }
+    }
+    let moves = before != now_chars[i]
+    all.push(ReelPlan::{ key: keys[i], ch: now_chars[i], turn: if moves { turn } else { 0 }, dir, change })
+    if moves {
+      turn = turn + 1
+    }
+  }
+  for p in was {
+    let mut kept = false
+    for k in keys {
+      if k == p.key {
+        kept = true
+      }
+    }
+    if !kept {
+      all.push(ReelPlan::{ ..p, ch: "", change })
+    }
+  }
+  // in place: by group, then by place within it
+  let n = all.length()
+  for a in 0..<n {
+    for b in 0..<(n - 1 - a) {
+      let (ga, pa) = key_rank(all[b].key)
+      let (gb, pb) = key_rank(all[b + 1].key)
+      if ga > gb || (ga == gb && pa > pb) {
+        let tmp = all[b]
+        all[b] = all[b + 1]
+        all[b + 1] = tmp
+      }
+    }
+  }
+  all
+}
+
+let upper : String = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+let lower : String = "abcdefghijklmnopqrstuvwxyz"
+
+/// The cells a reel passes going from `from` to `to`, both ends included: digits counting `dir` (1 up, -1 down) with
+/// `spins` extra turns; anything else shuffling through letters of the same case (`spins` 0: straight to it).
+pub fn reel_strip(from : String, to : String, dir : Int, spins : Int, salt : Int) -> Array[String] {
+  let out : Array[String] = [from]
+  if from == to {
+    return out
+  }
+  if is_digit(from) && is_digit(to) {
+    let a = from.code_unit_at(0) - 48
+    let b = to.code_unit_at(0) - 48
+    let d = if dir < 0 { -1 } else { 1 }
+    let steps = ((b - a) * d + 10) % 10 + 10 * (if spins < 0 { 0 } else { spins })
+    let mut x = a
+    for _ in 0..<steps {
+      x = (x + d + 10) % 10
+      out.push(x.to_string())
+    }
+    return out
+  }
+  let pool = if to.length() == 1 && to.code_unit_at(0) >= 97 && to.code_unit_at(0) <= 122 { lower } else { upper }
+  let pool = if is_digit(to) { "0123456789" } else { pool }
+  let between = if spins <= 0 { 0 } else { 3 + 5 * spins }
+  for i in 0..<between {
+    let k = (glyph_salt(i + salt * 31, 7) * pool.length().to_double()).to_int() % pool.length()
+    let sb = StringBuilder()
+    sb.write_substring(pool, k, k + 1)
+    out.push(sb.to_string())
+  }
+  out.push(to)
+  out
+}
+
+/// Slot text in `parent` showing `value()`. `numeric`: a number's text (digits count the way it moved, reels matched
+/// from the end unless `align` says otherwise). `duration_ms`: how long the first reel spins; `stagger_ms`: between
+/// reels stopping; `spins`: extra full turns. `announce`: new values are read out politely. `size`: the type size (the
+/// tokens' base size where None).
+pub fn slot_text_node(
+  parent : view::View,
+  value : () -> String,
+  numeric~ : Bool = false,
+  number? : () -> Double,
+  duration_ms~ : Double = 900.0,
+  stagger_ms~ : Double = 70.0,
+  spins~ : Int = 1,
+  align? : ArcSlotAlign,
+  announce~ : Bool = false,
+  size? : Double,
+  weight~ : Int = 400,
+  loc~ : String = "",
+) -> view::View {
+  let _ = loc
+  let align = match align {
+    Some(a) => a
+    None => if numeric { End } else { Start }
+  }
+  parent.box(fn(v : view::View) -> Unit {
+    let face = fn() -> TextFace { face_of(arc_tokens::tokens(v), Span, size, Some(weight)) }
+    let first = glyph_chars_all(signals::untracked(value))
+    let reels : signals::Signal[Array[ReelPlan]] = signals::signal(reel_plans([], first, align, 1, 0))
+    let changes = ui::ref_new(0)
+    let last_number = ui::ref_new(
+      match number {
+        Some(f) => signals::untracked(f)
+        None => 0.0
+      },
+    )
+    let prune_due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let _ = v.owns(fn() -> Unit { (prune_due.v)() })
+    v.reacts(
+      value,
+      fn(s : String) -> Unit {
+        let dir = match number {
+          Some(f) => {
+            let n = signals::untracked(f)
+            let d = if n < last_number.v { -1 } else { 1 }
+            last_number.v = n
+            d
+          }
+          None => 1
+        }
+        changes.v = changes.v + 1
+        let plans = reel_plans(reels.untracked(), glyph_chars_all(s), align, dir, changes.v)
+        reels.set(plans)
+        // Collapsed reels are let go once every reel has landed.
+        (prune_due.v)()
+        let m = tokens_now(v).motion
+        let after = if m.reduced { 0.0 } else { duration_ms + stagger_ms * plans.length().to_double() + 400.0 }
+        prune_due.v = v.at_moment(v.cause_at() + after, fn() -> Unit {
+          let left : Array[ReelPlan] = []
+          for p in reels.untracked() {
+            if p.ch != "" {
+              left.push(p)
+            }
+          }
+          if left.length() != reels.untracked().length() {
+            reels.set(left)
+          }
+        })
+      },
+      at_start=false,
+    )
+    let _ = v
+    .says(
+      view::Live::By(fn() -> Option[view::Said] {
+        Some(view::said(if announce { view::Role::Status } else { view::Role::Text }, label=value()))
+      }),
+    )
+    .row(view::Live::Is(true))
+    .shrink(view::Live::Is(0.0))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    v.each(
+      fn() -> Array[String] {
+        let out : Array[String] = []
+        for p in reels.get() {
+          out.push(p.key)
+        }
+        out
+      },
+      fn(k : String) -> String { k },
+      fn(rv : view::View, key : signals::Signal[String]) -> Unit {
+        let k = signals::untracked(fn() -> String { key.get() })
+        let plan = fn() -> ReelPlan {
+          for p in reels.get() {
+            if p.key == k {
+              return p
+            }
+          }
+          ReelPlan::{ key: k, ch: "", turn: 0, dir: 1, change: 0 }
+        }
+        reel_node(rv, plan, face, duration_ms, stagger_ms, spins)
+      },
+      along_row=true,
+    )
+  })
+}
+
+/// Every character of `s`, blanks included (each its own reel).
+fn glyph_chars_all(s : String) -> Array[String] {
+  let out : Array[String] = []
+  for c in motion::rolling_chars(s) {
+    out.push(c.to_string())
+  }
+  out
+}
+
+/// One reel: a clip one cell tall holding its strip of cells, moved so the cell it is at shows.
+fn reel_node(
+  rv : view::View,
+  plan : () -> ReelPlan,
+  face : () -> TextFace,
+  duration_ms : Double,
+  stagger_ms : Double,
+  spins : Int,
+) -> Unit {
+  let made = signals::untracked(plan)
+  // The cells laid top to bottom, and where along them it is (0 the top cell).
+  let strip : signals::Signal[Array[String]] = signals::signal([made.ch])
+  let pos = motion::NodeWay::new(0.0)
+  let at_end = ui::ref_new(0.0)
+  let landing = ui::ref_new(made.ch)
+  // Once it has landed, the strip is cut back to the one cell it shows.
+  let tidy_due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+  let _ = rv.owns(fn() -> Unit { (tidy_due.v)() })
+  // Present: 1 shown, 0 collapsed (new reels grow in from 0).
+  let present = motion::NodeWay::new(if made.change == 0 { 1.0 } else { 0.0 })
+  if made.change != 0 {
+    let m = tokens_now(rv).motion
+    if m.reduced {
+      present.put(1.0)
+    } else {
+      present.go(rv, 1.0, m.snappy)
+    }
+  }
+  let cell_w = fn(c : String) -> Double {
+    let f = face()
+    if is_digit(c) { face_w("0", f) } else if c == " " { space_w(f) } else { face_w(c, f) }
+  }
+  rv.reacts(
+    plan,
+    fn(p : ReelPlan) -> Unit {
+      let m = tokens_now(rv).motion
+      if p.ch == "" {
+        if m.reduced { present.put(0.0) } else { present.go(rv, 0.0, m.snappy) }
+        return
+      }
+      if present.target() < 1.0 {
+        if m.reduced { present.put(1.0) } else { present.go(rv, 1.0, m.snappy) }
+      }
+      if p.ch == landing.v {
+        return
+      }
+      landing.v = p.ch
+      // Carry on from the cell on screen, keeping how far into it the reel is.
+      let cells = strip.untracked()
+      let k = pos.value_at(rv.cause_at())
+      let idx = {
+        let i = k.floor().to_int()
+        if i < 0 { 0 } else if i >= cells.length() { cells.length() - 1 } else { i }
+      }
+      let on_screen = cells[idx]
+      if m.reduced {
+        strip.set([p.ch])
+        pos.put(0.0)
+        at_end.v = 0.0
+        return
+      }
+      let seq = reel_strip(on_screen, p.ch, p.dir, spins, p.change * 13 + p.turn)
+      let ms = duration_ms + stagger_ms * p.turn.to_double()
+      (tidy_due.v)()
+      tidy_due.v = rv.at_moment(rv.cause_at() + ms, fn() -> Unit {
+        if landing.v == p.ch {
+          strip.set([p.ch])
+          pos.put(0.0)
+          at_end.v = 0.0
+        }
+      })
+      let spec = motion::tween_to(duration=ms, ease=arc_tokens::ease_enter)
+      let frac = if k > idx.to_double() { k - idx.to_double() } else { 0.0 }
+      if p.dir < 0 && is_digit(p.ch) {
+        // Counting down: the strip laid bottom to top, moving down.
+        let rev : Array[String] = []
+        for i in 0..<seq.length() {
+          rev.push(seq[seq.length() - 1 - i])
+        }
+        strip.set(rev)
+        let top = (seq.length() - 1).to_double()
+        at_end.v = 0.0
+        pos.go_from(rv, dmax(top - frac, 0.0), 0.0, spec)
+      } else {
+        strip.set(seq)
+        at_end.v = (seq.length() - 1).to_double()
+        pos.go_from(rv, dmin(frac, at_end.v), at_end.v, spec)
+      }
+    },
+    at_start=false,
+  )
+  let target_w = fn() -> Double {
+    let p = plan()
+    if p.ch == "" { cell_w(landing.v) } else { cell_w(p.ch) }
+  }
+  let width = springs_to(rv, target_w)
+  let line = fn() -> Double { face_line(face()) }
+  let _ = rv
+  .width(view::Live::By(fn() -> Option[Double] { Some(dmax(width() * clamp01(present.shown(rv)), 0.0)) }))
+  .height(view::Live::By(fn() -> Option[Double] { Some(line()) }))
+  .shrink(view::Live::Is(0.0))
+  .clips(view::Live::Is(true))
+  .alpha(view::Live::By(fn() -> Double { clamp01(present.shown(rv)) }))
+  .points(view::Live::Is(false))
+  .hides(view::Live::Is(true))
+  // (the strip as wide as its widest cell, centred in the reel: a cell wider than where it lands is never cut short)
+  let _ = rv.lines_up(view::Live::Is(Some(view::Along::Middle)))
+  let _ = rv.box(fn(s : view::View) -> Unit {
+    let _ = s
+    .width(
+      view::Live::By(fn() -> Option[Double] {
+        let mut widest = width()
+        for c in strip.get() {
+          widest = dmax(widest, cell_w(c))
+        }
+        Some(widest.ceil() + 2.0)
+      }),
+    )
+    .shrink(view::Live::Is(0.0))
+    .words(
+      view::Live::By(fn() -> String {
+        let cells = strip.get()
+        let sb = StringBuilder()
+        for i in 0..<cells.length() {
+          if i > 0 {
+            sb.write_string("\n")
+          }
+          sb.write_string(cells[i])
+        }
+        sb.to_string()
+      }),
+    )
+    .words_breaks(view::Live::Is(true))
+    .words_centered(view::Live::Is(true))
+    .words_look(view::Live::By(fn() -> view::WordsLook { face_look(face(), tabular=true) }))
+    .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(s).palette.foreground }))
+    .offset(view::Live::By(fn() -> (Double, Double) { (0.0, -pos.shown(s) * line()) }))
+    .blur(
+      view::Live::By(fn() -> Double {
+        let (_, speed) = pos.motion(s)
+        dmin(4.0, speed.abs() * line() * 0.0009)
+      }),
+    )
+  })
+}
+
+/// `<SlotText number_by=>{ revenue.get() } announce />`, `<SlotText value_by=>{ if live.get() { "Live now" } else { "Soon" } } spins={2} />`
+pub fn SlotText(
+  parent : view::View,
+  into value~ : view::Live[String] = .Is(""),
+  value_by? : () -> String,
+  number? : Double,
+  number_by? : () -> Double,
+  format~ : (Double) -> String = format_grouped,
+  duration_ms~ : Double = 900.0,
+  stagger_ms~ : Double = 70.0,
+  spins~ : Int = 1,
+  align? : ArcSlotAlign,
+  announce~ : Bool = false,
+  size? : Double,
+  weight~ : Int = 400,
+  loc~ : String = "",
+) -> view::View {
+  let num : Option[() -> Double] = match number_by {
+    Some(f) => Some(f)
+    None =>
+    match number {
+      Some(n) => Some(fn() -> Double { n })
+      None => None
+    }
+  }
+  let shown = match num {
+    Some(f) => fn() -> String { format(f()) }
+    None => live_getter(value, value_by)
+  }
+  slot_text_node(
+    parent,
+    shown,
+    numeric=num is Some(_),
+    number?=num,
+    duration_ms=duration_ms,
+    stagger_ms=stagger_ms,
+    spins=spins,
+    align?=align,
+    announce=announce,
+    size?=size,
+    weight=weight,
+    loc=loc,
+  )
+}
