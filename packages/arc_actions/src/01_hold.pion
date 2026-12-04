@@ -1,0 +1,181 @@
+// The hold drive behind HoldToConfirm and ConfirmMorph's hold mode: a fill that advances linearly while held,
+// rewinds on a spring when let go early, resumes from where it is on a quick re-press, and completes once.
+//
+// Pointer holds follow the node's pressed state. Keyboard holds follow Space / Enter key-downs: hosts report key
+// presses (and the system's auto-repeats while a key stays down), not releases, so a hold is let go once no
+// key-down has come for a moment: the system's first repeat delay after the first press, a short gap after a repeat.
+
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+/// How long after the first key-down a hold waits for the system's first auto-repeat before it counts as let go.
+pub let key_hold_first_gap_ms : Double = 650.0
+
+/// How long after an auto-repeat a hold waits for the next before it counts as let go.
+pub let key_hold_repeat_gap_ms : Double = 160.0
+
+struct HoldDrive {
+  way : motion::NodeWay
+  holding : signals::Signal[Bool]
+  done : signals::Signal[Bool]
+  mut due : () -> Unit
+  mut key_due : () -> Unit
+  mut keys : Int
+  ms : () -> Double
+  on_full : () -> Unit
+  on_change : (Bool) -> Unit
+}
+
+fn hold_drive(ms : () -> Double, on_full : () -> Unit, on_change : (Bool) -> Unit) -> HoldDrive {
+  HoldDrive::{
+    way: motion::NodeWay::new(0.0),
+    holding: signals::signal(false),
+    done: signals::signal(false),
+    due: fn() -> Unit { () },
+    key_due: fn() -> Unit { () },
+    keys: 0,
+    ms,
+    on_full,
+    on_change,
+  }
+}
+
+/// Start (or resume) filling from where the fill is now.
+fn HoldDrive::start(self : HoldDrive, v : view::View) -> Unit {
+  if self.done.untracked() || self.holding.untracked() {
+    return
+  }
+  let at = v.cause_at()
+  let from = clamp01(self.way.value_at(at))
+  let rest = dmax((1.0 - from) * dmax(signals::untracked(self.ms), 1.0), 1.0)
+  self.holding.set(true)
+  (self.on_change)(true)
+  (self.due)()
+  self.way.go(v, 1.0, motion::tween(rest, ease=ui::Ease::Linear))
+  self.due = v.at_moment(at + rest, fn() -> Unit { self.complete() })
+}
+
+fn HoldDrive::complete(self : HoldDrive) -> Unit {
+  self.due = fn() -> Unit { () }
+  (self.key_due)()
+  self.key_due = fn() -> Unit { () }
+  self.keys = 0
+  self.way.put(1.0)
+  self.done.set(true)
+  self.holding.set(false)
+  (self.on_change)(false)
+  (self.on_full)()
+}
+
+/// Let go: a fill short of full rewinds on `rewind`.
+fn HoldDrive::stop(self : HoldDrive, v : view::View, rewind : motion::Spec) -> Unit {
+  (self.key_due)()
+  self.key_due = fn() -> Unit { () }
+  self.keys = 0
+  if !self.holding.untracked() {
+    return
+  }
+  (self.due)()
+  self.due = fn() -> Unit { () }
+  self.holding.set(false)
+  (self.on_change)(false)
+  if !self.done.untracked() {
+    let p = clamp01(self.way.value_at(v.cause_at()))
+    self.way.put(p)
+    self.way.go(v, 0.0, rewind)
+  }
+}
+
+/// Back to empty and not done (a controlled reset, an undo).
+fn HoldDrive::reset(self : HoldDrive) -> Unit {
+  (self.due)()
+  self.due = fn() -> Unit { () }
+  (self.key_due)()
+  self.key_due = fn() -> Unit { () }
+  self.keys = 0
+  self.way.put(0.0)
+  self.done.set(false)
+  if self.holding.untracked() {
+    self.holding.set(false)
+    (self.on_change)(false)
+  }
+}
+
+/// Mark it done without a hold (a controlled `confirmed`).
+fn HoldDrive::fill(self : HoldDrive) -> Unit {
+  (self.due)()
+  self.due = fn() -> Unit { () }
+  (self.key_due)()
+  self.key_due = fn() -> Unit { () }
+  self.keys = 0
+  self.way.put(1.0)
+  self.done.set(true)
+  if self.holding.untracked() {
+    self.holding.set(false)
+    (self.on_change)(false)
+  }
+}
+
+/// A Space / Enter key-down: start the hold, or keep it held while the key's repeats come.
+fn HoldDrive::key(self : HoldDrive, v : view::View, rewind : () -> motion::Spec) -> Unit {
+  if self.done.untracked() {
+    return
+  }
+  self.keys = self.keys + 1
+  self.start(v)
+  (self.key_due)()
+  let gap = if self.keys <= 1 { key_hold_first_gap_ms } else { key_hold_repeat_gap_ms }
+  self.key_due = v.at_moment(v.cause_at() + gap, fn() -> Unit {
+    self.key_due = fn() -> Unit { () }
+    self.stop(v, rewind())
+  })
+}
+
+/// How full it is as `v` is drawn (followed).
+fn HoldDrive::progress(self : HoldDrive, v : view::View) -> Double {
+  clamp01(self.way.shown(v))
+}
+
+/// Wire `v`'s pointer presses, Space / Enter while focused, Escape and losing the focus to the drive.
+fn HoldDrive::attach(self : HoldDrive, v : view::View, live : () -> Bool, rewind : () -> motion::Spec) -> Unit {
+  v.reacts(
+    fn() -> Bool { v.pressed() && live() },
+    fn(down : Bool) -> Unit {
+      if down {
+        self.start(v)
+      } else {
+        self.stop(v, rewind())
+      }
+    },
+    at_start=false,
+  )
+  v.reacts(
+    fn() -> Bool { v.focused() },
+    fn(f : Bool) -> Unit {
+      if !f {
+        self.stop(v, rewind())
+      }
+    },
+    at_start=false,
+  )
+  let _ = v.on_key(fn(k : view::Key) -> Bool {
+    if !signals::untracked(fn() -> Bool { v.focused() && live() }) {
+      return false
+    }
+    if k.mods == 0 && (k.code == ui::key_space || k.code == ui::key_enter) {
+      self.key(v, rewind)
+      true
+    } else if k.code == ui::key_escape && self.holding.untracked() {
+      self.stop(v, rewind())
+      true
+    } else {
+      false
+    }
+  })
+  let _ = v.owns(fn() -> Unit {
+    (self.due)()
+    (self.key_due)()
+  })
+}
