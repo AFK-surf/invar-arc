@@ -1,0 +1,640 @@
+// RaceBarChart: a ranking over time told as a race. Time is continuous: values interpolate between periods, so bars
+// grow smoothly and numbers count; each row moves to its rank on its own spring, so overtakes read as one slide, and
+// bars entering the top set rise from below as the ones leaving slide out. The period rolls in large type with the
+// total beside it; the value axis glides with the scale. A play button and a timeline (a slider of periods) play,
+// pause and scrub; the drawn time follows the asked one (steps glide, a replay sweeps back). With groups, the first
+// four take the series hues and a legend appears; every bar carries its name and value, so hue is never the only
+// cue. The plot takes the keyboard: Space / Enter play or pause (replaying at the end), ←/→ step a period, ↑/↓ read
+// the bars by rank, Home / End the first and last period, Escape. Autoplay starts once unless motion is reduced.
+// Only playing reads the clock; paused or done, nothing does.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "headless_core"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// A thing being ranked: `id`, `label`, its group id (empty: none).
+#derive(Eq)
+pub struct ArcRaceItem {
+  pub id : String
+  pub label : String
+  pub group : String
+}
+
+/// A race item.
+pub fn race_item(id : String, label : String, group~ : String = "") -> ArcRaceItem {
+  ArcRaceItem::{ id, label, group }
+}
+
+/// One period: its name and the values by item id (missing: 0).
+#derive(Eq)
+pub struct ArcRaceFrame {
+  pub period : String
+  pub values : Array[(String, Double)]
+}
+
+/// A race frame.
+pub fn race_frame(period : String, values : Array[(String, Double)]) -> ArcRaceFrame {
+  ArcRaceFrame::{ period, values }
+}
+
+/// A group: `id`, `label`.
+#derive(Eq)
+pub struct ArcRaceGroup {
+  pub id : String
+  pub label : String
+}
+
+/// A race group.
+pub fn race_group(id : String, label : String) -> ArcRaceGroup {
+  ArcRaceGroup::{ id, label }
+}
+
+fn frame_value(f : ArcRaceFrame, id : String) -> Double {
+  for kv in f.values {
+    if kv.0 == id {
+      return arc_parts::dmax(0.0, finite(kv.1))
+    }
+  }
+  0.0
+}
+
+/// Every item's value at continuous time `tau` (a frame index, between frames interpolated).
+pub fn race_values(items : Array[ArcRaceItem], frames : Array[ArcRaceFrame], tau : Double) -> Array[Double] {
+  let out : Array[Double] = []
+  let n = frames.length()
+  if n == 0 {
+    for _i in items {
+      out.push(0.0)
+    }
+    return out
+  }
+  let t = arc_parts::clampd(tau, 0.0, (n - 1).to_double())
+  let k = t.floor().to_int()
+  let k1 = if k + 1 >= n { n - 1 } else { k + 1 }
+  let f = t - k.to_double()
+  for it in items {
+    out.push(lerp(frame_value(frames[k], it.id), frame_value(frames[k1], it.id), f))
+  }
+  out
+}
+
+/// Each value's rank (0 the highest; ties keep the given order).
+pub fn ranks_of(values : Array[Double]) -> Array[Int] {
+  let order : Array[Int] = []
+  for i in 0..<values.length() {
+    order.push(i)
+  }
+  headless_core::array_sort_by(order, fn(a : Int, b : Int) -> Int { if values[a] > values[b] { -1 } else if values[a] < values[b] { 1 } else { a - b } })
+  let out : Array[Int] = []
+  for _i in values {
+    out.push(0)
+  }
+  for r, i in order {
+    out[i] = r
+  }
+  out
+}
+
+let rb_row : Double = 36.0
+
+let rb_bar : Double = 24.0
+
+let rb_axis : Double = 22.0
+
+/// Where a row's words go.
+#derive(Eq)
+struct RaceLabel {
+  id : String
+  name : String
+  value : String
+  y : Double
+  bar_end : Double
+  alpha : Double
+  strong : Bool
+}
+
+/// A race bar chart in `parent`.
+pub fn race_bar_chart_node(
+  parent : view::View,
+  items : () -> Array[ArcRaceItem],
+  frames : () -> Array[ArcRaceFrame],
+  label : () -> String,
+  groups~ : () -> Array[ArcRaceGroup] = fn() -> Array[ArcRaceGroup] { [] },
+  format_value~ : (Double) -> String = fmt_compact,
+  format_tick~ : (Double) -> String = fmt_compact,
+  bars~ : Int = 8,
+  frame? : () -> Int,
+  default_frame~ : Int = 0,
+  on_frame_change~ : (Int) -> Unit = fn(_i : Int) -> Unit { () },
+  playing? : () -> Bool,
+  default_playing~ : Bool = false,
+  on_playing_change~ : (Bool) -> Unit = fn(_b : Bool) -> Unit { () },
+  auto_play~ : Bool = true,
+  frame_duration~ : Double = 1400.0,
+  looping~ : Bool = false,
+  highlight~ : String = "",
+  loc~ : String = "",
+) -> view::View {
+  let nf = fn() -> Int { frames().length() }
+  let last = fn() -> Double { arc_parts::dmax(0.0, (nf() - 1).to_double()) }
+  let summary = fn() -> String {
+    let fs = frames()
+    if fs.length() == 0 {
+      return "No data"
+    }
+    let parts : Array[String] = []
+    for f in fs {
+      let vals = race_values(items(), [f], 0.0)
+      let rk = ranks_of(vals)
+      let mut lead = ""
+      for i, it in items() {
+        if rk[i] == 0 {
+          lead = it.label
+        }
+      }
+      parts.push(f.period + ": " + lead + " leads")
+    }
+    parts.join("; ") + "."
+  }
+  figure(parent, label, summary, gap=12.0, loc=loc, fn(fig : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { chart_pal(fig) }
+    let reduced0 = arc_parts::tokens_now(fig).motion.reduced
+    let own_playing = signals::signal(default_playing || auto_play && !reduced0)
+    let is_playing = fn() -> Bool {
+      match playing {
+        Some(f) => f()
+        None => own_playing.get()
+      }
+    }
+    let set_playing = fn(b : Bool) -> Unit {
+      if playing is None {
+        own_playing.set(b)
+      }
+      on_playing_change(b)
+    }
+    // The clock: continuous time in frames, gliding to steps, running linearly while playing.
+    let start = match frame {
+      Some(f) => signals::untracked(f)
+      None => default_frame
+    }
+    let clock = motion::NodeWay::new(start.to_double())
+    let asked = signals::signal(start)
+    let tau = fn() -> Double { arc_parts::clampd(clock.shown(fig), 0.0, last()) }
+    let run = fn() -> Unit {
+      let now = signals::untracked(tau)
+      let end = signals::untracked(last)
+      let from = if now >= end - 0.001 { 0.0 } else { now }
+      if now >= end - 0.001 {
+        clock.put(0.0)
+      }
+      clock.go(fig, end, motion::tween(arc_parts::dmax(1.0, (end - from) * frame_duration), ease=ui::Ease::Linear))
+    }
+    let go_to = fn(k : Int) -> Unit {
+      let m = arc_parts::tokens_now(fig).motion
+      let target = arc_parts::clampd(k.to_double(), 0.0, signals::untracked(last))
+      if m.reduced { clock.put(target) } else { clock.go(fig, target, motion::spring(ratio=1.0, stiffness=120.0, threshold=0.001)) }
+      asked.set(k)
+    }
+    // Reduced motion: periods step without interpolation, one each frame duration.
+    let cancel_step : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let step_on : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    step_on.v = fn() -> Unit {
+      if !signals::untracked(is_playing) {
+        return
+      }
+      let k = signals::untracked(tau).round().to_int()
+      let n = signals::untracked(nf)
+      if k + 1 > n - 1 {
+        if looping { go_to(0) } else { set_playing(false) }
+        return
+      }
+      go_to(k + 1)
+      cancel_step.v = fig.at_moment(fig.cause_at() + frame_duration, fn() -> Unit { (step_on.v)() })
+    }
+    let _ = fig.owns(fn() -> Unit { (cancel_step.v)() })
+    fig.reacts(is_playing, fn(on : Bool) -> Unit {
+      (cancel_step.v)()
+      if on {
+        if arc_parts::tokens_now(fig).motion.reduced {
+          let k = signals::untracked(tau).round().to_int()
+          if k >= signals::untracked(nf) - 1 {
+            go_to(0)
+          }
+          cancel_step.v = fig.at_moment(fig.cause_at() + frame_duration, fn() -> Unit { (step_on.v)() })
+        } else {
+          run()
+        }
+      } else {
+        clock.put(signals::untracked(tau))
+      }
+    })
+    // Playing ends at the last period (or loops back).
+    fig.reacts(fn() -> Bool { is_playing() && !clock.goes(fig) && tau() >= last() - 0.001 }, fn(done : Bool) -> Unit {
+      if done {
+        if looping {
+          clock.put(0.0)
+          run()
+        } else {
+          set_playing(false)
+        }
+      }
+    }, at_start=false)
+    match frame {
+      Some(f) => fig.reacts(f, fn(k : Int) -> Unit { go_to(k) }, at_start=false)
+      None => ()
+    }
+    fig.reacts(fn() -> Int { tau().round().to_int() }, fn(k : Int) -> Unit { on_frame_change(k) }, at_start=false)
+    let period = fn() -> String {
+      let fs = frames()
+      if fs.length() == 0 { "" } else { fs[clampi(tau().round().to_int(), fs.length())].period }
+    }
+    let values = fn() -> Array[Double] { race_values(items(), frames(), tau()) }
+    let group_ink = fn(g : String) -> Int64 {
+      for i, gr in groups() {
+        if gr.id == g {
+          return if i < 4 { series_ink(p(), i) } else { p().text_muted }
+        }
+      }
+      p().series_1
+    }
+    // Head: the period and the total.
+    let _ = chart_row(fig, 12.0, fn(head : view::View) -> Unit {
+      let _ = head.box(fn(pr : view::View) -> Unit {
+        let _ = pr.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(34.0)))
+        let fade = arc_parts::arrives(pr, period)
+        let _ = words_at(pr, period, fn() -> (Double, Double) { (0.0, 17.0 + 6.0 * (1.0 - fade())) }, size=28.0, weight=500, ink=fn() -> Int64 { p().foreground }, alpha=fade)
+      })
+      let _ = chart_words(head, fn() -> String { "Total " + format_value(sum_pos(values())) }, 13.0, fn() -> Int64 { p().text_muted }, tabular=true)
+    })
+    let _ = fig.by_room(fn(plot : view::View, room : view::Room) -> Unit {
+      let shown = fn() -> Int { imin(bars, items().length()) }
+      let _ = plot.height(view::Live::By(fn() -> Option[Double] { Some(rb_axis + shown().to_double() * rb_row) }))
+      let narrow = fn() -> Bool { room.width() < 400.0 }
+      let x0 = fn() -> Double { if narrow() { 0.0 } else { arc_parts::dmin(116.0, room.width() * 0.28) } }
+      let value_room = 64.0
+      let bw = fn() -> Double { arc_parts::dmax(10.0, room.width() - x0() - value_room) }
+      let top_target = fn() -> Double {
+        let v = values()
+        nice_scale(0.0, arc_parts::dmax(max_of(v), 1.0), 1.0, 0.0, count=5).domain_max
+      }
+      let top = glide(plot, top_target)
+      let x_of = fn(v : Double) -> Double { x0() + safe_div(v, arc_parts::dmax(top(), 0.000001)) * bw() }
+      // Rows to their ranks on springs.
+      let rank_pos = follow(plot, fn() -> Array[Double] { map_d(ranks_of(values()), fn(r : Int) -> Double { r.to_double() }) }, spec_of=fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.responsive })
+      let row_y = fn(i : Int) -> Double {
+        let rp = rank_pos.now(plot)
+        rb_axis + (if i < rp.length() { rp[i] } else { 0.0 }) * rb_row
+      }
+      let pick = fn(_x : Double, y : Double) -> Int {
+        let rk = signals::untracked(fn() -> Array[Int] { ranks_of(values()) })
+        let r = ((y - rb_axis) / rb_row).floor().to_int()
+        if r < 0 || r >= signals::untracked(shown) {
+          return -1
+        }
+        for i, k in rk {
+          if k == r {
+            return i
+          }
+        }
+        -1
+      }
+      let rd_ref : signals::Ref[Option[Reader]] = ui::ref_new(None)
+      let rd = reader(
+        plot,
+        pick,
+        fn(s : ArcStep, cur : Int, _shift : Bool) -> Option[Int] {
+          let n = signals::untracked(nf)
+          let k = signals::untracked(tau).round().to_int()
+          match s {
+            Act => {
+              set_playing(!signals::untracked(is_playing))
+              Some(cur)
+            }
+            Prev | Next => {
+              set_playing(false)
+              go_to(clampi(k + (if s == Prev { -1 } else { 1 }), n))
+              Some(cur)
+            }
+            First | Last => {
+              set_playing(false)
+              go_to(if s == First { 0 } else { n - 1 })
+              Some(cur)
+            }
+            Up | Down => {
+              let rk = signals::untracked(fn() -> Array[Int] { ranks_of(values()) })
+              let r = if cur >= 0 && cur < rk.length() { rk[cur] } else { -1 }
+              let nr = if r < 0 { 0 } else { clampi(r + (if s == Up { -1 } else { 1 }), signals::untracked(shown)) }
+              let mut out = cur
+              for i, kk in rk {
+                if kk == nr {
+                  out = i
+                }
+              }
+              Some(out)
+            }
+            Clear => Some(-1)
+            _ => Some(cur)
+          }
+        },
+        fn() -> view::Said {
+          let at = match rd_ref.v {
+            Some(r) => r.at()
+            None => -1
+          }
+          let its = items()
+          let value = if at >= 0 && at < its.length() {
+            let v = values()
+            let rk = ranks_of(v)
+            its[at].label + ", rank \{rk[at] + 1}, " + format_value(v[at]) + ", " + period()
+          } else {
+            period()
+          }
+          view::said(view::Role::Group, label=label(), description="Space plays or pauses, arrows step and read.", value=value)
+        },
+        radius=10.0,
+      )
+      rd_ref.v = Some(rd)
+      // Ticks along the top and the baseline.
+      let _ = layer(plot, fn(g : view::View) -> Unit {
+        let _ = g.lines(view::Live::By(fn() -> Array[paint::Line] {
+          let out : Array[paint::Line] = []
+          let h = rb_axis + shown().to_double() * rb_row
+          for t in ticks_of(headless_core::LinearScale::new(0.0, top_target(), 0.0, 1.0), count=5) {
+            if t > 0.0 {
+              let x = x_of(t).round() + 0.5
+              out.push(paint::line([(x, rb_axis - 4.0), (x, h)], width=1.0, color=p().border_subtle))
+            }
+          }
+          let bx = x0().round() + 0.5
+          out.push(paint::line([(bx, rb_axis - 4.0), (bx, h)], width=1.0, color=p().border_strong))
+          out
+        }))
+        g.each_of(
+          fn() -> Array[Double] {
+            let out : Array[Double] = []
+            for t in ticks_of(headless_core::LinearScale::new(0.0, top_target(), 0.0, 1.0), count=5) {
+              if t > 0.0 {
+                out.push(t)
+              }
+            }
+            out
+          },
+          fn(row : view::View, t : Double) -> Unit {
+            let _ = words_at(row, fn() -> String { format_tick(t) }, fn() -> (Double, Double) { (x_of(t), 8.0) }, ink=fn() -> Int64 { p().text_muted }, h=Middle, tabular=true)
+          },
+        )
+      })
+      let _ = layer(plot, fn(cl : view::View) -> Unit {
+        let _ = cl.over(view::Live::Is(true), edges=(Some(0.0), Some(rb_axis - 2.0), Some(0.0), Some(0.0))).clips(view::Live::Is(true))
+        let _ = layer(cl, fn(bs : view::View) -> Unit {
+          let _ = bs.offset(view::Live::Is((0.0, -(rb_axis - 2.0)))).rects(view::Live::By(fn() -> Array[paint::Rect] {
+            let out : Array[paint::Rect] = []
+            let v = values()
+            let a = rd.at()
+            for i, it in items() {
+              let y = row_y(i)
+              let rank = (y - rb_axis) / rb_row
+              if rank < shown().to_double() + 0.5 {
+                let ink = group_ink(it.group)
+                let w = arc_parts::dmax(0.0, x_of(v[i]) - x0())
+                let dim = if a >= 0 && a != i { 0.55 } else { 1.0 }
+                let fade = arc_parts::clamp01(shown().to_double() + 0.5 - rank)
+                let fill = mix(p().surface, ink, if a == i { 0.6 } else { 0.4 })
+                let by = y + (rb_row - rb_bar) * 0.5
+                if w > 0.5 {
+                  out.push(paint::rect(x0() + 1.0, by, w, rb_bar, color=with_alpha(fill, dim * fade), corners=(0.0, 3.0, 3.0, 0.0)))
+                  let cap = arc_parts::dmin(3.0, w)
+                  out.push(paint::rect(x0() + 1.0 + w - cap, by, cap, rb_bar, color=with_alpha(ink, dim * fade), corners=(0.0, 3.0, 3.0, 0.0)))
+                }
+              }
+            }
+            out
+          }))
+        })
+        // Names and values: each row follows only its own spot.
+        let _ = layer(cl, fn(lb : view::View) -> Unit {
+          let _ = lb.offset(view::Live::Is((0.0, -(rb_axis - 2.0))))
+          lb.each(
+            fn() -> Array[RaceLabel] {
+              let out : Array[RaceLabel] = []
+              let v = values()
+              let its = items()
+              let ys = map_d(its, fn(it : ArcRaceItem) -> Double { 0.0 })
+              for i in 0..<its.length() {
+                ys[i] = row_y(i)
+              }
+              for i, it in its {
+                let y = ys[i]
+                let rank = (y - rb_axis) / rb_row
+                // a row's words step aside while another row passes it (overtakes never stack words)
+                let mut near = 1.0e9
+                for j in 0..<its.length() {
+                  if j != i {
+                    let d = (ys[j] - y).abs()
+                    if d < near {
+                      near = d
+                    }
+                  }
+                }
+                let clear = arc_parts::clamp01((near - 17.0) / 8.0)
+                out.push(RaceLabel::{
+                  id: it.id,
+                  name: it.label,
+                  value: format_value(v[i]),
+                  y: (y + rb_row * 0.5).round(),
+                  bar_end: x_of(v[i]).round(),
+                  alpha: arc_parts::clamp01(shown().to_double() + 0.5 - rank) * clear,
+                  strong: it.id == highlight,
+                })
+              }
+              out
+            },
+            fn(l : RaceLabel) -> String { l.id },
+            fn(row : view::View, spot : signals::Signal[RaceLabel]) -> Unit {
+              let _ = row.alpha(view::Live::By(fn() -> Double { spot.get().alpha }))
+              let name = words_at(row, fn() -> String { spot.get().name }, fn() -> (Double, Double) {
+                // right-aligned in the label column (its start where the name fills it), inside the bars when narrow
+                let s = spot.get()
+                let nw = arc_parts::text_w(s.name, 13.0, weight=if s.strong { 500 } else { 400 }, tracking=0.0)
+                if narrow() { (8.0, s.y) } else { (arc_parts::dmax(0.0, x0() - 12.0 - nw), s.y) }
+              }, size=13.0, weight_by=fn() -> Int { if spot.get().strong { 500 } else { 400 } }, ink=fn() -> Int64 { if spot.get().strong { p().foreground } else { p().text_secondary } })
+              let _ = name.width(view::Live::By(fn() -> Option[Double] { if narrow() { None } else { Some(x0() - 12.0) } })).ellipsis_past(view::Live::Is(true))
+              let _ = words_at(row, fn() -> String { spot.get().value }, fn() -> (Double, Double) {
+                let s = spot.get()
+                let nw = if narrow() { arc_parts::text_w(s.name, 13.0, weight=400, tracking=0.0) + 16.0 } else { 0.0 }
+                (arc_parts::dmax(s.bar_end + 10.0, nw), s.y)
+              }, size=13.0, weight_by=fn() -> Int { if spot.get().strong { 500 } else { 400 } }, ink=fn() -> Int64 { p().foreground }, tabular=true)
+            },
+          )
+        })
+      })
+      let _ = tooltip(
+        plot,
+        fn() -> Bool { rd.at() >= 0 },
+        fn() -> String {
+          let a = rd.at()
+          let its = items()
+          if a >= 0 && a < its.length() { its[a].label } else { "" }
+        },
+        fn() -> Array[TipRow] {
+          let a = rd.at()
+          let v = values()
+          if a < 0 || a >= v.length() {
+            return []
+          }
+          [tip_row("Rank", (ranks_of(v)[a] + 1).to_string()), tip_row(period(), format_value(v[a]))]
+        },
+        fn(tw : Double, th : Double) -> (Double, Double) {
+          let a = rd.at()
+          if a < 0 {
+            return (0.0, 0.0)
+          }
+          tip_place(x0() + bw() * 0.5, row_y(a), tw, th, room.width(), rb_axis + shown().to_double() * rb_row)
+        },
+      )
+      plot_message(plot, fn() -> Bool { nf() == 0 || items().length() == 0 }, fn() -> String { "No data" })
+    })
+    // Legend of groups.
+    let _ = fig.show(fn() -> Bool { groups().length() > 0 }, fn(lg : view::View) -> Unit {
+      let _ = lg.row(view::Live::Is(true)).wrap_on(line_gap=6.0).gap(view::Live::Is(16.0))
+      lg.each_of(groups, fn(row : view::View, g : ArcRaceGroup) -> Unit {
+        let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        let _ = row.box(fn(sw : view::View) -> Unit {
+          let _ = sw.size(10.0, 10.0).rects(view::Live::By(fn() -> Array[paint::Rect] {
+            let ink = group_ink(g.id)
+            [paint::rect(0.0, 0.0, 10.0, 10.0, color=mix(p().surface, ink, 0.4), corners=(0.0, 3.0, 3.0, 0.0)), paint::rect(8.0, 0.0, 2.0, 10.0, color=ink, corners=(0.0, 3.0, 3.0, 0.0))]
+          }))
+        })
+        let _ = chart_words(row, fn() -> String { g.label }, 12.0, fn() -> Int64 { p().text_secondary })
+      })
+    })
+    // Controls: play / pause and the timeline.
+    let _ = fig.box(fn(ct : view::View) -> Unit {
+      let _ = ct.row(view::Live::Is(true)).gap(view::Live::Is(12.0)).lines_up(view::Live::Is(Some(view::Along::Start)))
+      let _ = headless::button(ct, fn() -> String { if is_playing() { "Pause" } else { "Play" } }, fn(_v : view::View) -> Unit { set_playing(!signals::untracked(is_playing)) }, fn(b : view::View, _s : headless::Button) -> Unit {
+        let _ = b
+        .size(36.0, 36.0)
+        .shrink(view::Live::Is(0.0))
+        .center()
+        .radius(view::Live::Is(18.0))
+        .ground(view::Live::By(fn() -> Int64 { if b.pointed() { p().surface_muted } else { p().surface } }))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) }))
+        arc_parts::press_scale(b, fn() -> Bool { true }, deeper=true)
+        arc_parts::focus_outline(b, fn() -> Bool { b.focus_shown() }, fn() -> Double { 18.0 })
+        let _ = b.box(fn(ic : view::View) -> Unit {
+          let _ = ic.size(12.0, 12.0).shapes(view::Live::By(fn() -> Array[paint::Shape] {
+            if is_playing() {
+              [paint::shape_of([outline([(1.5, 0.5), (4.5, 0.5), (4.5, 11.5), (1.5, 11.5)]), outline([(7.5, 0.5), (10.5, 0.5), (10.5, 11.5), (7.5, 11.5)])], fill=p().foreground)]
+            } else {
+              [paint::shape_of([outline([(2.0, 0.5), (11.5, 6.0), (2.0, 11.5)])], fill=p().foreground)]
+            }
+          }))
+        })
+      })
+      let _ = ct.box(fn(tl : view::View) -> Unit {
+        let _ = tl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+        // the slider made again when the number of periods changes (its range is fixed as it is made)
+        tl.each_of(fn() -> Array[Double] { [arc_parts::dmax(1.0, last())] }, fn(sv : view::View, top : Double) -> Unit {
+          let _ = headless::slider(
+            sv,
+            fn() -> String { label() + " period" },
+            fn() -> Double { tau().round() },
+            min=0.0,
+            max=top,
+            step=1.0,
+            fn(v : Double) -> Unit {
+              set_playing(false)
+              go_to(v.round().to_int())
+            },
+            fn(s : view::View, sl : headless::Slider) -> Unit {
+              let _ = s.height(view::Live::Is(Some(36.0)))
+              arc_parts::focus_outline(s, fn() -> Bool { sl.focus_shown() }, fn() -> Double { 8.0 })
+              let _ = s.by_room(fn(rail : view::View, room : view::Room) -> Unit {
+                let _ = rail.height(view::Live::Is(Some(36.0)))
+                let w = fn() -> Double { arc_parts::dmax(room.width() - 16.0, 1.0) }
+                let share = fn() -> Double { safe_div(tau(), last()) }
+                let _ = layer(rail, fn(r : view::View) -> Unit {
+                  let _ = r.rects(view::Live::By(fn() -> Array[paint::Rect] {
+                    let out = [
+                      paint::rect(8.0, 16.0, w(), 4.0, color=p().surface_muted, corners=(2.0, 2.0, 2.0, 2.0)),
+                      paint::rect(8.0, 16.0, w() * share(), 4.0, color=mix(p().surface, p().foreground, 0.55), corners=(2.0, 2.0, 2.0, 2.0)),
+                    ]
+                    let n = nf()
+                    for k in 0..<n {
+                      let x = 8.0 + w() * safe_div(k.to_double(), last())
+                      out.push(paint::rect(x - 1.0, 17.0, 2.0, 2.0, color=if k.to_double() <= tau() { p().surface } else { with_alpha(p().text_muted, 0.6) }, corners=(1.0, 1.0, 1.0, 1.0)))
+                    }
+                    out
+                  }))
+                  .shapes(view::Live::By(fn() -> Array[paint::Shape] { [disc(8.0 + w() * share(), 18.0, 8.0, p().surface_raised, edge=p().border_strong, edge_w=1.0)] }))
+                })
+              })
+            },
+          )
+        })
+        let _ = chart_row(tl, 12.0, fn(ends : view::View) -> Unit {
+          let _ = ends.lies_along(view::Live::Is(view::Lies::Between))
+          let fs = fn() -> Array[ArcRaceFrame] { frames() }
+          let _ = chart_words(ends, fn() -> String { if fs().length() > 0 { fs()[0].period } else { "" } }, 12.0, fn() -> Int64 { p().text_muted })
+          let _ = chart_words(ends, fn() -> String { if fs().length() > 0 { fs()[fs().length() - 1].period } else { "" } }, 12.0, fn() -> Int64 { p().text_muted })
+        })
+      })
+    })
+    live_region(fig, fn() -> String { period() })
+  })
+}
+
+/// `<RaceBarChart label="Revenue by product" items={items} frames={frames} groups={groups} highlight="chair" />`
+pub fn RaceBarChart(
+  parent : view::View,
+  into items~ : view::Live[Array[ArcRaceItem]] = .Is([]),
+  items_by? : () -> Array[ArcRaceItem],
+  into frames~ : view::Live[Array[ArcRaceFrame]] = .Is([]),
+  frames_by? : () -> Array[ArcRaceFrame],
+  into label~ : view::Live[String] = .Is(""),
+  label_by? : () -> String,
+  into groups~ : view::Live[Array[ArcRaceGroup]] = .Is([]),
+  groups_by? : () -> Array[ArcRaceGroup],
+  format_value~ : (Double) -> String = fmt_compact,
+  format_tick~ : (Double) -> String = fmt_compact,
+  bars~ : Int = 8,
+  frame_by? : () -> Int,
+  default_frame~ : Int = 0,
+  on_frame_change~ : (Int) -> Unit = fn(_i : Int) -> Unit { () },
+  playing_by? : () -> Bool,
+  default_playing~ : Bool = false,
+  on_playing_change~ : (Bool) -> Unit = fn(_b : Bool) -> Unit { () },
+  auto_play~ : Bool = true,
+  frame_duration~ : Double = 1400.0,
+  looping~ : Bool = false,
+  highlight~ : String = "",
+  loc~ : String = "",
+) -> view::View {
+  race_bar_chart_node(
+    parent,
+    arc_parts::live_getter(items, items_by),
+    arc_parts::live_getter(frames, frames_by),
+    arc_parts::live_getter(label, label_by),
+    groups=arc_parts::live_getter(groups, groups_by),
+    format_value=format_value,
+    format_tick=format_tick,
+    bars=bars,
+    frame?=frame_by,
+    default_frame=default_frame,
+    on_frame_change=on_frame_change,
+    playing?=playing_by,
+    default_playing=default_playing,
+    on_playing_change=on_playing_change,
+    auto_play=auto_play,
+    frame_duration=frame_duration,
+    looping=looping,
+    highlight=highlight,
+    loc=loc,
+  )
+}

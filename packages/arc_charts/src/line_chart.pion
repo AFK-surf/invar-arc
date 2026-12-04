@@ -1,0 +1,627 @@
+// LineChart: one to a few measures over time. Each series is a monotone curve (never swinging past its data) or
+// straight segments; the first fills a quiet area to the baseline. The value axis sits in a 48 pt gutter on the right
+// and springs to its new range as data changes, the gridlines sliding with it; every line morphs from the shape on
+// screen, resampled on shared x positions, so a 7 to 30 day switch reads as one change. The plot is a slider: the
+// pointer scrubs it on hover (leaving lets go), the keyboard steps it (←/→ a point, Page Up / Down a sixth, Home /
+// End, Escape lets go) and a crosshair with a dot on each visible line glides between points while the tooltip
+// follows, flipping near the edge. Legend toggles hide a series: it flattens into the baseline as it fades. Lines
+// draw in once from the left; reduced motion skips the draw, the morphs and the glides. Nothing reads the clock at
+// rest (only the loading pulse, while loading).
+
+import "arc_parts"
+import "arc_tokens"
+import "dmath"
+import "headless_core"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// One point in time of a line chart: its `key` (stable across ranges), `label` (the tooltip's title, "Tue, Sep 1"),
+/// `axis_label` (shown on the time axis where given) and each series' value by series key (missing: 0).
+#derive(Eq)
+pub struct ArcLineDatum {
+  pub key : String
+  pub label : String
+  pub axis_label : String
+  pub values : Array[(String, Double)]
+}
+
+/// A point of a line chart.
+pub fn line_datum(key : String, label : String, values : Array[(String, Double)], axis_label~ : String = "") -> ArcLineDatum {
+  ArcLineDatum::{ key, label, axis_label, values }
+}
+
+/// The value of series `key` at this point (0 where missing or not a number).
+pub fn ArcLineDatum::value(self : ArcLineDatum, key : String) -> Double {
+  for kv in self.values {
+    if kv.0 == key {
+      return finite(kv.1)
+    }
+  }
+  0.0
+}
+
+/// One line of a line chart: `key`, `label`, its colour (0: the chart's: the accent first, neutral greys after),
+/// `dashed` (a comparison such as the previous period) and whether it fills an area (`area`: -1 the default, the
+/// first series only).
+#derive(Eq)
+pub struct ArcLineSeries {
+  pub key : String
+  pub label : String
+  pub color : Int64
+  pub dashed : Bool
+  pub area : Int
+}
+
+/// A line of a line chart.
+pub fn line_series(key : String, label : String, color~ : Int64 = 0L, dashed~ : Bool = false, area? : Bool) -> ArcLineSeries {
+  ArcLineSeries::{ key, label, color, dashed, area: match area { Some(true) => 1; Some(false) => 0; None => -1 } }
+}
+
+/// How a line is drawn between its points.
+#derive(Eq)
+pub enum ArcCurve {
+  Smooth
+  Linear
+}
+
+/// The plot's room: the value gutter on the right, the time axis under it, and the inset above and below the lines.
+let lc_gutter : Double = 48.0
+
+let lc_axis_h : Double = 26.0
+
+let lc_pad_top : Double = 12.0
+
+let lc_pad_bottom : Double = 0.0
+
+/// Series `i`'s colour: its own, or the accent for the first and greys after it.
+fn lc_ink(p : arc_tokens::ArcPalette, s : ArcLineSeries, i : Int) -> Int64 {
+  if s.color != 0L {
+    s.color
+  } else if i == 0 {
+    p.accent
+  } else if i == 1 {
+    mix(p.text_muted, p.text_secondary, 0.0)
+  } else {
+    series_ink(p, i)
+  }
+}
+
+/// Values sampled at `n` evenly spread positions from `src` (evenly spread too): what a line on screen looks like at
+/// the next range's points, so a morph starts from the shape that is there.
+pub fn resample(src : Array[Double], n : Int) -> Array[Double] {
+  let out : Array[Double] = []
+  let m = src.length()
+  if n <= 0 {
+    return out
+  }
+  if m == 0 {
+    for _i in 0..<n {
+      out.push(0.0)
+    }
+    return out
+  }
+  if m == 1 {
+    for _i in 0..<n {
+      out.push(src[0])
+    }
+    return out
+  }
+  for i in 0..<n {
+    let t = if n == 1 { 1.0 } else { i.to_double() / (n - 1).to_double() }
+    let f = t * (m - 1).to_double()
+    let k = arc_parts::imax(0, f.floor().to_int())
+    let k1 = if k + 1 >= m { m - 1 } else { k + 1 }
+    out.push(lerp(src[k], src[k1], f - k.to_double()))
+  }
+  out
+}
+
+/// A line chart in `parent`.
+pub fn line_chart_node(
+  parent : view::View,
+  data : () -> Array[ArcLineDatum],
+  series : () -> Array[ArcLineSeries],
+  label : () -> String,
+  unit~ : String = "",
+  height~ : Double = 220.0,
+  format_value? : (Double, ArcLineSeries) -> String,
+  format_tick~ : (Double) -> String = fmt_compact,
+  hidden? : () -> Array[String],
+  default_hidden~ : Array[String] = [],
+  on_hidden_change~ : (Array[String]) -> Unit = fn(_h : Array[String]) -> Unit { () },
+  on_active_change~ : (Int, Option[ArcLineDatum]) -> Unit = fn(_i : Int, _d : Option[ArcLineDatum]) -> Unit { () },
+  loading~ : () -> Bool = fn() -> Bool { false },
+  empty_label~ : String = "No data for this range",
+  legend? : Bool,
+  category_label~ : String = "Date",
+  curve~ : ArcCurve = Smooth,
+  loc~ : String = "",
+) -> view::View {
+  let fmt = fn(v : Double, s : ArcLineSeries) -> String {
+    match format_value {
+      Some(f) => f(v, s)
+      None => with_unit(fmt_grouped(v, decimals=1), unit)
+    }
+  }
+  let own_hidden = signals::signal(default_hidden)
+  let hidden_now = fn() -> Array[String] {
+    match hidden {
+      Some(h) => h()
+      None => own_hidden.get()
+    }
+  }
+  let is_hidden = fn(k : String) -> Bool { hidden_now().contains(k) }
+  let toggle = fn(k : String) -> Unit {
+    let cur = signals::untracked(hidden_now)
+    let next : Array[String] = []
+    let mut was = false
+    for h in cur {
+      if h == k {
+        was = true
+      } else {
+        next.push(h)
+      }
+    }
+    if !was {
+      next.push(k)
+    }
+    if hidden is None {
+      own_hidden.set(next)
+    }
+    on_hidden_change(next)
+  }
+  let summary = fn() -> String {
+    let d = data()
+    if d.length() == 0 {
+      return empty_label
+    }
+    let last = d[d.length() - 1]
+    let parts : Array[String] = []
+    for s in series() {
+      if !is_hidden(s.key) {
+        parts.push(s.label + " " + fmt(last.value(s.key), s))
+      }
+    }
+    "\{d[0].label} to \{last.label}. Latest: " + parts.join(", ") + "."
+  }
+  figure(parent, label, summary, loc=loc, fn(fig : view::View) -> Unit {
+    let show_legend = match legend {
+      Some(b) => fn() -> Bool { b }
+      None => fn() -> Bool { series().length() > 1 }
+    }
+    let _ = fig.show(show_legend, fn(lg : view::View) -> Unit {
+      let _ = legend(
+        lg,
+        fn() -> Array[LegendItem] {
+          let p = chart_pal(lg)
+          let out : Array[LegendItem] = []
+          for i, s in series() {
+            out.push(legend_item(s.key, s.label, lc_ink(p, s, i), dashed=s.dashed))
+          }
+          out
+        },
+        fn(k : String) -> Bool { !is_hidden(k) },
+        toggle,
+      )
+    })
+    let _ = fig.box(fn(plot : view::View) -> Unit {
+      let n = fn() -> Int { data().length() }
+      let size = fn() -> (Double, Double) { plot.laid_size() }
+      // x of point i in a plot `w` wide (its data part).
+      let x_of = fn(i : Int, w : Double) -> Double {
+        let dw = arc_parts::dmax(w - lc_gutter, 0.0)
+        let k = n()
+        if k <= 1 { dw * 0.5 } else { dw * i.to_double() / (k - 1).to_double() }
+      }
+      let pick = fn(x : Double, y : Double) -> Int {
+        let (w, _h) = size()
+        let k = signals::untracked(n)
+        let dw = w - lc_gutter
+        if k == 0 || dw <= 0.0 || x < -4.0 || x > dw + 4.0 || y < 0.0 || y > height {
+          -1
+        } else if k == 1 {
+          0
+        } else {
+          clampi((x / dw * (k - 1).to_double()).round().to_int(), k)
+        }
+      }
+      let said_value = fn(i : Int) -> String {
+        let d = data()
+        if i < 0 || i >= d.length() {
+          return ""
+        }
+        let parts : Array[String] = [d[i].label]
+        for s in series() {
+          if !is_hidden(s.key) {
+            parts.push(s.label + " " + fmt(d[i].value(s.key), s))
+          }
+        }
+        parts.join(", ")
+      }
+      let rd_ref : signals::Ref[Option[Reader]] = ui::ref_new(None)
+      let rd = reader(
+        plot,
+        pick,
+        fn(s : ArcStep, cur : Int, _shift : Bool) -> Option[Int] { walk(s, cur, signals::untracked(n)) },
+        fn() -> view::Said {
+          let at = match rd_ref.v {
+            Some(r) => r.at()
+            None => -1
+          }
+          let d = data()
+          view::said(
+            view::Role::Slider,
+            label=label() + ", " + category_label,
+            value=if at >= 0 { said_value(at) } else { said_value(d.length() - 1) },
+            range=(0.0, arc_parts::dmax(0.0, at.to_double()), arc_parts::dmax(0.0, (d.length() - 1).to_double())),
+          )
+        },
+      )
+      rd_ref.v = Some(rd)
+      let active = fn() -> Int {
+        let a = rd.at()
+        if a >= n() { -1 } else { a }
+      }
+      plot.reacts(active, fn(i : Int) -> Unit {
+        let d = signals::untracked(data)
+        on_active_change(i, if i >= 0 && i < d.length() { Some(d[i]) } else { None })
+      }, at_start=false)
+      let _ = plot.height(view::Live::Is(Some(height + lc_axis_h))).min_width(view::Live::Is(Some(0.0)))
+      // Every series' values as one flat array (series by series, point by point), hidden series flattened.
+      let flat_target = fn() -> Array[Double] {
+        let d = data()
+        let out : Array[Double] = []
+        for s in series() {
+          for pt in d {
+            out.push(pt.value(s.key))
+          }
+        }
+        out
+      }
+      let morph = Morph::new(signals::untracked(flat_target))
+      let first_draw = draw_in(plot, ms=900.0)
+      plot.reacts_by(flat_target, fn(a : Array[Double], b : Array[Double]) -> Bool { same_doubles(a, b) }, fn(t : Array[Double]) -> Unit {
+        let m = arc_parts::tokens_now(plot).motion
+        // Where the lines are on screen, resampled to the new points.
+        let shown = signals::untracked(fn() -> Array[Double] { morph.now(plot) })
+        let ns = signals::untracked(series).length()
+        let k_new = if ns == 0 { 0 } else { t.length() / ns }
+        let k_old = if ns == 0 { 0 } else { shown.length() / ns }
+        let from : Array[Double] = []
+        for s in 0..<ns {
+          let row : Array[Double] = []
+          for i in 0..<k_old {
+            if s * k_old + i < shown.length() {
+              row.push(shown[s * k_old + i])
+            }
+          }
+          for v in resample(row, k_new) {
+            from.push(v)
+          }
+        }
+        morph.go(plot, t, if m.reduced { motion::Spec::Snap(0.0) } else { m.smooth }, from=from)
+      }, at_start=false)
+      // Each series' presence (1 shown, 0 hidden), gliding.
+      let vis_target = fn() -> Array[Double] {
+        let out : Array[Double] = []
+        for s in series() {
+          out.push(if is_hidden(s.key) { 0.0 } else { 1.0 })
+        }
+        out
+      }
+      let vis = follow(plot, vis_target)
+      // The value scale: nice over the visible maximum, its top springing to a new range.
+      let top_target = fn() -> Double {
+        let d = data()
+        let mut m = 0.0
+        for s in series() {
+          if !is_hidden(s.key) {
+            for pt in d {
+              let v = pt.value(s.key)
+              if v > m {
+                m = v
+              }
+            }
+          }
+        }
+        let sc = nice_scale(0.0, m, 1.0, 0.0, count=4)
+        sc.domain_max
+      }
+      let top = glide(plot, top_target)
+      let scale = fn() -> headless_core::LinearScale {
+        let h = height
+        headless_core::LinearScale::new(0.0, arc_parts::dmax(top(), 0.000001), h - lc_pad_bottom, lc_pad_top)
+      }
+      let tick_scale = fn() -> headless_core::LinearScale {
+        let s = scale()
+        // the ticks of the target range, placed by the gliding one
+        headless_core::LinearScale::new(0.0, top_target(), s.range_min, s.range_max)
+      }
+      let pts_of = fn(si : Int, w : Double) -> Array[(Double, Double)] {
+        let vals = morph.now(plot)
+        let k = n()
+        let s = scale()
+        let f = {
+          let vv = vis.now(plot)
+          if si < vv.length() { vv[si] } else { 1.0 }
+        }
+        let out : Array[(Double, Double)] = []
+        for i in 0..<k {
+          let idx = si * k + i
+          let v = if idx < vals.length() { vals[idx] } else { 0.0 }
+          out.push((x_of(i, w), s.map(v * f)))
+        }
+        match curve {
+          Smooth => monotone(out, per=if k > 60 { 4 } else if k > 24 { 8 } else { 14 })
+          Linear => out
+        }
+      }
+      let dim = fn() -> Double { if loading() && n() > 0 { 0.32 } else { 1.0 } }
+      let _ = plot.by_room(fn(inner : view::View, room : view::Room) -> Unit {
+        let _ = inner.height(view::Live::Is(Some(height + lc_axis_h)))
+        let p = fn() -> arc_tokens::ArcPalette { chart_pal(inner) }
+        // Grid and baseline.
+        let _ = layer(inner, fn(g : view::View) -> Unit {
+          let _ = g.lines(
+            view::Live::By(fn() -> Array[paint::Line] {
+              let w = room.width() - lc_gutter
+              if n() == 0 {
+                []
+              } else {
+                grid_lines(p(), tick_scale(), w, count=4)
+              }
+            }),
+          )
+        })
+        // Areas under the series that fill one.
+        let _ = layer(inner, fn(a : view::View) -> Unit {
+          let _ = a
+          .alpha(view::Live::By(fn() -> Double { dim() * first_draw() }))
+          .shapes(
+            view::Live::By(fn() -> Array[paint::Shape] {
+              let out : Array[paint::Shape] = []
+              let w = room.width()
+              let base = scale().map(0.0)
+              let vv = vis.now(inner)
+              for i, s in series() {
+                let fills = s.area == 1 || s.area == -1 && i == 0
+                if fills && n() > 1 {
+                  let pts = pts_of(i, w)
+                  let f = if i < vv.length() { vv[i] } else { 1.0 }
+                  let bottom = [(pts[0].0, base), (pts[pts.length() - 1].0, base)]
+                  out.push(paint::shape_of([band_between(pts, bottom)], fill=with_alpha(lc_ink(p(), s, i), 0.09 * f)))
+                }
+              }
+              out
+            }),
+          )
+        })
+        // The lines, drawn in from the left once.
+        let _ = layer(inner, fn(l : view::View) -> Unit {
+          let _ = l
+          .alpha(view::Live::By(fn() -> Double {
+            if loading() && n() > 0 && !chart_reduced(l) {
+              0.32 + 0.2 * (0.5 + 0.5 * dmath::sin(l.cycle(2800.0) * arc_parts::tau))
+            } else {
+              dim()
+            }
+          }))
+          .lines(
+            view::Live::By(fn() -> Array[paint::Line] {
+              let out : Array[paint::Line] = []
+              let w = room.width()
+              let vv = vis.now(l)
+              let upto = first_draw()
+              // the dashed comparison lines under the solid ones
+              for pass in 0..<2 {
+                for i, s in series() {
+                  let f = if i < vv.length() { vv[i] } else { 1.0 }
+                  if f > 0.001 && (if pass == 0 { s.dashed } else { !s.dashed }) {
+                    let ink = with_alpha(lc_ink(p(), s, i), f)
+                    let pts = pts_of(i, w)
+                    if s.dashed {
+                      let cut = paint::subline(pts, from=0.0, upto=upto, width=1.75, color=ink).points
+                      for d in dashes(cut, 4.0, 5.0) {
+                        out.push(paint::line(d, width=1.75, color=ink))
+                      }
+                    } else {
+                      out.push(paint::line(pts, width=2.0, color=ink, upto=upto))
+                    }
+                  }
+                }
+              }
+              out
+            }),
+          )
+        })
+        // The crosshair and a dot on each visible line at the reading.
+        let at_x = glide(inner, fn() -> Double {
+          let a = active()
+          if a < 0 { -1.0 } else { x_of(a, room.width()) }
+        }, spec_of=fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+        let on = arc_parts::eases_to(inner, fn() -> Bool { active() >= 0 }, ms=100.0)
+        let _ = layer(inner, fn(c : view::View) -> Unit {
+          let _ = c
+          .alpha(view::Live::By(on))
+          .lines(
+            view::Live::By(fn() -> Array[paint::Line] {
+              let a = active()
+              if a < 0 {
+                []
+              } else {
+                let x = at_x().round() + 0.5
+                [paint::line([(x, lc_pad_top), (x, height - lc_pad_bottom)], width=1.0, color=p().border_strong)]
+              }
+            }),
+          )
+          .shapes(
+            view::Live::By(fn() -> Array[paint::Shape] {
+              let a = active()
+              let out : Array[paint::Shape] = []
+              if a < 0 {
+                return out
+              }
+              let d = data()
+              let s = scale()
+              let vv = vis.now(c)
+              for i, se in series() {
+                let f = if i < vv.length() { vv[i] } else { 1.0 }
+                if f > 0.5 && a < d.length() {
+                  let y = s.map(d[a].value(se.key) * f)
+                  out.push(disc(at_x(), y, 4.0, lc_ink(p(), se, i), edge=p().surface, edge_w=2.0))
+                }
+              }
+              out
+            }),
+          )
+        })
+        // The value gutter.
+        let _ = layer(inner, fn(gut : view::View) -> Unit {
+          tick_labels(gut, tick_scale, format_tick, count=4, x=0.0)
+          let _ = gut.offset(view::Live::By(fn() -> (Double, Double) { (room.width() - lc_gutter + 10.0, 0.0) }))
+        })
+        // The time axis: the points' axis labels, thinned to one per 76 pt counted back from the newest.
+        let _ = layer(inner, fn(ax : view::View) -> Unit {
+          ax.each_of(
+            fn() -> Array[(Int, String)] {
+              let d = data()
+              let marked : Array[Int] = []
+              for i, pt in d {
+                if pt.axis_label != "" {
+                  marked.push(i)
+                }
+              }
+              let keep = thin_labels(marked.length(), room.width() - lc_gutter, 76.0)
+              let out : Array[(Int, String)] = []
+              for j, i in marked {
+                if keep[j] {
+                  out.push((i, d[i].axis_label))
+                }
+              }
+              out
+            },
+            fn(row : view::View, it : (Int, String)) -> Unit {
+              let (i, text) = it
+              let _ = words_at(
+                row,
+                fn() -> String { text },
+                fn() -> (Double, Double) {
+                  let w = room.width()
+                  let x = x_of(i, w)
+                  let tw = arc_parts::text_w(text, 12.0, weight=400, tracking=0.0)
+                  // anchored from its start at the first point to its end at the last, so the ends stay inside
+                  let k = n()
+                  let share = if k <= 1 { 0.5 } else { i.to_double() / (k - 1).to_double() }
+                  (arc_parts::clampd(x - tw * share, 0.0, arc_parts::dmax(0.0, w - lc_gutter - tw)), height + 14.0)
+                },
+                ink=fn() -> Int64 { p().text_muted },
+              )
+            },
+          )
+        })
+        plot_message(inner, fn() -> Bool { n() == 0 && !loading() }, fn() -> String { empty_label })
+        let _ = inner.show(fn() -> Bool { n() == 0 && loading() }, fn(sk : view::View) -> Unit {
+          let _ = sk
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(height * 0.3), Some(lc_gutter), Some(height * 0.25 + lc_axis_h)))
+          .points(view::Live::Is(false))
+          .radius(view::Live::Is(12.0))
+          .ground(view::Live::By(fn() -> Int64 { with_alpha(p().foreground, 0.05) }))
+        })
+        // The tooltip.
+        let _ = tooltip(
+          inner,
+          fn() -> Bool { active() >= 0 },
+          fn() -> String {
+            let a = active()
+            let d = data()
+            if a >= 0 && a < d.length() { d[a].label } else { "" }
+          },
+          fn() -> Array[TipRow] {
+            let a = active()
+            let d = data()
+            let out : Array[TipRow] = []
+            if a < 0 || a >= d.length() {
+              return out
+            }
+            for i, s in series() {
+              if !is_hidden(s.key) {
+                out.push(tip_row(s.label, fmt(d[a].value(s.key), s), swatch=lc_ink(p(), s, i), dashed=s.dashed))
+              }
+            }
+            out
+          },
+          fn(tw : Double, th : Double) -> (Double, Double) {
+            let a = active()
+            let d = data()
+            let w = room.width()
+            if a < 0 || a >= d.length() {
+              return (0.0, 0.0)
+            }
+            let s = scale()
+            let mut y = height
+            for se in series() {
+              if !is_hidden(se.key) {
+                let yy = s.map(d[a].value(se.key))
+                if yy < y {
+                  y = yy
+                }
+              }
+            }
+            tip_place(x_of(a, w), y, tw, th, w - lc_gutter, height)
+          },
+        )
+      })
+    })
+    live_region(fig, fn() -> String { if loading() { "Loading" } else { "" } })
+  })
+}
+
+/// `<LineChart label="Signups" data_by=>{ days.get() } series={[line_series("signups", "This period"), line_series("previous", "Previous period", dashed=true)]} />`
+pub fn LineChart(
+  parent : view::View,
+  into data~ : view::Live[Array[ArcLineDatum]] = .Is([]),
+  data_by? : () -> Array[ArcLineDatum],
+  into series~ : view::Live[Array[ArcLineSeries]] = .Is([]),
+  series_by? : () -> Array[ArcLineSeries],
+  into label~ : view::Live[String] = .Is(""),
+  label_by? : () -> String,
+  unit~ : String = "",
+  height~ : Double = 220.0,
+  format_value? : (Double, ArcLineSeries) -> String,
+  format_tick~ : (Double) -> String = fmt_compact,
+  hidden_series_by? : () -> Array[String],
+  default_hidden_series~ : Array[String] = [],
+  on_hidden_series_change~ : (Array[String]) -> Unit = fn(_h : Array[String]) -> Unit { () },
+  on_active_change~ : (Int, Option[ArcLineDatum]) -> Unit = fn(_i : Int, _d : Option[ArcLineDatum]) -> Unit { () },
+  into loading~ : view::Live[Bool] = .Is(false),
+  loading_by? : () -> Bool,
+  empty_label~ : String = "No data for this range",
+  legend? : Bool,
+  category_label~ : String = "Date",
+  curve~ : ArcCurve = .Smooth,
+  loc~ : String = "",
+) -> view::View {
+  line_chart_node(
+    parent,
+    arc_parts::live_getter(data, data_by),
+    arc_parts::live_getter(series, series_by),
+    arc_parts::live_getter(label, label_by),
+    unit=unit,
+    height=height,
+    format_value?=format_value,
+    format_tick=format_tick,
+    hidden?=hidden_series_by,
+    default_hidden=default_hidden_series,
+    on_hidden_change=on_hidden_series_change,
+    on_active_change=on_active_change,
+    loading=arc_parts::live_getter(loading, loading_by),
+    empty_label=empty_label,
+    legend?=legend,
+    category_label=category_label,
+    curve=curve,
+    loc=loc,
+  )
+}

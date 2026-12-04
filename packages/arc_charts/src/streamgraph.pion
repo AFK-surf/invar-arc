@@ -1,0 +1,641 @@
+// Streamgraph: how a mix changes over time. Layers stack on a wiggle baseline (minimising every layer's slope),
+// a centred silhouette or a flat zero line; the first series runs through the middle and the rest alternate above
+// and below it. Layers are smooth, separated by a 2 pt surface gap and named in place at their thickest stretch
+// where the words fit. Pointing at a layer (or the keyboard: ←/→ through time, ↑/↓ through the stack) isolates it:
+// the others fade, a crosshair marks the point and the tooltip reads every layer there with the isolated one lit.
+// Legend toggles hide a layer: it thins to nothing and the rest reflow. Points share the line chart's datum
+// (`ArcLineDatum`). The stream swells out of a hairline the first time; new data blends every layer. Reduced motion
+// jumps. Nothing reads the clock at rest.
+
+import "arc_parts"
+import "arc_tokens"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// One layer of a streamgraph: `key`, `label`, its colour (0: the series hues in order).
+#derive(Eq)
+pub struct ArcStreamSeries {
+  pub key : String
+  pub label : String
+  pub color : Int64
+}
+
+/// A layer of a streamgraph.
+pub fn stream_series(key : String, label : String, color~ : Int64 = 0L) -> ArcStreamSeries {
+  ArcStreamSeries::{ key, label, color }
+}
+
+/// How a streamgraph's stack sits.
+#derive(Eq)
+pub enum ArcStreamOffset {
+  Wiggle
+  Silhouette
+  Zero
+}
+
+/// The order layers stack in, bottom to top: the first in the middle, the rest alternating above (odd) and below
+/// (even).
+pub fn stream_order(n : Int) -> Array[Int] {
+  let below : Array[Int] = []
+  let above : Array[Int] = []
+  for i in 1..<n {
+    if i % 2 == 1 {
+      above.push(i)
+    } else {
+      below.push(i)
+    }
+  }
+  let out : Array[Int] = []
+  let mut k = below.length() - 1
+  while k >= 0 {
+    out.push(below[k])
+    k = k - 1
+  }
+  if n > 0 {
+    out.push(0)
+  }
+  for a in above {
+    out.push(a)
+  }
+  out
+}
+
+/// The stack of `values` (layer by layer, point by point, `m` points each, already in stacking order): each layer's
+/// bottom and top at each point, as (bottoms, tops) flat in the same order, on the `offset` baseline.
+pub fn stream_stack(values : Array[Array[Double]], m : Int, offset : ArcStreamOffset) -> (Array[Double], Array[Double]) {
+  let n = values.length()
+  let base : Array[Double] = []
+  for j in 0..<m {
+    let mut total = 0.0
+    for i in 0..<n {
+      total = total + arc_parts::dmax(0.0, values[i][j])
+    }
+    base.push(match offset {
+      Zero => 0.0
+      _ => -total * 0.5
+    })
+  }
+  if offset == Wiggle && m > 1 && n > 0 {
+    // Byron & Wattenberg: each step moves the baseline so the weighted slopes of the layers cancel.
+    let mut y = 0.0
+    base[0] = 0.0
+    for j in 1..<m {
+      let mut s1 = 0.0
+      let mut s2 = 0.0
+      for i in 0..<n {
+        let sij0 = arc_parts::dmax(0.0, values[i][j])
+        let sij1 = arc_parts::dmax(0.0, values[i][j - 1])
+        let mut s3 = (sij0 - sij1) * 0.5
+        for k in 0..<i {
+          s3 = s3 + arc_parts::dmax(0.0, values[k][j]) - arc_parts::dmax(0.0, values[k][j - 1])
+        }
+        s1 = s1 + sij0
+        s2 = s2 + s3 * sij0
+      }
+      if s1 > 0.0 {
+        y = y - s2 / s1
+      }
+      base[j] = y
+    }
+    // centre the whole stream about zero
+    let mut lo = 0.0
+    let mut hi = 0.0
+    for j in 0..<m {
+      let mut total = 0.0
+      for i in 0..<n {
+        total = total + arc_parts::dmax(0.0, values[i][j])
+      }
+      if j == 0 || base[j] < lo {
+        lo = base[j]
+      }
+      if j == 0 || base[j] + total > hi {
+        hi = base[j] + total
+      }
+    }
+    let mid = (lo + hi) * 0.5
+    for j in 0..<m {
+      base[j] = base[j] - mid
+    }
+  }
+  let bottoms : Array[Double] = []
+  let tops : Array[Double] = []
+  for i in 0..<n {
+    for j in 0..<m {
+      let mut b = base[j]
+      for k in 0..<i {
+        b = b + arc_parts::dmax(0.0, values[k][j])
+      }
+      bottoms.push(b)
+      tops.push(b + arc_parts::dmax(0.0, values[i][j]))
+    }
+  }
+  (bottoms, tops)
+}
+
+let sg_axis_h : Double = 26.0
+
+fn sg_ink(p : arc_tokens::ArcPalette, s : ArcStreamSeries, i : Int) -> Int64 {
+  if s.color != 0L {
+    s.color
+  } else if i < 4 {
+    series_ink(p, i)
+  } else {
+    // the layers past the four hues: light neutral steps, the later the lighter
+    mix(p.border_strong, p.surface, arc_parts::dmin(0.7, 0.35 * (i - 4).to_double()))
+  }
+}
+
+/// A streamgraph in `parent`.
+pub fn streamgraph_node(
+  parent : view::View,
+  data : () -> Array[ArcLineDatum],
+  series : () -> Array[ArcStreamSeries],
+  label : () -> String,
+  unit~ : String = "",
+  height~ : Double = 260.0,
+  offset~ : ArcStreamOffset = Wiggle,
+  format_value? : (Double, ArcStreamSeries) -> String,
+  hidden? : () -> Array[String],
+  default_hidden~ : Array[String] = [],
+  on_hidden_change~ : (Array[String]) -> Unit = fn(_h : Array[String]) -> Unit { () },
+  on_active_change~ : (Int, String) -> Unit = fn(_i : Int, _k : String) -> Unit { () },
+  legend~ : Bool = true,
+  direct_labels~ : Bool = true,
+  category_label~ : String = "Date",
+  empty_label~ : String = "No data for this range",
+  loc~ : String = "",
+) -> view::View {
+  let fmt = fn(v : Double, s : ArcStreamSeries) -> String {
+    match format_value {
+      Some(f) => f(v, s)
+      None => with_unit(fmt_grouped(v), unit)
+    }
+  }
+  let own_hidden = signals::signal(default_hidden)
+  let hidden_now = fn() -> Array[String] {
+    match hidden {
+      Some(h) => h()
+      None => own_hidden.get()
+    }
+  }
+  let toggle = fn(k : String) -> Unit {
+    let cur = signals::untracked(hidden_now)
+    let next : Array[String] = []
+    let mut was = false
+    for h in cur {
+      if h == k {
+        was = true
+      } else {
+        next.push(h)
+      }
+    }
+    if !was {
+      next.push(k)
+    }
+    if hidden is None {
+      own_hidden.set(next)
+    }
+    on_hidden_change(next)
+  }
+  let lit_layer : signals::Signal[String] = signals::signal("")
+  let summary = fn() -> String {
+    let d = data()
+    if d.length() == 0 {
+      return empty_label
+    }
+    let parts : Array[String] = []
+    for s in series() {
+      let mut t = 0.0
+      for pt in d {
+        t = t + pt.value(s.key)
+      }
+      parts.push(s.label + " " + fmt(t, s))
+    }
+    "\{d[0].label} to \{d[d.length() - 1].label}. Totals: " + parts.join(", ") + "."
+  }
+  figure(parent, label, summary, loc=loc, fn(fig : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { chart_pal(fig) }
+    if legend {
+      let _ = legend(
+        fig,
+        fn() -> Array[LegendItem] {
+          let pp = chart_pal(fig)
+          let out : Array[LegendItem] = []
+          for i, s in series() {
+            out.push(legend_item(s.key, s.label, sg_ink(pp, s, i)))
+          }
+          out
+        },
+        fn(k : String) -> Bool { !hidden_now().contains(k) },
+        toggle,
+        lit=fn(k : String) -> Unit { lit_layer.set(k) },
+        swatch=ArcSwatch::Square,
+      )
+    }
+    let _ = fig.box(fn(plot : view::View) -> Unit {
+      let n = fn() -> Int { data().length() }
+      // Values in stacking order, hidden layers at nothing (a gliding share each).
+      let vis = follow(plot, fn() -> Array[Double] {
+        let h = hidden_now()
+        map_d(series(), fn(s : ArcStreamSeries) -> Double { if h.contains(s.key) { 0.0 } else { 1.0 } })
+      })
+      let raw = fn() -> Array[Double] {
+        let d = data()
+        let out : Array[Double] = []
+        for s in series() {
+          for pt in d {
+            out.push(arc_parts::dmax(0.0, pt.value(s.key)))
+          }
+        }
+        out
+      }
+      let vals = follow(plot, raw)
+      let swell = draw_in(plot, ms=900.0)
+      // (bottoms, tops) per series index (not stacking order), and the extent.
+      let stack = fn() -> (Array[Double], Array[Double], Double, Double) {
+        let ss = series()
+        let m = n()
+        let v = vals.now(plot)
+        let f = vis.now(plot)
+        let order = stream_order(ss.length())
+        let rows : Array[Array[Double]] = []
+        for oi in order {
+          let row : Array[Double] = []
+          for j in 0..<m {
+            let idx = oi * m + j
+            let fv = if oi < f.length() { f[oi] } else { 1.0 }
+            row.push(if idx < v.length() { v[idx] * fv } else { 0.0 })
+          }
+          rows.push(row)
+        }
+        let (b, t) = stream_stack(rows, m, offset)
+        let bottoms : Array[Double] = []
+        let tops : Array[Double] = []
+        for _i in 0..<(ss.length() * m) {
+          bottoms.push(0.0)
+          tops.push(0.0)
+        }
+        let mut lo = 0.0
+        let mut hi = 0.0
+        for r, oi in order {
+          for j in 0..<m {
+            bottoms[oi * m + j] = b[r * m + j]
+            tops[oi * m + j] = t[r * m + j]
+            if b[r * m + j] < lo {
+              lo = b[r * m + j]
+            }
+            if t[r * m + j] > hi {
+              hi = t[r * m + j]
+            }
+          }
+        }
+        (bottoms, tops, lo, hi)
+      }
+      let x_of = fn(j : Int, w : Double) -> Double {
+        let m = n()
+        if m <= 1 { w * 0.5 } else { w * j.to_double() / (m - 1).to_double() }
+      }
+      // Where values go on screen: the stream fills the height with a little room, swelling from its middle.
+      let y_map = fn(lo : Double, hi : Double) -> (Double) -> Double {
+        let span = arc_parts::dmax(hi - lo, 0.000001)
+        let k = (height - 16.0) / span * swell()
+        let mid = (lo + hi) * 0.5
+        fn(v : Double) -> Double { height * 0.5 - (v - mid) * k }
+      }
+      let pick = fn(x : Double, y : Double) -> Int {
+        let (w, _h) = plot.laid_size()
+        let m = signals::untracked(n)
+        if m == 0 || w <= 0.0 || x < 0.0 || x > w || y < 0.0 || y > height {
+          return -1
+        }
+        let j = if m == 1 { 0 } else { clampi((x / w * (m - 1).to_double()).round().to_int(), m) }
+        let (b, t, lo, hi) = signals::untracked(stack)
+        let ym = signals::untracked(fn() -> (Double) -> Double { y_map(lo, hi) })
+        let ns = signals::untracked(series).length()
+        let mut layer_at = -1
+        for i in 0..<ns {
+          let y0 = ym(b[i * m + j])
+          let y1 = ym(t[i * m + j])
+          if y <= y0 && y >= y1 {
+            layer_at = i
+          }
+        }
+        if layer_at < 0 { -1 } else { j * 64 + layer_at }
+      }
+      let keyed_layer : signals::Signal[Int] = signals::signal(0)
+      let rd_ref : signals::Ref[Option[Reader]] = ui::ref_new(None)
+      let reading = fn() -> (Int, Int) {
+        match rd_ref.v {
+          Some(r) => {
+            let a = r.at()
+            if a < 0 {
+              (-1, -1)
+            } else if r.by_pointer() {
+              (a / 64, a % 64)
+            } else {
+              (a, keyed_layer.get())
+            }
+          }
+          None => (-1, -1)
+        }
+      }
+      let rd = reader(
+        plot,
+        pick,
+        fn(s : ArcStep, cur : Int, _shift : Bool) -> Option[Int] {
+          let ns = signals::untracked(series).length()
+          let m = signals::untracked(n)
+          match s {
+            Up | Down => {
+              // through the stack: up the drawn order
+              let order = stream_order(ns)
+              let li = keyed_layer.untracked()
+              let mut pos = 0
+              for r, oi in order {
+                if oi == li {
+                  pos = r
+                }
+              }
+              let np = if s == Up { pos + 1 } else { pos - 1 }
+              if np >= 0 && np < order.length() {
+                keyed_layer.set(order[np])
+              }
+              Some(if cur < 0 { m - 1 } else { cur })
+            }
+            _ => walk(s, cur, m)
+          }
+        },
+        fn() -> view::Said {
+          let (j, li) = reading()
+          let d = data()
+          let ss = series()
+          let value = if j >= 0 && j < d.length() && li >= 0 && li < ss.length() {
+            let mut total = 0.0
+            for s in ss {
+              total = total + d[j].value(s.key)
+            }
+            d[j].label + ", " + ss[li].label + " " + fmt(d[j].value(ss[li].key), ss[li]) + ", total " + fmt(total, ss[li])
+          } else {
+            ""
+          }
+          view::said(view::Role::Group, label=label(), value=value)
+        },
+      )
+      rd_ref.v = Some(rd)
+      let active_layer = fn() -> Int {
+        let (_j, li) = reading()
+        if li >= 0 {
+          return li
+        }
+        let l = lit_layer.get()
+        for i, s in series() {
+          if s.key == l {
+            return i
+          }
+        }
+        -1
+      }
+      plot.reacts(reading, fn(r : (Int, Int)) -> Unit {
+        let ss = signals::untracked(series)
+        on_active_change(r.0, if r.1 >= 0 && r.1 < ss.length() { ss[r.1].key } else { "" })
+      }, at_start=false)
+      let _ = plot.height(view::Live::Is(Some(height + sg_axis_h))).min_width(view::Live::Is(Some(0.0)))
+      let _ = plot.by_room(fn(inner : view::View, room : view::Room) -> Unit {
+        let _ = inner.height(view::Live::Is(Some(height + sg_axis_h)))
+        // Each layer's outline (top left to right, bottom back), smoothed.
+        let shapes_of = fn(w : Double) -> Array[(Array[(Double, Double)], Array[(Double, Double)])] {
+          let (b, t, lo, hi) = stack()
+          let ym = y_map(lo, hi)
+          let m = n()
+          let out : Array[(Array[(Double, Double)], Array[(Double, Double)])] = []
+          for i in 0..<series().length() {
+            let top : Array[(Double, Double)] = []
+            let bot : Array[(Double, Double)] = []
+            for j in 0..<m {
+              top.push((x_of(j, w), ym(t[i * m + j])))
+              bot.push((x_of(j, w), ym(b[i * m + j])))
+            }
+            out.push((monotone(top, per=6), monotone(bot, per=6)))
+          }
+          out
+        }
+        let _ = layer(inner, fn(ly : view::View) -> Unit {
+          let _ = ly.shapes(
+            view::Live::By(fn() -> Array[paint::Shape] {
+              let out : Array[paint::Shape] = []
+              let w = room.width()
+              if n() < 1 {
+                return out
+              }
+              let a = active_layer()
+              let ss = series()
+              let surface = p().surface
+              for i, pair in shapes_of(w) {
+                let (top, bot) = pair
+                if i < ss.length() {
+                  let base = sg_ink(p(), ss[i], i)
+                  let ink = if a == i { base } else { mix(base, surface, 0.22) }
+                  let alpha = if a < 0 || a == i { 1.0 } else { 0.34 }
+                  out.push(paint::shape_of([band_between(top, bot)], fill=with_alpha(ink, alpha), stroke=surface, width=2.0))
+                }
+              }
+              out
+            }),
+          )
+        })
+        // The crosshair at the reading.
+        let at_x = glide(inner, fn() -> Double {
+          let (j, _l) = reading()
+          if j < 0 { -1.0 } else { x_of(j, room.width()) }
+        }, spec_of=fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+        let _ = layer(inner, fn(c : view::View) -> Unit {
+          let _ = c.lines(
+            view::Live::By(fn() -> Array[paint::Line] {
+              let (j, _l) = reading()
+              if j < 0 {
+                []
+              } else {
+                let x = at_x().round() + 0.5
+                [paint::line([(x, 0.0), (x, height)], width=1.0, color=p().foreground)]
+              }
+            }),
+          )
+        })
+        // Direct labels at each layer's thickest stretch, where they fit.
+        if direct_labels {
+          let _ = layer(inner, fn(dl : view::View) -> Unit {
+            dl.each_of(
+              fn() -> Array[Int] {
+                let out : Array[Int] = []
+                for i in 0..<series().length() {
+                  out.push(i)
+                }
+                out
+              },
+              fn(row : view::View, i : Int) -> Unit {
+                let spot = fn() -> (Double, Double, Double) {
+                  let (b, t, lo, hi) = stack()
+                  let ym = y_map(lo, hi)
+                  let m = n()
+                  let mut best = -1
+                  let mut th = 0.0
+                  for j in 1..<(m - 1) {
+                    let tt = ym(b[i * m + j]) - ym(t[i * m + j])
+                    if tt > th {
+                      th = tt
+                      best = j
+                    }
+                  }
+                  if best < 0 {
+                    (0.0, 0.0, 0.0)
+                  } else {
+                    (x_of(best, room.width()), (ym(b[i * m + best]) + ym(t[i * m + best])) * 0.5, th)
+                  }
+                }
+                let name = fn() -> String {
+                  let ss = series()
+                  if i < ss.length() { ss[i].label } else { "" }
+                }
+                let lbl = words_at(
+                  row,
+                  name,
+                  fn() -> (Double, Double) {
+                    let (x, y, _t) = spot()
+                    let tw = arc_parts::text_w(name(), 13.0, weight=500, tracking=0.0)
+                    (arc_parts::clampd(x, tw * 0.5 + 2.0, room.width() - tw * 0.5 - 2.0), y)
+                  },
+                  size=13.0,
+                  weight=500,
+                  ink=fn() -> Int64 { p().foreground },
+                  h=Middle,
+                  alpha=fn() -> Double {
+                    let (_x, _y, th) = spot()
+                    let a = active_layer()
+                    if th < 18.0 || room.width() < 240.0 || a >= 0 && a != i { 0.0 } else { 1.0 }
+                  },
+                )
+                let _ = lbl.words_halo(view::Live::By(fn() -> (Double, Int64) { (2.5, p().surface) }))
+              },
+            )
+          })
+        }
+        // The time axis.
+        let _ = layer(inner, fn(ax : view::View) -> Unit {
+          ax.each_of(
+            fn() -> Array[(Int, String)] {
+              let d = data()
+              let marked : Array[Int] = []
+              for i, pt in d {
+                if pt.axis_label != "" {
+                  marked.push(i)
+                }
+              }
+              let keep = thin_labels(marked.length(), room.width(), 72.0)
+              let out : Array[(Int, String)] = []
+              for j, i in marked {
+                if keep[j] {
+                  out.push((i, d[i].axis_label))
+                }
+              }
+              out
+            },
+            fn(row : view::View, it : (Int, String)) -> Unit {
+              let (i, text) = it
+              let _ = words_at(
+                row,
+                fn() -> String { text },
+                fn() -> (Double, Double) {
+                  let w = room.width()
+                  let tw = arc_parts::text_w(text, 12.0, weight=400, tracking=0.0)
+                  (arc_parts::clampd(x_of(i, w), tw * 0.5, w - tw * 0.5), height + 9.0)
+                },
+                ink=fn() -> Int64 { p().text_muted },
+                h=Middle,
+              )
+            },
+          )
+        })
+        plot_message(inner, fn() -> Bool { n() == 0 }, fn() -> String { empty_label })
+        let _ = tooltip(
+          inner,
+          fn() -> Bool { reading().0 >= 0 },
+          fn() -> String {
+            let (j, _l) = reading()
+            let d = data()
+            if j >= 0 && j < d.length() { d[j].label } else { "" }
+          },
+          fn() -> Array[TipRow] {
+            let (j, _l) = reading()
+            let d = data()
+            let out : Array[TipRow] = []
+            if j < 0 || j >= d.length() {
+              return out
+            }
+            let h = hidden_now()
+            for i, s in series() {
+              if !h.contains(s.key) {
+                out.push(tip_row(s.label, fmt(d[j].value(s.key), s), swatch=sg_ink(p(), s, i)))
+              }
+            }
+            out
+          },
+          fn(tw : Double, th : Double) -> (Double, Double) {
+            let (j, _l) = reading()
+            if j < 0 {
+              return (0.0, 0.0)
+            }
+            let w = room.width()
+            tip_place(x_of(j, w), height * 0.35, tw, th, w, height)
+          },
+        )
+      })
+    })
+  })
+}
+
+/// `<Streamgraph label="Support tickets by topic" unit="tickets" data_by=>{ weeks.get() } series={[stream_series("bugs", "Bugs"), ...]} />`
+pub fn Streamgraph(
+  parent : view::View,
+  into data~ : view::Live[Array[ArcLineDatum]] = .Is([]),
+  data_by? : () -> Array[ArcLineDatum],
+  into series~ : view::Live[Array[ArcStreamSeries]] = .Is([]),
+  series_by? : () -> Array[ArcStreamSeries],
+  into label~ : view::Live[String] = .Is(""),
+  label_by? : () -> String,
+  unit~ : String = "",
+  height~ : Double = 260.0,
+  offset~ : ArcStreamOffset = .Wiggle,
+  format_value? : (Double, ArcStreamSeries) -> String,
+  hidden_series_by? : () -> Array[String],
+  default_hidden_series~ : Array[String] = [],
+  on_hidden_series_change~ : (Array[String]) -> Unit = fn(_h : Array[String]) -> Unit { () },
+  on_active_change~ : (Int, String) -> Unit = fn(_i : Int, _k : String) -> Unit { () },
+  legend~ : Bool = true,
+  direct_labels~ : Bool = true,
+  category_label~ : String = "Date",
+  empty_label~ : String = "No data for this range",
+  loc~ : String = "",
+) -> view::View {
+  streamgraph_node(
+    parent,
+    arc_parts::live_getter(data, data_by),
+    arc_parts::live_getter(series, series_by),
+    arc_parts::live_getter(label, label_by),
+    unit=unit,
+    height=height,
+    offset=offset,
+    format_value?=format_value,
+    hidden?=hidden_series_by,
+    default_hidden=default_hidden_series,
+    on_hidden_change=on_hidden_series_change,
+    on_active_change=on_active_change,
+    legend=legend,
+    direct_labels=direct_labels,
+    category_label=category_label,
+    empty_label=empty_label,
+    loc=loc,
+  )
+}

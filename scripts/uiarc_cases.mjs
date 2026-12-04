@@ -184,6 +184,28 @@ export const CASES = {
   'signature-pad': { rules: ['signature-pad_'], cases: [] },
   'file-dropzone': { rules: ['file-dropzone_'], cases: [] },
   'avatar-upload': { rules: ['avatar-upload_'], cases: [] },
+  // Wave 4B charts: each compared as its whole live preview (preview.png) against the same scene drawn by Invar Arc
+  // at the same size, so no per-control cases; the preview, the served rules and the chart's own geometry are kept.
+  'line-chart': { rules: ['line-chart_'], cases: [] },
+  'bar-chart': { rules: ['bar-chart_'], cases: [] },
+  'donut-chart': { rules: ['donut-chart_'], cases: [] },
+  'streamgraph': { rules: ['streamgraph_'], cases: [] },
+  'brush-chart': { rules: ['brush-chart_'], cases: [] },
+  'waffle-chart': { rules: ['waffle-chart_'], cases: [] },
+  'slope-chart': { rules: ['slope-chart_'], cases: [] },
+  'sparkline': { rules: ['sparkline_'], cases: [] },
+  'gauge': { rules: ['gauge_'], cases: [] },
+  'activity-heatmap': { rules: ['activity-heatmap_'], cases: [] },
+  'ridgeline': { rules: ['ridgeline_'], cases: [] },
+  'treemap': { rules: ['treemap_'], cases: [] },
+  'split-bar': { rules: ['split-bar_'], cases: [] },
+  'beeswarm': { rules: ['beeswarm_'], cases: [] },
+  'sunburst': { rules: ['sunburst_'], cases: [] },
+  'sankey-flow': { rules: ['sankey-flow_'], cases: [] },
+  'funnel-chart': { rules: ['funnel-chart_'], cases: [] },
+  'radar-chart': { rules: ['radar-chart_'], cases: [] },
+  'realtime-stream': { rules: ['realtime-stream_'], cases: [] },
+  'race-bar-chart': { rules: ['race-bar-chart_'], cases: [] },
 };
 
 export { FIT };

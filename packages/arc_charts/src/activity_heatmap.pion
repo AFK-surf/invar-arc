@@ -1,0 +1,548 @@
+// ActivityHeatmap: a year of activity at a glance, one square a day, a column a week (Sunday or Monday first),
+// tinted in five levels of the accent (thresholds by default the quarters of the busiest day). A summary reads the
+// total (rolling to new values); month names sit over the weeks they start in and Mon / Wed / Fri beside the rows.
+// The grid takes the keyboard (↑/↓ a day, ←/→ a week, Home / End, Enter / Space select, Escape hides the reading)
+// and the pointer reads a day; a bubble above the cell names it, and the selected day keeps a ring. The legend's
+// swatches are toggles that light the days of one level. Cells scale between 9 and 15 pt with the width; where the
+// year does not fit, the newest weeks show and the grid follows the keyboard back. Cells wave in once, a new range
+// recolours in a sweep; reduced motion fades. Nothing reads the clock at rest.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// One day: its date (`YYYY-MM-DD`) and count.
+#derive(Eq)
+pub struct ArcDay {
+  pub date : String
+  pub count : Double
+}
+
+/// A day of activity.
+pub fn activity_day(date : String, count : Double) -> ArcDay {
+  ArcDay::{ date, count }
+}
+
+/// Epoch milliseconds of a `YYYY-MM-DD` date (0 where it does not read as one).
+pub fn parse_ymd(s : String) -> Double {
+  if s.length() < 10 {
+    return 0.0
+  }
+  let num = fn(a : Int, b : Int) -> Int {
+    let mut n = 0
+    for i in a..<b {
+      let c = s.code_unit_at(i)
+      if c < 48 || c > 57 {
+        return -1
+      }
+      n = n * 10 + (c - 48)
+    }
+    n
+  }
+  let y = num(0, 4)
+  let m = num(5, 7)
+  let d = num(8, 10)
+  if y < 0 || m < 1 || m > 12 || d < 1 || d > 31 { 0.0 } else { date_ms(y, m, d) }
+}
+
+/// The weekday of `ms` (0 Sunday … 6 Saturday).
+pub fn weekday_of(ms : Double) -> Int {
+  let days = (ms / day_ms).floor().to_int()
+  // 1970-01-01 was a Thursday
+  ((days % 7) + 7 + 4) % 7
+}
+
+/// The level (0 … 4) of `count` against `th` (upper bounds of levels one to three).
+pub fn level_of(count : Double, th : (Double, Double, Double)) -> Int {
+  if count <= 0.0 {
+    0
+  } else if count <= th.0 {
+    1
+  } else if count <= th.1 {
+    2
+  } else if count <= th.2 {
+    3
+  } else {
+    4
+  }
+}
+
+let ah_label_w : Double = 30.0
+
+let ah_gap : Double = 3.0
+
+/// The month names' row over the grid.
+let ah_top : Double = 26.0
+
+let weekday_names : Array[String] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+
+let month_names : Array[String] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+/// `ms` as `YYYY-MM-DD`.
+pub fn ymd_text(ms : Double) -> String {
+  let (y, m, d) = ymd_of(ms)
+  let two = fn(n : Int) -> String { if n < 10 { "0" + n.to_string() } else { n.to_string() } }
+  y.to_string() + "-" + two(m) + "-" + two(d)
+}
+
+/// `ms` as "Tuesday, March 18, 2025".
+pub fn fmt_long_date(ms : Double) -> String {
+  let (y, m, d) = ymd_of(ms)
+  weekday_names[weekday_of(ms)] + ", " + month_names[clampi(m - 1, 12)] + " " + d.to_string() + ", " + y.to_string()
+}
+
+/// An activity heatmap in `parent`.
+pub fn activity_heatmap_node(
+  parent : view::View,
+  days : () -> Array[ArcDay],
+  label : () -> String,
+  period : () -> String,
+  unit_one~ : String = "contribution",
+  unit_other~ : String = "contributions",
+  thresholds? : (Double, Double, Double),
+  week_starts_on~ : Int = 0,
+  selected_date~ : () -> String = fn() -> String { "" },
+  on_select_date~ : (String) -> Unit = fn(_d : String) -> Unit { () },
+  actions? : (view::View) -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  let noun = fn(n : Double) -> String { if n == 1.0 { unit_one } else { unit_other } }
+  let total = fn() -> Double { sum_pos(map_d(days(), fn(d : ArcDay) -> Double { d.count })) }
+  // The grid: week columns from the first day's week to the last day's; each cell (ms, count) or empty (-1).
+  let grid = fn() -> (Double, Int, Array[Double]) {
+    let ds = days()
+    if ds.length() == 0 {
+      return (0.0, 0, [])
+    }
+    // the earliest and latest day given, in whatever order they come
+    let mut first = parse_ymd(ds[0].date)
+    let mut last = first
+    for d in ds {
+      let t = parse_ymd(d.date)
+      if t < first {
+        first = t
+      }
+      if t > last {
+        last = t
+      }
+    }
+    let back = (weekday_of(first) - week_starts_on + 7) % 7
+    let start = first - back.to_double() * day_ms
+    let n_days = ((last - start) / day_ms).round().to_int() + 1
+    let weeks = arc_parts::imax(1, (n_days + 6) / 7)
+    let counts : Array[Double] = []
+    for _i in 0..<(weeks * 7) {
+      counts.push(-1.0)
+    }
+    // every day in range counts, missing ones as zero
+    for k in 0..<(weeks * 7) {
+      let t = start + k.to_double() * day_ms
+      if t >= first - 1.0 && t <= last + 1.0 {
+        counts[k] = 0.0
+      }
+    }
+    for d in ds {
+      let t = parse_ymd(d.date)
+      let k = ((t - start) / day_ms).round().to_int()
+      if k >= 0 && k < counts.length() {
+        counts[k] = arc_parts::dmax(0.0, finite(d.count))
+      }
+    }
+    (start, weeks, counts)
+  }
+  let th = fn() -> (Double, Double, Double) {
+    match thresholds {
+      Some(t) => t
+      None => {
+        let m = max_of(map_d(days(), fn(d : ArcDay) -> Double { d.count }))
+        (m * 0.25, m * 0.5, m * 0.75)
+      }
+    }
+  }
+  let summary = fn() -> String { fmt_grouped(total()) + " " + noun(total()) + " in " + period() }
+  parent.box(loc=loc, fn(fig : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { chart_pal(fig) }
+    let level_ink = fn(l : Int) -> Int64 {
+      let l0 = mix(p().surface, p().foreground, 0.065)
+      match l {
+        0 => l0
+        1 => mix(l0, p().accent, 0.26)
+        2 => mix(l0, p().accent, 0.5)
+        3 => mix(l0, p().accent, 0.75)
+        _ => p().accent
+      }
+    }
+    let lit_level : signals::Signal[Int] = signals::signal(-1)
+    let _ = fig.gap(view::Live::Is(16.0)).says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Region, label=label(), description=summary())) }))
+    // The summary and the actions beside it.
+    let _ = chart_row(fig, 12.0, fn(head : view::View) -> Unit {
+      let _ = head.box(fn(sm : view::View) -> Unit {
+        let _ = sm.row(view::Live::Is(true)).gap(view::Live::Is(4.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+        let _ = sm.box(fn(v : view::View) -> Unit {
+          // the digits roll inside a cell as wide as the total they go to (its width springing there), cut at its edge
+          let cell = arc_parts::springs_to(v, fn() -> Double { arc_parts::text_w(fmt_grouped(total()), 13.0, weight=500, tracking=0.0) * 1.15 + 4.0 })
+          let _ = v
+          .height(view::Live::Is(Some(18.0)))
+          .width(view::Live::By(fn() -> Option[Double] { Some(cell()) }))
+          .shrink(view::Live::Is(0.0))
+          .clips(view::Live::Is(true))
+          let _ = motion::rolling_slots_node(
+            v,
+            fn() -> String { fmt_grouped(total()) },
+            fn() -> Double { 1.0 },
+            fn() -> ui::TextStyle { ui::text_style(size=ui::TextSize::Exact(13.0, 18.0), weight=ui::Weight::Medium, tabular=true) },
+            fn() -> Int64 { p().foreground },
+            rolls=fn() -> Bool { !chart_reduced(v) },
+          )
+        })
+        let _ = chart_words(sm, fn() -> String { noun(total()) }, 13.0, fn() -> Int64 { p().foreground }, weight=500)
+        let _ = chart_words(sm, fn() -> String { "in " + period() }, 13.0, fn() -> Int64 { p().text_secondary })
+      })
+      match actions {
+        Some(a) => a(head)
+        None => ()
+      }
+      let _ = live_region(head, summary)
+    })
+    let reading : signals::Signal[Int] = signals::signal(-1)
+    let _ = fig.by_room(fn(body : view::View, room : view::Room) -> Unit {
+      let weeks = fn() -> Int {
+        let (_s, w, _c) = grid()
+        w
+      }
+      let cell = fn() -> Double { arc_parts::clampd(((room.width() - ah_label_w - ah_gap * 53.0) / 53.0).floor(), 9.0, 15.0) }
+      let step = fn() -> Double { cell() + ah_gap }
+      let full_w = fn() -> Double { ah_label_w + weeks().to_double() * step() }
+      // How far the grid is shifted left to show its newest weeks (and to follow the keyboard back).
+      let shift : signals::Signal[Double] = signals::signal(0.0)
+      let max_shift = fn() -> Double { arc_parts::dmax(0.0, full_w() - room.width()) }
+      let at_shift = fn() -> Double { arc_parts::clampd(max_shift() - shift.get(), 0.0, max_shift()) }
+      let h = fn() -> Double { ah_top + 7.0 * step() }
+      let _ = body.height(view::Live::By(fn() -> Option[Double] { Some(h()) })).clips(view::Live::Is(false))
+      let x_of_week = fn(w : Int) -> Double { ah_label_w + w.to_double() * step() - at_shift() }
+      let cell_xy = fn(k : Int) -> (Double, Double) { (x_of_week(k / 7), ah_top + (k % 7).to_double() * step()) }
+      let wave = draw_in(body, ms=800.0)
+      let version = signals::signal(0)
+      let sweep = motion::NodeWay::new(1.0)
+      body.reacts_by(fn() -> Array[Double] {
+        let (_s, _w, c) = grid()
+        c
+      }, fn(a : Array[Double], b : Array[Double]) -> Bool { same_doubles(a, b) }, fn(_c : Array[Double]) -> Unit {
+        version.set(version.untracked() + 1)
+        if arc_parts::tokens_now(body).motion.reduced {
+          sweep.put(1.0)
+        } else {
+          sweep.put(0.0)
+          sweep.go(body, 1.0, motion::tween(600.0, ease=ui::Ease::Out))
+        }
+      }, at_start=false)
+      // Weekday names (Mon, Wed, Fri in Sunday-first rows) and month names.
+      let _ = layer(body, fn(lab : view::View) -> Unit {
+        for row in [1, 3, 5] {
+          let wd = (row + week_starts_on) % 7
+          let _ = words_at(lab, fn() -> String { weekday_names[wd].slice(0, 3) }, fn() -> (Double, Double) { (0.0, ah_top + row.to_double() * step() + cell() * 0.5) }, ink=fn() -> Int64 { p().text_muted })
+        }
+      })
+      let _ = layer(body, fn(cl : view::View) -> Unit {
+        let _ = cl.over(view::Live::Is(true), edges=(Some(ah_label_w), Some(0.0), Some(0.0), Some(0.0))).clips(view::Live::Is(true))
+        let _ = layer(cl, fn(mo : view::View) -> Unit {
+          mo.each_of(
+            fn() -> Array[(Int, String)] {
+              let (start, w, counts) = grid()
+              let out : Array[(Int, String)] = []
+              for k in 0..<w {
+                // the week holding a month's first day names it, where that day is one of the data's and the name
+                // fits the room
+                for dd in 0..<7 {
+                  let idx = k * 7 + dd
+                  let (_y, m, d) = ymd_of(start + idx.to_double() * day_ms)
+                  let name = month_short(m)
+                  let x = x_of_week(k)
+                  if d == 1 && idx < counts.length() && counts[idx] >= 0.0 && x >= ah_label_w - 1.0 && x + arc_parts::text_w(name, 12.0, weight=400, tracking=0.0) <= room.width() + 0.5 {
+                    out.push((k, name))
+                  }
+                }
+              }
+              out
+            },
+            fn(row : view::View, it : (Int, String)) -> Unit {
+              let _ = words_at(row, fn() -> String { it.1 }, fn() -> (Double, Double) { (x_of_week(it.0) - ah_label_w, 8.0) }, ink=fn() -> Int64 { p().text_muted })
+            },
+          )
+        })
+        let _ = layer(cl, fn(cs : view::View) -> Unit {
+          let _ = cs.rects(
+            view::Live::By(fn() -> Array[paint::Rect] {
+              let _v = version.get()
+              let (_start, w, counts) = grid()
+              let out : Array[paint::Rect] = []
+              let c = cell()
+              let r = c * 0.28
+              let t = th()
+              let lit = lit_level.get()
+              let wv = wave()
+              let sw = sweep.shown(cs)
+              let reduced = chart_reduced(cs)
+              for k, n in counts {
+                if n >= 0.0 {
+                  let (x, y) = cell_xy(k)
+                  let x0 = x - ah_label_w
+                  if x0 > -c && x0 < room.width() {
+                    let col = (k / 7).to_double() / arc_parts::dmax(1.0, w.to_double())
+                    let local = if reduced { wv } else { arc_parts::clamp01((wv - col * 0.6) / 0.4) }
+                    let s = c * local
+                    let l = level_of(n, t)
+                    let fresh = arc_parts::clamp01((sw - col * 0.5) / 0.5)
+                    let ink0 = level_ink(l)
+                    let ink = if lit >= 0 && lit != l { with_alpha(ink0, 0.2) } else { with_alpha(ink0, if reduced { 1.0 } else { 0.4 + 0.6 * fresh }) }
+                    if s > 0.5 {
+                      out.push(paint::rect(x0 + (c - s) * 0.5, y + (c - s) * 0.5, s, s, color=ink, corners=(r, r, r, r)))
+                    }
+                  }
+                }
+              }
+              out
+            }),
+          )
+        })
+        // The rings: the selected day and the reading.
+        let _ = layer(cl, fn(rg : view::View) -> Unit {
+          let _ = rg.shapes(
+            view::Live::By(fn() -> Array[paint::Shape] {
+              let (start, _w, counts) = grid()
+              let out : Array[paint::Shape] = []
+              let c = cell()
+              let ring = fn(k : Int, ink : Int64) -> Unit {
+                if k >= 0 && k < counts.length() {
+                  let (x, y) = cell_xy(k)
+                  let x0 = x - ah_label_w - 3.0
+                  let y0 = y - 3.0
+                  let s = c + 6.0
+                  out.push(paint::shape_of([outline([(x0, y0), (x0 + s, y0), (x0 + s, y0 + s), (x0, y0 + s)])], stroke=ink, width=1.5))
+                }
+              }
+              let sel = selected_date()
+              if sel != "" {
+                ring(((parse_ymd(sel) - start) / day_ms).round().to_int(), p().foreground)
+              }
+              let r = reading.get()
+              if r >= 0 {
+                ring(r, with_alpha(p().foreground, 0.45))
+              }
+              out
+            }),
+          )
+        })
+      })
+      let pick = fn(x : Double, y : Double) -> Int {
+        let st = signals::untracked(step)
+        let (_s, _w, counts) = signals::untracked(grid)
+        let xs = signals::untracked(at_shift)
+        let col = ((x - ah_label_w + xs) / st).floor().to_int()
+        let row = ((y - ah_top) / st).floor().to_int()
+        if x < ah_label_w || row < 0 || row > 6 || col < 0 {
+          return -1
+        }
+        let k = col * 7 + row
+        if k < counts.length() && counts[k] >= 0.0 { k } else { -1 }
+      }
+      let rd_ref : signals::Ref[Option[Reader]] = ui::ref_new(None)
+      let rd = reader(
+        body,
+        pick,
+        fn(s : ArcStep, cur : Int, _shift : Bool) -> Option[Int] {
+          let (start, _w, counts) = signals::untracked(grid)
+          let mut first = -1
+          let mut last = -1
+          for k, n in counts {
+            if n >= 0.0 {
+              if first < 0 {
+                first = k
+              }
+              last = k
+            }
+          }
+          if first < 0 {
+            return match s {
+              Clear => Some(-1)
+              _ => None
+            }
+          }
+          let from = if cur < 0 { last } else { cur }
+          let to = match s {
+            Up => Some(from - 1)
+            Down => Some(from + 1)
+            Prev => Some(from - 7)
+            Next => Some(from + 7)
+            PagePrev => Some(from - 28)
+            PageNext => Some(from + 28)
+            First => Some(first)
+            Last => Some(last)
+            Clear => Some(-1)
+            Back => None
+            Act => {
+              if cur >= 0 {
+                on_select_date(ymd_text(start + cur.to_double() * day_ms))
+              }
+              Some(cur)
+            }
+          }
+          match to {
+            Some(k) =>
+            if k < 0 {
+              Some(-1)
+            } else {
+              let kk = if k < first { first } else if k > last { last } else { k }
+              // keep the reading in sight
+              let (x, _y) = cell_xy(kk)
+              if x < ah_label_w {
+                shift.set(shift.untracked() + (ah_label_w - x) + step())
+              } else if x + cell() > room.width() {
+                shift.set(arc_parts::dmax(0.0, shift.untracked() - (x + cell() - room.width()) - step()))
+              }
+              Some(kk)
+            }
+            None => None
+          }
+        },
+        fn() -> view::Said {
+          let at = match rd_ref.v {
+            Some(r) => r.at()
+            None => -1
+          }
+          let (start, _w, counts) = grid()
+          let value = if at >= 0 && at < counts.length() && counts[at] >= 0.0 {
+            let n = counts[at]
+            (if n == 0.0 { "No " + unit_other } else { fmt_grouped(n) + " " + noun(n) }) + ", " + fmt_long_date(start + at.to_double() * day_ms)
+          } else {
+            ""
+          }
+          view::said(view::Role::Table, label=label() + " in " + period(), value=value)
+        },
+        radius=6.0,
+      )
+      rd_ref.v = Some(rd)
+      body.reacts(fn() -> Int { rd.at() }, fn(i : Int) -> Unit { reading.set(i) })
+      // A press on a day selects it.
+      let _ = body.presses(view::Live::Is(true)).on_press(fn() -> Unit {
+        let k = signals::untracked(fn() -> Int { body.pointer_piece(pick) })
+        let (start, _w, counts) = signals::untracked(grid)
+        if k >= 0 && k < counts.length() && counts[k] >= 0.0 {
+          on_select_date(ymd_text(start + k.to_double() * day_ms))
+        }
+      })
+      // The bubble over the reading: dark on light (and light on dark), a line of words.
+      let bubble_text = fn() -> String {
+        let r = reading.get()
+        let (start, _w, counts) = grid()
+        if r < 0 || r >= counts.length() {
+          return ""
+        }
+        let n = counts[r]
+        let (_y, m, d) = ymd_of(start + r.to_double() * day_ms)
+        (if n == 0.0 { "No " + unit_other } else { fmt_grouped(n) + " " + noun(n) }) + " on " + month_short(m) + " " + d.to_string()
+      }
+      let _ = body.show(fn() -> Bool { bubble_text() != "" }, fn(b : view::View) -> Unit {
+        let tw = fn() -> Double { arc_parts::text_w(bubble_text(), 12.0, weight=500, tracking=0.0) + 24.0 }
+        let bx = glide(b, fn() -> Double {
+          let r = reading.get()
+          let (x, _y) = cell_xy(arc_parts::imax(0, r))
+          arc_parts::clampd(x + cell() * 0.5 - tw() * 0.5, 0.0, arc_parts::dmax(0.0, room.width() - tw()))
+        }, spec_of=fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+        let _ = b
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+        .points(view::Live::Is(false))
+        .height(view::Live::Is(Some(31.0)))
+        .width(view::Live::By(fn() -> Option[Double] { Some(tw()) }))
+        .center()
+        .radius(view::Live::Is(14.0))
+        .ground(view::Live::By(fn() -> Int64 { p().foreground }))
+        .offset(view::Live::By(fn() -> (Double, Double) {
+          let r = reading.get()
+          let (_x, y) = cell_xy(arc_parts::imax(0, r))
+          (bx().round(), (y - 39.0).round())
+        }))
+        let _ = chart_words(b, bubble_text, 12.0, fn() -> Int64 { p().background }, weight=500, tabular=true)
+      })
+    })
+    // The legend: the reading's words (or the total) and the level swatches.
+    let _ = chart_row(fig, 12.0, fn(lg : view::View) -> Unit {
+      let _ = lg.box(fn(sp : view::View) -> Unit {
+        let _ = sp.grow(view::Live::Is(1.0))
+      })
+      let _ = chart_words(lg, fn() -> String { "Less" }, 12.0, fn() -> Int64 { p().text_muted })
+      let _ = lg.box(fn(sw : view::View) -> Unit {
+        let _ = sw.row(view::Live::Is(true)).gap(view::Live::Is(0.0)).margin(view::Live::Is((-12.0, 0.0, -12.0, 0.0)))
+        for l in 0..<5 {
+          let lv = l
+          let _ = headless::toggle(
+            sw,
+            headless::ToggleKind::Button,
+            fn() -> String { if lv == 0 { "No " + unit_other } else { "Level \{lv}" } },
+            fn() -> Bool { lit_level.get() == lv },
+            fn(on : Bool) -> Unit { lit_level.set(if on { lv } else { -1 }) },
+            fn(b : view::View, _t : headless::Toggle) -> Unit {
+              let _ = b.size(36.0, 36.0).center()
+              arc_parts::focus_outline(b, fn() -> Bool { b.focus_shown() }, fn() -> Double { 8.0 })
+              let _ = b.box(fn(s : view::View) -> Unit {
+                let _ = s
+                .size(11.0, 11.0)
+                .rects(view::Live::By(fn() -> Array[paint::Rect] { [paint::rect(0.0, 0.0, 11.0, 11.0, color=level_ink(lv), corners=(3.0, 3.0, 3.0, 3.0))] }))
+                .shapes(
+                  view::Live::By(fn() -> Array[paint::Shape] {
+                    if lit_level.get() == lv {
+                      [paint::shape_of([outline([(0.75, 0.75), (10.25, 0.75), (10.25, 10.25), (0.75, 10.25)])], stroke=p().foreground, width=1.5)]
+                    } else {
+                      []
+                    }
+                  }),
+                )
+              })
+            },
+          )
+        }
+      })
+      let _ = chart_words(lg, fn() -> String { "More" }, 12.0, fn() -> Int64 { p().text_muted })
+    })
+  })
+}
+
+/// `<ActivityHeatmap label="Contributions in 2026" period="2026" days={days} on_select_date={fn(d) { ... }} />`
+pub fn ActivityHeatmap(
+  parent : view::View,
+  into days~ : view::Live[Array[ArcDay]] = .Is([]),
+  days_by? : () -> Array[ArcDay],
+  into label~ : view::Live[String] = .Is(""),
+  label_by? : () -> String,
+  into period~ : view::Live[String] = .Is(""),
+  period_by? : () -> String,
+  unit_one~ : String = "contribution",
+  unit_other~ : String = "contributions",
+  thresholds? : (Double, Double, Double),
+  week_starts_on~ : Int = 0,
+  into selected_date~ : view::Live[String] = .Is(""),
+  selected_date_by? : () -> String,
+  on_select_date~ : (String) -> Unit = fn(_d : String) -> Unit { () },
+  actions? : (view::View) -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  activity_heatmap_node(
+    parent,
+    arc_parts::live_getter(days, days_by),
+    arc_parts::live_getter(label, label_by),
+    arc_parts::live_getter(period, period_by),
+    unit_one=unit_one,
+    unit_other=unit_other,
+    thresholds?=thresholds,
+    week_starts_on=week_starts_on,
+    selected_date=arc_parts::live_getter(selected_date, selected_date_by),
+    on_select_date=on_select_date,
+    actions?=actions,
+    loc=loc,
+  )
+}

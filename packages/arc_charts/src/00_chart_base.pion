@@ -1,0 +1,1329 @@
+// The parts every Arc chart shares, kept in one place so no chart writes its own: the series palette, number and
+// share formats, scales and ticks (on `headless_core`'s LinearScale; nearest points by its `bisect_sorted`), curve
+// and ring geometry, values that
+// morph from what is on screen to what is asked, words placed at a point of a plot, the grid and its value gutter, the
+// floating tooltip, the legend of toggles, and the plot reader (pointer hover, keyboard steps, Escape, the focus ring
+// and what a screen reader is told). Nothing here reads the clock: a chart at rest asks for no frames.
+
+import "arc_parts"
+import "arc_tokens"
+import "dmath"
+import "headless"
+import "headless_core"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+// ---------------------------------------------------------------- tokens
+
+/// The palette `v` draws with now (followed).
+pub fn chart_pal(v : view::View) -> arc_tokens::ArcPalette {
+  arc_tokens::tokens(v).palette
+}
+
+/// Whether motion is reduced where `v` is (followed).
+pub fn chart_reduced(v : view::View) -> Bool {
+  arc_tokens::tokens(v).motion.reduced
+}
+
+/// Whether `v` draws dark (followed).
+pub fn chart_dark(v : view::View) -> Bool {
+  arc_tokens::tokens(v).dark()
+}
+
+/// `c` with its alpha multiplied by `a` (0 … 1).
+pub fn with_alpha(c : Int64, a : Double) -> Int64 {
+  let base = (c & 0xFFL).to_double()
+  let na = arc_parts::clampd((base * arc_parts::clamp01(a)).round(), 0.0, 255.0).to_int64()
+  (c & 0xFFFFFF00L) | na
+}
+
+/// `a` going to `b` by `t` (channel by channel).
+pub fn mix(a : Int64, b : Int64, t : Double) -> Int64 {
+  ui::blend(a, b, arc_parts::clamp01(t))
+}
+
+/// Series colour `i` (0-based): the tokens' four series hues (the first is the accent's own; a grey accent falls back
+/// to blue), then neutral steps for what is left (catch-all shares such as Other).
+pub fn series_ink(p : arc_tokens::ArcPalette, i : Int) -> Int64 {
+  match i {
+    0 => p.series_1
+    1 => p.series_2
+    2 => p.series_3
+    3 => p.series_4
+    _ => if i % 2 == 0 { p.text_muted } else { p.border_strong }
+  }
+}
+
+/// The ink of a tone name: "success", "warning", "danger", else the accent.
+pub fn tone_of(p : arc_tokens::ArcPalette, tone : ArcChartTone) -> Int64 {
+  match tone {
+    Accent => p.accent
+    Success => p.success
+    Warning => p.warning
+    Danger => p.danger
+  }
+}
+
+/// A chart's semantic tone.
+#derive(Eq)
+pub enum ArcChartTone {
+  Accent
+  Success
+  Warning
+  Danger
+}
+
+/// The floating shadow (the reference's `--shadow-floating`): (sigma, dy, ink).
+pub fn floating_shadow(dark : Bool) -> (Double, Double, Int64) {
+  if dark { (27.0, 22.0, 0x00000057L) } else { (24.0, 20.0, 0x0000001BL) }
+}
+
+// ---------------------------------------------------------------- numbers
+
+/// `x` with `decimals` places (no grouping).
+pub fn fmt_fixed(x : Double, decimals : Int) -> String {
+  if dmath::is_nan(x) || dmath::is_inf(x) {
+    return "–"
+  }
+  if decimals <= 0 {
+    let r = x.round()
+    return (if r == 0.0 { 0.0 } else { r }).to_int64().to_string()
+  }
+  let mut k = 1.0
+  for _i in 0..<decimals {
+    k = k * 10.0
+  }
+  let neg = x < 0.0
+  let n = (if neg { -x } else { x } * k).round().to_int64()
+  let whole = n / k.to_int64()
+  let frac = (n % k.to_int64()).to_string()
+  let mut pad = ""
+  for _i in 0..<(decimals - frac.length()) {
+    pad = pad + "0"
+  }
+  (if neg && n != 0L { "-" } else { "" }) + whole.to_string() + "." + pad + frac
+}
+
+fn group_digits(s : String) -> String {
+  let n = s.length()
+  if n <= 3 {
+    return s
+  }
+  let mut out = ""
+  for i in 0..<n {
+    if i > 0 && (n - i) % 3 == 0 {
+      out = out + ","
+    }
+    out = out + s.slice(i, i + 1)
+  }
+  out
+}
+
+/// `x` with thousands grouped by commas and at most `decimals` places, trailing zeros of the places dropped unless
+/// `keep_zeros` (`6,670`, `1,234.5`).
+pub fn fmt_grouped(x : Double, decimals~ : Int = 0, keep_zeros~ : Bool = false) -> String {
+  if dmath::is_nan(x) || dmath::is_inf(x) {
+    return "–"
+  }
+  let d = arc_parts::imax(decimals, 0)
+  let mut k = 1L
+  for _i in 0..<d {
+    k = k * 10L
+  }
+  let neg = x < 0.0
+  let n = (x.abs() * k.to_double()).round().to_int64()
+  let whole = (n / k).to_string()
+  let mut frac = if d == 0 { "" } else { (n % k).to_string() }
+  while frac.length() < d {
+    frac = "0" + frac
+  }
+  if !keep_zeros {
+    while frac.length() > 0 && frac.code_unit_at(frac.length() - 1) == 48 {
+      frac = frac.slice(0, frac.length() - 1)
+    }
+  }
+  (if neg && n != 0L { "-" } else { "" }) + group_digits(whole) + (if frac == "" { "" } else { "." + frac })
+}
+
+/// `x` in compact form: `950`, `1.2K`, `34K`, `5.6M`, `2.1B`.
+pub fn fmt_compact(x : Double) -> String {
+  if dmath::is_nan(x) || dmath::is_inf(x) {
+    return "–"
+  }
+  let a = x.abs()
+  let sign = if x < 0.0 { "-" } else { "" }
+  let one = fn(v : Double, suffix : String) -> String {
+    let d = if v < 100.0 { 1 } else { 0 }
+    sign + fmt_grouped(v, decimals=d) + suffix
+  }
+  if a >= 1.0e9 {
+    one(a / 1.0e9, "B")
+  } else if a >= 1.0e6 {
+    one(a / 1.0e6, "M")
+  } else if a >= 1.0e3 {
+    one(a / 1.0e3, "K")
+  } else {
+    sign + fmt_grouped(a, decimals=if a < 10.0 { 1 } else { 0 })
+  }
+}
+
+/// `share` (0 … 1) as a percentage with `decimals` places (`41.6%`).
+pub fn fmt_pct(share : Double, decimals~ : Int = 0) -> String {
+  fmt_fixed(share * 100.0, decimals) + "%"
+}
+
+/// `v` and `unit` (`"12 ms"`; no unit, the number alone).
+pub fn with_unit(v : String, unit : String) -> String {
+  if unit == "" { v } else if unit.code_unit_at(0) == 32 { v + unit } else { v + " " + unit }
+}
+
+/// `a / b`, 0 where `b` is 0 or either is not a number.
+pub fn safe_div(a : Double, b : Double) -> Double {
+  if b == 0.0 || dmath::is_nan(a) || dmath::is_nan(b) || dmath::is_inf(b) {
+    0.0
+  } else {
+    let r = a / b
+    if dmath::is_nan(r) || dmath::is_inf(r) { 0.0 } else { r }
+  }
+}
+
+/// `x`, or 0 where it is not a finite number.
+pub fn finite(x : Double) -> Double {
+  if dmath::is_nan(x) || dmath::is_inf(x) { 0.0 } else { x }
+}
+
+/// The largest of `xs` (`floor` when empty or smaller).
+pub fn max_of(xs : Array[Double], floor~ : Double = 0.0) -> Double {
+  let mut m = floor
+  for x in xs {
+    let f = finite(x)
+    if f > m {
+      m = f
+    }
+  }
+  m
+}
+
+/// The sum of the positive finite `xs`.
+pub fn sum_pos(xs : Array[Double]) -> Double {
+  let mut s = 0.0
+  for x in xs {
+    let f = finite(x)
+    if f > 0.0 {
+      s = s + f
+    }
+  }
+  s
+}
+
+/// `f` of each of `xs`.
+pub fn map_d[T](xs : Array[T], f : (T) -> Double) -> Array[Double] {
+  let out : Array[Double] = []
+  for x in xs {
+    out.push(f(x))
+  }
+  out
+}
+
+/// `i` held to 0 … n - 1 (0 when n is 0).
+pub fn clampi(i : Int, n : Int) -> Int {
+  if n <= 0 { 0 } else if i < 0 { 0 } else if i >= n { n - 1 } else { i }
+}
+
+/// The smaller of `a` and `b`.
+pub fn imin(a : Int, b : Int) -> Int {
+  if a < b { a } else { b }
+}
+
+/// `a` + (`b` - `a`) `t`.
+pub fn lerp(a : Double, b : Double, t : Double) -> Double {
+  a + (b - a) * t
+}
+
+// ---------------------------------------------------------------- scales
+
+/// A value scale from `lo` … `hi` to pixels `y0` (at lo) … `y1` (at hi), its domain widened to nice ticks (about
+/// `count` of them); a flat or empty range still has room (0 … 1).
+pub fn nice_scale(lo : Double, hi : Double, y0 : Double, y1 : Double, count~ : Int = 4) -> headless_core::LinearScale {
+  let a = finite(lo)
+  let b = finite(hi)
+  let (l, h) = if b <= a { (a, a + 1.0) } else { (a, b) }
+  headless_core::LinearScale::new(l, h, y0, y1).nice(tick_count=count)
+}
+
+/// The ticks of `s`, about `count` of them, within its domain.
+pub fn ticks_of(s : headless_core::LinearScale, count~ : Int = 4) -> Array[Double] {
+  s.ticks(count=count)
+}
+
+/// `x` rounded up to one significant figure (86 → 90, 20,300 → 30,000; at least 1): a value axis's top that reads
+/// in thirds.
+pub fn sig_ceil(x : Double) -> Double {
+  let v = finite(x)
+  if v <= 0.0 {
+    return 1.0
+  }
+  let k = dmath::pow(10.0, dmath::floor(dmath::log10(v)))
+  dmath::ceil(v / k - 0.000001) * k
+}
+
+/// 0 and the thirds of `top`.
+pub fn thirds(top : Double) -> Array[Double] {
+  [0.0, top / 3.0, top * 2.0 / 3.0, top]
+}
+
+/// Which of `n` evenly spread labels keep showing so no two are closer than `min_gap` over `width` points: every
+/// k-th one counted back from the newest (the last is always kept).
+pub fn thin_labels(n : Int, width : Double, min_gap : Double) -> Array[Bool] {
+  let out : Array[Bool] = []
+  if n <= 0 {
+    return out
+  }
+  let fits = arc_parts::imax(1, (width / arc_parts::dmax(min_gap, 1.0)).floor().to_int())
+  let every = arc_parts::imax(1, ((n.to_double() / fits.to_double()).ceil()).to_int())
+  for i in 0..<n {
+    out.push((n - 1 - i) % every == 0)
+  }
+  out
+}
+
+// ---------------------------------------------------------------- geometry
+
+/// Points of a monotone cubic (Fritsch–Carlson) through `pts` (x ascending), `per` points a segment: a smooth line
+/// that never swings past the data. Fewer than three points: the points as given.
+pub fn monotone(pts : Array[(Double, Double)], per~ : Int = 12) -> Array[(Double, Double)] {
+  let n = pts.length()
+  if n < 3 {
+    return pts
+  }
+  let d : Array[Double] = []
+  for i in 0..<(n - 1) {
+    let dx = pts[i + 1].0 - pts[i].0
+    d.push(if dx == 0.0 { 0.0 } else { (pts[i + 1].1 - pts[i].1) / dx })
+  }
+  let m : Array[Double] = [d[0]]
+  for i in 1..<(n - 1) {
+    if d[i - 1] * d[i] <= 0.0 {
+      m.push(0.0)
+    } else {
+      let a = d[i - 1]
+      let b = d[i]
+      // harmonic mean, weighted by the neighbouring spans (Steffen-like, keeps the curve within the data)
+      let h0 = pts[i].0 - pts[i - 1].0
+      let h1 = pts[i + 1].0 - pts[i].0
+      let w1 = 2.0 * h1 + h0
+      let w2 = h1 + 2.0 * h0
+      m.push((w1 + w2) / (w1 / a + w2 / b))
+    }
+  }
+  m.push(d[n - 2])
+  let out : Array[(Double, Double)] = [pts[0]]
+  let steps = arc_parts::imax(2, per)
+  for i in 0..<(n - 1) {
+    let (x0, y0) = pts[i]
+    let (x1, y1) = pts[i + 1]
+    let h = x1 - x0
+    for k in 1..=steps {
+      let t = k.to_double() / steps.to_double()
+      let t2 = t * t
+      let t3 = t2 * t
+      let h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+      let h10 = t3 - 2.0 * t2 + t
+      let h01 = -2.0 * t3 + 3.0 * t2
+      let h11 = t3 - t2
+      out.push((x0 + h * t, h00 * y0 + h10 * h * m[i] + h01 * y1 + h11 * h * m[i + 1]))
+    }
+  }
+  out
+}
+
+/// Points of a Catmull-Rom spline through `pts` (any direction), `per` points a segment.
+pub fn smooth_through(pts : Array[(Double, Double)], per~ : Int = 10, closed~ : Bool = false) -> Array[(Double, Double)] {
+  let n = pts.length()
+  if n < 3 {
+    return pts
+  }
+  let at = fn(i : Int) -> (Double, Double) {
+    if closed {
+      pts[((i % n) + n) % n]
+    } else {
+      pts[clampi(i, n)]
+    }
+  }
+  let out : Array[(Double, Double)] = []
+  let segs = if closed { n } else { n - 1 }
+  for i in 0..<segs {
+    let p0 = at(i - 1)
+    let p1 = at(i)
+    let p2 = at(i + 1)
+    let p3 = at(i + 2)
+    for k in 0..<per {
+      let t = k.to_double() / per.to_double()
+      let t2 = t * t
+      let t3 = t2 * t
+      let f = fn(a : Double, b : Double, c : Double, d : Double) -> Double {
+        0.5 * (2.0 * b + (c - a) * t + (2.0 * a - 5.0 * b + 4.0 * c - d) * t2 + (3.0 * b - a - 3.0 * c + d) * t3)
+      }
+      out.push((f(p0.0, p1.0, p2.0, p3.0), f(p0.1, p1.1, p2.1, p3.1)))
+    }
+  }
+  if !closed {
+    out.push(pts[n - 1])
+  }
+  out
+}
+
+/// The dashes of the line through `pts`: `dash` long, `gap` apart, each a run of points.
+pub fn dashes(pts : Array[(Double, Double)], dash : Double, gap : Double) -> Array[Array[(Double, Double)]] {
+  let out : Array[Array[(Double, Double)]] = []
+  if pts.length() < 2 || dash <= 0.0 {
+    return out
+  }
+  let period = dash + arc_parts::dmax(gap, 0.0)
+  let mut phase = 0.0
+  let mut cur : Array[(Double, Double)] = []
+  let mut on = true
+  if on {
+    cur.push(pts[0])
+  }
+  for i in 0..<(pts.length() - 1) {
+    let (x0, y0) = pts[i]
+    let (x1, y1) = pts[i + 1]
+    let len = ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).sqrt()
+    let mut at = 0.0
+    while at < len {
+      let left = if on { dash - phase } else { period - phase }
+      if at + left >= len {
+        phase = phase + (len - at)
+        at = len
+      } else {
+        at = at + left
+        let t = at / len
+        let p = (x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
+        if on {
+          cur.push(p)
+          out.push(cur)
+          cur = []
+          on = false
+          phase = dash
+        } else {
+          cur = [p]
+          on = true
+          phase = 0.0
+        }
+      }
+    }
+    if on {
+      cur.push((x1, y1))
+    }
+  }
+  if on && cur.length() > 1 {
+    out.push(cur)
+  }
+  out
+}
+
+/// The outline of a ring's piece about (`cx`, `cy`) between radii `r0` (inner, 0: a pie slice) and `r1`, from the angle
+/// `a0` to `a1` (radians, clockwise on the screen from 12 o'clock).
+pub fn ring_piece(cx : Double, cy : Double, r0 : Double, r1 : Double, a0 : Double, a1 : Double) -> (Array[Double], Bool) {
+  let pts : Array[Double] = []
+  let sweep = a1 - a0
+  if sweep <= 0.0 || r1 <= r0 {
+    return (pts, true)
+  }
+  let from = a0 - arc_parts::tau * 0.25
+  for p in paint::arc(cx, cy, r1, from=from, sweep=sweep) {
+    pts.push(p.0)
+    pts.push(p.1)
+  }
+  if r0 <= 0.01 {
+    pts.push(cx)
+    pts.push(cy)
+  } else {
+    let inner = paint::arc(cx, cy, r0, from=from, sweep=sweep)
+    let mut k = inner.length() - 1
+    while k >= 0 {
+      pts.push(inner[k].0)
+      pts.push(inner[k].1)
+      k = k - 1
+    }
+  }
+  (pts, true)
+}
+
+/// The point at angle `a` (radians, clockwise from 12 o'clock) and radius `r` about (`cx`, `cy`).
+pub fn polar(cx : Double, cy : Double, r : Double, a : Double) -> (Double, Double) {
+  (cx + r * dmath::sin(a), cy - r * dmath::cos(a))
+}
+
+/// The angle of (`x`, `y`) about (`cx`, `cy`), clockwise from 12 o'clock, in 0 … τ.
+pub fn angle_of(cx : Double, cy : Double, x : Double, y : Double) -> Double {
+  let a = dmath::atan2(x - cx, cy - y)
+  if a < 0.0 { a + arc_parts::tau } else { a }
+}
+
+/// A closed outline through `pts`.
+pub fn outline(pts : Array[(Double, Double)]) -> (Array[Double], Bool) {
+  let flat : Array[Double] = []
+  for p in pts {
+    flat.push(p.0)
+    flat.push(p.1)
+  }
+  (flat, true)
+}
+
+/// The area between the line through `top` and the line through `bottom` (each left to right) as one outline.
+pub fn band_between(top : Array[(Double, Double)], bottom : Array[(Double, Double)]) -> (Array[Double], Bool) {
+  let flat : Array[Double] = []
+  for p in top {
+    flat.push(p.0)
+    flat.push(p.1)
+  }
+  let mut k = bottom.length() - 1
+  while k >= 0 {
+    flat.push(bottom[k].0)
+    flat.push(bottom[k].1)
+    k = k - 1
+  }
+  (flat, true)
+}
+
+/// The area under the line through `pts` down to `base`, fading from `ink` at `top_alpha` near the line to
+/// `bottom_alpha` at the base: `bands` horizontal slices, each the area cut to its slice.
+pub fn faded_area(
+  pts : Array[(Double, Double)],
+  base : Double,
+  ink : Int64,
+  top_alpha : Double,
+  bottom_alpha : Double,
+  bands~ : Int = 6,
+) -> Array[paint::Shape] {
+  let out : Array[paint::Shape] = []
+  if pts.length() < 2 {
+    return out
+  }
+  let mut top = base
+  for p in pts {
+    if p.1 < top {
+      top = p.1
+    }
+  }
+  if base - top < 0.5 {
+    return out
+  }
+  let n = arc_parts::imax(1, bands)
+  let step = (base - top) / n.to_double()
+  for b in 0..<n {
+    let y0 = top + step * b.to_double()
+    let y1 = y0 + step
+    let flat : Array[Double] = []
+    for p in pts {
+      flat.push(p.0)
+      flat.push(arc_parts::clampd(p.1, y0, y1))
+    }
+    flat.push(pts[pts.length() - 1].0)
+    flat.push(y1)
+    flat.push(pts[0].0)
+    flat.push(y1)
+    let t = (b.to_double() + 0.5) / n.to_double()
+    let a = lerp(top_alpha, bottom_alpha, t)
+    out.push(paint::shape_of([(flat, true)], fill=with_alpha(ink, a)))
+  }
+  // what lies below the lowest point of the line, one solid slice at the base's alpha
+  out
+}
+
+/// A cubic Bézier from `p0` to `p3` by `p1`, `p2`, `n` points.
+pub fn bezier(p0 : (Double, Double), p1 : (Double, Double), p2 : (Double, Double), p3 : (Double, Double), n~ : Int = 16) -> Array[(Double, Double)] {
+  let out : Array[(Double, Double)] = []
+  for k in 0..=n {
+    let t = k.to_double() / n.to_double()
+    let u = 1.0 - t
+    let a = u * u * u
+    let b = 3.0 * u * u * t
+    let c = 3.0 * u * t * t
+    let d = t * t * t
+    out.push((a * p0.0 + b * p1.0 + c * p2.0 + d * p3.0, a * p0.1 + b * p1.1 + c * p2.1 + d * p3.1))
+  }
+  out
+}
+
+/// A disc about (`cx`, `cy`) of radius `r`, filled `fill`, ringed `edge_w` wide in `edge` (0: no ring).
+pub fn disc(cx : Double, cy : Double, r : Double, fill : Int64, edge~ : Int64 = 0L, edge_w~ : Double = 0.0) -> paint::Shape {
+  let flat : Array[Double] = []
+  if r > 0.0 {
+    for p in paint::arc(cx, cy, r, from=0.0, sweep=arc_parts::tau) {
+      flat.push(p.0)
+      flat.push(p.1)
+    }
+  }
+  paint::shape_of([(flat, true)], fill=fill, stroke=edge, width=edge_w)
+}
+
+// ---------------------------------------------------------------- motion
+
+/// Numbers that morph together from what is on screen to what is asked: each change starts from the values as drawn
+/// then (an interrupted change carries on from where it was), on the spring given, or lands at once.
+pub struct Morph {
+  from : signals::Ref[Array[Double]]
+  to : signals::Signal[Array[Double]]
+  way : motion::NodeWay
+}
+
+/// Values `start`, at rest.
+pub fn Morph::new(start : Array[Double]) -> Morph {
+  Morph::{ from: ui::ref_new(start), to: signals::signal(start, same=fn(a, b) { same_doubles(a, b) }), way: motion::NodeWay::new(1.0) }
+}
+
+/// Whether `a` and `b` hold the same numbers.
+pub fn same_doubles(a : Array[Double], b : Array[Double]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+fn blend_arrays(a : Array[Double], b : Array[Double], t : Double) -> Array[Double] {
+  let out : Array[Double] = []
+  for i in 0..<b.length() {
+    let f = if i < a.length() { a[i] } else { b[i] }
+    out.push(f + (b[i] - f) * t)
+  }
+  out
+}
+
+/// The values as `v` draws them now (followed).
+pub fn Morph::now(self : Morph, v : view::View) -> Array[Double] {
+  let to = self.to.get()
+  let t = self.way.shown(v)
+  if t >= 1.0 {
+    to
+  } else {
+    blend_arrays(self.from.v, to, t)
+  }
+}
+
+/// The values it is going to (followed).
+pub fn Morph::target(self : Morph) -> Array[Double] {
+  self.to.get()
+}
+
+/// Go to `target` on `spec` (a snap lands at once). `from`: where to start instead of what is shown (a first
+/// draw-in from a baseline).
+pub fn Morph::go(self : Morph, v : view::View, target : Array[Double], spec : motion::Spec, from? : Array[Double]) -> Unit {
+  let shown = match from {
+    Some(f) => f
+    None => signals::untracked(fn() -> Array[Double] { self.now(v) })
+  }
+  if same_doubles(shown, target) && from is None {
+    self.from.v = target
+    self.to.set(target)
+    self.way.put(1.0)
+    return
+  }
+  self.from.v = shown
+  self.to.set(target)
+  match spec {
+    motion::Spec::Snap(_) => self.way.put(1.0)
+    _ => {
+      self.way.put(0.0)
+      self.way.go(v, 1.0, spec)
+    }
+  }
+}
+
+/// A morph that follows `target` from `v`'s making on: drawn in from `start` (when given, and motion is not reduced)
+/// and morphing on `spec_of(motion)` each time the target changes.
+pub fn follow(
+  v : view::View,
+  target : () -> Array[Double],
+  spec_of~ : (arc_tokens::ArcMotion) -> motion::Spec = fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.smooth },
+  start? : Array[Double],
+) -> Morph {
+  let first = signals::untracked(target)
+  let m0 = arc_parts::tokens_now(v).motion
+  let mo = Morph::new(first)
+  match start {
+    Some(s) => if !m0.reduced && s.length() == first.length() { mo.go(v, first, spec_of(m0), from=s) }
+    None => ()
+  }
+  v.reacts_by(target, fn(a : Array[Double], b : Array[Double]) -> Bool { same_doubles(a, b) }, fn(t : Array[Double]) -> Unit {
+    let m = arc_parts::tokens_now(v).motion
+    mo.go(v, t, if m.reduced { motion::Spec::Snap(0.0) } else { spec_of(m) })
+  }, at_start=false)
+  mo
+}
+
+/// A value that follows `target` on the smooth spring (at once where motion is reduced).
+pub fn glide(v : view::View, target : () -> Double, spec_of~ : (arc_tokens::ArcMotion) -> motion::Spec = fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.smooth }) -> () -> Double {
+  let way = motion::NodeWay::new(signals::untracked(target))
+  v.reacts(
+    target,
+    fn(t : Double) -> Unit {
+      let m = arc_parts::tokens_now(v).motion
+      if m.reduced { way.put(t) } else { way.go(v, t, spec_of(m)) }
+    },
+    at_start=false,
+  )
+  fn() -> Double { way.shown(v) }
+}
+
+/// 0 → 1 once, from `v`'s making (the first draw-in), over `ms` on the enter curve; 1 at once where motion is
+/// reduced.
+pub fn draw_in(v : view::View, ms~ : Double = 700.0, delay~ : Double = 0.0) -> () -> Double {
+  let reduced = arc_parts::tokens_now(v).motion.reduced
+  let way = motion::NodeWay::new(if reduced { 1.0 } else { 0.0 })
+  if !reduced {
+    way.go(v, 1.0, motion::tween(ms, ease=ui::Ease::Out, delay=delay))
+  }
+  fn() -> Double { arc_parts::clamp01(way.shown(v)) }
+}
+
+// ---------------------------------------------------------------- words
+
+/// Where words sit against the point they are placed at.
+#derive(Eq)
+pub enum ArcAnchor {
+  Start
+  Middle
+  End
+}
+
+/// One line of words in `parent` (a plot's layer), its anchor at `at()` (x by `h`, y by its middle), `size` points,
+/// `weight`, inked by `ink`, faded by `alpha`. It takes no pointer.
+pub fn words_at(
+  parent : view::View,
+  text : () -> String,
+  at : () -> (Double, Double),
+  size~ : Double = 12.0,
+  weight~ : Int = 400,
+  ink~ : () -> Int64,
+  h~ : ArcAnchor = Start,
+  alpha~ : () -> Double = fn() -> Double { 1.0 },
+  tabular~ : Bool = false,
+  size_by? : () -> Double,
+  weight_by? : () -> Int,
+) -> view::View {
+  // the size and weight as they are now (followed where given as getters)
+  let sz = match size_by {
+    Some(f) => f
+    None => fn() -> Double { size }
+  }
+  let wt = match weight_by {
+    Some(f) => f
+    None => fn() -> Int { weight }
+  }
+  parent.box(fn(t : view::View) -> Unit {
+    let line = fn() -> Double { (sz() * 1.25).round() }
+    let look = fn() -> view::WordsLook { view::WordsLook::of(sz(), weight=wt(), wrap=false, tabular=if tabular { Some(true) } else { None }) }
+    let _ = t
+    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+    .points(view::Live::Is(false))
+    .height(view::Live::By(fn() -> Option[Double] { Some(line()) }))
+    .words(view::Live::By(text))
+    .words_look(view::Live::By(look))
+    .ink(view::Live::By(ink))
+    .alpha(view::Live::By(alpha))
+    .offset(
+      view::Live::By(fn() -> (Double, Double) {
+        let (x, y) = at()
+        let w = match h {
+          Start => 0.0
+          _ => arc_parts::text_w(text(), sz(), weight=wt(), tracking=0.0)
+        }
+        let dx = match h {
+          Start => x
+          Middle => x - w * 0.5
+          End => x - w
+        }
+        (dx.round(), (y - line() * 0.5).round())
+      }),
+    )
+  })
+}
+
+/// A line of words in a flow (not placed): `size`, `weight`, `ink`.
+pub fn chart_words(
+  parent : view::View,
+  text : () -> String,
+  size : Double,
+  ink : () -> Int64,
+  weight~ : Int = 400,
+  tabular~ : Bool = false,
+  grow~ : Bool = false,
+) -> view::View {
+  parent.box(fn(t : view::View) -> Unit {
+    let look = view::WordsLook::of(size, weight=weight, wrap=false, tabular=if tabular { Some(true) } else { None })
+    let _ = t.words(view::Live::By(text), look=look).ink(view::Live::By(ink))
+    if grow {
+      let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).ellipsis_past(view::Live::Is(true))
+    } else {
+      let _ = t.shrink(view::Live::Is(0.0))
+    }
+  })
+}
+
+/// A row of `gap` lined up along its middle.
+pub fn chart_row(parent : view::View, gap : Double, make : (view::View) -> Unit) -> view::View {
+  parent.box(fn(r : view::View) -> Unit {
+    let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(gap)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+    make(r)
+  })
+}
+
+/// A layer over the whole of `parent` that takes no pointer: where a plot draws.
+pub fn layer(parent : view::View, make : (view::View) -> Unit) -> view::View {
+  parent.box(fn(l : view::View) -> Unit {
+    let _ = l.over(view::Live::Is(true)).points(view::Live::Is(false))
+    make(l)
+  })
+}
+
+// ---------------------------------------------------------------- grid and gutter
+
+/// Horizontal gridlines of `scale` (its ticks, about `count`) across `w` in the border colour, the baseline (the
+/// domain's low end) in the strong border colour.
+pub fn grid_lines(p : arc_tokens::ArcPalette, s : headless_core::LinearScale, w : Double, count~ : Int = 4, x0~ : Double = 0.0, ticks? : Array[Double]) -> Array[paint::Line] {
+  let out : Array[paint::Line] = []
+  let base = s.domain_min
+  let ts = match ticks {
+    Some(t) => t
+    None => ticks_of(s, count=count)
+  }
+  for t in ts {
+    let y = s.map(t).round() + 0.5
+    let ink = if t == base { p.border_strong } else { p.border }
+    out.push(paint::line([(x0, y), (x0 + w, y)], width=1.0, color=ink))
+  }
+  out
+}
+
+/// The value gutter beside a plot: each tick of `scale()` in `fmt`, 12 pt muted, its middle on its gridline, `x`
+/// from the gutter's start. The labels glide with the scale.
+pub fn tick_labels(
+  gutter : view::View,
+  scale : () -> headless_core::LinearScale,
+  fmt : (Double) -> String,
+  count~ : Int = 4,
+  x~ : Double = 10.0,
+  h~ : ArcAnchor = Start,
+  ticks? : () -> Array[Double],
+) -> Unit {
+  gutter.each_of(
+    fn() -> Array[Double] {
+      match ticks {
+        Some(f) => f()
+        None => ticks_of(scale(), count=count)
+      }
+    },
+    fn(row : view::View, t : Double) -> Unit {
+      let _ = words_at(
+        row,
+        fn() -> String { fmt(t) },
+        fn() -> (Double, Double) { (x, scale().map(t)) },
+        size=12.0,
+        ink=fn() -> Int64 { chart_pal(row).text_muted },
+        tabular=true,
+        h=h,
+      )
+    },
+  )
+}
+
+// ---------------------------------------------------------------- the tooltip
+
+/// One row of a tooltip: a swatch (0: none), the name, the value.
+#derive(Eq)
+pub struct TipRow {
+  pub swatch : Int64
+  pub name : String
+  pub value : String
+  pub dashed : Bool
+}
+
+/// A tooltip row.
+pub fn tip_row(name : String, value : String, swatch~ : Int64 = 0L, dashed~ : Bool = false) -> TipRow {
+  TipRow::{ swatch, name, value, dashed }
+}
+
+let tip_pad_x : Double = 12.0
+
+let tip_pad_y : Double = 10.0
+
+let tip_title_h : Double = 18.0
+
+let tip_row_h : Double = 20.0
+
+/// How wide a tooltip with `title` and `rows` is drawn.
+pub fn tip_width(title : String, rows : Array[TipRow]) -> Double {
+  let mut w = arc_parts::text_w(title, 12.0, weight=400, tracking=0.0)
+  for r in rows {
+    let sw = if r.swatch != 0L { 18.0 } else { 0.0 }
+    let rw = sw + arc_parts::text_w(r.name, 13.0, weight=400, tracking=0.0) + 16.0 + arc_parts::text_w(r.value, 13.0, weight=500, tracking=0.0)
+    if rw > w {
+      w = rw
+    }
+  }
+  arc_parts::clampd(w + tip_pad_x * 2.0, 140.0, 260.0).ceil()
+}
+
+/// How tall that tooltip is.
+pub fn tip_height(title : String, rows : Array[TipRow]) -> Double {
+  tip_pad_y * 2.0 + (if title == "" { 0.0 } else { tip_title_h + 2.0 }) + tip_row_h * rows.length().to_double()
+}
+
+/// Where a tooltip `w` by `h` goes beside the point (`x`, `y`) of a plot `pw` by `ph`: right of it and above, flipped
+/// to the left near the right edge, kept inside the plot.
+pub fn tip_place(x : Double, y : Double, w : Double, h : Double, pw : Double, ph : Double, gap~ : Double = 14.0) -> (Double, Double) {
+  let right = x + gap + w <= pw
+  let tx = if right { x + gap } else { x - gap - w }
+  let ty = y - h - gap
+  (arc_parts::clampd(tx, 0.0, arc_parts::dmax(0.0, pw - w)), arc_parts::clampd(ty, 0.0, arc_parts::dmax(0.0, ph - h)))
+}
+
+/// The floating tooltip in `plot` (over it, taking no pointer): shown while `shown`, its `title` and `rows`, its top
+/// left at `at(w, h)` (told the tooltip's own size for those rows, to place it) gliding there on the snappy spring (at once where motion is reduced). Never inside a clip.
+pub fn tooltip(
+  plot : view::View,
+  shown : () -> Bool,
+  title : () -> String,
+  rows : () -> Array[TipRow],
+  at : (Double, Double) -> (Double, Double),
+) -> view::View {
+  plot.box(fn(tip : view::View) -> Unit {
+    let fade = arc_parts::eases_to(tip, shown, ms=150.0)
+    let place = fn() -> (Double, Double) { at(tip_width(title(), rows()), tip_height(title(), rows())) }
+    let gx = glide(tip, fn() -> Double { place().0 }, spec_of=fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+    let gy = glide(tip, fn() -> Double { place().1 }, spec_of=fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+    let p = fn() -> arc_tokens::ArcPalette { chart_pal(tip) }
+    let _ = tip
+    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+    .points(view::Live::Is(false))
+    .width(view::Live::By(fn() -> Option[Double] { Some(tip_width(title(), rows())) }))
+    .height(view::Live::By(fn() -> Option[Double] { Some(tip_height(title(), rows())) }))
+    .padding(view::Live::Is((tip_pad_x, tip_pad_y, tip_pad_x, tip_pad_y)))
+    .radius(view::Live::Is(14.0))
+    .ground(view::Live::By(fn() -> Int64 { p().surface_raised }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) }))
+    .shadow_outside(view::Live::Is(true))
+    .shadow(view::Live::By(fn() -> (Double, Double, Int64) { floating_shadow(chart_dark(tip)) }))
+    // (whole or gone, never half seen: half seen, its words would show through over the plot's)
+    .alpha(view::Live::By(fn() -> Double { if fade() > 0.0 { 1.0 } else { 0.0 } }))
+    .scale(view::Live::By(fn() -> Double { 0.96 + 0.04 * fade() }))
+    .offset(view::Live::By(fn() -> (Double, Double) { (gx().round(), gy().round()) }))
+    .hides(view::Live::By(fn() -> Bool { fade() <= 0.0 }))
+    let _ = tip.show(fn() -> Bool { title() != "" }, fn(h : view::View) -> Unit {
+      let _ = h.height(view::Live::Is(Some(tip_title_h))).margin(view::Live::Is((0.0, 0.0, 0.0, 2.0)))
+      let _ = chart_words(h, title, 12.0, fn() -> Int64 { p().text_secondary }, tabular=true)
+    })
+    // rows kept by place and changed in place, so a new reading never stacks old rows over new ones
+    tip.each(
+      fn() -> Array[(Int, TipRow)] {
+        let out : Array[(Int, TipRow)] = []
+        for i, r in rows() {
+          out.push((i, r))
+        }
+        out
+      },
+      fn(it : (Int, TipRow)) -> Int { it.0 },
+      fn(r : view::View, item : signals::Signal[(Int, TipRow)]) -> Unit {
+        let row = fn() -> TipRow { item.get().1 }
+        let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(tip_row_h)))
+        let _ = r.show(fn() -> Bool { row().swatch != 0L }, fn(s : view::View) -> Unit {
+          let _ = s.size(10.0, 3.0).radius(view::Live::Is(1.5)).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() -> Int64 { row().swatch }))
+        })
+        let _ = chart_words(r, fn() -> String { row().name }, 13.0, fn() -> Int64 { chart_pal(r).text_secondary }, grow=true)
+        let _ = chart_words(r, fn() -> String { row().value }, 13.0, fn() -> Int64 { chart_pal(r).foreground }, weight=500, tabular=true)
+      },
+      at_once=true,
+    )
+  })
+}
+
+// ---------------------------------------------------------------- legend
+
+/// One entry of a chart legend.
+#derive(Eq)
+pub struct LegendItem {
+  pub key : String
+  pub label : String
+  pub ink : Int64
+  pub dashed : Bool
+  /// What follows the label (a share, a count), muted; empty for none.
+  pub aside : String
+}
+
+/// A legend entry.
+pub fn legend_item(key : String, label : String, ink : Int64, dashed~ : Bool = false, aside~ : String = "") -> LegendItem {
+  LegendItem::{ key, label, ink, dashed, aside }
+}
+
+/// How a legend's swatch is drawn.
+#derive(Eq)
+pub enum ArcSwatch {
+  Line
+  Dot
+  Square
+}
+
+/// A legend of toggle buttons in `parent` (a wrapping row): each names its item, pressed while `on(key)`; a press
+/// calls `toggle(key)`; pointing at or focusing one calls `lit(key)` (and `lit("")` as it leaves). Off items dim and
+/// strike their name through. Each is a 36 pt target (its visual 32 pt).
+pub fn legend(
+  parent : view::View,
+  items : () -> Array[LegendItem],
+  on : (String) -> Bool,
+  toggle : (String) -> Unit,
+  lit~ : (String) -> Unit = fn(_k : String) -> Unit { () },
+  swatch~ : ArcSwatch = Line,
+  label_of~ : (LegendItem) -> String = fn(i : LegendItem) -> String { i.label },
+) -> view::View {
+  parent.box(fn(row : view::View) -> Unit {
+    // (36 pt targets drawing a 32 pt row: the row gives 2 pt back above and below)
+    let _ = row.row(view::Live::Is(true)).wrap_on(line_gap=2.0).gap(view::Live::Is(4.0)).margin(view::Live::Is((-8.0, -2.0, 0.0, -2.0)))
+    row.each(
+      items,
+      fn(i : LegendItem) -> String { i.key },
+      fn(slot : view::View, item : signals::Signal[LegendItem]) -> Unit {
+        let key = signals::untracked(fn() -> String { item.get().key })
+        let _ = headless::toggle(
+          slot,
+          headless::ToggleKind::Button,
+          fn() -> String { label_of(item.get()) },
+          fn() -> Bool { on(key) },
+          fn(_now : Bool) -> Unit { toggle(key) },
+          fn(b : view::View, _t : headless::Toggle) -> Unit {
+            let p = fn() -> arc_tokens::ArcPalette { chart_pal(b) }
+            let pressed = fn() -> Bool { on(key) }
+            let _ = b
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(8.0))
+            .height(view::Live::Is(Some(36.0)))
+            .padding(view::Live::Is((8.0, 0.0, 10.0, 0.0)))
+            .radius(view::Live::Is(18.0))
+            .shrink(view::Live::Is(0.0))
+            .ground(view::Live::By(fn() -> Int64 { if b.pointed() { with_alpha(p().foreground, 0.05) } else { 0L } }))
+            arc_parts::press_scale(b, fn() -> Bool { true })
+            arc_parts::focus_outline(b, fn() -> Bool { b.focus_shown() }, fn() -> Double { 18.0 })
+            b.reacts(fn() -> Bool { b.pointed() || b.focus_shown() }, fn(now : Bool) -> Unit { lit(if now { key } else { "" }) }, at_start=false)
+            let _ = b.box(fn(s : view::View) -> Unit {
+              let w = match swatch {
+                Line => 14.0
+                _ => 10.0
+              }
+              let _ = s
+              .size(w, 10.0)
+              .shrink(view::Live::Is(0.0))
+              .points(view::Live::Is(false))
+              .alpha(view::Live::By(fn() -> Double { if pressed() { 1.0 } else { 0.45 } }))
+              .rects(
+                view::Live::By(fn() -> Array[paint::Rect] {
+                  let it = item.get()
+                  match swatch {
+                    Line =>
+                    if it.dashed {
+                      [paint::rect(0.0, 3.75, 4.0, 2.5, color=it.ink, corners=(1.0, 1.0, 1.0, 1.0)), paint::rect(7.0, 3.75, 4.0, 2.5, color=it.ink, corners=(1.0, 1.0, 1.0, 1.0))]
+                    } else {
+                      let ww = if pressed() { 14.0 } else { 14.0 * 0.35 }
+                      [paint::rect(0.0, 3.75, ww, 2.5, color=it.ink, corners=(1.25, 1.25, 1.25, 1.25))]
+                    }
+                    Dot => [paint::rect(0.0, 0.0, 10.0, 10.0, color=if pressed() { it.ink } else { 0L }, corners=(5.0, 5.0, 5.0, 5.0))]
+                    Square => [paint::rect(0.0, 0.0, 10.0, 10.0, color=if pressed() { it.ink } else { 0L }, corners=(3.0, 3.0, 3.0, 3.0))]
+                  }
+                }),
+              )
+              .shapes(
+                view::Live::By(fn() -> Array[paint::Shape] {
+                  if pressed() {
+                    return []
+                  }
+                  let ink = item.get().ink
+                  match swatch {
+                    Line => []
+                    Dot => [disc(5.0, 5.0, 4.25, 0L, edge=ink, edge_w=1.5)]
+                    Square => [paint::shape_of([outline([(0.75, 0.75), (9.25, 0.75), (9.25, 9.25), (0.75, 9.25)])], stroke=ink, width=1.5)]
+                  }
+                }),
+              )
+            })
+            let _ = b.box(fn(l : view::View) -> Unit {
+              let _ = l
+              .words(view::Live::By(fn() -> String { item.get().label }), look=view::WordsLook::of(13.0, weight=400, wrap=false))
+              .ink(view::Live::By(fn() -> Int64 { if pressed() { if b.pointed() { p().foreground } else { p().text_secondary } } else { p().text_muted } }))
+              .alpha(view::Live::By(fn() -> Double { if pressed() { 1.0 } else { 0.72 } }))
+              .shrink(view::Live::Is(0.0))
+              .lines(
+                view::Live::By(fn() -> Array[paint::Line] {
+                  if pressed() {
+                    []
+                  } else {
+                    let w = arc_parts::text_w(item.get().label, 13.0, weight=400, tracking=0.0)
+                    [paint::line([(0.0, 9.5), (w, 9.5)], width=1.0, color=with_alpha(p().text_muted, 0.55))]
+                  }
+                }),
+              )
+            })
+            let _ = b.show(fn() -> Bool { item.get().aside != "" }, fn(a : view::View) -> Unit {
+              let _ = chart_words(a, fn() -> String { item.get().aside }, 13.0, fn() -> Int64 { p().text_muted }, tabular=true)
+            })
+          },
+        )
+      },
+      along_row=true,
+    )
+  })
+}
+
+// ---------------------------------------------------------------- the plot reader
+
+/// What a plot's keyboard asks for: a reading moved by `by` steps, to an end, a page, or let go.
+#derive(Eq)
+pub enum ArcStep {
+  Prev
+  Next
+  Up
+  Down
+  PagePrev
+  PageNext
+  First
+  Last
+  Clear
+  Act
+  Back
+}
+
+/// The step a key asks for (`None`: not a reading key). Left / Right are Prev / Next, Up / Down Up / Down, Page Up /
+/// Page Down a page back / on, Home / End the ends, Escape lets go, Enter / Space act, Backspace goes back a level.
+pub fn step_of(k : view::Key) -> Option[ArcStep] {
+  if k.mods != 0 && k.mods != ui::key_in_shift {
+    return None
+  }
+  let c = k.code
+  if c == ui::key_code_left {
+    Some(Prev)
+  } else if c == ui::key_code_right {
+    Some(Next)
+  } else if c == ui::key_code_up {
+    Some(Up)
+  } else if c == ui::key_code_down {
+    Some(Down)
+  } else if c == ui::key_code_page_up {
+    Some(PagePrev)
+  } else if c == ui::key_code_page_down {
+    Some(PageNext)
+  } else if c == ui::key_code_home {
+    Some(First)
+  } else if c == ui::key_code_end {
+    Some(Last)
+  } else if c == ui::key_escape {
+    Some(Clear)
+  } else if c == ui::key_code_enter || c == ui::key_space {
+    Some(Act)
+  } else if c == ui::key_code_backspace {
+    Some(Back)
+  } else {
+    None
+  }
+}
+
+/// The reading of a plot: an index under the pointer (followed as it moves: `pick(x, y)` says which, -1 none) or set
+/// by the keyboard (`keyed`), the pointer winning while it is over the plot.
+pub struct Reader {
+  pub keyed : signals::Signal[Int]
+  hovered : () -> Int
+}
+
+/// The index read now (-1: none), followed.
+pub fn Reader::at(self : Reader) -> Int {
+  let h = (self.hovered)()
+  if h >= 0 { h } else { self.keyed.get() }
+}
+
+/// Whether the pointer is reading (not the keyboard).
+pub fn Reader::by_pointer(self : Reader) -> Bool {
+  (self.hovered)() >= 0
+}
+
+/// Make `plot` a reader: focusable (keyboard focus draws Arc's focus ring around it, `radius` its corner), its pointer
+/// picked by `pick` (in the plot's own points; -1 where nothing is), its keys handed to `step` (which says the next
+/// keyed index, or None where the key is not taken) and what a screen reader is told by `said` (role and words).
+/// `pointer`: whether the pointer reads it (false: keys only).
+pub fn reader(
+  plot : view::View,
+  pick : (Double, Double) -> Int,
+  step : (ArcStep, Int, Bool) -> Option[Int],
+  said : () -> view::Said,
+  radius~ : Double = 12.0,
+  pointer~ : Bool = true,
+  focusable~ : () -> Bool = fn() -> Bool { true },
+) -> Reader {
+  let keyed = signals::signal(-1)
+  let hovered = if pointer {
+    fn() -> Int { plot.pointer_piece(pick) }
+  } else {
+    fn() -> Int { -1 }
+  }
+  let r = Reader::{ keyed, hovered }
+  let _ = plot
+  .focusable(view::Live::By(focusable), keys=0)
+  .says(view::Live::By(fn() -> Option[view::Said] { Some(said()) }))
+  .on_key(fn(k : view::Key) -> Bool {
+    if !plot.focused() {
+      return false
+    }
+    match step_of(k) {
+      Some(s) => {
+        let shift = k.mods == ui::key_in_shift
+        match step(s, keyed.untracked(), shift) {
+          Some(i) => {
+            keyed.set(i)
+            true
+          }
+          None => false
+        }
+      }
+      None => false
+    }
+  })
+  arc_parts::focus_outline(plot, fn() -> Bool { plot.focus_shown() }, fn() -> Double { radius })
+  // Focus leaving lets the keyboard's reading go.
+  plot.reacts(fn() -> Bool { plot.focused() }, fn(f : Bool) -> Unit { if !f { keyed.set(-1) } }, at_start=false)
+  r
+}
+
+/// The common index walk over `n` points: Prev / Next one, pages of `page`, ends, Escape lets go (-1). From rest
+/// (`cur` -1) Next and Prev start at `rest_start` (the latest point by default).
+pub fn walk(s : ArcStep, cur : Int, n : Int, page~ : Int = 0, rest_start~ : Int = -2, wrap~ : Bool = false) -> Option[Int] {
+  if n <= 0 {
+    return match s {
+      Clear => Some(-1)
+      _ => None
+    }
+  }
+  let pg = if page > 0 { page } else { arc_parts::imax(1, (n.to_double() / 6.0).round().to_int()) }
+  let start = if rest_start == -2 { n - 1 } else { clampi(rest_start, n) }
+  match s {
+    Prev | Up =>
+    if cur < 0 {
+      Some(start)
+    } else if cur == 0 && wrap {
+      Some(n - 1)
+    } else {
+      Some(clampi(cur - 1, n))
+    }
+    Next | Down =>
+    if cur < 0 {
+      Some(start)
+    } else if cur == n - 1 && wrap {
+      Some(0)
+    } else {
+      Some(clampi(cur + 1, n))
+    }
+    PagePrev => Some(clampi(if cur < 0 { start } else { cur - pg }, n))
+    PageNext => Some(clampi(if cur < 0 { start } else { cur + pg }, n))
+    First => Some(0)
+    Last => Some(n - 1)
+    Clear => Some(-1)
+    Act | Back => None
+  }
+}
+
+/// The index of the x nearest `x` among `xs` (ascending), -1 when empty.
+pub fn nearest_x(xs : Array[Double], x : Double) -> Int {
+  match headless_core::bisect_sorted(xs, x) {
+    Some(i) => i
+    None => -1
+  }
+}
+
+/// The figure every chart is built in: a column named `label` (a group whose description is `summary()`), `gap`
+/// between its parts.
+pub fn figure(parent : view::View, label : () -> String, summary : () -> String, gap~ : Double = 16.0, loc~ : String = "", make : (view::View) -> Unit) -> view::View {
+  parent.box(loc=loc, fn(f : view::View) -> Unit {
+    let _ = f
+    .gap(view::Live::Is(gap))
+    .min_width(view::Live::Is(Some(0.0)))
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Group, label=label(), description=summary())) }))
+    make(f)
+  })
+}
+
+/// A message in the middle of a plot (no data, loading): 13 pt muted.
+pub fn plot_message(plot : view::View, shown : () -> Bool, text : () -> String) -> Unit {
+  let _ = plot.show(shown, fn(m : view::View) -> Unit {
+    let _ = m.over(view::Live::Is(true)).center().points(view::Live::Is(false))
+    let _ = chart_words(m, text, 13.0, fn() -> Int64 { chart_pal(m).text_muted })
+  })
+}
+
+/// A polite live region in `parent` reading `text()` as it changes (nothing drawn).
+pub fn live_region(parent : view::View, text : () -> String) -> Unit {
+  let _ = parent.box(fn(s : view::View) -> Unit {
+    let _ = s
+    .size(1.0, 1.0)
+    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+    .points(view::Live::Is(false))
+    .says(view::Live::By(fn() -> Option[view::Said] {
+      let t = text()
+      if t == "" { None } else { Some(view::said(view::Role::Status, label=t)) }
+    }))
+  })
+}
+
+// ---------------------------------------------------------------- dates
+
+/// A day in milliseconds.
+pub let day_ms : Double = 86400000.0
+
+/// The UTC calendar date of `ms` (epoch milliseconds): (year, month 1 … 12, day 1 … 31).
+pub fn ymd_of(ms : Double) -> (Int, Int, Int) {
+  // days since 1970-01-01, then the civil date (Howard Hinnant's algorithm)
+  let z0 = (finite(ms) / day_ms).floor().to_int() + 719468
+  let era = (if z0 >= 0 { z0 } else { z0 - 146096 }) / 146097
+  let doe = z0 - era * 146097
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  let y = yoe + era * 400
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  let mp = (5 * doy + 2) / 153
+  let d = doy - (153 * mp + 2) / 5 + 1
+  let m = if mp < 10 { mp + 3 } else { mp - 9 }
+  (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Epoch milliseconds of the UTC date `y`-`m`-`d`.
+pub fn date_ms(y : Int, m : Int, d : Int) -> Double {
+  let yy = if m <= 2 { y - 1 } else { y }
+  let era = (if yy >= 0 { yy } else { yy - 399 }) / 400
+  let yoe = yy - era * 400
+  let mp = if m > 2 { m - 3 } else { m + 9 }
+  let doy = (153 * mp + 2) / 5 + d - 1
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  (era * 146097 + doe - 719468).to_double() * day_ms
+}
+
+/// The month's short English name (1 … 12).
+pub fn month_short(m : Int) -> String {
+  let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+  names[clampi(m - 1, 12)]
+}
+
+/// `ms` as "Jun 23, 2026".
+pub fn fmt_date(ms : Double) -> String {
+  let (y, m, d) = ymd_of(ms)
+  month_short(m) + " " + d.to_string() + ", " + y.to_string()
+}
+
+/// `ms` as "Jun 23".
+pub fn fmt_day(ms : Double) -> String {
+  let (_y, m, d) = ymd_of(ms)
+  month_short(m) + " " + d.to_string()
+}

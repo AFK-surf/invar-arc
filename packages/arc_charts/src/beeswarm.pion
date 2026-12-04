@@ -1,0 +1,711 @@
+// Beeswarm: every item of a distribution as a dot, packed without overlap along one axis (linear or log), each dot
+// in its category's series hue, optionally split into rows by an attribute. Packing is deterministic: dots go in
+// value order, each at the nearest free offset from its row's centre line, the radius shrinking (down to 1.4 pt) until
+// the densest row fits its band. Switching the metric or the rows sends every dot to its new place in one morph; a
+// hidden category's dots shrink away and the rest re-pack. Drag across the plot (or Shift + ←/→) to brush a range:
+// dots outside it fade and the live line above the plot speaks for the brushed items. The pointer reads the nearest
+// dot within 24 pt; ←/→ walk the dots in value order, ↑/↓ the nearest dot in the row above or below, Home / End,
+// Escape clears the dot and the brush. Reduced motion places dots at once. Nothing reads the clock at rest.
+
+import "arc_parts"
+import "arc_tokens"
+import "dmath"
+import "headless_core"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// One dot: `id`, `label`, its `category`, its values by metric key and its attributes by group key.
+#derive(Eq)
+pub struct ArcSwarmItem {
+  pub id : String
+  pub label : String
+  pub category : String
+  pub values : Array[(String, Double)]
+  pub groups : Array[(String, String)]
+}
+
+/// A beeswarm item.
+pub fn swarm_item(id : String, label : String, category : String, values : Array[(String, Double)], groups~ : Array[(String, String)] = []) -> ArcSwarmItem {
+  ArcSwarmItem::{ id, label, category, values, groups }
+}
+
+fn ArcSwarmItem::value(self : ArcSwarmItem, key : String) -> Double {
+  for kv in self.values {
+    if kv.0 == key {
+      return finite(kv.1)
+    }
+  }
+  0.0
+}
+
+fn ArcSwarmItem::group(self : ArcSwarmItem, key : String) -> String {
+  for kv in self.groups {
+    if kv.0 == key {
+      return kv.1
+    }
+  }
+  ""
+}
+
+/// A measure the x axis can show: `key`, `label`, a log scale or not, and its formats.
+pub struct ArcSwarmMetric {
+  pub key : String
+  pub label : String
+  pub log : Bool
+  pub format : (Double) -> String
+  pub format_tick : (Double) -> String
+}
+
+/// A beeswarm metric.
+pub fn swarm_metric(key : String, label : String, log~ : Bool = false, format~ : (Double) -> String = fn(v : Double) -> String { fmt_grouped(v) }, format_tick~ : (Double) -> String = fmt_compact) -> ArcSwarmMetric {
+  ArcSwarmMetric::{ key, label, log, format, format_tick }
+}
+
+/// A category: `key`, `label`, its colour (0: by order).
+#derive(Eq)
+pub struct ArcSwarmCategory {
+  pub key : String
+  pub label : String
+  pub color : Int64
+}
+
+/// A beeswarm category.
+pub fn swarm_category(key : String, label : String, color~ : Int64 = 0L) -> ArcSwarmCategory {
+  ArcSwarmCategory::{ key, label, color }
+}
+
+/// Offsets from a centre line for dots at `xs` (in value order or not) of radius `r` so none overlap: each, in order of
+/// x, at the free offset nearest the line (0, then ±2r steps searched finely).
+pub fn swarm_pack(xs : Array[Double], r : Double) -> Array[Double] {
+  let n = xs.length()
+  let order : Array[Int] = []
+  for i in 0..<n {
+    order.push(i)
+  }
+  headless_core::array_sort_by(order, fn(a : Int, b : Int) -> Int { if xs[a] < xs[b] { -1 } else if xs[a] > xs[b] { 1 } else { a - b } })
+  let ys : Array[Double] = []
+  for _i in 0..<n {
+    ys.push(0.0)
+  }
+  let placed : Array[Int] = []
+  let d2 = 4.0 * r * r
+  let mut start = 0
+  for i in order {
+    // only dots within 2r in x can collide
+    while start < placed.length() && xs[placed[start]] < xs[i] - 2.0 * r {
+      start = start + 1
+    }
+    let near : Array[Int] = []
+    for k in start..<placed.length() {
+      near.push(placed[k])
+    }
+    let free = fn(y : Double) -> Bool {
+      for j in near {
+        let dx = xs[i] - xs[j]
+        let dy = y - ys[j]
+        if dx * dx + dy * dy < d2 - 0.0001 {
+          return false
+        }
+      }
+      true
+    }
+    // candidates: 0 and the touching offsets above / below each near dot, nearest first
+    let cands : Array[Double] = [0.0]
+    for j in near {
+      let dx = xs[i] - xs[j]
+      let h = (d2 - dx * dx).sqrt()
+      cands.push(ys[j] + h)
+      cands.push(ys[j] - h)
+    }
+    headless_core::array_sort_by(cands, fn(a : Double, b : Double) -> Int { if a.abs() < b.abs() { -1 } else if a.abs() > b.abs() { 1 } else if a > b { -1 } else if a < b { 1 } else { 0 } })
+    let mut y = 0.0
+    for c in cands {
+      if free(c) {
+        y = c
+        break
+      }
+    }
+    ys[i] = y
+    // keep `placed` in x order
+    placed.push(i)
+  }
+  ys
+}
+
+/// A beeswarm in `parent`.
+pub fn beeswarm_node(
+  parent : view::View,
+  data : () -> Array[ArcSwarmItem],
+  metrics : Array[ArcSwarmMetric],
+  metric : () -> String,
+  categories : () -> Array[ArcSwarmCategory],
+  label : () -> String,
+  group_by~ : () -> String = fn() -> String { "" },
+  brush? : () -> Option[(Double, Double)],
+  on_brush_change~ : (Option[(Double, Double)], Array[ArcSwarmItem]) -> Unit = fn(_r : Option[(Double, Double)], _s : Array[ArcSwarmItem]) -> Unit { () },
+  hidden_categories? : () -> Array[String],
+  default_hidden_categories~ : Array[String] = [],
+  on_hidden_categories_change~ : (Array[String]) -> Unit = fn(_h : Array[String]) -> Unit { () },
+  summarize? : (Array[ArcSwarmItem], Bool) -> String,
+  height~ : Double = 340.0,
+  empty_label~ : String = "Nothing to show",
+  loc~ : String = "",
+) -> view::View {
+  let met = fn() -> ArcSwarmMetric {
+    let k = metric()
+    for m in metrics {
+      if m.key == k {
+        return m
+      }
+    }
+    if metrics.length() > 0 { metrics[0] } else { swarm_metric(k, k) }
+  }
+  let own_hidden = signals::signal(default_hidden_categories)
+  let hidden_now = fn() -> Array[String] {
+    match hidden_categories {
+      Some(h) => h()
+      None => own_hidden.get()
+    }
+  }
+  let toggle = fn(k : String) -> Unit {
+    let cur = signals::untracked(hidden_now)
+    let next : Array[String] = []
+    let mut was = false
+    for h in cur {
+      if h == k {
+        was = true
+      } else {
+        next.push(h)
+      }
+    }
+    if !was {
+      next.push(k)
+    }
+    if hidden_categories is None {
+      own_hidden.set(next)
+    }
+    on_hidden_categories_change(next)
+  }
+  let own_brush : signals::Signal[Option[(Double, Double)]] = signals::signal(None)
+  let brush_now = fn() -> Option[(Double, Double)] {
+    match brush {
+      Some(b) => b()
+      None => own_brush.get()
+    }
+  }
+  let shown_items = fn() -> Array[ArcSwarmItem] {
+    let h = hidden_now()
+    let out : Array[ArcSwarmItem] = []
+    for it in data() {
+      if !h.contains(it.category) {
+        out.push(it)
+      }
+    }
+    out
+  }
+  let in_brush = fn(it : ArcSwarmItem) -> Bool {
+    match brush_now() {
+      Some((a, b)) => {
+        let v = it.value(met().key)
+        v >= arc_parts::dmin(a, b) && v <= arc_parts::dmax(a, b)
+      }
+      None => true
+    }
+  }
+  let brushed = fn() -> Array[ArcSwarmItem] {
+    let out : Array[ArcSwarmItem] = []
+    for it in shown_items() {
+      if in_brush(it) {
+        out.push(it)
+      }
+    }
+    out
+  }
+  let set_brush = fn(b : Option[(Double, Double)]) -> Unit {
+    if brush is None {
+      own_brush.set(b)
+    }
+    on_brush_change(b, signals::untracked(brushed))
+  }
+  let line = fn() -> String {
+    let items = brushed()
+    let is_brushed = brush_now() is Some(_)
+    match summarize {
+      Some(f) => f(items, is_brushed)
+      None => {
+        let m = met()
+        let mut total = 0.0
+        for it in items {
+          total = total + it.value(m.key)
+        }
+        "\{items.length()} items" + (if is_brushed { " in range" } else { "" }) + ", " + m.format(total) + " " + m.label
+      }
+    }
+  }
+  figure(parent, label, line, gap=12.0, loc=loc, fn(fig : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { chart_pal(fig) }
+    let cat_ink = fn(key : String) -> Int64 {
+      for i, c in categories() {
+        if c.key == key {
+          return if c.color != 0L { c.color } else { series_ink(p(), i) }
+        }
+      }
+      p().text_muted
+    }
+    let _ = legend(
+      fig,
+      fn() -> Array[LegendItem] {
+        let out : Array[LegendItem] = []
+        for c in categories() {
+          let mut n = 0
+          for it in data() {
+            if it.category == c.key {
+              n = n + 1
+            }
+          }
+          out.push(legend_item(c.key, c.label, cat_ink(c.key), aside=n.to_string()))
+        }
+        out
+      },
+      fn(k : String) -> Bool { !hidden_now().contains(k) },
+      toggle,
+      swatch=ArcSwatch::Dot,
+    )
+    let _ = fig.box(fn(ro : view::View) -> Unit {
+      let _ = ro.height(view::Live::Is(Some(20.0)))
+      let _ = chart_words(ro, line, 13.0, fn() -> Int64 { p().text_secondary }, tabular=true)
+      live_region(ro, line)
+    })
+    let _ = fig.by_room(fn(plot : view::View, room : view::Room) -> Unit {
+      let axis_h = 28.0
+      let ph = height - axis_h
+      let _ = plot.height(view::Live::Is(Some(height)))
+      let w = fn() -> Double { arc_parts::dmax(room.width(), 1.0) }
+      // The x scale: linear or log10 over the data with a little room.
+      let range = fn() -> (Double, Double) {
+        let m = met()
+        let mut lo = 0.0
+        let mut hi = 1.0
+        let mut seen = false
+        for it in data() {
+          let v = it.value(m.key)
+          if !m.log || v > 0.0 {
+            let t = if m.log { dmath::log10(v) } else { v }
+            if !seen || t < lo {
+              lo = t
+            }
+            if !seen || t > hi {
+              hi = t
+            }
+            seen = true
+          }
+        }
+        if hi <= lo {
+          (lo - 1.0, hi + 1.0)
+        } else {
+          let pad = (hi - lo) * 0.06
+          (lo - pad, hi + pad)
+        }
+      }
+      let to_t = fn(v : Double) -> Double {
+        if met().log { if v > 0.0 { dmath::log10(v) } else { range().0 } } else { v }
+      }
+      let x_of = fn(v : Double) -> Double {
+        let (lo, hi) = range()
+        safe_div(to_t(v) - lo, hi - lo) * w()
+      }
+      let v_of = fn(x : Double) -> Double {
+        let (lo, hi) = range()
+        let t = lo + x / w() * (hi - lo)
+        if met().log { dmath::pow(10.0, t) } else { t }
+      }
+      let rows = fn() -> Array[String] {
+        let g = group_by()
+        if g == "" {
+          return [""]
+        }
+        let out : Array[String] = []
+        for it in data() {
+          let k = it.group(g)
+          if !out.contains(k) {
+            out.push(k)
+          }
+        }
+        out
+      }
+      // The packed layout: each item's (x, y, radius share 0 or 1), the radius.
+      let layout = fn() -> (Array[Double], Double) {
+        let items = data()
+        let h = hidden_now()
+        let rs = rows()
+        let band = ph / arc_parts::imax(1, rs.length()).to_double()
+        let g = group_by()
+        let mut r = arc_parts::clampd(w() / 120.0, 1.4, 4.5)
+        let mut out : Array[Double] = []
+        let mut tries = 0
+        while tries < 12 {
+          out = []
+          for _i in 0..<(items.length() * 3) {
+            out.push(0.0)
+          }
+          let mut fits = true
+          for ri, rk in rs {
+            let idx : Array[Int] = []
+            let xs : Array[Double] = []
+            for i, it in items {
+              if (g == "" || it.group(g) == rk) && !h.contains(it.category) {
+                idx.push(i)
+                xs.push(x_of(it.value(met().key)))
+              }
+            }
+            let ys = swarm_pack(xs, r + 0.5)
+            let mid = band * (ri.to_double() + 0.5)
+            for k, i in idx {
+              out[3 * i] = xs[k]
+              out[3 * i + 1] = mid + ys[k]
+              out[3 * i + 2] = 1.0
+              if ys[k].abs() + r > band * 0.5 {
+                fits = false
+              }
+            }
+          }
+          // hidden dots shrink where they stand
+          for i, it in items {
+            if h.contains(it.category) || out[3 * i + 2] == 0.0 {
+              out[3 * i] = x_of(it.value(met().key))
+              let ri = if g == "" { 0 } else {
+                let mut k = 0
+                for j, rk in rs {
+                  if rk == it.group(g) {
+                    k = j
+                  }
+                }
+                k
+              }
+              out[3 * i + 1] = band * (ri.to_double() + 0.5)
+            }
+          }
+          if fits || r <= 1.4 {
+            break
+          }
+          r = arc_parts::dmax(1.4, r * 0.85)
+          tries = tries + 1
+        }
+        (out, r)
+      }
+      let shown = follow(plot, fn() -> Array[Double] { layout().0 })
+      let radius = fn() -> Double { layout().1 }
+      let pick = fn(x : Double, y : Double) -> Int {
+        let pos = signals::untracked(fn() -> Array[Double] { shown.now(plot) })
+        let mut best = -1
+        let mut bd = 24.0 * 24.0
+        for i in 0..<(pos.length() / 3) {
+          if pos[3 * i + 2] > 0.5 {
+            let dx = pos[3 * i] - x
+            let dy = pos[3 * i + 1] - y
+            let d = dx * dx + dy * dy
+            if d < bd {
+              bd = d
+              best = i
+            }
+          }
+        }
+        best
+      }
+      let anchor : signals::Ref[Double] = ui::ref_new(0.0)
+      let rd_ref : signals::Ref[Option[Reader]] = ui::ref_new(None)
+      let rd = reader(
+        plot,
+        pick,
+        fn(s : ArcStep, cur : Int, shift : Bool) -> Option[Int] {
+          let items = signals::untracked(data)
+          let h = signals::untracked(hidden_now)
+          let m = signals::untracked(met)
+          let order : Array[Int] = []
+          for i, it in items {
+            if !h.contains(it.category) {
+              order.push(i)
+            }
+          }
+          headless_core::array_sort_by(order, fn(a : Int, b : Int) -> Int {
+            let va = items[a].value(m.key)
+            let vb = items[b].value(m.key)
+            if va < vb { -1 } else if va > vb { 1 } else { a - b }
+          })
+          let mut pos = -1
+          for k, i in order {
+            if i == cur {
+              pos = k
+            }
+          }
+          match s {
+            Clear => {
+              set_brush(None)
+              Some(-1)
+            }
+            Up | Down => {
+              if cur < 0 {
+                return Some(if order.length() > 0 { order[0] } else { -1 })
+              }
+              let lay = signals::untracked(fn() -> Array[Double] { layout().0 })
+              let band = ph / arc_parts::imax(1, signals::untracked(rows).length()).to_double()
+              let ty = lay[3 * cur + 1] + (if s == Up { -band } else { band })
+              let tx = lay[3 * cur]
+              let mut best = cur
+              let mut bd = 1.0e300
+              for i in order {
+                let dy = (lay[3 * i + 1] - ty).abs()
+                if dy < band * 0.5 {
+                  let d = (lay[3 * i] - tx).abs() + dy
+                  if d < bd {
+                    bd = d
+                    best = i
+                  }
+                }
+              }
+              Some(best)
+            }
+            _ =>
+            match walk(s, pos, order.length(), rest_start=0) {
+              Some(k) => {
+                let i = if k < 0 { -1 } else { order[k] }
+                if shift && i >= 0 && (s == Prev || s == Next) {
+                  if pos < 0 || signals::untracked(brush_now) is None {
+                    anchor.v = if cur >= 0 { items[cur].value(m.key) } else { items[i].value(m.key) }
+                  }
+                  set_brush(Some((anchor.v, items[i].value(m.key))))
+                }
+                Some(i)
+              }
+              None => None
+            }
+          }
+        },
+        fn() -> view::Said {
+          let at = match rd_ref.v {
+            Some(r) => r.at()
+            None => -1
+          }
+          let items = data()
+          let value = if at >= 0 && at < items.length() {
+            let it = items[at]
+            let mut cat = it.category
+            for c in categories() {
+              if c.key == it.category {
+                cat = c.label
+              }
+            }
+            it.label + ", " + met().format(it.value(met().key)) + ", " + cat + (if group_by() == "" { "" } else { ", " + it.group(group_by()) })
+          } else {
+            ""
+          }
+          view::said(view::Role::Group, label=label(), value=value)
+        },
+        radius=8.0,
+      )
+      rd_ref.v = Some(rd)
+      // Dragging across the plot brushes a range.
+      let drag_from : signals::Ref[Double] = ui::ref_new(0.0)
+      let _ = plot.on_drag(fn(d : view::Drag) -> Unit {
+        match d.kind {
+          view::DragIs::Down => drag_from.v = d.x
+          view::DragIs::Moved =>
+          if (d.x - drag_from.v).abs() > 4.0 {
+            set_brush(Some((signals::untracked(fn() -> Double { v_of(drag_from.v) }), signals::untracked(fn() -> Double { v_of(d.x) }))))
+          }
+          _ => ()
+        }
+      })
+      let _ = layer(plot, fn(g : view::View) -> Unit {
+        let _ = g
+        .lines(
+          view::Live::By(fn() -> Array[paint::Line] {
+            let out : Array[paint::Line] = []
+            let m = met()
+            let (lo, hi) = range()
+            let ticks = if m.log {
+              let t : Array[Double] = []
+              let mut e = lo.ceil()
+              while e <= hi {
+                t.push(dmath::pow(10.0, e))
+                e = e + 1.0
+              }
+              t
+            } else {
+              ticks_of(headless_core::LinearScale::new(lo, hi, 0.0, 1.0), count=5)
+            }
+            for t in ticks {
+              let x = x_of(t).round() + 0.5
+              out.push(paint::line([(x, 0.0), (x, ph)], width=1.0, color=p().border_subtle))
+            }
+            let rs = rows()
+            if rs.length() > 1 {
+              for k in 1..<rs.length() {
+                let y = (ph / rs.length().to_double() * k.to_double()).round() + 0.5
+                out.push(paint::line([(0.0, y), (room.width(), y)], width=1.0, color=p().border))
+              }
+            }
+            out.push(paint::line([(0.0, ph + 0.5), (room.width(), ph + 0.5)], width=1.0, color=p().border_strong))
+            out
+          }),
+        )
+        .shapes(
+          view::Live::By(fn() -> Array[paint::Shape] {
+            match brush_now() {
+              Some((a, b)) => {
+                let x0 = x_of(arc_parts::dmin(a, b))
+                let x1 = x_of(arc_parts::dmax(a, b))
+                [paint::shape_of([outline([(x0, 0.0), (x1, 0.0), (x1, ph), (x0, ph)])], fill=with_alpha(p().accent, 0.08), stroke=with_alpha(p().accent, 0.45), width=1.0)]
+              }
+              None => []
+            }
+          }),
+        )
+      })
+      let _ = layer(plot, fn(dl : view::View) -> Unit {
+        let _ = dl.shapes(
+          view::Live::By(fn() -> Array[paint::Shape] {
+            let pos = shown.now(dl)
+            let items = data()
+            let r = radius()
+            let a = rd.at()
+            let out : Array[paint::Shape] = []
+            for i, it in items {
+              if 3 * i + 2 < pos.length() {
+                let k = pos[3 * i + 2]
+                if k > 0.02 {
+                  let ink = cat_ink(it.category)
+                  let al = if in_brush(it) { 1.0 } else { 0.2 }
+                  out.push(disc(pos[3 * i], pos[3 * i + 1], r * k, with_alpha(ink, al)))
+                }
+              }
+            }
+            if a >= 0 && 3 * a + 1 < pos.length() && a < items.length() {
+              out.push(disc(pos[3 * a], pos[3 * a + 1], r + 3.0, 0L, edge=cat_ink(items[a].category), edge_w=1.5))
+            }
+            out
+          }),
+        )
+      })
+      // Row labels and the axis ticks.
+      let _ = layer(plot, fn(lb : view::View) -> Unit {
+        lb.each_of(
+          fn() -> Array[(Int, String)] {
+            let rs = rows()
+            let out : Array[(Int, String)] = []
+            if rs.length() > 1 {
+              for k, r in rs {
+                out.push((k, r))
+              }
+            }
+            out
+          },
+          fn(row : view::View, it : (Int, String)) -> Unit {
+            let _ = words_at(row, fn() -> String { it.1 }, fn() -> (Double, Double) { (0.0, ph / rows().length().to_double() * it.0.to_double() + 10.0) }, ink=fn() -> Int64 { p().text_secondary })
+          },
+        )
+        lb.each_of(
+          fn() -> Array[Double] {
+            let m = met()
+            let (lo, hi) = range()
+            if data().length() == 0 {
+              return []
+            }
+            if m.log {
+              let t : Array[Double] = []
+              let mut e = lo.ceil()
+              while e <= hi {
+                t.push(dmath::pow(10.0, e))
+                e = e + 1.0
+              }
+              t
+            } else {
+              ticks_of(headless_core::LinearScale::new(lo, hi, 0.0, 1.0), count=5)
+            }
+          },
+          fn(row : view::View, t : Double) -> Unit {
+            let _ = words_at(row, fn() -> String { met().format_tick(t) }, fn() -> (Double, Double) { (x_of(t), ph + 14.0) }, ink=fn() -> Int64 { p().text_muted }, h=Middle, tabular=true)
+          },
+        )
+      })
+      plot_message(plot, fn() -> Bool { shown_items().length() == 0 }, fn() -> String { empty_label })
+      let _ = tooltip(
+        plot,
+        fn() -> Bool { rd.at() >= 0 },
+        fn() -> String {
+          let a = rd.at()
+          let items = data()
+          if a >= 0 && a < items.length() { items[a].label } else { "" }
+        },
+        fn() -> Array[TipRow] {
+          let a = rd.at()
+          let items = data()
+          if a < 0 || a >= items.length() {
+            return []
+          }
+          let it = items[a]
+          let out : Array[TipRow] = []
+          for m in metrics {
+            out.push(tip_row(m.label, m.format(it.value(m.key))))
+          }
+          out
+        },
+        fn(tw : Double, th : Double) -> (Double, Double) {
+          let a = rd.at()
+          let pos = shown.now(plot)
+          if a < 0 || 3 * a + 1 >= pos.length() {
+            return (0.0, 0.0)
+          }
+          tip_place(pos[3 * a], pos[3 * a + 1], tw, th, room.width(), ph)
+        },
+      )
+    })
+  })
+}
+
+/// `<Beeswarm label="Customers by MRR" data={items} metrics={[swarm_metric("mrr", "MRR", log=true)]} metric="mrr" categories={[...]} />`
+pub fn Beeswarm(
+  parent : view::View,
+  into data~ : view::Live[Array[ArcSwarmItem]] = .Is([]),
+  data_by? : () -> Array[ArcSwarmItem],
+  metrics~ : Array[ArcSwarmMetric] = [],
+  into metric~ : view::Live[String] = .Is(""),
+  metric_by? : () -> String,
+  into categories~ : view::Live[Array[ArcSwarmCategory]] = .Is([]),
+  categories_by? : () -> Array[ArcSwarmCategory],
+  into label~ : view::Live[String] = .Is(""),
+  label_by? : () -> String,
+  into group_by~ : view::Live[String] = .Is(""),
+  group_by_by? : () -> String,
+  brush_by? : () -> Option[(Double, Double)],
+  on_brush_change~ : (Option[(Double, Double)], Array[ArcSwarmItem]) -> Unit = fn(_r : Option[(Double, Double)], _s : Array[ArcSwarmItem]) -> Unit { () },
+  hidden_categories_by? : () -> Array[String],
+  default_hidden_categories~ : Array[String] = [],
+  on_hidden_categories_change~ : (Array[String]) -> Unit = fn(_h : Array[String]) -> Unit { () },
+  summarize? : (Array[ArcSwarmItem], Bool) -> String,
+  height~ : Double = 340.0,
+  empty_label~ : String = "Nothing to show",
+  loc~ : String = "",
+) -> view::View {
+  beeswarm_node(
+    parent,
+    arc_parts::live_getter(data, data_by),
+    metrics,
+    arc_parts::live_getter(metric, metric_by),
+    arc_parts::live_getter(categories, categories_by),
+    arc_parts::live_getter(label, label_by),
+    group_by=arc_parts::live_getter(group_by, group_by_by),
+    brush?=brush_by,
+    on_brush_change=on_brush_change,
+    hidden_categories?=hidden_categories_by,
+    default_hidden_categories=default_hidden_categories,
+    on_hidden_categories_change=on_hidden_categories_change,
+    summarize?=summarize,
+    height=height,
+    empty_label=empty_label,
+    loc=loc,
+  )
+}
