@@ -6,23 +6,37 @@ A multi-style component library for [Invar](https://github.com/AFK-surf/invar), 
 renderer. Nothing is ported from web sources: each component is rebuilt from its published interaction, keyboard,
 accessibility and motion specification.
 
-**Status: 259 / 259 components (100 %).** Every category is complete: Actions 20 / 20, Text 5 / 5,
-Feedback 12 / 12, Disclosure 17 / 17, Inputs 43 / 43 (inputs, pickers and the rich text editor) and Data 44 / 44
-(data display and charts), and Special 118 / 118 (`SlotText`, 30 AI components, 30 AI, growth and diagram components, 15 effects, 32 navigation, glass, gallery and motion surfaces, 3 components in real 3D perspective, 5 GPU shader components and 2 microphone components). Every component is tracked in
-[`catalog/components.json`](catalog/components.json) (summary in [`catalog.json`](catalog.json) and
-[`llms.txt`](llms.txt)). The workspace is nineteen micro-packages with 877 `ui::Tester` unit tests (keyboard, pointer,
-state, disabled paths and Invar's craft audit, light and dark), plus the offscreen evidence package `arc_shots`.
+![The showcase, light](shots/showcase-light.png)
+
+![The showcase, dark](shots/showcase-dark.png)
+
+The pictures above are the showcase (`packages/arc_showcase`), drawn at 2x by Invar's native renderer: the seven
+categories with a search over every component, a theme console (light / dark, 8 accents, compact / comfortable
+density, reduced motion) that drives the whole page, live components of each category and the index of all 259. Run
+it with `$PIONC run packages/arc_showcase_app`.
+
+**Status: 259 / 259 components (100 %).** Every category is complete: Actions 20 / 20, Inputs 43 / 43 (inputs,
+pickers and the rich text editor), Disclosure 17 / 17, Feedback 12 / 12, Data 44 / 44 (data display and charts),
+Text 5 / 5, and Special 118 / 118 (`SlotText`, 30 AI components, 30 AI, growth and diagram components, 15 effects, 32
+navigation, glass, gallery and motion surfaces, 3 components in real 3D perspective, 5 GPU shader components and 2
+microphone components). Every component is tracked in [`catalog/components.json`](catalog/components.json) (summary
+in [`catalog.json`](catalog.json) and [`llms.txt`](llms.txt)). The workspace is twenty micro-packages with 888
+`ui::Tester` unit tests (keyboard, pointer, state, disabled paths and Invar's craft audit, light and dark), plus two
+packages outside it that link the native host: the showcase app `arc_showcase_app` and the offscreen evidence package
+`arc_shots`.
 
 | Category | Done | Packages |
 | --- | --- | --- |
 | Actions | 20 / 20 | `arc_actions` |
-| Text | 5 / 5 | `arc_text` |
-| Feedback | 12 / 12 | `arc_feedback` |
-| Disclosure | 17 / 17 | `arc_disclosure` |
 | Inputs | 43 / 43 | `arc_inputs` (21), `arc_pickers` (21), `arc_richtext` (1) |
+| Disclosure | 17 / 17 | `arc_disclosure` |
+| Feedback | 12 / 12 | `arc_feedback` |
 | Data | 44 / 44 | `arc_data` (24), `arc_charts` (20) |
+| Text | 5 / 5 | `arc_text` |
 | Special | 118 / 118 | `arc_text` (`SlotText`), `arc_ai` (30), `arc_ai_extras` (30), `arc_fx` (15), `arc_surfaces` (32), `arc_showcase_fx` (3), `arc_shaders` (5), `arc_audio` (2) |
 | **All** | **259 / 259 (100 %)** | |
+
+Each wave's overview, drawn by `arc_shots`:
 
 | Light | Dark |
 | --- | --- |
@@ -68,6 +82,8 @@ state, disabled paths and Invar's craft audit, light and dark), plus the offscre
 | [`arc_shaders`](packages/arc_shaders) | Components on custom GPU fragment shaders (`ui::CustomShader`, `ui::ShaderTarget`): `InkFluid`, `GradientMesh`, `BlackHole`, `SpoilerDust` (+ `Spoiler`, `SpoilerText`), `SandText` |
 | [`arc_audio`](packages/arc_audio) | The microphone components on `ui::MicStream`: `VoiceOrb` (+ `VoiceTranscript`, `VoiceControls`, `VoiceMode`), `VoiceRecorder` (+ `voice_message`, `voice_peaks`) |
 | [`arc`](packages/arc) | The facade: every tag behind one import |
+| [`arc_showcase`](packages/arc_showcase) | The showcase page (`showcase_page`, `<ShowcasePage>`): navigation and search over the generated catalogue index, the theme console, live previews per category |
+| [`arc_showcase_app`](packages/arc_showcase_app) | The showcase in a window (outside the workspace: it links the native host) |
 | [`arc_shots`](packages/arc_shots) | Offscreen evidence pictures drawn by Invar's native renderer (outside the workspace: it links the native host) |
 
 Every component is a `*_node` builder plus a PascalCase Pion-JSX tag, themed by the nearest `<ArcProvider>`.
@@ -110,12 +126,22 @@ $PIONC fmt --check && $PIONC check && $PIONC test                         # the 
 python3 scripts/gen_catalog.py --check                                    # catalogue and llms.txt in step
 python3 scripts/gen_palette.py --check                                    # generated palette in step
 python3 scripts/check_hygiene.py                                          # nothing machine-local committed
+$PIONC run packages/arc_showcase_app                                      # the showcase in a window (macOS / Linux)
 ARC_SHOTS_OUT=shots $PIONC run packages/arc_shots                         # every wave's overview, shots/*-{light,dark}.png (macOS / Linux)
+ARC_SHOTS_SET=showcase ARC_SHOTS_OUT=shots $PIONC run packages/arc_shots  # the showcase pictures, shots/showcase-{light,dark}.png
 ARC_SHOTS_SET=w2b-stages ARC_SHOTS_OUT=/tmp/stages $PIONC run packages/arc_shots  # each feedback stage alone, at uiarc.dev's preview size
 ARC_SHOTS_SET=w1a-audit ARC_SHOTS_OUT=/tmp/audit $PIONC run packages/arc_shots   # each wave 1A component alone, for the pixel audit
 ```
 
-See [`AGENTS.md`](AGENTS.md) for the rules every component follows.
+## For agents
+
+- [`llms.txt`](llms.txt) lists every tag with its package, category and reference specification; `catalog.json` is the
+  same in JSON. Both, and the showcase's index (`packages/arc_showcase/src/catalog_gen.pion`), are generated from
+  `catalog/components.json` by `scripts/gen_catalog.py`: edit that file, never the outputs.
+- Import `arc` for every tag or one micro-package; wrap the screen in `<ArcProvider>`; pass getters (`x_by=>{ ... }`)
+  for live values. Every tag has a `*_node(parent, ...)` builder twin.
+- [`AGENTS.md`](AGENTS.md) holds the rules every component follows (specification first, tokens, keys, motion, the
+  gates and the parity method).
 
 ## License
 
