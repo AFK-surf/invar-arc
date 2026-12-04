@@ -1,0 +1,634 @@
+// Signature pad: a signature field with ink that thins as it speeds up, undo and redo (60 states), a wipe to clear,
+// replay, and SVG or point-set export. The pad keeps a 600 / 260 shape at any width (strokes are kept in that space
+// and scale with it): a dashed baseline at 72%, an × before it, the signer under it and "Sign here" over it until the
+// first stroke. Each stroke is a filled outline (`paint::Shape`) whose width follows the nib and the hand's speed. The
+// toolbar: ink colour and nib width (radio groups: the arrows move between them), undo, redo, replay and clear; under
+// it the exports. Keys on the pad: Mod + Z undo, Shift + Mod + Z or Mod + Y redo, Delete / Backspace clear (undo
+// brings it back), Escape stops a replay. Clear sweeps a squeegee edge across the pad as the ink is wiped away
+// (0.56 s); replay redraws the strokes in their own rhythm in about 3.2 s. Reduced motion skips the wipe.
+
+import "arc_actions"
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "headless_core"
+import "icons"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// The pad's own space: strokes are kept in 600 x 260 points.
+pub let pad_width : Double = 600.0
+
+pub let pad_height : Double = 260.0
+
+/// An ink colour.
+#derive(Eq)
+pub enum ArcInk {
+  Black
+  Blue
+  Violet
+}
+
+/// A nib width.
+#derive(Eq)
+pub enum ArcNib {
+  Fine
+  Medium
+  Bold
+}
+
+/// One point of a stroke: where (pad space), when (ms from the stroke's start).
+#derive(Eq)
+pub struct InkPoint {
+  pub x : Double
+  pub y : Double
+  pub t : Double
+}
+
+/// One stroke: its colour, nib and points.
+#derive(Eq)
+pub struct InkStroke {
+  pub color : ArcInk
+  pub nib : ArcNib
+  pub points : Array[InkPoint]
+}
+
+fn nib_width(n : ArcNib) -> Double {
+  match n {
+    Fine => 2.2
+    Medium => 3.4
+    Bold => 5.0
+  }
+}
+
+fn ink_name(c : ArcInk) -> String {
+  match c {
+    Black => "black"
+    Blue => "blue"
+    Violet => "violet"
+  }
+}
+
+fn ink_of(c : ArcInk, p : arc_tokens::ArcPalette) -> Int64 {
+  match c {
+    Black => p.foreground
+    Blue => 0x1F4FB8FFL
+    Violet => 0x6B3FC9FFL
+  }
+}
+
+fn ink_print(c : ArcInk) -> String {
+  match c {
+    Black => "#111111"
+    Blue => "#1F4FB8"
+    Violet => "#6B3FC9"
+  }
+}
+
+/// The outline of `s` scaled by `k` (pad to drawn points), up to its time `upto` (ms; all of it where negative): the
+/// width thins with speed and tapers at the ends.
+pub fn stroke_outline(s : InkStroke, k : Double, upto~ : Double = -1.0) -> Array[Double] {
+  let pts : Array[InkPoint] = []
+  for p in s.points {
+    if upto < 0.0 || p.t <= upto {
+      pts.push(p)
+    }
+  }
+  let n = pts.length()
+  let base = nib_width(s.nib)
+  if n == 0 {
+    return []
+  }
+  if n == 1 {
+    // A dot.
+    let out : Array[Double] = []
+    let r = base * 0.6 * k
+    for i in 0..<12 {
+      let a = i.to_double() * arc_parts::tau / 12.0
+      out.push(pts[0].x * k + r * a.cos())
+      out.push(pts[0].y * k + r * a.sin())
+    }
+    return out
+  }
+  let widths : Array[Double] = []
+  for i in 0..<n {
+    let a = pts[if i == 0 { 0 } else { i - 1 }]
+    let b = pts[if i == 0 { 1 } else { i }]
+    let d = ((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)).sqrt()
+    let dt = arc_parts::dmax(b.t - a.t, 1.0)
+    let speed = d / dt
+    let w = base * arc_parts::clampd(1.25 - speed * 0.35, 0.45, 1.25)
+    let taper = arc_parts::dmin(1.0, arc_parts::dmin(i.to_double() + 1.0, (n - i).to_double()) / 3.0)
+    widths.push(w * (0.55 + 0.45 * taper) * k * 0.5)
+  }
+  let left : Array[Double] = []
+  let right : Array[Double] = []
+  for i in 0..<n {
+    let a = pts[if i == 0 { 0 } else { i - 1 }]
+    let b = pts[if i == n - 1 { n - 1 } else { i + 1 }]
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len = arc_parts::dmax((dx * dx + dy * dy).sqrt(), 0.0001)
+    let nx = -dy / len
+    let ny = dx / len
+    let w = widths[i]
+    left.push(pts[i].x * k + nx * w)
+    left.push(pts[i].y * k + ny * w)
+    right.push(pts[i].x * k - nx * w)
+    right.push(pts[i].y * k - ny * w)
+  }
+  let out = left
+  let m = right.length() / 2
+  for j in 0..<m {
+    let i = m - 1 - j
+    out.push(right[i * 2])
+    out.push(right[i * 2 + 1])
+  }
+  out
+}
+
+/// A standalone SVG of `strokes` cropped to the ink (print ink colours); "" for no strokes.
+pub fn signature_to_svg(strokes : Array[InkStroke]) -> String {
+  if strokes.length() == 0 {
+    return ""
+  }
+  let mut x0 = 1.0e9
+  let mut y0 = 1.0e9
+  let mut x1 = -1.0e9
+  let mut y1 = -1.0e9
+  for s in strokes {
+    for p in s.points {
+      x0 = arc_parts::dmin(x0, p.x)
+      y0 = arc_parts::dmin(y0, p.y)
+      x1 = arc_parts::dmax(x1, p.x)
+      y1 = arc_parts::dmax(y1, p.y)
+    }
+  }
+  let pad = 8.0
+  x0 = x0 - pad
+  y0 = y0 - pad
+  let w = x1 + pad - x0
+  let h = y1 + pad - y0
+  let sb = StringBuilder::new()
+  sb.write_string("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 \{num_text(w)} \{num_text(h)}\" width=\"\{num_text(w)}\" height=\"\{num_text(h)}\">")
+  for s in strokes {
+    let o = stroke_outline(s, 1.0)
+    if o.length() < 6 {
+      continue
+    }
+    sb.write_string("<path fill=\"\{ink_print(s.color)}\" d=\"M")
+    let m = o.length() / 2
+    for i in 0..<m {
+      if i > 0 {
+        sb.write_string(" L")
+      }
+      sb.write_string("\{num_text(o[i * 2] - x0)} \{num_text(o[i * 2 + 1] - y0)}")
+    }
+    sb.write_string(" Z\"/>")
+  }
+  sb.write_string("</svg>")
+  sb.to_string()
+}
+
+/// The points of `strokes` as text, a stroke a line: "x,y,t x,y,t ..." (pad space).
+pub fn signature_points(strokes : Array[InkStroke]) -> String {
+  let sb = StringBuilder::new()
+  for s in strokes {
+    for i in 0..<s.points.length() {
+      let p = s.points[i]
+      if i > 0 {
+        sb.write_string(" ")
+      }
+      sb.write_string("\{num_text(p.x)},\{num_text(p.y)},\{num_text(p.t)}")
+    }
+    sb.write_string("\n")
+  }
+  sb.to_string()
+}
+
+/// A signature pad in `parent`: `on_change` hears the strokes after every change (undo, redo and clear too);
+/// `on_export` hears an export: "svg" with the SVG, "points" with the point set.
+pub fn signature_pad_node(
+  parent : view::View,
+  signer~ : String = "",
+  hint~ : String = "Sign here",
+  default_color~ : ArcInk = ArcInk::Black,
+  default_width~ : ArcNib = ArcNib::Medium,
+  on_change~ : (Array[InkStroke]) -> Unit = fn(_s : Array[InkStroke]) -> Unit { () },
+  on_export~ : (String, String) -> Unit = fn(_k : String, _d : String) -> Unit { () },
+  label~ : String = "Signature pad",
+  loc~ : String = "",
+) -> view::View {
+  let strokes : signals::Signal[Array[InkStroke]] = signals::signal([])
+  let past : Array[Array[InkStroke]] = []
+  let future : Array[Array[InkStroke]] = []
+  let can_undo = signals::signal(false)
+  let can_redo = signals::signal(false)
+  let live : signals::Signal[Option[InkStroke]] = signals::signal(None)
+  let color = signals::signal(default_color)
+  let nib = signals::signal(default_width)
+  let start_at = ui::ref_new(0.0)
+  let replay = motion::NodeWay::new(-1.0)
+  let wipe = motion::NodeWay::new(-1.0)
+  let wiped : signals::Signal[Array[InkStroke]] = signals::signal([])
+  let commit = fn(next : Array[InkStroke]) -> Unit {
+    past.push(strokes.untracked())
+    while past.length() > 60 {
+      let rest : Array[Array[InkStroke]] = []
+      for i in 1..<past.length() {
+        rest.push(past[i])
+      }
+      past.clear()
+      for r in rest {
+        past.push(r)
+      }
+    }
+    future.clear()
+    strokes.set(next)
+    can_undo.set(true)
+    can_redo.set(false)
+    on_change(next)
+  }
+  let undo = fn() -> Unit {
+    if past.length() > 0 {
+      future.push(strokes.untracked())
+      match past.pop() {
+        Some(prev) => {
+          strokes.set(prev)
+          on_change(prev)
+        }
+        None => ()
+      }
+      can_undo.set(past.length() > 0)
+      can_redo.set(true)
+    }
+  }
+  let redo = fn() -> Unit {
+    match future.pop() {
+      Some(next) => {
+        past.push(strokes.untracked())
+        strokes.set(next)
+        on_change(next)
+        can_undo.set(true)
+        can_redo.set(future.length() > 0)
+      }
+      None => ()
+    }
+  }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let _ = root.gap(view::Live::Is(10.0)).fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+    let clear = fn() -> Unit {
+      let was = strokes.untracked()
+      if was.length() == 0 {
+        return
+      }
+      commit([])
+      if !arc_parts::tokens_now(root).motion.reduced {
+        wiped.set(was)
+        wipe.put(0.0)
+        wipe.go(root, 1.0, motion::tween(560.0, ease=ui::Ease::InOut))
+      }
+    }
+    let play = fn() -> Unit {
+      if strokes.untracked().length() > 0 && !arc_parts::tokens_now(root).motion.reduced {
+        replay.put(0.0)
+        replay.go(root, 1.0, motion::tween(3200.0, ease=ui::Ease::Linear))
+      }
+    }
+    // The pad.
+    let pad = root.box(fn(p : view::View) -> Unit {
+      let drawing = fn() -> Bool { live.get() is Some(_) }
+      let w = fn() -> Double {
+        match p.laid_size_told() {
+          Some((pw, _)) => pw
+          None => pad_width
+        }
+      }
+      let k = fn() -> Double { w() / pad_width }
+      let _ = p
+      .fills_across(view::Live::Is(true))
+      .aspect(view::Live::Is(pad_width / pad_height))
+      .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(p).scale.radius_panel }))
+      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(p).palette.surface }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, if drawing() { arc_tokens::tokens(p).palette.border_strong } else { arc_tokens::tokens(p).palette.border }) }))
+      .focusable(view::Live::Is(true))
+      .presses(view::Live::Is(true))
+      .says(
+        view::Live::By(fn() -> Option[view::Said] {
+          let n = strokes.get().length()
+          Some(view::said(view::Role::Image, label="\{label}, \{n} stroke\{if n == 1 { "" } else { "s" }}", description="Mod Z undoes, Shift Mod Z redoes, Delete clears."))
+        }),
+      )
+      .on_drag(
+        fn(d : view::Drag) -> Unit {
+          let kk = k()
+          let pt = InkPoint::{ x: d.x / kk, y: d.y / kk, t: d.at - start_at.v }
+          match d.kind {
+            .Down => {
+              let _ = p.ask_focus()
+              replay.put(-1.0)
+              start_at.v = d.at
+              live.set(Some(InkStroke::{ color: color.untracked(), nib: nib.untracked(), points: [{ ..pt, t: 0.0 }] }))
+            }
+            .Moved =>
+            match live.untracked() {
+              Some(s) => {
+                let pts = s.points.copy()
+                pts.push(pt)
+                live.set(Some({ ..s, points: pts }))
+              }
+              None => ()
+            }
+            _ =>
+            match live.untracked() {
+              Some(s) => {
+                live.set(None)
+                let next = strokes.untracked().copy()
+                next.push(s)
+                commit(next)
+              }
+              None => ()
+            }
+          }
+        },
+        captures=true,
+      )
+      .on_key(fn(key : view::Key) -> Bool {
+        if !p.focused() {
+          return false
+        }
+        let modk = (key.mods & (ui::mod_cmd | ui::mod_ctrl)) != 0
+        let shift = (key.mods & ui::mod_shift_key) != 0
+        if modk && key.code == ui::key_of_char('z') {
+          if shift { redo() } else { undo() }
+          true
+        } else if modk && key.code == ui::key_of_char('y') {
+          redo()
+          true
+        } else if key.mods == 0 && (key.code == ui::key_code_delete || key.code == ui::key_code_backspace) {
+          clear()
+          true
+        } else if key.code == headless_core::key_escape && replay.shown(p) >= 0.0 && replay.goes(p) {
+          replay.put(-1.0)
+          true
+        } else {
+          false
+        }
+      })
+      // The guide: baseline, ×, signer and hint.
+      let s = arc_parts::tokens_now(p).scale
+      let _ = p.box(fn(g : view::View) -> Unit {
+        let _ = g
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .lines(
+          view::Live::By(fn() -> Array[paint::Line] {
+            let ww = w()
+            let hh = ww * pad_height / pad_width
+            let y = hh * 0.72
+            let ink = arc_tokens::tokens(g).palette.border_strong
+            let out : Array[paint::Line] = []
+            let mut x = ww * 0.07
+            while x < ww * 0.93 {
+              out.push(paint::line([(x, y), (arc_parts::dmin(x + 4.0, ww * 0.93), y)], width=1.5, color=ink))
+              x = x + 7.0
+            }
+            // The ×.
+            let cx = ww * 0.07 + 7.0
+            let cy = y - 6.0 - 7.0
+            let m = arc_tokens::tokens(g).palette.text_muted
+            out.push(paint::line([(cx - 5.0, cy - 5.0), (cx + 5.0, cy + 5.0)], width=1.25, color=m))
+            out.push(paint::line([(cx + 5.0, cy - 5.0), (cx - 5.0, cy + 5.0)], width=1.25, color=m))
+            out
+          }),
+        )
+      })
+      if signer != "" {
+        let _ = p.box(fn(t : view::View) -> Unit {
+          let _ = t
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+          .points(view::Live::Is(false))
+          .words(view::Live::Is(signer), look=view::WordsLook::of(s.text_xs, line=s.text_xs * s.leading_body, wrap=false))
+          .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(t).palette.text_muted }))
+          .offset(view::Live::By(fn() -> (Double, Double) { (w() * 0.07, w() * pad_height / pad_width * 0.72 + 8.0) }))
+          .says(view::Live::Is(None))
+        })
+      }
+      let _ = p.box(fn(t : view::View) -> Unit {
+        let shown = arc_parts::eases_to(t, fn() -> Bool { strokes.get().length() == 0 && !drawing() }, ms=200.0)
+        let tw = arc_parts::text_w(hint, s.text_lg, weight=400)
+        let _ = t
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+        .points(view::Live::Is(false))
+        .words(view::Live::Is(hint), look=view::WordsLook::of(s.text_lg, line=s.text_lg * s.leading_body, wrap=false))
+        .width(view::Live::Is(Some(tw + 1.0)))
+        .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(t).palette.text_muted }))
+        .alpha(view::Live::By(shown))
+        .offset(view::Live::By(fn() -> (Double, Double) { ((w() - tw) * 0.5, w() * pad_height / pad_width * 0.72 - 8.0 - s.text_lg * s.leading_body) }))
+        .says(view::Live::Is(None))
+      })
+      // The ink: the strokes (up to the replay's time while it plays), the stroke in hand, and what a wipe takes away.
+      let _ = p.box(fn(ink : view::View) -> Unit {
+        let _ = ink
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .shapes(
+          view::Live::By(fn() -> Array[paint::Shape] {
+            let pal = arc_tokens::tokens(ink).palette
+            let kk = k()
+            let all = strokes.get()
+            let r = replay.shown(ink)
+            let out : Array[paint::Shape] = []
+            // Replay: each stroke its share of the 3.2 s, in its own rhythm.
+            let n = all.length()
+            for i in 0..<n {
+              let st = all[i]
+              let upto = if r < 0.0 || r >= 1.0 {
+                -1.0
+              } else {
+                let share = r * n.to_double() - i.to_double()
+                if share <= 0.0 {
+                  continue
+                }
+                let last = st.points[st.points.length() - 1].t
+                arc_parts::clamp01(share) * arc_parts::dmax(last, 1.0)
+              }
+              let o = stroke_outline(st, kk, upto=upto)
+              if o.length() >= 6 {
+                out.push(paint::shape_of([(o, true)], fill=ink_of(st.color, pal)))
+              }
+            }
+            match live.get() {
+              Some(st) => {
+                let o = stroke_outline(st, kk)
+                if o.length() >= 6 {
+                  out.push(paint::shape_of([(o, true)], fill=ink_of(st.color, pal)))
+                }
+              }
+              None => ()
+            }
+            out
+          }),
+        )
+      })
+      // The wipe: the old ink, cut from the left as a squeegee edge sweeps across.
+      let _ = p.box(fn(wp : view::View) -> Unit {
+        let at = fn() -> Double { wipe.shown(wp) }
+        let _ = wp
+        .over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0)))
+        .points(view::Live::Is(false))
+        .width(view::Live::By(fn() -> Option[Double] { Some(w() * (1.0 - arc_parts::clamp01(at()))) }))
+        .clips(view::Live::Is(true))
+        .laid_nowhere(view::Live::By(fn() -> Bool { at() < 0.0 || at() >= 1.0 }))
+        let _ = wp.box(fn(old : view::View) -> Unit {
+          let _ = old
+          .over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0)))
+          .width(view::Live::By(fn() -> Option[Double] { Some(w()) }))
+          .shapes(
+            view::Live::By(fn() -> Array[paint::Shape] {
+              let pal = arc_tokens::tokens(old).palette
+              let out : Array[paint::Shape] = []
+              for st in wiped.get() {
+                let o = stroke_outline(st, k())
+                if o.length() >= 6 {
+                  out.push(paint::shape_of([(o, true)], fill=ink_of(st.color, pal)))
+                }
+              }
+              out
+            }),
+          )
+        })
+        let _ = wp.box(fn(edge : view::View) -> Unit {
+          let _ = edge
+          .over(view::Live::Is(true), edges=(Some(-1.0), Some(0.0), None, Some(0.0)))
+          .width(view::Live::Is(Some(2.0)))
+          .ground(view::Live::By(fn() -> Int64 { arc_parts::fade_ink(arc_tokens::tokens(edge).palette.foreground, 0.5) }))
+        })
+      })
+      arc_parts::focus_outline(p, fn() -> Bool { p.focus_shown() }, fn() -> Double { arc_tokens::tokens(p).scale.radius_panel })
+    })
+    let _ = pad
+    // The toolbar: ink, nib, then undo, redo, replay, clear.
+    let _ = root.box(fn(tb : view::View) -> Unit {
+      let _ = tb.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).fills_across(view::Live::Is(true)).wraps(view::Live::Is(Some(8.0)))
+      let option_look = fn(b : view::View, ri : headless::RadioItem, make : (view::View) -> Unit) -> Unit {
+        let _ = b.center().size(36.0, 36.0).radius(view::Live::Is(18.0))
+        let _ = b.box(fn(sel : view::View) -> Unit {
+          let _ = sel
+          .over(view::Live::Is(true))
+          .points(view::Live::Is(false))
+          .radius(view::Live::Is(18.0))
+          .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(sel).palette.surface_muted }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(sel).palette.border) }))
+          .laid_nowhere(view::Live::By(fn() -> Bool { !ri.chosen() }))
+        })
+        make(b)
+        arc_parts::focus_outline(b, fn() -> Bool { ri.focus_shown() }, fn() -> Double { 18.0 })
+      }
+      let _ = tb.box(fn(left : view::View) -> Unit {
+        let _ = left.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(2.0)).grow(view::Live::Is(1.0))
+        let _ = headless::radio_group(left, fn() -> String { "Ink color" }, fn() -> ArcInk { color.get() }, fn(c : ArcInk) -> Unit { color.set(c) }, fn(g : view::View, rg : headless::RadioGroup[ArcInk]) -> Unit {
+          let _ = g.row(view::Live::Is(true)).gap(view::Live::Is(2.0))
+          for c in [ArcInk::Black, ArcInk::Blue, ArcInk::Violet] {
+            let cc = c
+            let _ = rg.item(g, fn() -> ArcInk { cc }, fn() -> String { ink_name(cc) + " ink" }, fn(b : view::View, ri : headless::RadioItem) -> Unit {
+              option_look(b, ri, fn(bb : view::View) -> Unit {
+                let _ = bb.box(fn(sw : view::View) -> Unit {
+                  let _ = sw.size(16.0, 16.0).radius(view::Live::Is(8.0)).ground(view::Live::By(fn() -> Int64 { ink_of(cc, arc_tokens::tokens(sw).palette) }))
+                })
+              })
+            })
+          }
+        })
+        let _ = left.box(fn(dv : view::View) -> Unit {
+          let _ = dv.size(1.0, 20.0).margin(view::Live::Is((6.0, 0.0, 6.0, 0.0))).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(dv).palette.border }))
+        })
+        let _ = headless::radio_group(left, fn() -> String { "Nib width" }, fn() -> ArcNib { nib.get() }, fn(n : ArcNib) -> Unit { nib.set(n) }, fn(g : view::View, rg : headless::RadioGroup[ArcNib]) -> Unit {
+          let _ = g.row(view::Live::Is(true)).gap(view::Live::Is(2.0))
+          for n in [ArcNib::Fine, ArcNib::Medium, ArcNib::Bold] {
+            let nn = n
+            let name = match nn {
+              Fine => "Fine"
+              Medium => "Medium"
+              Bold => "Bold"
+            }
+            let _ = rg.item(g, fn() -> ArcNib { nn }, fn() -> String { name + " nib" }, fn(b : view::View, ri : headless::RadioItem) -> Unit {
+              option_look(b, ri, fn(bb : view::View) -> Unit {
+                let d = nib_width(nn) * 2.2
+                let _ = bb.box(fn(dot : view::View) -> Unit {
+                  let _ = dot.size(d, d).radius(view::Live::Is(d * 0.5)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(dot).palette.foreground }))
+                })
+              })
+            })
+          }
+        })
+      })
+      let icon_button = fn(name : String, icon : String, able : () -> Bool, go : () -> Unit) -> Unit {
+        let _ = headless::button(tb, fn() -> String { name }, fn(_b : view::View) -> Unit { if able() { go() } }, fn(b : view::View, hb : headless::Button) -> Unit {
+          let _ = b
+          .center()
+          .size(36.0, 36.0)
+          .radius(view::Live::Is(18.0))
+          .alpha(view::Live::By(fn() -> Double { if able() { 1.0 } else { 0.45 } }))
+          .ground(view::Live::By(fn() -> Int64 { if hb.hovered() && able() { arc_tokens::tokens(b).palette.surface_muted } else { 0x00000000L } }))
+          let _ = icons::icon_node(b, icon, size=18.0, ink=fn() -> Int64 {
+            let p = arc_tokens::tokens(b).palette
+            if able() { p.text_secondary } else { p.text_muted }
+          })
+          arc_parts::press_scale(b, able, deeper=true)
+          arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 18.0 })
+        }, disabled=fn() -> Bool { !able() })
+      }
+      icon_button("Undo", "undo", fn() -> Bool { can_undo.get() }, undo)
+      icon_button("Redo", "redo", fn() -> Bool { can_redo.get() }, redo)
+      icon_button("Replay", "play", fn() -> Bool { strokes.get().length() > 0 }, play)
+      icon_button("Clear", "eraser", fn() -> Bool { strokes.get().length() > 0 }, clear)
+    })
+    // The exports.
+    let _ = root.box(fn(ex : view::View) -> Unit {
+      let _ = ex.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).lies_along(view::Live::Is(view::Lies::End)).fills_across(view::Live::Is(true))
+      let s = arc_parts::tokens_now(ex).scale
+      let _ = ex.box(fn(l : view::View) -> Unit {
+        let _ = l
+        .words(view::Live::Is("Save as"), look=view::WordsLook::of(s.text_xs, wrap=false))
+        .margin(view::Live::Is((0.0, 0.0, 4.0, 0.0)))
+        .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(l).palette.text_muted }))
+      })
+      let export_button = fn(name : String, go : () -> Unit) -> Unit {
+        let _ = arc_actions::button_node(ex, fn() -> String { name }, go, variant=fn() -> arc_actions::ArcButtonVariant { .Secondary }, size=.Sm, leading="download", disabled=fn() -> Bool {
+          strokes.get().length() == 0
+        })
+      }
+      export_button("SVG", fn() -> Unit { on_export("svg", signature_to_svg(strokes.untracked())) })
+      export_button("Points", fn() -> Unit { on_export("points", signature_points(strokes.untracked())) })
+    })
+  })
+}
+
+/// `<SignaturePad signer="Emma Collins" on_change={fn(s) { strokes.set(s) }} />`
+pub fn SignaturePad(
+  parent : view::View,
+  signer~ : String = "",
+  hint~ : String = "Sign here",
+  default_color~ : ArcInk = .Black,
+  default_width~ : ArcNib = .Medium,
+  on_change~ : (Array[InkStroke]) -> Unit = fn(_s : Array[InkStroke]) -> Unit { () },
+  on_export~ : (String, String) -> Unit = fn(_k : String, _d : String) -> Unit { () },
+  label~ : String = "Signature pad",
+  loc~ : String = "",
+) -> view::View {
+  signature_pad_node(
+    parent,
+    signer=signer,
+    hint=hint,
+    default_color=default_color,
+    default_width=default_width,
+    on_change=on_change,
+    on_export=on_export,
+    label=label,
+    loc=loc,
+  )
+}
