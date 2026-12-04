@@ -1,0 +1,792 @@
+// Tree table: a table whose rows nest. The first column holds the tree (a chevron that turns on the snappy spring,
+// indent guides that light up along the hovered or focused branch); rows open and close with a short fade and rise,
+// staggered per sibling. Optional tri-state selection (checking a parent checks everything under it; a parent shows
+// mixed while some of its rows are checked), hierarchy-safe sorting (siblings sort among themselves; a header cycles
+// ascending, descending, off), and lazy children (`load_children` on the first open of a row marked `has_children`;
+// a failure shows a retry row). The treegrid keys (`headless::tree`): ↑ ↓, → opens or moves in, ← closes or moves to
+// the parent, Home / End, PageUp / PageDown move ten rows, * opens every sibling, Space checks, Enter toggles a parent,
+// retries a failed load or activates a leaf, ⌘A checks or clears all. Loading, failures, sorting and expand-all are
+// said in a status line.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+/// A row of a tree table: its cells by column key, its children (or `has_children` for children loaded on first
+/// open), and `note` shown muted after its name.
+pub struct ArcTreeTableRow {
+  pub id : String
+  pub cells : Array[(String, String)]
+  pub children : Array[ArcTreeTableRow]
+  pub has_children : Bool
+  pub note : String
+}
+
+pub impl Eq for ArcTreeTableRow {
+  fn equal(self : ArcTreeTableRow, other : ArcTreeTableRow) -> Bool {
+    if self.id != other.id || self.cells != other.cells || self.has_children != other.has_children || self.note != other.note || self.children.length() != other.children.length() {
+      return false
+    }
+    for i in 0..<self.children.length() {
+      if self.children[i] != other.children[i] {
+        return false
+      }
+    }
+    true
+  }
+}
+
+/// A row.
+pub fn ArcTreeTableRow::new(id : String, cells : Array[(String, String)], children~ : Array[ArcTreeTableRow] = [], has_children~ : Bool = false, note~ : String = "") -> ArcTreeTableRow {
+  ArcTreeTableRow::{ id, cells, children, has_children: has_children || children.length() > 0, note }
+}
+
+fn tt_grid(r : ArcTreeTableRow) -> ArcGridRow {
+  ArcGridRow::{ id: r.id, cells: r.cells }
+}
+
+/// What a visible row of a tree table is: a row, the loading line under a row, or the retry line after a failure.
+#derive(Eq)
+pub enum ArcTreeTableLine {
+  TTRow(ArcTreeTableRow)
+  TTLoading(String)
+  TTFailed(String, String)
+}
+
+/// A visible line: what it is, its 1-based level, its parent's id, its place among its siblings and their count.
+#derive(Eq)
+pub struct ArcTreeTableShown {
+  pub line : ArcTreeTableLine
+  pub level : Int
+  pub parent : String
+  pub pos : Int
+  pub of : Int
+}
+
+fn tt_children(r : ArcTreeTableRow, loaded : Array[(String, Array[ArcTreeTableRow])]) -> Array[ArcTreeTableRow] {
+  if r.children.length() > 0 {
+    return r.children
+  }
+  for x in loaded {
+    if x.0 == r.id {
+      return x.1
+    }
+  }
+  []
+}
+
+/// The rows of `rows` shown while `open` holds the open rows, each sibling set in `sort` order, with the loading and
+/// failure lines of rows whose children are on their way.
+pub fn tree_table_lines(
+  rows : Array[ArcTreeTableRow],
+  open : Array[String],
+  sort : Option[ArcTableSort],
+  numeric : (String) -> Bool,
+  loaded~ : Array[(String, Array[ArcTreeTableRow])] = [],
+  loading~ : Array[String] = [],
+  failed~ : Array[(String, String)] = [],
+) -> Array[ArcTreeTableShown] {
+  let out : Array[ArcTreeTableShown] = []
+  let sorted = fn(xs : Array[ArcTreeTableRow]) -> Array[ArcTreeTableRow] {
+    match sort {
+      None => xs
+      Some(s) => {
+        let gs = tt_grids(xs)
+        let kind = if numeric(s.key) { ArcGridType::GridNumber } else { ArcGridType::GridText }
+        let idx = grid_view([ArcGridColumn::new(s.key, s.key, kind=kind)], gs, [ArcGridSort::{ key: s.key, desc: s.desc }], [], "")
+        let o : Array[ArcTreeTableRow] = []
+        for i in idx {
+          o.push(xs[i])
+        }
+        o
+      }
+    }
+  }
+  let walk : signals::Ref[(Array[ArcTreeTableRow], Int, String) -> Unit] = signals::ref_new(fn(_a : Array[ArcTreeTableRow], _b : Int, _c : String) -> Unit { () })
+  walk.v = fn(xs : Array[ArcTreeTableRow], level : Int, parent : String) -> Unit {
+    let ys = sorted(xs)
+    for i in 0..<ys.length() {
+      let r = ys[i]
+      out.push(ArcTreeTableShown::{ line: ArcTreeTableLine::TTRow(r), level, parent, pos: i + 1, of: ys.length() })
+      if r.has_children && has_str(open, r.id) {
+        let kids = tt_children(r, loaded)
+        let mut failed_with = ""
+        for f in failed {
+          if f.0 == r.id {
+            failed_with = f.1
+          }
+        }
+        if kids.length() > 0 {
+          (walk.v)(kids, level + 1, r.id)
+        } else if failed_with != "" {
+          out.push(ArcTreeTableShown::{ line: ArcTreeTableLine::TTFailed(r.id, failed_with), level: level + 1, parent: r.id, pos: 1, of: 1 })
+        } else if has_str(loading, r.id) {
+          out.push(ArcTreeTableShown::{ line: ArcTreeTableLine::TTLoading(r.id), level: level + 1, parent: r.id, pos: 1, of: 1 })
+        }
+      }
+    }
+  }
+  (walk.v)(rows, 1, "")
+  out
+}
+
+fn tt_grids(xs : Array[ArcTreeTableRow]) -> Array[ArcGridRow] {
+  let out : Array[ArcGridRow] = []
+  for r in xs {
+    out.push(tt_grid(r))
+  }
+  out
+}
+
+/// Every id under `r` (itself included) whose children are known.
+fn tt_ids(r : ArcTreeTableRow, loaded : Array[(String, Array[ArcTreeTableRow])], out : Array[String]) -> Unit {
+  out.push(r.id)
+  for c in tt_children(r, loaded) {
+    tt_ids(c, loaded, out)
+  }
+}
+
+/// The ids of every row whose children are known, for an outside expand all.
+pub fn collect_expandable_ids(rows : Array[ArcTreeTableRow], loaded~ : Array[(String, Array[ArcTreeTableRow])] = []) -> Array[String] {
+  let out : Array[String] = []
+  let go : signals::Ref[(Array[ArcTreeTableRow]) -> Unit] = signals::ref_new(fn(_x : Array[ArcTreeTableRow]) -> Unit { () })
+  go.v = fn(xs : Array[ArcTreeTableRow]) -> Unit {
+    for r in xs {
+      let kids = tt_children(r, loaded)
+      if kids.length() > 0 {
+        out.push(r.id)
+        (go.v)(kids)
+      }
+    }
+  }
+  (go.v)(rows)
+  out
+}
+
+/// `sel` after checking (or clearing) `id` and everything under it, each parent then checked exactly when all its
+/// children are.
+pub fn tree_table_check(rows : Array[ArcTreeTableRow], sel : Array[String], id : String, on : Bool, loaded~ : Array[(String, Array[ArcTreeTableRow])] = []) -> Array[String] {
+  let under : Array[String] = []
+  let find : signals::Ref[(Array[ArcTreeTableRow]) -> Unit] = signals::ref_new(fn(_x : Array[ArcTreeTableRow]) -> Unit { () })
+  find.v = fn(xs : Array[ArcTreeTableRow]) -> Unit {
+    for r in xs {
+      if r.id == id {
+        tt_ids(r, loaded, under)
+      } else {
+        (find.v)(tt_children(r, loaded))
+      }
+    }
+  }
+  (find.v)(rows)
+  let next : Array[String] = []
+  for x in sel {
+    if !has_str(under, x) {
+      next.push(x)
+    }
+  }
+  if on {
+    for x in under {
+      next.push(x)
+    }
+  }
+  // Parents follow their children, deepest first.
+  let fix : signals::Ref[(ArcTreeTableRow) -> Bool] = signals::ref_new(fn(_x : ArcTreeTableRow) -> Bool { false })
+  let out : Array[String] = []
+  fix.v = fn(r : ArcTreeTableRow) -> Bool {
+    let kids = tt_children(r, loaded)
+    let all = if kids.length() == 0 {
+      has_str(next, r.id)
+    } else {
+      let mut a = true
+      for c in kids {
+        if !(fix.v)(c) {
+          a = false
+        }
+      }
+      a
+    }
+    if all {
+      out.push(r.id)
+    }
+    all
+  }
+  for r in rows {
+    let _ = (fix.v)(r)
+  }
+  out
+}
+
+/// Whether some but not all rows under `id` are checked.
+pub fn tree_table_mixed(rows : Array[ArcTreeTableRow], sel : Array[String], id : String, loaded~ : Array[(String, Array[ArcTreeTableRow])] = []) -> Bool {
+  let under : Array[String] = []
+  let find : signals::Ref[(Array[ArcTreeTableRow]) -> Unit] = signals::ref_new(fn(_x : Array[ArcTreeTableRow]) -> Unit { () })
+  find.v = fn(xs : Array[ArcTreeTableRow]) -> Unit {
+    for r in xs {
+      if r.id == id {
+        tt_ids(r, loaded, under)
+      } else {
+        (find.v)(tt_children(r, loaded))
+      }
+    }
+  }
+  (find.v)(rows)
+  let mut some = false
+  let mut all = true
+  for x in under {
+    if has_str(sel, x) {
+      some = true
+    } else {
+      all = false
+    }
+  }
+  some && !all
+}
+
+let tt_row_h : Double = 44.0
+let tt_indent : Double = 20.0
+let tt_check_w : Double = 60.0
+
+/// A tree table in `parent` of `rows` under `columns` (the first holds the tree), named `label`.
+pub fn tree_table_node(
+  parent : view::View,
+  rows : () -> Array[ArcTreeTableRow],
+  columns : Array[ArcTableColumn],
+  label : () -> String,
+  expanded? : () -> Array[String],
+  default_expanded~ : Array[String] = [],
+  on_expanded_change~ : (Array[String]) -> Unit = fn(_x : Array[String]) -> Unit { () },
+  selectable~ : Bool = false,
+  selected? : () -> Array[String],
+  default_selected~ : Array[String] = [],
+  on_selected_change~ : (Array[String]) -> Unit = fn(_x : Array[String]) -> Unit { () },
+  sort? : () -> Option[ArcTableSort],
+  default_sort~ : Option[ArcTableSort] = None,
+  on_sort_change~ : (Option[ArcTableSort]) -> Unit = fn(_s : Option[ArcTableSort]) -> Unit { () },
+  load_children? : (ArcTreeTableRow, (Array[ArcTreeTableRow]) -> Unit, (String) -> Unit) -> Unit,
+  row_label~ : (ArcTreeTableRow) -> String = fn(r : ArcTreeTableRow) -> String { grid_value(tt_grid(r), "") },
+  on_row_activate~ : (ArcTreeTableRow) -> Unit = fn(_r : ArcTreeTableRow) -> Unit { () },
+  max_height~ : Double = 0.0,
+  empty_message~ : String = "Nothing to show",
+  loc~ : String = "",
+) -> view::View {
+  let (open, set_open) = arc_parts::owned_state(expanded, default_expanded, on_expanded_change)
+  let (sel, set_sel) = arc_parts::owned_state(selected, default_selected, on_selected_change)
+  let (cur_sort, set_sort) = arc_parts::owned_state(sort, default_sort, on_sort_change)
+  let loaded : signals::Signal[Array[(String, Array[ArcTreeTableRow])]] = signals::signal([])
+  let loading : signals::Signal[Array[String]] = signals::signal([])
+  let failed : signals::Signal[Array[(String, String)]] = signals::signal([])
+  let said : signals::Signal[String] = signals::signal("")
+  let current : signals::Signal[String] = signals::signal("")
+  let armed : signals::Ref[String] = ui::ref_new("")
+  let tree_ref : signals::Ref[Option[headless::Tree[String]]] = ui::ref_new(None)
+  let name_key = if columns.length() > 0 { columns[0].key } else { "" }
+  let name_of = fn(r : ArcTreeTableRow) -> String {
+    let n = row_label(r)
+    if n != "" { n } else { grid_value(tt_grid(r), name_key) }
+  }
+  let numeric = fn(key : String) -> Bool {
+    for c in columns {
+      if c.key == key {
+        return match c.numeric {
+          Some(b) => b
+          None => {
+            let all : Array[ArcGridRow] = []
+            let go : signals::Ref[(Array[ArcTreeTableRow]) -> Unit] = signals::ref_new(fn(_x : Array[ArcTreeTableRow]) -> Unit { () })
+            go.v = fn(xs : Array[ArcTreeTableRow]) -> Unit {
+              for r in xs {
+                all.push(tt_grid(r))
+                (go.v)(r.children)
+              }
+            }
+            (go.v)(signals::untracked(rows))
+            table_numeric(c, all)
+          }
+        }
+      }
+    }
+    false
+  }
+  let lines = signals::computed(fn(_p : Option[Array[ArcTreeTableShown]]) -> Array[ArcTreeTableShown] {
+    tree_table_lines(rows(), open(), cur_sort(), numeric, loaded=loaded.get(), loading=loading.get(), failed=failed.get())
+  })
+  let find = fn(id : String) -> Option[ArcTreeTableRow] {
+    for l in signals::untracked(fn() -> Array[ArcTreeTableShown] { lines.get() }) {
+      match l.line {
+        ArcTreeTableLine::TTRow(r) if r.id == id => return Some(r)
+        _ => ()
+      }
+    }
+    None
+  }
+  let load = fn(r : ArcTreeTableRow) -> Unit {
+    match load_children {
+      Some(f) => {
+        failed.set(keep_where(failed.untracked(), fn(x : (String, String)) -> Bool { x.0 != r.id }))
+        loading.set(with_str(loading.untracked(), r.id))
+        said.set("Loading " + name_of(r))
+        f(r, fn(kids : Array[ArcTreeTableRow]) -> Unit {
+          let next = keep_where(loaded.untracked(), fn(x : (String, Array[ArcTreeTableRow])) -> Bool { x.0 != r.id })
+          next.push((r.id, kids))
+          loaded.set(next)
+          loading.set(without_str(loading.untracked(), r.id))
+          said.set("Loaded " + kids.length().to_string() + " rows under " + name_of(r))
+        }, fn(err : String) -> Unit {
+          loading.set(without_str(loading.untracked(), r.id))
+          let next = failed.untracked().copy()
+          next.push((r.id, if err == "" { "Could not load" } else { err }))
+          failed.set(next)
+          said.set("Could not load " + name_of(r))
+        })
+      }
+      None => ()
+    }
+  }
+  let set_open_one = fn(id : String, on : Bool) -> Unit {
+    let cur = signals::untracked(open)
+    if on == has_str(cur, id) {
+      return
+    }
+    set_open(if on { with_str(cur, id) } else { without_str(cur, id) })
+    if on {
+      match find(id) {
+        Some(r) =>
+        if r.children.length() == 0 && r.has_children && !has_str(loading.untracked(), id) && tt_children(r, loaded.untracked()).length() == 0 {
+          load(r)
+        }
+        None => ()
+      }
+    }
+  }
+  let check = fn(id : String, on : Bool) -> Unit {
+    set_sel(tree_table_check(signals::untracked(rows), signals::untracked(sel), id, on, loaded=loaded.untracked()))
+  }
+  let sel_k : signals::Keyed[String] = signals::keyed()
+  let mixed_k : signals::Keyed[String] = signals::keyed()
+  let numeric_cols : Array[Bool] = []
+  for c in columns {
+    numeric_cols.push(numeric(c.key))
+  }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    root.reacts(fn() -> (Array[String], Array[ArcTreeTableShown]) { (sel(), lines.get()) }, fn(x : (Array[String], Array[ArcTreeTableShown])) -> Unit {
+      sel_k.set(x.0)
+      let mx : Array[String] = []
+      for l in x.1 {
+        match l.line {
+          ArcTreeTableLine::TTRow(r) if r.has_children && tree_table_mixed(signals::untracked(rows), x.0, r.id, loaded=loaded.untracked()) => mx.push(r.id)
+          _ => ()
+        }
+      }
+      mixed_k.set(mx)
+    }, at_start=true)
+    let s = arc_parts::tokens_now(root).scale
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .min_width(view::Live::Is(Some(0.0)))
+    .clips(view::Live::Is(true))
+    arc_parts::card_surface(root, fn() -> Double { arc_tokens::tokens(root).scale.radius_panel })
+    let cell_w = fn(c : ArcTableColumn, cell : view::View) -> Unit {
+      if c.width > 0.0 {
+        let _ = cell.width(view::Live::Is(Some(c.width))).shrink(view::Live::Is(0.0))
+      } else {
+        let _ = cell.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(96.0)))
+      }
+    }
+    // The header.
+    let _ = root.box(fn(head : view::View) -> Unit {
+      let _ = head
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .fills_across(view::Live::Is(true))
+      .height(view::Live::Is(Some(40.0)))
+      .padding(view::Live::Is((if selectable { 0.0 } else { 24.0 }, 0.0, 24.0, 0.0)))
+      if selectable {
+        let _ = head.box(fn(c : view::View) -> Unit {
+          let _ = c.width(view::Live::Is(Some(tt_check_w))).shrink(view::Live::Is(0.0)).center()
+          let all_ids = fn() -> Array[String] {
+            let out : Array[String] = []
+            for r in rows() {
+              tt_ids(r, loaded.get(), out)
+            }
+            out
+          }
+          let all_on = fn() -> Bool { all_ids().length() > 0 && keep_where(all_ids(), fn(x : String) -> Bool { has_str(sel(), x) }).length() == all_ids().length() }
+          let _ = table_check(c, fn() -> String { "Select all rows" }, all_on, fn() -> Bool { sel().length() > 0 && !all_on() }, fn(on : Bool) -> Unit {
+            set_sel(if on { signals::untracked(all_ids) } else { [] })
+          })
+        })
+      }
+      for i in 0..<columns.length() {
+        let c = columns[i]
+        let _ = head.box(fn(cell : view::View) -> Unit {
+          cell_w(c, cell)
+          let _ = cell.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let state = fn() -> Int {
+            match cur_sort() {
+              Some(x) if x.key == c.key => if x.desc { -1 } else { 1 }
+              _ => 0
+            }
+          }
+          let _ = cell.says(view::Live::By(fn() -> Option[view::Said] {
+            Some(view::said(view::Role::ColumnHeader, label=c.label, value=match state() { 1 => "ascending" ; -1 => "descending" ; _ => "none" }))
+          }))
+          if numeric_cols[i] {
+            let _ = cell.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+          }
+          let face = fn(b : view::View, lit : () -> Bool) -> Unit {
+            let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).height(view::Live::Is(Some(36.0))).padding(view::Live::Is((10.0, 0.0, 10.0, 0.0))).radius(view::Live::Is(10.0))
+            .ground(view::Live::By(fn() -> Int64 { if lit() { arc_tokens::tokens(b).palette.surface_muted } else { 0L } }))
+            if c.sortable {
+              let _ = b.box(fn(ic : view::View) -> Unit {
+                let _ = ic.size(14.0, 14.0).shrink(view::Live::Is(0.0))
+                ic.switch_by(state, fn(g : view::View, st : Int) -> Unit {
+                  let _ = data_icon(g, match st { 1 => "arrow-up" ; -1 => "arrow-down" ; _ => "chevrons-up-down" }, 14.0, fn() -> Int64 {
+                    let p = arc_tokens::tokens(g).palette
+                    if st != 0 { p.foreground } else { p.text_muted }
+                  })
+                })
+              })
+            }
+            let _ = arc_parts::label_text(b, fn() -> String { c.label }, s.text_sm, fn() -> Int64 {
+              let p = arc_tokens::tokens(b).palette
+              if state() != 0 { p.foreground } else { p.text_muted }
+            }, weight=400)
+          }
+          if c.sortable {
+            let _ = headless::button(cell, fn() -> String {
+              "Sort by " + c.label + ", currently " + (match state() { 1 => "ascending" ; -1 => "descending" ; _ => "not sorted" })
+            }, fn(_b : view::View) -> Unit {
+              let next = match signals::untracked(cur_sort) {
+                Some(x) if x.key == c.key => if x.desc { None } else { Some(ArcTableSort::{ key: c.key, desc: true }) }
+                _ => Some(ArcTableSort::{ key: c.key, desc: false })
+              }
+              set_sort(next)
+              said.set(match next { Some(n) => "Sorted by " + c.label + ", " + (if n.desc { "descending" } else { "ascending" }) ; None => "Sort cleared" })
+            }, fn(b : view::View, hb : headless::Button) -> Unit {
+              let _ = b.margin(view::Live::Is((if numeric_cols[i] { 0.0 } else { -10.0 }, 0.0, 0.0, 0.0)))
+              face(b, fn() -> Bool { hb.hovered() })
+              arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 10.0 })
+            })
+          } else {
+            let _ = cell.box(fn(b : view::View) -> Unit {
+              let _ = b.margin(view::Live::Is((-10.0, 0.0, 0.0, 0.0)))
+              face(b, fn() -> Bool { false })
+            })
+          }
+        })
+      }
+    })
+    arc_parts::hairline(root)
+    root.show(fn() -> Bool { rows().length() == 0 }, fn(e : view::View) -> Unit {
+      let _ = e.fills_across(view::Live::Is(true)).padding(view::Live::Is((16.0, 28.0, 16.0, 28.0))).center()
+      let _ = arc_parts::body_text(e, fn() -> String { empty_message }, s.text_sm, ink_muted(e))
+    }, at_once=true)
+    // The rows (a scroll under the pinned header where `max_height` caps it).
+    let make_rows = fn(holder : view::View) -> Unit {
+      let _ = headless::tree(
+        holder,
+        label,
+        // (the tree presses a row only while it reads as not chosen: a row is pressed every time, so a parent opens
+        // and closes on each press; the current row is drawn and said by `current`)
+        fn(_id : String) -> Bool { false },
+        fn(id : String) -> Unit {
+          current.set(id)
+          // A press let go on the row (the tree's own press, never one a scroll called off) toggles a parent or
+          // activates a leaf; a pick by the keys only moves the current row.
+          if armed.v == id {
+            armed.v = ""
+            match tree_ref.v {
+              Some(tr) => { let _ = tr.focus_key(id, visible=false) }
+              None => ()
+            }
+            match find(id) {
+              Some(r) => if r.has_children { set_open_one(id, !has_str(signals::untracked(open), id)) } else { on_row_activate(r) }
+              None => ()
+            }
+          }
+        },
+        fn(id : String) -> Bool { has_str(open(), id) },
+        set_open_one,
+        fn(col : view::View, tr : headless::Tree[String]) -> Unit {
+          tree_ref.v = Some(tr)
+          let _ = col.fills_across(view::Live::Is(true))
+          let ids_shown = fn() -> Array[String] {
+            let out : Array[String] = []
+            for l in lines.get() {
+              match l.line {
+                ArcTreeTableLine::TTRow(r) => out.push(r.id)
+                _ => ()
+              }
+            }
+            out
+          }
+          col.each(fn() -> Array[ArcTreeTableShown] { lines.get() }, fn(l : ArcTreeTableShown) -> String {
+            match l.line {
+              ArcTreeTableLine::TTRow(r) => r.id
+              ArcTreeTableLine::TTLoading(p) => "\u{0}loading:" + p
+              ArcTreeTableLine::TTFailed(p, _) => "\u{0}failed:" + p
+            }
+          }, fn(slot : view::View, line : signals::Signal[ArcTreeTableShown]) -> Unit {
+            let l0 = line.untracked()
+            let came = arc_parts::fades_in(slot, ms=180.0)
+            let lit_branch = fn(depth : Int) -> Bool {
+              // the guide of the branch holding the current row lights up
+              let _ = depth
+              line.get().parent != "" && line.get().parent == current.get()
+            }
+            let _ = slot
+            .fills_across(view::Live::Is(true))
+            .min_height(view::Live::Is(Some(tt_row_h)))
+            .alpha(view::Live::By(came))
+            .offset(view::Live::By(fn() -> (Double, Double) { if arc_tokens::tokens(slot).motion.reduced { (0.0, 0.0) } else { (0.0, -6.0 * (1.0 - came())) } }))
+            let base_x = (if selectable { tt_check_w } else { 24.0 }) + 10.0
+            for lv in 2..<(l0.level + 1) {
+              let depth = lv
+              let _ = slot.box(fn(b : view::View) -> Unit {
+                let _ = b
+                .over(view::Live::Is(true), edges=(Some(base_x + 7.0 + (depth - 2).to_double() * tt_indent), Some(0.0), None, Some(0.0)))
+                .width(view::Live::Is(Some(1.0)))
+                .points(view::Live::Is(false))
+                .ground(view::Live::By(fn() -> Int64 {
+                  let p = arc_tokens::tokens(b).palette
+                  if depth == l0.level && lit_branch(depth) { p.text_muted } else { p.border }
+                }))
+              })
+            }
+            match l0.line {
+              ArcTreeTableLine::TTRow(r0) => {
+                let id = r0.id
+                let rowv = fn() -> ArcTreeTableRow {
+                  match line.get().line {
+                    ArcTreeTableLine::TTRow(r) => r
+                    _ => r0
+                  }
+                }
+                let _ = tr.item(slot, id, fn() -> String { name_of(rowv()) }, fn(v : view::View, it : headless::TreeItem) -> Unit {
+                  v.reacts(fn() -> Bool { it.focused() }, fn(f : Bool) -> Unit {
+                    if f {
+                      current.set(id)
+                    }
+                  }, at_start=false)
+                  // A press takes the keyboard's focus too (not shown), so the keys go on from that row.
+                  v.reacts(fn() -> Bool { v.pressed() }, fn(down : Bool) -> Unit {
+                    if down {
+                      armed.v = id
+                    }
+                  }, at_start=false)
+                  // (on the slot, first: the tree sets the item's own keys over any said here)
+                  let _ = slot.on_key_first(fn(k : view::Key) -> Bool {
+                    // (a node's keys are asked whatever has the focus: only while it is in here)
+                    if !arc_parts::focus_in(slot) {
+                      return false
+                    }
+                    let cmd = k.mods == ui::mod_cmd || k.mods == ui::mod_ctrl
+                    if k.mods == 0 && k.code == ui::key_space && selectable {
+                      check(id, !has_str(signals::untracked(sel), id))
+                      true
+                    } else if k.mods == 0 && k.code == ui::key_code_enter {
+                      let r = rowv()
+                      if r.has_children { set_open_one(id, !has_str(signals::untracked(open), id)) } else { on_row_activate(r) }
+                      true
+                    } else if cmd && (k.code == 1000 + 97 || k.code == ui::key_code_select_all) && selectable {
+                      let all : Array[String] = []
+                      for r in signals::untracked(rows) {
+                        tt_ids(r, loaded.untracked(), all)
+                      }
+                      set_sel(if signals::untracked(sel).length() >= all.length() { [] } else { all })
+                      true
+                    } else if (k.code == 1000 + 42 || k.code == 1000 + 56 && k.mods == ui::mod_shift_key) {
+                      // * opens every sibling
+                      let p = line.untracked().parent
+                      let n0 = signals::untracked(open)
+                      let next = n0.copy()
+                      for l in signals::untracked(fn() -> Array[ArcTreeTableShown] { lines.get() }) {
+                        match l.line {
+                          ArcTreeTableLine::TTRow(r) if l.parent == p && r.has_children && !has_str(next, r.id) => next.push(r.id)
+                          _ => ()
+                        }
+                      }
+                      set_open(next)
+                      said.set("Expanded all siblings")
+                      true
+                    } else if k.mods == 0 && (k.code == ui::key_code_up || k.code == ui::key_code_down || k.code == ui::key_code_home || k.code == ui::key_code_end) {
+                      // (in the order shown: rows that came later are registered later)
+                      let ids = signals::untracked(ids_shown)
+                      let mut at = 0
+                      for i in 0..<ids.length() {
+                        if ids[i] == id {
+                          at = i
+                        }
+                      }
+                      let to = if k.code == ui::key_code_home { 0 } else if k.code == ui::key_code_end { ids.length() - 1 } else if k.code == ui::key_code_up { arc_parts::imax(0, at - 1) } else { imin(ids.length() - 1, at + 1) }
+                      current.set(ids[to])
+                      let _ = tr.focus_key(ids[to], visible=true)
+                      true
+                    } else if k.mods == 0 && (k.code == ui::key_code_page_down || k.code == ui::key_code_page_up) {
+                      let ids = signals::untracked(ids_shown)
+                      let mut at = 0
+                      for i in 0..<ids.length() {
+                        if ids[i] == id {
+                          at = i
+                        }
+                      }
+                      let to = arc_parts::imax(0, imin(ids.length() - 1, at + (if k.code == ui::key_code_page_down { 10 } else { -10 })))
+                      current.set(ids[to])
+                      let _ = tr.focus_key(ids[to], visible=true)
+                      true
+                    } else {
+                      false
+                    }
+                  })
+                  let turn = springs_on(v, fn() -> Double { if it.expanded() { arc_parts::tau * 0.25 } else { 0.0 } }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+                  let _ = v
+                  .row(view::Live::Is(true))
+                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  .fills_across(view::Live::Is(true))
+                  .min_height(view::Live::Is(Some(tt_row_h)))
+                  .padding(view::Live::Is((if selectable { 0.0 } else { 24.0 }, 0.0, 24.0, 0.0)))
+                  .ground(view::Live::By(fn() -> Int64 {
+                    let p = arc_tokens::tokens(v).palette
+                    if sel_k.has(id) { arc_tokens::mix(p.accent, 0.06, p.surface) } else if it.hovered() { arc_tokens::mix(p.foreground, 0.025, p.surface) } else { 0L }
+                  }))
+                  if selectable {
+                    let _ = v.box(fn(c : view::View) -> Unit {
+                      let _ = c.width(view::Live::Is(Some(tt_check_w))).shrink(view::Live::Is(0.0)).center()
+                      let b = table_check(c, fn() -> String { "Select " + name_of(rowv()) }, fn() -> Bool { sel_k.has(id) }, fn() -> Bool { mixed_k.has(id) }, fn(on : Bool) -> Unit { check(id, on) })
+                      let _ = b.tab_stop(view::Live::Is(false))
+                    })
+                  }
+                  for i in 0..<columns.length() {
+                    let c = columns[i]
+                    let _ = v.box(fn(cell : view::View) -> Unit {
+                      cell_w(c, cell)
+                      let _ = cell.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((if i == 0 { 10.0 + (l0.level - 1).to_double() * tt_indent } else { 0.0 }, 8.0, if i < columns.length() - 1 { 12.0 } else { 0.0 }, 8.0)))
+                      if i == 0 {
+                        let _ = cell.box(fn(d : view::View) -> Unit {
+                          let _ = d.size(16.0, 16.0).center().shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, 0.0, 10.0, 0.0))).points(view::Live::Is(false))
+                          if r0.has_children {
+                            let _ = chevron(d, 16.0, fn() -> Int64 {
+                              let p = arc_tokens::tokens(d).palette
+                              if it.expanded() { p.foreground } else { p.text_secondary }
+                            }, turn)
+                          }
+                        })
+                      }
+                      if numeric_cols[i] {
+                        let _ = cell.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+                      }
+                      match c.render {
+                        Some(f) => cell.switch_by(fn() -> String { grid_value(tt_grid(rowv()), c.key) }, fn(sl : view::View, v2 : String) -> Unit {
+                          f(sl, tt_grid(signals::untracked(rowv)), v2)
+                        })
+                        None => {
+                          let _ = cell.box(fn(t : view::View) -> Unit {
+                            let _ = t.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+                            let _ = arc_parts::body_text(t, fn() -> String { grid_value(tt_grid(rowv()), c.key) }, s.text_sm, fn() -> Int64 {
+                              let p = arc_tokens::tokens(t).palette
+                              if i == 0 { p.foreground } else { p.text_secondary }
+                            }, weight=if i == 0 && l0.level == 1 { 500 } else { 400 })
+                            if i == 0 && r0.note != "" {
+                              let _ = arc_parts::body_text(t, fn() -> String { rowv().note }, s.text_xs, ink_muted(t))
+                            }
+                          })
+                        }
+                      }
+                    })
+                  }
+                  arc_parts::focus_outline(v, fn() -> Bool { it.focus_shown() }, fn() -> Double { 0.0 }, inset=true)
+                }, parent_key?=if l0.parent == "" { None } else { Some(l0.parent) }, has_children=fn() -> Bool { rowv().has_children }, level=l0.level)
+              }
+              ArcTreeTableLine::TTLoading(_) => {
+                let _ = slot.box(fn(v : view::View) -> Unit {
+                  let _ = v.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).height(view::Live::Is(Some(tt_row_h))).padding(view::Live::Is((base_x + (l0.level - 1).to_double() * tt_indent, 0.0, 24.0, 0.0)))
+                  let _ = arc_parts::body_text(v, fn() -> String { "Loading…" }, s.text_sm, ink_muted(v))
+                })
+              }
+              ArcTreeTableLine::TTFailed(pid, err) => {
+                let _ = slot.box(fn(v : view::View) -> Unit {
+                  let _ = v.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).height(view::Live::Is(Some(tt_row_h))).padding(view::Live::Is((base_x + (l0.level - 1).to_double() * tt_indent, 0.0, 24.0, 0.0)))
+                  let _ = arc_parts::body_text(v, fn() -> String { err }, s.text_sm, fn() -> Int64 { arc_tokens::tokens(v).palette.danger })
+                  grid_text_button(v, "Retry", fn() -> Unit {
+                    match find(pid) {
+                      Some(r) => load(r)
+                      None => ()
+                    }
+                  })
+                })
+              }
+            }
+            // the rule under it
+            let _ = slot.box(fn(rule : view::View) -> Unit {
+              let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(1.0))).points(view::Live::Is(false)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(rule).palette.border_subtle }))
+            })
+          })
+        },
+      )
+    }
+    if max_height > 0.0 {
+      let sc = view::Scroll::new()
+      let _ = root.box(fn(port : view::View) -> Unit {
+        let _ = port.fills_across(view::Live::Is(true)).height(view::Live::By(fn() -> Option[Double] {
+          let n = lines.get().length().to_double()
+          Some(arc_parts::dmin(max_height, n * tt_row_h))
+        })).scrolls(sc, fn(b : view::View) -> Unit {
+          let _ = b.fills_across(view::Live::Is(true))
+          make_rows(b)
+        }, slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), fill=false)
+      })
+    } else {
+      make_rows(root)
+    }
+    let _ = root.box(fn(st : view::View) -> Unit {
+      let _ = st.size(1.0, 1.0).points(view::Live::Is(false)).says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Status, label=said.get())) }))
+    })
+  })
+}
+
+/// `<TreeTable rows={teams} columns={cols} label="Cloud spend" selectable />`
+pub fn TreeTable(
+  parent : view::View,
+  rows~ : Array[ArcTreeTableRow] = [],
+  rows_by? : () -> Array[ArcTreeTableRow],
+  columns~ : Array[ArcTableColumn] = [],
+  into label~ : view::Live[String] = .Is("Tree table"),
+  label_by? : () -> String,
+  default_expanded~ : Array[String] = [],
+  on_expanded_change~ : (Array[String]) -> Unit = fn(_x : Array[String]) -> Unit { () },
+  selectable~ : Bool = false,
+  default_selected~ : Array[String] = [],
+  on_selected_change~ : (Array[String]) -> Unit = fn(_x : Array[String]) -> Unit { () },
+  default_sort~ : Option[ArcTableSort] = None,
+  on_sort_change~ : (Option[ArcTableSort]) -> Unit = fn(_s : Option[ArcTableSort]) -> Unit { () },
+  load_children? : (ArcTreeTableRow, (Array[ArcTreeTableRow]) -> Unit, (String) -> Unit) -> Unit,
+  on_row_activate~ : (ArcTreeTableRow) -> Unit = fn(_r : ArcTreeTableRow) -> Unit { () },
+  max_height~ : Double = 0.0,
+  empty_message~ : String = "Nothing to show",
+  loc~ : String = "",
+) -> view::View {
+  tree_table_node(
+    parent,
+    match rows_by {
+      Some(f) => f
+      None => fn() -> Array[ArcTreeTableRow] { rows }
+    },
+    columns,
+    arc_parts::live_getter(label, label_by),
+    default_expanded~,
+    on_expanded_change~,
+    selectable~,
+    default_selected~,
+    on_selected_change~,
+    default_sort~,
+    on_sort_change~,
+    load_children?=load_children,
+    on_row_activate~,
+    max_height~,
+    empty_message~,
+    loc~,
+  )
+}
