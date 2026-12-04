@@ -13,6 +13,7 @@ accessibility and motion specification.
 | Light | Dark |
 | --- | --- |
 | ![Wave 0, light](shots/w0-light.png) | ![Wave 0, dark](shots/w0-dark.png) |
+| ![Keyboard focus, light](shots/w0-focus-light.png) | ![Keyboard focus, dark](shots/w0-focus-dark.png) |
 
 ## Packages
 
@@ -63,7 +64,7 @@ $PIONC fmt --check && $PIONC check && $PIONC test                         # the 
 python3 scripts/gen_catalog.py --check                                    # catalogue and llms.txt in step
 python3 scripts/gen_palette.py --check                                    # generated palette in step
 python3 scripts/check_hygiene.py                                          # nothing machine-local committed
-ARC_SHOTS_OUT=shots $PIONC run packages/arc_shots                         # shots/w0-{light,dark}.png (macOS / Linux)
+ARC_SHOTS_OUT=shots $PIONC run packages/arc_shots                         # shots/w0{,-focus}-{light,dark}.png (macOS / Linux)
 ```
 
 See [`AGENTS.md`](AGENTS.md) for the rules every component follows.
