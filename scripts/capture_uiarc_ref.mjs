@@ -190,6 +190,18 @@ async function runCase(page, c, opts) {
       await key('Shift', 'ShiftLeft', 16);
       await page.eval(`(() => { const e = window.__arcFind(${JSON.stringify(step.focus === true ? ctl : { ...ctl, ...step.focus })}); e.focus(); return true; })()`);
     }
+    if (step.eval) {
+      // A state the preview reaches by the text's own selection or caret (no pointer path to it): set by script.
+      await page.eval(`(() => { ${step.eval}; return true; })()`);
+    }
+    if (step.key) {
+      const [k, code, keyCode, text] = step.key;
+      await page.send('Input.dispatchKeyEvent', { type: text ? 'keyDown' : 'rawKeyDown', key: k, code, windowsVirtualKeyCode: keyCode, text });
+      await page.send('Input.dispatchKeyEvent', { type: 'keyUp', key: k, code, windowsVirtualKeyCode: keyCode });
+    }
+    if (step.insert) {
+      await page.send('Input.insertText', { text: step.insert });
+    }
     if (step.attr) {
       const [name, value] = step.attr;
       await page.eval(`(() => { const e = window.__arcFind(${JSON.stringify(ctl)}); if (${JSON.stringify(value)} === null) e.removeAttribute(${JSON.stringify(name)}); else e.setAttribute(${JSON.stringify(name)}, ${JSON.stringify(value)}); return true; })()`);

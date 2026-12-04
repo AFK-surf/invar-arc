@@ -1,0 +1,794 @@
+// Markdown in, HTML out, and the counts: what the editor reads its content from and what it hands back besides the
+// kernel's own Markdown (`editor::RichDocCore::to_markdown`). Markdown reads the blocks the editor keeps (paragraphs,
+// headings one to three (four to six become three), bulleted, numbered and task lists (nesting flattened), quotes,
+// fenced code, rules) and the inline marks (bold, italic, strike, code, links). HTML is clean: canonical tags and
+// only `href` attributes, links kept to safe schemes.
+
+import "editor"
+
+/// A byte of `s` at `i` (0 past either end).
+fn byte_at(s : String, i : Int) -> Int {
+  if i < 0 || i >= s.length() { 0 } else { s.code_unit_at(i) }
+}
+
+fn is_space_byte(b : Int) -> Bool {
+  b == 32 || b == 9 || b == 10 || b == 13
+}
+
+fn is_digit_byte(b : Int) -> Bool {
+  b >= 48 && b <= 57
+}
+
+fn is_ascii_punct(b : Int) -> Bool {
+  (b >= 33 && b <= 47) || (b >= 58 && b <= 64) || (b >= 91 && b <= 96) || (b >= 123 && b <= 126)
+}
+
+fn is_word_byte(b : Int) -> Bool {
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b >= 128
+}
+
+/// `s` without spaces and tabs at either end.
+pub fn trim_text(s : String) -> String {
+  let mut a = 0
+  let mut b = s.length()
+  while a < b && is_space_byte(byte_at(s, a)) {
+    a += 1
+  }
+  while b > a && is_space_byte(byte_at(s, b - 1)) {
+    b -= 1
+  }
+  editor::str_slice(s, a, b)
+}
+
+/// How many spaces (a tab four) `s` starts with.
+fn indent_of(s : String) -> Int {
+  let mut i = 0
+  let mut n = 0
+  while i < s.length() {
+    let b = byte_at(s, i)
+    if b == 32 {
+      n += 1
+    } else if b == 9 {
+      n += 4
+    } else {
+      break
+    }
+    i += 1
+  }
+  n
+}
+
+/// How many bytes at the start of `s` are its first `cols` columns of indent (spaces one column, a tab to the next
+/// multiple of four): never past its first non-blank byte, never a tab that would reach past `cols`.
+fn indent_bytes(s : String, cols : Int) -> Int {
+  let mut i = 0
+  let mut col = 0
+  while i < s.length() && col < cols {
+    let b = s.code_unit_at(i)
+    if b == 32 {
+      col += 1
+    } else if b == 9 {
+      let next = (col / 4 + 1) * 4
+      if next > cols {
+        break
+      }
+      col = next
+    } else {
+      break
+    }
+    i += 1
+  }
+  i
+}
+
+fn starts_with_at(s : String, i : Int, p : String) -> Bool {
+  if i < 0 || i + p.length() > s.length() {
+    return false
+  }
+  for k in 0..<p.length() {
+    if s.code_unit_at(i + k) != p.code_unit_at(k) {
+      return false
+    }
+  }
+  true
+}
+
+/// Whether `s` starts with `p`.
+pub fn has_prefix(s : String, p : String) -> Bool {
+  starts_with_at(s, 0, p)
+}
+
+/// The lines of `s` (`\r\n` and `\r` read as `\n`).
+fn lines_of(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut start = 0
+  let mut i = 0
+  let n = s.length()
+  while i < n {
+    let b = s.code_unit_at(i)
+    if b == 10 || b == 13 {
+      out.push(editor::str_slice(s, start, i))
+      if b == 13 && byte_at(s, i + 1) == 10 {
+        i += 1
+      }
+      start = i + 1
+    }
+    i += 1
+  }
+  out.push(editor::str_slice(s, start, n))
+  out
+}
+
+/// A run of `ch` at `i`: how long.
+fn run_len(s : String, i : Int, ch : Int) -> Int {
+  let mut k = i
+  while k < s.length() && s.code_unit_at(k) == ch {
+    k += 1
+  }
+  k - i
+}
+
+// ---------------------------------------------------------------- inline
+
+/// What inline Markdown comes to: plain words and the marks over them (byte spans, possibly adjacent and equal: the
+/// kernel coalesces them).
+struct Inline {
+  text : String
+  spans : Array[editor::RichSpan]
+}
+
+fn emit(acc : Array[String], spans : Array[editor::RichSpan], at : Array[Int], s : String, marks : editor::RichMarks) -> Unit {
+  if s.length() == 0 {
+    return
+  }
+  acc.push(s)
+  let start = at[0]
+  at[0] = start + s.length()
+  if !marks.is_plain() {
+    spans.push(editor::RichSpan::{ start, end: at[0], marks })
+  }
+}
+
+/// The index of the closing `delim` for an opening at `from` (none: -1): not right after a space, not empty.
+fn find_close(s : String, from : Int, delim : String, end : Int) -> Int {
+  let mut i = from
+  while i + delim.length() <= end {
+    let b = s.code_unit_at(i)
+    if b == 92 {
+      i += 2
+      continue
+    }
+    if b == 96 {
+      // a code span inside is skipped whole
+      let n = run_len(s, i, 96)
+      let close = find_backticks(s, i + n, n, end)
+      if close >= 0 {
+        i = close + n
+        continue
+      }
+    }
+    if starts_with_at(s, i, delim) && i > from && !is_space_byte(byte_at(s, i - 1)) {
+      // a single `*` closing is not the first half of `**`
+      if delim.length() == 1 && byte_at(s, i + 1) == delim.code_unit_at(0) {
+        i += 2
+        continue
+      }
+      if delim == "_" && is_word_byte(byte_at(s, i + 1)) {
+        i += 1
+        continue
+      }
+      return i
+    }
+    i += 1
+  }
+  -1
+}
+
+fn find_backticks(s : String, from : Int, n : Int, end : Int) -> Int {
+  let mut i = from
+  while i < end {
+    if s.code_unit_at(i) == 96 {
+      let m = run_len(s, i, 96)
+      if m == n {
+        return i
+      }
+      i += m
+    } else {
+      i += 1
+    }
+  }
+  -1
+}
+
+fn find_byte(s : String, from : Int, b : Int, end : Int) -> Int {
+  let mut i = from
+  while i < end {
+    if s.code_unit_at(i) == 92 {
+      i += 2
+      continue
+    }
+    if s.code_unit_at(i) == b {
+      return i
+    }
+    i += 1
+  }
+  -1
+}
+
+fn read_inline(
+  s : String,
+  from : Int,
+  end : Int,
+  marks : editor::RichMarks,
+  acc : Array[String],
+  spans : Array[editor::RichSpan],
+  at : Array[Int],
+) -> Unit {
+  let mut i = from
+  let mut lit = from
+  let flush = fn(upto : Int) { emit(acc, spans, at, editor::str_slice(s, lit, upto), marks) }
+  while i < end {
+    let b = s.code_unit_at(i)
+    // a backslash before punctuation: the punctuation itself
+    if b == 92 && is_ascii_punct(byte_at(s, i + 1)) && i + 1 < end {
+      flush(i)
+      lit = i + 1
+      i += 2
+      continue
+    }
+    if b == 96 {
+      let n = run_len(s, i, 96)
+      let close = find_backticks(s, i + n, n, end)
+      if close >= 0 {
+        flush(i)
+        let raw = editor::str_slice(s, i + n, close)
+        // one space each side of a code span that holds backticks is its padding
+        let inner = if raw.length() >= 2 && byte_at(raw, 0) == 32 && byte_at(raw, raw.length() - 1) == 32 && trim_text(raw).length() > 0 {
+          editor::str_slice(raw, 1, raw.length() - 1)
+        } else {
+          raw
+        }
+        emit(acc, spans, at, inner, editor::RichMarks::{ ..marks, code: true })
+        i = close + n
+        lit = i
+        continue
+      }
+      i += n
+      continue
+    }
+    if (b == 42 || b == 95) && run_len(s, i, b) >= 2 && !is_space_byte(byte_at(s, i + 2)) {
+      let delim = if b == 42 { "**" } else { "__" }
+      let close = find_close(s, i + 2, delim, end)
+      if close >= 0 {
+        flush(i)
+        read_inline(s, i + 2, close, editor::RichMarks::{ ..marks, bold: true }, acc, spans, at)
+        i = close + 2
+        lit = i
+        continue
+      }
+    }
+    if b == 126 && run_len(s, i, 126) >= 2 && !is_space_byte(byte_at(s, i + 2)) {
+      let close = find_close(s, i + 2, "~~", end)
+      if close >= 0 {
+        flush(i)
+        read_inline(s, i + 2, close, editor::RichMarks::{ ..marks, strike: true }, acc, spans, at)
+        i = close + 2
+        lit = i
+        continue
+      }
+    }
+    if (b == 42 || b == 95) && !is_space_byte(byte_at(s, i + 1)) && i + 1 < end && (b == 42 || !is_word_byte(byte_at(s, i - 1))) {
+      let delim = if b == 42 { "*" } else { "_" }
+      let close = find_close(s, i + 1, delim, end)
+      if close >= 0 {
+        flush(i)
+        read_inline(s, i + 1, close, editor::RichMarks::{ ..marks, italic: true }, acc, spans, at)
+        i = close + 1
+        lit = i
+        continue
+      }
+    }
+    if b == 91 {
+      let close = find_byte(s, i + 1, 93, end)
+      if close >= 0 && byte_at(s, close + 1) == 40 {
+        let paren = find_byte(s, close + 2, 41, end)
+        if paren >= 0 {
+          let href = safe_href(trim_text(editor::str_slice(s, close + 2, paren)))
+          flush(i)
+          read_inline(s, i + 1, close, editor::RichMarks::{ ..marks, link: href }, acc, spans, at)
+          i = paren + 1
+          lit = i
+          continue
+        }
+      }
+    }
+    i += 1
+  }
+  flush(end)
+}
+
+/// Inline Markdown `s` read into words and marks.
+fn parse_inline(s : String) -> Inline {
+  let acc : Array[String] = []
+  let spans : Array[editor::RichSpan] = []
+  let at = [0]
+  read_inline(s, 0, s.length(), editor::RichMarks::plain(), acc, spans, at)
+  let sb = StringBuilder::new()
+  for a in acc {
+    sb.write_string(a)
+  }
+  Inline::{ text: sb.to_string(), spans }
+}
+
+// ---------------------------------------------------------------- blocks
+
+fn block(kind : editor::RichBlockKind, line : String) -> editor::RichBlock {
+  let inl = parse_inline(line)
+  editor::RichBlock::{ id: 0, kind, text: inl.text, marks: inl.spans }
+}
+
+/// A list item's marker at the start of `t` (spaces taken off): its kind and where its words start (none: not one).
+fn list_marker(t : String) -> Option[(editor::RichBlockKind, Int)] {
+  let b = byte_at(t, 0)
+  if (b == 45 || b == 42 || b == 43) && byte_at(t, 1) == 32 {
+    // a task: `- [ ] ` / `- [x] `
+    if byte_at(t, 2) == 91 && byte_at(t, 4) == 93 && (byte_at(t, 5) == 32 || t.length() == 5) {
+      let c = byte_at(t, 3)
+      if c == 32 || c == 120 || c == 88 {
+        return Some((editor::RichBlockKind::CheckItem(c != 32), if t.length() == 5 { 5 } else { 6 }))
+      }
+    }
+    return Some((editor::RichBlockKind::BulletItem, 2))
+  }
+  let mut k = 0
+  while is_digit_byte(byte_at(t, k)) && k < 9 {
+    k += 1
+  }
+  if k > 0 && (byte_at(t, k) == 46 || byte_at(t, k) == 41) && (byte_at(t, k + 1) == 32 || t.length() == k + 1) {
+    return Some((editor::RichBlockKind::OrderedItem, imin(k + 2, t.length())))
+  }
+  None
+}
+
+fn imin(a : Int, b : Int) -> Int {
+  if a < b { a } else { b }
+}
+
+fn is_rule(t : String) -> Bool {
+  let b = byte_at(t, 0)
+  if b != 45 && b != 42 && b != 95 {
+    return false
+  }
+  let mut n = 0
+  for i in 0..<t.length() {
+    let c = t.code_unit_at(i)
+    if c == b {
+      n += 1
+    } else if c != 32 {
+      return false
+    }
+  }
+  n >= 3
+}
+
+fn heading_of(t : String) -> Option[(Int, String)] {
+  let n = run_len(t, 0, 35)
+  if n >= 1 && n <= 6 && (byte_at(t, n) == 32 || t.length() == n) {
+    let mut words = trim_text(editor::str_slice(t, n, t.length()))
+    // closing hashes
+    let mut e = words.length()
+    while e > 0 && byte_at(words, e - 1) == 35 {
+      e -= 1
+    }
+    if e < words.length() && (e == 0 || byte_at(words, e - 1) == 32) {
+      words = trim_text(editor::str_slice(words, 0, e))
+    }
+    return Some((if n > 3 { 3 } else { n }, words))
+  }
+  None
+}
+
+/// The blocks Markdown `md` describes, ids left 0 (`RichDocCore::from_blocks` numbers them).
+pub fn markdown_blocks(md : String) -> Array[editor::RichBlock] {
+  let lines = lines_of(md)
+  let out : Array[editor::RichBlock] = []
+  let para : Array[String] = []
+  let mut para_kind = editor::RichBlockKind::Paragraph
+  let end_para = fn() {
+    if para.length() > 0 {
+      let sb = StringBuilder::new()
+      for i, p in para {
+        if i > 0 {
+          sb.write_string(" ")
+        }
+        sb.write_string(p)
+      }
+      out.push(block(para_kind, sb.to_string()))
+      para.clear()
+    }
+  }
+  let mut i = 0
+  while i < lines.length() {
+    let raw = lines[i]
+    let t = trim_text(raw)
+    if t.length() == 0 {
+      end_para()
+      para_kind = editor::RichBlockKind::Paragraph
+      i += 1
+      continue
+    }
+    // fenced code
+    let fence = if has_prefix(t, "```") { 96 } else if has_prefix(t, "~~~") { 126 } else { 0 }
+    if fence != 0 {
+      end_para()
+      let n = run_len(t, 0, fence)
+      let lang = trim_text(editor::str_slice(t, n, t.length()))
+      let body : Array[String] = []
+      let ind = indent_of(raw)
+      i += 1
+      while i < lines.length() {
+        let tt = trim_text(lines[i])
+        if run_len(tt, 0, fence) >= n && trim_text(editor::str_slice(tt, run_len(tt, 0, fence), tt.length())).length() == 0 {
+          break
+        }
+        // the fence's own indent taken off its lines
+        let l = lines[i]
+        body.push(editor::str_slice(l, indent_bytes(l, ind), l.length()))
+        i += 1
+      }
+      i += 1
+      let sb = StringBuilder::new()
+      for k, l in body {
+        if k > 0 {
+          sb.write_string("\n")
+        }
+        sb.write_string(l)
+      }
+      out.push(editor::RichBlock::{ id: 0, kind: editor::RichBlockKind::CodeBlock(lang), text: sb.to_string(), marks: [] })
+      para_kind = editor::RichBlockKind::Paragraph
+      continue
+    }
+    if is_rule(t) {
+      end_para()
+      out.push(editor::RichBlock::{ id: 0, kind: editor::RichBlockKind::Divider, text: "", marks: [] })
+      para_kind = editor::RichBlockKind::Paragraph
+      i += 1
+      continue
+    }
+    match heading_of(t) {
+      Some((level, words)) => {
+        end_para()
+        out.push(block(editor::RichBlockKind::Heading(level), words))
+        para_kind = editor::RichBlockKind::Paragraph
+        i += 1
+        continue
+      }
+      None => ()
+    }
+    if byte_at(t, 0) == 62 {
+      end_para()
+      let words = trim_text(editor::str_slice(t, 1, t.length()))
+      para.push(words)
+      para_kind = editor::RichBlockKind::Blockquote
+      i += 1
+      // the quote's own following lines (each `>` again, or lazy) join it
+      while i < lines.length() {
+        let nt = trim_text(lines[i])
+        if byte_at(nt, 0) == 62 && trim_text(editor::str_slice(nt, 1, nt.length())).length() > 0 {
+          para.push(trim_text(editor::str_slice(nt, 1, nt.length())))
+          i += 1
+        } else {
+          break
+        }
+      }
+      end_para()
+      para_kind = editor::RichBlockKind::Paragraph
+      continue
+    }
+    match list_marker(t) {
+      Some((kind, start)) => {
+        end_para()
+        para.push(trim_text(editor::str_slice(t, start, t.length())))
+        para_kind = kind
+        end_para()
+        para_kind = editor::RichBlockKind::Paragraph
+        i += 1
+        continue
+      }
+      None => ()
+    }
+    if para_kind != editor::RichBlockKind::Paragraph {
+      end_para()
+      para_kind = editor::RichBlockKind::Paragraph
+    }
+    para.push(t)
+    i += 1
+  }
+  end_para()
+  if out.length() == 0 {
+    out.push(editor::RichBlock::{ id: 0, kind: editor::RichBlockKind::Paragraph, text: "", marks: [] })
+  }
+  out
+}
+
+// ---------------------------------------------------------------- links
+
+fn lower_ascii(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let b = s.code_unit_at(i)
+    sb.write_byte((if b >= 65 && b <= 90 { b + 32 } else { b }) as Byte)
+  }
+  sb.to_string()
+}
+
+/// `href` where it is safe to follow (http, https, mailto, tel, relative, a hash), else "".
+pub fn safe_href(href : String) -> String {
+  let h = trim_text(href)
+  if h.length() == 0 {
+    return ""
+  }
+  let lo = lower_ascii(h)
+  if has_prefix(lo, "http://") || has_prefix(lo, "https://") || has_prefix(lo, "mailto:") || has_prefix(lo, "tel:") {
+    return h
+  }
+  // no scheme at all: relative or a hash
+  let mut i = 0
+  while i < lo.length() {
+    let b = lo.code_unit_at(i)
+    if b == 58 {
+      return ""
+    }
+    if b == 47 || b == 63 || b == 35 {
+      break
+    }
+    i += 1
+  }
+  h
+}
+
+/// What a person typed as a link, with a scheme where it has none: `example.com/docs` becomes
+/// `https://example.com/docs`, an email a `mailto:` link; relative paths and hashes stay. "" for nothing usable.
+pub fn normalize_url(input : String) -> String {
+  let t = trim_text(input)
+  if t.length() == 0 {
+    return ""
+  }
+  let lo = lower_ascii(t)
+  if has_prefix(lo, "http://") || has_prefix(lo, "https://") || has_prefix(lo, "mailto:") || has_prefix(lo, "tel:") {
+    return t
+  }
+  let first = byte_at(t, 0)
+  if first == 47 || first == 35 || first == 46 || first == 63 {
+    return t
+  }
+  // an email: one @, a dot after it, no spaces or slashes
+  let mut at = -1
+  let mut dot_after = false
+  let mut plain = true
+  for i in 0..<t.length() {
+    let b = t.code_unit_at(i)
+    if b == 64 {
+      at = if at < 0 { i } else { -2 }
+    } else if b == 46 && at > 0 {
+      dot_after = true
+    } else if b == 47 || b == 32 || b == 58 {
+      plain = false
+    }
+  }
+  if at > 0 && dot_after && plain {
+    return "mailto:" + t
+  }
+  // something with a scheme of its own (javascript:, data:) is not taken
+  for i in 0..<t.length() {
+    let b = t.code_unit_at(i)
+    if b == 47 || b == 46 {
+      break
+    }
+    if b == 58 {
+      // host:port is fine; a scheme is letters only before the colon
+      let mut letters = true
+      for k in 0..<i {
+        let c = t.code_unit_at(k)
+        if !((c >= 97 && c <= 122) || (c >= 65 && c <= 90)) {
+          letters = false
+        }
+      }
+      if letters && !is_digit_byte(byte_at(t, i + 1)) {
+        return ""
+      }
+      break
+    }
+  }
+  "https://" + t
+}
+
+// ---------------------------------------------------------------- HTML
+
+fn escape_html(s : String, attr~ : Bool = false) -> String {
+  let sb = StringBuilder::new()
+  let mut lit = 0
+  for i in 0..<s.length() {
+    let b = s.code_unit_at(i)
+    let rep = if b == 38 {
+      "&amp;"
+    } else if b == 60 {
+      "&lt;"
+    } else if b == 62 {
+      "&gt;"
+    } else if b == 34 && attr {
+      "&quot;"
+    } else {
+      ""
+    }
+    if rep != "" {
+      sb.write_string(editor::str_slice(s, lit, i))
+      sb.write_string(rep)
+      lit = i + 1
+    }
+  }
+  sb.write_string(editor::str_slice(s, lit, s.length()))
+  sb.to_string()
+}
+
+/// One block's words as HTML: marks as `strong`, `em`, `s`, `code`, `u` and `a href`.
+fn inline_html(b : editor::RichBlock) -> String {
+  let sb = StringBuilder::new()
+  let mut pos = 0
+  let n = b.text.length()
+  let plain = fn(a : Int, z : Int) { sb.write_string(escape_html(editor::str_slice(b.text, a, z))) }
+  for sp in b.marks {
+    if sp.start > pos {
+      plain(pos, sp.start)
+    }
+    let m = sp.marks
+    let href = safe_href(m.link)
+    if href != "" {
+      sb.write_string("<a href=\"" + escape_html(href, attr=true) + "\">")
+    }
+    if m.bold {
+      sb.write_string("<strong>")
+    }
+    if m.italic {
+      sb.write_string("<em>")
+    }
+    if m.underline {
+      sb.write_string("<u>")
+    }
+    if m.strike {
+      sb.write_string("<s>")
+    }
+    if m.code {
+      sb.write_string("<code>")
+    }
+    sb.write_string(escape_html(editor::str_slice(b.text, sp.start, sp.end)))
+    if m.code {
+      sb.write_string("</code>")
+    }
+    if m.strike {
+      sb.write_string("</s>")
+    }
+    if m.underline {
+      sb.write_string("</u>")
+    }
+    if m.italic {
+      sb.write_string("</em>")
+    }
+    if m.bold {
+      sb.write_string("</strong>")
+    }
+    if href != "" {
+      sb.write_string("</a>")
+    }
+    pos = sp.end
+  }
+  if pos < n {
+    plain(pos, n)
+  }
+  sb.to_string()
+}
+
+fn list_tag(k : editor::RichBlockKind) -> String {
+  match k {
+    editor::RichBlockKind::BulletItem | editor::RichBlockKind::CheckItem(_) => "ul"
+    editor::RichBlockKind::OrderedItem => "ol"
+    _ => ""
+  }
+}
+
+/// The blocks as clean HTML: `p`, `h1`–`h3`, `ul` / `ol` with their items (a task item's box an `input` before its
+/// words), `blockquote`, `pre` with `code`, `hr`.
+pub fn blocks_html(blocks : Array[editor::RichBlock]) -> String {
+  let sb = StringBuilder::new()
+  let mut open = ""
+  for b in blocks {
+    let tag = list_tag(b.kind)
+    if tag != open {
+      if open != "" {
+        sb.write_string("</" + open + ">")
+      }
+      if tag != "" {
+        sb.write_string("<" + tag + ">")
+      }
+      open = tag
+    }
+    match b.kind {
+      editor::RichBlockKind::Paragraph => sb.write_string("<p>" + inline_html(b) + "</p>")
+      editor::RichBlockKind::Heading(l) => {
+        let h = "h\{if l > 3 { 3 } else { l }}"
+        sb.write_string("<" + h + ">" + inline_html(b) + "</" + h + ">")
+      }
+      editor::RichBlockKind::BulletItem | editor::RichBlockKind::OrderedItem => sb.write_string("<li>" + inline_html(b) + "</li>")
+      editor::RichBlockKind::CheckItem(c) =>
+      sb.write_string("<li><input type=\"checkbox\" disabled" + (if c { " checked" } else { "" }) + "> " + inline_html(b) + "</li>")
+      editor::RichBlockKind::Blockquote => sb.write_string("<blockquote><p>" + inline_html(b) + "</p></blockquote>")
+      editor::RichBlockKind::CodeBlock(_) => sb.write_string("<pre><code>" + escape_html(b.text) + "</code></pre>")
+      editor::RichBlockKind::Divider => sb.write_string("<hr>")
+    }
+  }
+  if open != "" {
+    sb.write_string("</" + open + ">")
+  }
+  sb.to_string()
+}
+
+// ---------------------------------------------------------------- counts
+
+/// How many words the blocks hold (runs of non-space between spaces).
+pub fn word_count(blocks : Array[editor::RichBlock]) -> Int {
+  let mut n = 0
+  for b in blocks {
+    let mut inside = false
+    for i in 0..<b.text.length() {
+      let c = b.text.code_unit_at(i)
+      if is_space_byte(c) {
+        inside = false
+      } else if !inside {
+        inside = true
+        n += 1
+      }
+    }
+  }
+  n
+}
+
+/// How many characters the blocks hold (code points, line breaks between blocks not counted).
+pub fn char_count(blocks : Array[editor::RichBlock]) -> Int {
+  let mut n = 0
+  for b in blocks {
+    for i in 0..<b.text.length() {
+      let c = b.text.code_unit_at(i)
+      // a UTF-8 lead byte or ASCII, not a continuation, and not a code block's line break
+      if (c & 0xC0) != 0x80 && c != 10 {
+        n += 1
+      }
+    }
+  }
+  n
+}
+
+/// Whether the blocks hold nothing to read: one empty paragraph (or only empty paragraphs).
+pub fn blocks_empty(blocks : Array[editor::RichBlock]) -> Bool {
+  for b in blocks {
+    if b.text.length() > 0 || b.kind != editor::RichBlockKind::Paragraph {
+      return false
+    }
+  }
+  true
+}
+
+/// The blocks as plain text, one block a line (rules as `---`).
+pub fn blocks_text(blocks : Array[editor::RichBlock]) -> String {
+  let sb = StringBuilder::new()
+  for i, b in blocks {
+    if i > 0 {
+      sb.write_string("\n")
+    }
+    if b.kind == editor::RichBlockKind::Divider {
+      sb.write_string("---")
+    } else {
+      sb.write_string(b.text)
+    }
+  }
+  sb.to_string()
+}

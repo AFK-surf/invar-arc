@@ -1,0 +1,985 @@
+// The editor's state, a handle its caller may keep (the reference's ref): the document kernel
+// (`editor::RichDocCore`: blocks, marks, selection, IME composition, undo), what the editor adds over it (the slash
+// menu, the link face, the preferred column of vertical moves, what is announced), and what a key, words typed or a
+// paste does to it. Markdown shortcuts (`# `, `- `, `1. `, `> `, `[] `, "``` ", `---`) and inline marks (`**b**`, `*i*`,
+// `` `c` ``, `~~s~~`) are worked here, before or after the kernel's own edit.
+
+import "editor"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+/// One row of the slash menu: what it reads, the Markdown it stands for, its glyph and the block it makes.
+#derive(Eq)
+pub struct ArcSlashItem {
+  pub label : String
+  pub hint : String
+  pub icon : String
+  pub kind : editor::RichBlockKind
+}
+
+/// The blocks the slash menu offers, in order.
+pub fn slash_items() -> Array[ArcSlashItem] {
+  [
+    ArcSlashItem::{ label: "Text", hint: "", icon: "pilcrow", kind: editor::RichBlockKind::Paragraph },
+    ArcSlashItem::{ label: "Heading 1", hint: "#", icon: "heading-1", kind: editor::RichBlockKind::Heading(1) },
+    ArcSlashItem::{ label: "Heading 2", hint: "##", icon: "heading-2", kind: editor::RichBlockKind::Heading(2) },
+    ArcSlashItem::{ label: "Heading 3", hint: "###", icon: "heading-3", kind: editor::RichBlockKind::Heading(3) },
+    ArcSlashItem::{ label: "Bulleted list", hint: "-", icon: "list", kind: editor::RichBlockKind::BulletItem },
+    ArcSlashItem::{ label: "Numbered list", hint: "1.", icon: "list-ordered", kind: editor::RichBlockKind::OrderedItem },
+    ArcSlashItem::{ label: "Checklist", hint: "[]", icon: "list-checks", kind: editor::RichBlockKind::CheckItem(false) },
+    ArcSlashItem::{ label: "Quote", hint: ">", icon: "quote", kind: editor::RichBlockKind::Blockquote },
+    ArcSlashItem::{ label: "Code block", hint: "```", icon: "code-block", kind: editor::RichBlockKind::CodeBlock("") },
+    ArcSlashItem::{ label: "Divider", hint: "---", icon: "minus", kind: editor::RichBlockKind::Divider },
+  ]
+}
+
+fn lower(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let b = s.code_unit_at(i)
+    sb.write_byte((if b >= 65 && b <= 90 { b + 32 } else { b }) as Byte)
+  }
+  sb.to_string()
+}
+
+fn contains_at_word(hay : String, needle : String) -> Bool {
+  if needle.length() == 0 {
+    return true
+  }
+  let h = lower(hay)
+  let n = lower(needle)
+  let mut i = 0
+  while i + n.length() <= h.length() {
+    if (i == 0 || h.code_unit_at(i - 1) == 32) && has_prefix(editor::str_slice(h, i, h.length()), n) {
+      return true
+    }
+    i += 1
+  }
+  false
+}
+
+/// The slash menu's rows for `query`: those whose words start with it (or whose Markdown is it).
+pub fn slash_filter(query : String) -> Array[ArcSlashItem] {
+  let out : Array[ArcSlashItem] = []
+  for it in slash_items() {
+    if contains_at_word(it.label, query) || (query.length() > 0 && it.hint == query) {
+      out.push(it)
+    }
+  }
+  out
+}
+
+/// The slash menu while open: the block (by id) and byte its `/` is at.
+#derive(Eq)
+pub struct SlashAt {
+  pub block : Int
+  pub start : Int
+}
+
+/// The editor's state. Make one with `ArcRichText::new` (or let the editor make its own) and hand it to
+/// `rich_text_editor_node` / `<RichTextEditor state=...>`.
+pub struct ArcRichText {
+  priv doc : editor::RichDocCore
+  priv slash : signals::Signal[Option[SlashAt]]
+  priv slash_active : signals::Signal[Int]
+  priv link_open : signals::Signal[Bool]
+  priv link_draft : signals::Signal[String]
+  priv said : signals::Signal[String]
+  priv said_n : signals::Signal[Int]
+  priv want_x : signals::Ref[Option[Double]]
+  priv laid : signals::Ref[Option[DocBox]]
+  priv catcher : signals::Ref[Option[view::View]]
+  priv readonly : signals::Ref[() -> Bool]
+  priv focus_bar : signals::Ref[() -> Bool]
+  priv focus_bar_in : signals::Ref[() -> Bool]
+  priv sel_anchor : signals::Ref[Option[view::View]]
+  priv slash_anchor : signals::Ref[Option[view::View]]
+  priv link_field : signals::Ref[Option[ui::Field]]
+}
+
+/// A new editor state holding `markdown` (one empty paragraph for none). `max_undo`: how many steps it keeps.
+pub fn ArcRichText::new(markdown~ : String = "", max_undo~ : Int = 300) -> ArcRichText {
+  ArcRichText::{
+    doc: editor::RichDocCore::from_blocks(markdown_blocks(markdown), max_undo=max_undo),
+    slash: signals::signal_by(None, same=fn(a : Option[SlashAt], b : Option[SlashAt]) -> Bool { a == b }),
+    slash_active: signals::signal(0),
+    link_open: signals::signal(false),
+    link_draft: signals::signal(""),
+    said: signals::signal(""),
+    said_n: signals::signal(0),
+    want_x: ui::ref_new(None),
+    laid: ui::ref_new(None),
+    catcher: ui::ref_new(None),
+    readonly: ui::ref_new(fn() -> Bool { false }),
+    focus_bar: ui::ref_new(fn() -> Bool { false }),
+    focus_bar_in: ui::ref_new(fn() -> Bool { false }),
+    sel_anchor: ui::ref_new(None),
+    slash_anchor: ui::ref_new(None),
+    link_field: ui::ref_new(None),
+  }
+}
+
+/// The document kernel.
+pub fn ArcRichText::doc(self : ArcRichText) -> editor::RichDocCore {
+  self.doc
+}
+
+/// The content as Markdown (followed).
+pub fn ArcRichText::markdown(self : ArcRichText) -> String {
+  self.doc.to_markdown()
+}
+
+/// The content as clean HTML (followed).
+pub fn ArcRichText::html(self : ArcRichText) -> String {
+  blocks_html(self.doc.blocks())
+}
+
+/// The content as plain text, one block a line (followed).
+pub fn ArcRichText::text(self : ArcRichText) -> String {
+  blocks_text(self.doc.blocks())
+}
+
+/// Whether it holds nothing (followed).
+pub fn ArcRichText::is_empty(self : ArcRichText) -> Bool {
+  blocks_empty(self.doc.blocks())
+}
+
+/// How many words it holds (followed).
+pub fn ArcRichText::words(self : ArcRichText) -> Int {
+  word_count(self.doc.blocks())
+}
+
+/// How many characters it holds (followed).
+pub fn ArcRichText::chars(self : ArcRichText) -> Int {
+  char_count(self.doc.blocks())
+}
+
+/// Whether undo can step back (followed).
+pub fn ArcRichText::can_undo(self : ArcRichText) -> Bool {
+  self.doc.can_undo()
+}
+
+/// Whether redo can step forward (followed).
+pub fn ArcRichText::can_redo(self : ArcRichText) -> Bool {
+  self.doc.can_redo()
+}
+
+/// What was last announced to a screen reader (the polite live region: "Formatted", "Link added", "Undone").
+pub fn ArcRichText::announced(self : ArcRichText) -> String {
+  self.said.get()
+}
+
+fn ArcRichText::say(self : ArcRichText, s : String) -> Unit {
+  self.said.set(s)
+  self.said_n.set(self.said_n.untracked() + 1)
+}
+
+/// Steps back in its own history.
+pub fn ArcRichText::undo(self : ArcRichText) -> Unit {
+  if self.doc.undo() {
+    self.close_menus()
+    self.say("Undone")
+  }
+}
+
+/// Steps forward in its own history.
+pub fn ArcRichText::redo(self : ArcRichText) -> Unit {
+  if self.doc.redo() {
+    self.close_menus()
+    self.say("Redone")
+  }
+}
+
+/// Replaces the content with `blocks`: one undo step where the first block's kind stays, two where it changes.
+fn ArcRichText::replace_blocks(self : ArcRichText, blocks : Array[editor::RichBlock]) -> Unit {
+  self.close_menus()
+  let _ = self.doc.select_all()
+  let ids = editor::RichDocCore::from_blocks(blocks)
+  self.doc.paste_fragment(editor::RichFragment::{ blocks: ids.blocks() })
+  // pasted into the one block left after deleting all: what that block was stays its kind; the first pasted block's
+  // kind is what it should be
+  let bs = self.doc.blocks()
+  if bs.length() > 0 && ids.blocks().length() > 0 && bs[0].kind != ids.blocks()[0].kind {
+    let sel = self.doc.selection()
+    let _ = self.doc.set_caret(0, 0)
+    self.doc.set_block_kind(ids.blocks()[0].kind)
+    let _ = self.doc.set_selection(sel.anchor, sel.focus)
+  }
+}
+
+/// Replaces the content from Markdown (one undo step, or two where the first block's kind changes).
+pub fn ArcRichText::set_markdown(self : ArcRichText, md : String) -> Unit {
+  self.replace_blocks(markdown_blocks(md))
+}
+
+/// Empties the editor: one undo step, or two where it starts with another block than a paragraph (the kernel has no
+/// single edit that both empties it and turns that block back).
+pub fn ArcRichText::clear(self : ArcRichText) -> Unit {
+  self.close_menus()
+  if !blocks_empty(self.doc.blocks()) {
+    let _ = self.doc.select_all()
+    let _ = self.doc.backspace()
+    let bs = self.doc.blocks()
+    if bs.length() == 1 && bs[0].kind != editor::RichBlockKind::Paragraph {
+      self.doc.set_block_kind(editor::RichBlockKind::Paragraph)
+    }
+  }
+}
+
+/// Gives the editor the keyboard's focus (where it is drawn).
+pub fn ArcRichText::focus(self : ArcRichText) -> Unit {
+  match self.catcher.v {
+    Some(c) if c.alive() => ui::key_catcher_focus_set(c, true)
+    _ => ()
+  }
+}
+
+/// Whether the editor has the keyboard's focus (followed).
+pub fn ArcRichText::focused(self : ArcRichText) -> Bool {
+  match self.catcher.v {
+    Some(c) if c.alive() => ui::key_catcher_focused(c)
+    _ => false
+  }
+}
+
+/// The slash menu where it is open (followed).
+pub fn ArcRichText::slash(self : ArcRichText) -> Option[SlashAt] {
+  self.slash.get()
+}
+
+/// What follows the `/` (followed; "" while closed).
+pub fn ArcRichText::slash_query(self : ArcRichText) -> String {
+  match self.slash.get() {
+    None => ""
+    Some(s) => {
+      let bs = self.doc.blocks()
+      let sel = self.doc.selection()
+      let bi = sel.focus.block
+      if bi < 0 || bi >= bs.length() || bs[bi].id != s.block {
+        return ""
+      }
+      editor::str_slice(bs[bi].text, s.start + 1, sel.focus.offset)
+    }
+  }
+}
+
+/// The slash menu's rows now (followed).
+pub fn ArcRichText::slash_rows(self : ArcRichText) -> Array[ArcSlashItem] {
+  slash_filter(self.slash_query())
+}
+
+/// Which of them is lit (followed).
+pub fn ArcRichText::slash_index(self : ArcRichText) -> Int {
+  self.slash_active.get()
+}
+
+/// Lights row `i` of the slash menu.
+pub fn ArcRichText::slash_light(self : ArcRichText, i : Int) -> Unit {
+  self.slash_active.set(i)
+}
+
+/// Whether the link face of the toolbar is open (followed).
+pub fn ArcRichText::link_open(self : ArcRichText) -> Bool {
+  self.link_open.get()
+}
+
+/// The address typed into the link face (followed).
+pub fn ArcRichText::link_draft(self : ArcRichText) -> String {
+  self.link_draft.get()
+}
+
+/// Sets the address typed into the link face.
+pub fn ArcRichText::set_link_draft(self : ArcRichText, s : String) -> Unit {
+  self.link_draft.set(s)
+}
+
+fn ArcRichText::close_menus(self : ArcRichText) -> Unit {
+  self.slash.set(None)
+  self.link_open.set(false)
+}
+
+/// Closes the slash menu, its `/` and query kept as typed.
+pub fn ArcRichText::slash_close(self : ArcRichText) -> Unit {
+  self.slash.set(None)
+}
+
+/// The block kind at the caret (followed).
+pub fn ArcRichText::block_kind(self : ArcRichText) -> editor::RichBlockKind {
+  let bs = self.doc.blocks()
+  let f = self.doc.selection().focus
+  if f.block >= 0 && f.block < bs.length() { bs[f.block].kind } else { editor::RichBlockKind::Paragraph }
+}
+
+/// Turns the block at the caret into the slash menu's row `it`, the `/` and query taken out first.
+pub fn ArcRichText::slash_pick(self : ArcRichText, it : ArcSlashItem) -> Unit {
+  match self.slash.untracked() {
+    None => ()
+    Some(s) => {
+      let sel = self.doc.selection()
+      let bi = sel.focus.block
+      let bs = self.doc.blocks()
+      if bi >= 0 && bi < bs.length() && bs[bi].id == s.block && sel.focus.offset > s.start {
+        let _ = self.doc.set_selection(editor::RichPoint::new(bi, s.start), sel.focus)
+        self.doc.insert_text("")
+      }
+      self.slash.set(None)
+      self.set_kind(it.kind, toggle=false)
+      self.say(it.label)
+    }
+  }
+}
+
+/// Whether two block kinds are the same kind of block (a task ticked or not, a code block in any language).
+pub fn same_block_family(a : editor::RichBlockKind, b : editor::RichBlockKind) -> Bool {
+  match (a, b) {
+    (editor::RichBlockKind::CheckItem(_), editor::RichBlockKind::CheckItem(_)) => true
+    (editor::RichBlockKind::CodeBlock(_), editor::RichBlockKind::CodeBlock(_)) => true
+    _ => a == b
+  }
+}
+
+/// Turns the block(s) at the selection into `kind` (a rule: one put in, a paragraph after it to type on). `toggle`
+/// (the toolbars'): the same kind of block again turns it back into a paragraph; else (the slash menu) the block simply
+/// becomes `kind`, kept as it is where it is that already.
+pub fn ArcRichText::set_kind(self : ArcRichText, kind : editor::RichBlockKind, toggle~ : Bool = true) -> Unit {
+  if (self.readonly.v)() {
+    return
+  }
+  if kind == editor::RichBlockKind::Divider {
+    let f = self.doc.selection().focus
+    let bs = self.doc.blocks()
+    if bs[f.block].text.length() == 0 {
+      self.doc.set_block_kind(editor::RichBlockKind::Divider)
+      let _ = self.doc.insert_block_after(f.block, editor::RichBlockKind::Paragraph)
+    } else {
+      let _ = self.doc.insert_block_after(f.block, editor::RichBlockKind::Divider)
+      let _ = self.doc.insert_block_after(f.block + 1, editor::RichBlockKind::Paragraph)
+    }
+    return
+  }
+  let now = self.block_kind()
+  if same_block_family(now, kind) {
+    if toggle && kind != editor::RichBlockKind::Paragraph {
+      self.doc.set_block_kind(editor::RichBlockKind::Paragraph)
+    }
+    return
+  }
+  self.doc.set_block_kind(kind)
+}
+
+/// Toggles one inline mark on the selection (or the caret's next words): "bold", "italic", "strike", "code",
+/// "underline".
+pub fn ArcRichText::toggle(self : ArcRichText, mark : String) -> Unit {
+  if (self.readonly.v)() {
+    return
+  }
+  match mark {
+    "bold" => self.doc.toggle_bold()
+    "italic" => self.doc.toggle_italic()
+    "strike" => self.doc.toggle_strike()
+    "code" => self.doc.toggle_code()
+    "underline" => self.doc.toggle_underline()
+    _ => ()
+  }
+  self.say("Formatted")
+}
+
+/// The link at the caret or over the selection ("" for none).
+pub fn ArcRichText::link_here(self : ArcRichText) -> String {
+  self.doc.active_marks().link
+}
+
+/// Opens the link face with the address already there (if any).
+pub fn ArcRichText::open_link(self : ArcRichText) -> Unit {
+  if (self.readonly.v)() {
+    return
+  }
+  // the caret inside a link: the whole link picked
+  let sel = self.doc.selection()
+  if sel.is_collapsed() {
+    let bs = self.doc.blocks()
+    let f = sel.focus
+    for sp in bs[f.block].marks {
+      if sp.marks.link != "" && sp.start <= f.offset && f.offset <= sp.end {
+        let _ = self.doc.set_selection(editor::RichPoint::new(f.block, sp.start), editor::RichPoint::new(f.block, sp.end))
+        break
+      }
+    }
+  }
+  if self.doc.selection().is_collapsed() {
+    return
+  }
+  self.link_draft.set(self.doc.active_marks().link)
+  self.slash.set(None)
+  self.link_open.set(true)
+}
+
+/// Applies the link face's address to the selection (normalized; nothing usable removes the link) and goes back.
+pub fn ArcRichText::apply_link(self : ArcRichText) -> Unit {
+  let href = normalize_url(self.link_draft.untracked())
+  self.doc.set_link(href)
+  self.link_open.set(false)
+  self.say(if href == "" { "Link removed" } else { "Link added" })
+  self.focus()
+}
+
+/// Removes the link from the selection and goes back.
+pub fn ArcRichText::remove_link(self : ArcRichText) -> Unit {
+  self.doc.set_link("")
+  self.link_open.set(false)
+  self.say("Link removed")
+  self.focus()
+}
+
+/// Leaves the link face for the formatting face.
+pub fn ArcRichText::close_link(self : ArcRichText) -> Unit {
+  self.link_open.set(false)
+  self.focus()
+}
+
+/// Toggles the task at block `index`.
+pub fn ArcRichText::toggle_check(self : ArcRichText, index : Int) -> Unit {
+  if (self.readonly.v)() {
+    return
+  }
+  if self.doc.toggle_check_item(index) {
+    self.say("Updated")
+  }
+}
+
+// ---------------------------------------------------------------- typing
+
+/// Words typed at the caret (`now`: the input's moment, for undo's typing bursts).
+pub fn ArcRichText::type_in(self : ArcRichText, s : String, now~ : Double = 0.0) -> Unit {
+  if (self.readonly.v)() || s.length() == 0 {
+    return
+  }
+  let before = self.doc.selection()
+  let bs0 = self.doc.blocks()
+  let at_start_or_space = before.is_collapsed() &&
+  (before.focus.offset == 0 || bs0[before.focus.block].text.code_unit_at(before.focus.offset - 1) == 32)
+  let in_code = match bs0[before.focus.block].kind {
+    editor::RichBlockKind::CodeBlock(_) => true
+    _ => false
+  }
+  self.want_x.v = None
+  self.doc.compose_commit(s, now=now)
+  // where the `/` landed (typed on a rule, in the paragraph put after it)
+  let after = self.doc.selection().focus
+  let after_blk = self.doc.blocks()[after.block]
+  if s == "/" && at_start_or_space && !in_code && after.offset >= 1 && after_blk.text.code_unit_at(after.offset - 1) == 47 {
+    self.slash.set(Some(SlashAt::{ block: after_blk.id, start: after.offset - 1 }))
+    self.slash_active.set(0)
+    return
+  }
+  if !in_code {
+    if s == " " {
+      self.block_shortcut()
+    } else if s == "*" || s == "_" || s == "`" || s == "~" {
+      self.inline_shortcut(s)
+    }
+  }
+  self.slash_follow()
+}
+
+/// A block's Markdown start typed with its space (`# `, `- `, `1. `, `> `, `[] `, "``` "): the block turns into it.
+fn ArcRichText::block_shortcut(self : ArcRichText) -> Unit {
+  let sel = self.doc.selection()
+  let bi = sel.focus.block
+  let blk = self.doc.blocks()[bi]
+  if blk.kind != editor::RichBlockKind::Paragraph || !sel.is_collapsed() {
+    return
+  }
+  let head = editor::str_slice(blk.text, 0, sel.focus.offset)
+  let kind : Option[editor::RichBlockKind] = match head {
+    "# " => Some(editor::RichBlockKind::Heading(1))
+    "## " => Some(editor::RichBlockKind::Heading(2))
+    "### " => Some(editor::RichBlockKind::Heading(3))
+    "- " | "* " | "+ " => Some(editor::RichBlockKind::BulletItem)
+    "1. " | "1) " => Some(editor::RichBlockKind::OrderedItem)
+    "> " => Some(editor::RichBlockKind::Blockquote)
+    "[] " | "[ ] " => Some(editor::RichBlockKind::CheckItem(false))
+    "[x] " => Some(editor::RichBlockKind::CheckItem(true))
+    "``` " => Some(editor::RichBlockKind::CodeBlock(""))
+    _ => None
+  }
+  match kind {
+    Some(k) => {
+      let _ = self.doc.set_selection(editor::RichPoint::new(bi, 0), sel.focus)
+      self.doc.insert_text("")
+      self.doc.set_block_kind(k)
+    }
+    None => ()
+  }
+}
+
+/// A closing inline delimiter typed (`**x**`, `*x*`, `_x_`, `` `x` ``, `~~x~~`): the delimiters taken out and the mark
+/// put on what they held; what is typed after goes on plain.
+fn ArcRichText::inline_shortcut(self : ArcRichText, ch : String) -> Unit {
+  let sel = self.doc.selection()
+  let bi = sel.focus.block
+  let blk = self.doc.blocks()[bi]
+  let end = sel.focus.offset
+  let t = blk.text
+  let delim = if ch == "*" && end >= 2 && t.code_unit_at(end - 2) == 42 {
+    "**"
+  } else if ch == "~" && end >= 2 && t.code_unit_at(end - 2) == 126 {
+    "~~"
+  } else if ch == "~" {
+    return
+  } else {
+    ch
+  }
+  let dl = delim.length()
+  let inner_end = end - dl
+  if inner_end <= 0 || t.code_unit_at(inner_end - 1) == 32 {
+    return
+  }
+  // the opening delimiter: the nearest before, not doubled into a longer one
+  let mut i = inner_end - 1
+  while i - dl + 1 >= 0 {
+    let open = i - dl + 1
+    let dc = delim.code_unit_at(0)
+    if editor::str_slice(t, open, i + 1) == delim &&
+    (open == 0 || t.code_unit_at(open - 1) != dc) &&
+    (dl > 1 || (t.code_unit_at(open + 1) != dc && t.code_unit_at(inner_end - 1) != dc)) {
+      if open + dl < inner_end && t.code_unit_at(open + dl) != 32 {
+        let mark = if delim == "**" {
+          "bold"
+        } else if delim == "~~" {
+          "strike"
+        } else if delim == "`" {
+          "code"
+        } else {
+          "italic"
+        }
+        // closing, then opening, then the mark over what is left between them
+        let _ = self.doc.set_selection(editor::RichPoint::new(bi, inner_end), editor::RichPoint::new(bi, end))
+        self.doc.insert_text("")
+        let _ = self.doc.set_selection(editor::RichPoint::new(bi, open), editor::RichPoint::new(bi, open + dl))
+        self.doc.insert_text("")
+        let _ = self.doc.set_selection(editor::RichPoint::new(bi, open), editor::RichPoint::new(bi, inner_end - dl))
+        self.doc.update_marks(fn(m : editor::RichMarks) -> editor::RichMarks {
+          match mark {
+            "bold" => editor::RichMarks::{ ..m, bold: true }
+            "strike" => editor::RichMarks::{ ..m, strike: true }
+            "code" => editor::RichMarks::{ ..m, code: true }
+            _ => editor::RichMarks::{ ..m, italic: true }
+          }
+        })
+        let _ = self.doc.set_caret(bi, inner_end - dl)
+        self.doc.update_marks(fn(_m : editor::RichMarks) -> editor::RichMarks { editor::RichMarks::plain() })
+        self.say("Formatted")
+      }
+      return
+    }
+    if t.code_unit_at(i) == 32 && delim == "`" {
+      i -= 1
+      continue
+    }
+    i -= 1
+  }
+}
+
+/// The slash menu closed where the caret has left its `/` (another block, before it), or nothing matches what follows.
+fn ArcRichText::slash_follow(self : ArcRichText) -> Unit {
+  match self.slash.untracked() {
+    None => ()
+    Some(s) => {
+      let sel = self.doc.selection()
+      let bs = self.doc.blocks()
+      let bi = sel.focus.block
+      let ok = sel.is_collapsed() &&
+      bi < bs.length() &&
+      bs[bi].id == s.block &&
+      sel.focus.offset > s.start &&
+      s.start < bs[bi].text.length() &&
+      bs[bi].text.code_unit_at(s.start) == 47
+      if !ok {
+        self.slash.set(None)
+        return
+      }
+      let rows = slash_filter(editor::str_slice(bs[bi].text, s.start + 1, sel.focus.offset))
+      if rows.length() == 0 {
+        self.slash.set(None)
+      } else if self.slash_active.untracked() >= rows.length() {
+        self.slash_active.set(rows.length() - 1)
+      } else {
+        // what is typed lights the first match again
+        self.slash_active.set(0)
+      }
+    }
+  }
+}
+
+/// Words pasted: Markdown-looking text (more than one line, or a block's start) read as blocks, else typed.
+pub fn ArcRichText::paste(self : ArcRichText, s : String) -> Unit {
+  if (self.readonly.v)() || s.length() == 0 {
+    return
+  }
+  let t = trim_text(s)
+  let looks_md = s.contains("\n") || has_prefix(t, "# ") || has_prefix(t, "- ") || has_prefix(t, "> ") || has_prefix(t, "```") || s.contains("**") || s.contains("](")
+  if looks_md {
+    let ids = editor::RichDocCore::from_blocks(markdown_blocks(s))
+    self.doc.paste_fragment(editor::RichFragment::{ blocks: ids.blocks() })
+  } else {
+    self.doc.insert_text(s)
+  }
+  self.slash_follow()
+}
+
+// ---------------------------------------------------------------- keys
+
+/// The key a key catcher reports, in the framework's codes: (code, mods), or none for a key it has no code for.
+pub fn key_code_of(k : ui::KeyIn) -> Option[(Int, Int)] {
+  match k {
+    ui::KeyIn::Text(_) => None
+    ui::KeyIn::Key(down, key, _, m) => {
+      if !down {
+        return None
+      }
+      let mods = (if (m & ui::key_in_shift) != 0 { editor::mod_shift } else { 0 }) |
+      (if (m & ui::key_in_ctrl) != 0 { editor::mod_ctrl } else { 0 }) |
+      (if (m & ui::key_in_alt) != 0 { editor::mod_alt } else { 0 }) |
+      (if (m & ui::key_in_meta) != 0 { editor::mod_cmd } else { 0 })
+      let code = match key {
+        "Backspace" => editor::key_backspace
+        "Delete" => editor::key_delete
+        "ArrowLeft" => editor::key_left
+        "ArrowRight" => editor::key_right
+        "ArrowUp" => editor::key_up
+        "ArrowDown" => editor::key_down
+        "Enter" => editor::key_enter
+        "Home" => editor::key_home
+        "End" => editor::key_end
+        "PageUp" => editor::key_page_up
+        "PageDown" => editor::key_page_down
+        "Escape" => editor::key_escape
+        "Tab" => editor::key_tab
+        "F10" => 51
+        " " => 1032
+        _ =>
+        if key.length() == 1 {
+          let b = key.code_unit_at(0)
+          1000 + (if b >= 65 && b <= 90 { b + 32 } else { b })
+        } else {
+          -1
+        }
+      }
+      if code < 0 { None } else { Some((code, mods)) }
+    }
+  }
+}
+
+fn ArcRichText::in_kind(self : ArcRichText) -> editor::RichBlockKind {
+  let bs = self.doc.blocks()
+  bs[self.doc.selection().focus.block].kind
+}
+
+/// A key pressed while the editor has the focus (`code`, `mods` as the framework numbers them; `platform`: whose keys,
+/// `now`: its moment). Whether it took it.
+pub fn ArcRichText::key(self : ArcRichText, code : Int, mods : Int, platform~ : Int = editor::platform_macos, now~ : Double = 0.0) -> Bool {
+  let apple = platform == editor::platform_macos || platform == editor::platform_ios
+  let primary_mask = if apple { editor::mod_cmd } else { editor::mod_ctrl }
+  let held = mods & (editor::mod_shift | editor::mod_ctrl | editor::mod_alt | editor::mod_cmd)
+  let primary = (mods & primary_mask) != 0
+  let shift = (mods & editor::mod_shift) != 0
+  let ro = (self.readonly.v)()
+  // the slash menu's own keys
+  match self.slash.untracked() {
+    Some(_) => {
+      let rows = self.slash_rows()
+      if code == editor::key_down && held == 0 {
+        self.slash_active.set(if rows.length() == 0 { 0 } else { (self.slash_active.untracked() + 1) % rows.length() })
+        return true
+      }
+      if code == editor::key_up && held == 0 {
+        let n = rows.length()
+        self.slash_active.set(if n == 0 { 0 } else { (self.slash_active.untracked() + n - 1) % n })
+        return true
+      }
+      if (code == editor::key_enter || code == editor::key_tab) && held == 0 {
+        let i = self.slash_active.untracked()
+        if i >= 0 && i < rows.length() {
+          self.slash_pick(rows[i])
+        } else {
+          self.slash.set(None)
+        }
+        return true
+      }
+      if code == editor::key_escape {
+        self.slash.set(None)
+        return true
+      }
+    }
+    None => ()
+  }
+  if code == editor::key_escape {
+    if self.link_open.untracked() {
+      self.close_link()
+      return true
+    }
+    if self.doc.is_composing() {
+      self.doc.compose_cancel()
+      return true
+    }
+    let sel = self.doc.selection()
+    if !sel.is_collapsed() {
+      let _ = self.doc.set_caret(sel.focus.block, sel.focus.offset)
+      return true
+    }
+    return false
+  }
+  // Alt+F10: into the floating toolbar while it shows
+  if code == 51 && held == editor::mod_alt {
+    return (self.focus_bar.v)()
+  }
+  if primary && held == primary_mask && code == editor::key_of_char('k') {
+    self.open_link()
+    return true
+  }
+  // copy and cut: the picked blocks onto the system clipboard as words and as HTML (read only: cut copies)
+  let is_copy = code == editor::key_copy || (primary && held == primary_mask && code == editor::key_of_char('c'))
+  let is_cut = code == editor::key_cut || (primary && held == primary_mask && code == editor::key_of_char('x'))
+  if is_copy || is_cut {
+    let frag = if is_cut && !ro { self.doc.cut_fragment() } else { self.doc.copy_fragment() }
+    match frag {
+      Some(f) => {
+        hostapi::clipboard_set_html(blocks_text(f.blocks), blocks_html(f.blocks))
+        self.say(if is_cut && !ro { "Cut" } else { "Copied" })
+      }
+      None => ()
+    }
+    return true
+  }
+  // underline is not one of the editor's marks: its shortcut does nothing
+  if primary && held == primary_mask && code == editor::key_of_char('u') {
+    return true
+  }
+  if primary && !apple && held == primary_mask && code == editor::key_of_char('y') {
+    if !ro {
+      self.redo()
+    }
+    return true
+  }
+  match editor::undo_step_of(code, mods, platform) {
+    Some(editor::UndoStep::Undo) => {
+      if !ro {
+        self.undo()
+      }
+      return true
+    }
+    Some(editor::UndoStep::Redo) => {
+      if !ro {
+        self.redo()
+      }
+      return true
+    }
+    None => ()
+  }
+  if ro {
+    // read only: moving, picking and copying alone
+    let moves = code == editor::key_left || code == editor::key_right || code == editor::key_up || code == editor::key_down ||
+    code == editor::key_home || code == editor::key_end ||
+    (primary && (code == editor::key_of_char('a') || code == editor::key_of_char('c')))
+    if !moves {
+      return false
+    }
+  }
+  if primary && held == primary_mask {
+    if code == editor::key_of_char('b') || code == editor::key_of_char('i') || code == editor::key_of_char('e') {
+      let _ = self.doc.handle_key(code, mods, platform=platform, now=now)
+      self.say("Formatted")
+      return true
+    }
+  }
+  if code == editor::key_of_char('x') && held == (primary_mask | editor::mod_shift) {
+    self.doc.toggle_strike()
+    self.say("Formatted")
+    return true
+  }
+  if code == editor::key_tab {
+    match self.in_kind() {
+      editor::RichBlockKind::CodeBlock(_) => {
+        if !shift {
+          self.doc.insert_text("  ", now=now)
+        }
+        return true
+      }
+      editor::RichBlockKind::BulletItem | editor::RichBlockKind::OrderedItem | editor::RichBlockKind::CheckItem(_) =>
+      // lists are kept one level deep: Tab stays in the item
+      return true
+      _ => return false
+    }
+  }
+  if code == editor::key_enter && (held == 0 || held == editor::mod_shift) && !self.doc.is_composing() {
+    if self.enter() {
+      return true
+    }
+  }
+  if (code == editor::key_up || code == editor::key_down) && (held == 0 || held == editor::mod_shift) {
+    if self.vertical(code == editor::key_down, shift) {
+      return true
+    }
+  }
+  if code != editor::key_up && code != editor::key_down {
+    self.want_x.v = None
+  }
+  let took = self.doc.handle_key(code, mods, platform=platform, now=now)
+  self.slash_follow()
+  took
+}
+
+/// Enter's own cases: an empty list item or quote left for a paragraph, a code block left after an empty last line,
+/// `---` and "```" finished into a rule and a code block. Whether it was one of them.
+fn ArcRichText::enter(self : ArcRichText) -> Bool {
+  let sel = self.doc.selection()
+  if !sel.is_collapsed() {
+    return false
+  }
+  let bi = sel.focus.block
+  let blk = self.doc.blocks()[bi]
+  let at_end = sel.focus.offset == blk.text.length()
+  match blk.kind {
+    editor::RichBlockKind::BulletItem | editor::RichBlockKind::OrderedItem | editor::RichBlockKind::CheckItem(_) | editor::RichBlockKind::Blockquote =>
+    if blk.text.length() == 0 {
+      self.doc.set_block_kind(editor::RichBlockKind::Paragraph)
+      return true
+    }
+    editor::RichBlockKind::CodeBlock(_) =>
+    if at_end && blk.text.length() > 0 && blk.text.code_unit_at(blk.text.length() - 1) == 10 {
+      let n = blk.text.length()
+      let _ = self.doc.set_selection(editor::RichPoint::new(bi, n - 1), editor::RichPoint::new(bi, n))
+      self.doc.insert_text("")
+      let _ = self.doc.insert_block_after(bi, editor::RichBlockKind::Paragraph)
+      return true
+    }
+    editor::RichBlockKind::Paragraph =>
+    if at_end && (blk.text == "---" || blk.text == "***") {
+      let _ = self.doc.set_selection(editor::RichPoint::new(bi, 0), sel.focus)
+      self.doc.insert_text("")
+      self.set_kind(editor::RichBlockKind::Divider)
+      return true
+    } else if at_end && has_prefix(blk.text, "```") {
+      let lang = trim_text(editor::str_slice(blk.text, 3, blk.text.length()))
+      let _ = self.doc.set_selection(editor::RichPoint::new(bi, 0), sel.focus)
+      self.doc.insert_text("")
+      self.doc.set_block_kind(editor::RichBlockKind::CodeBlock(lang))
+      return true
+    }
+    _ => ()
+  }
+  false
+}
+
+/// Up or Down a line as the words are laid out, keeping the column it started from. Whether it moved.
+fn ArcRichText::vertical(self : ArcRichText, down : Bool, extend : Bool) -> Bool {
+  guard self.laid.v is Some(d) else { return false }
+  let bs = self.doc.blocks()
+  if d.blocks.length() != bs.length() {
+    return false
+  }
+  let sel = self.doc.selection()
+  let f = sel.focus
+  let b = d.blocks[f.block]
+  let (cx, _, _) = caret_box(d, bs, f.block, f.offset)
+  let x = match self.want_x.v {
+    Some(w) => w
+    None => cx
+  }
+  let mut tb = f.block
+  let mut tl = if b.lines.length() == 0 { 0 } else { line_at(b, f.offset) }
+  if down {
+    if b.lines.length() > 0 && tl + 1 < b.lines.length() {
+      tl += 1
+    } else if f.block + 1 < bs.length() {
+      tb = f.block + 1
+      tl = 0
+    } else {
+      return false
+    }
+  } else if tl > 0 {
+    tl -= 1
+  } else if f.block > 0 {
+    tb = f.block - 1
+    tl = imax0(d.blocks[tb].lines.length() - 1)
+  } else {
+    return false
+  }
+  let target = d.blocks[tb]
+  let off = if target.lines.length() == 0 {
+    0
+  } else {
+    let ln = target.lines[tl]
+    line_offset(bs[tb].text, ln, x - target.x, tl == target.lines.length() - 1)
+  }
+  let p = editor::RichPoint::new(tb, off)
+  if extend {
+    let _ = self.doc.set_selection(sel.anchor, p)
+  } else {
+    let _ = self.doc.set_selection(p, p)
+  }
+  self.want_x.v = Some(x)
+  self.slash_follow()
+  true
+}
+
+fn imax0(a : Int) -> Int {
+  if a < 0 { 0 } else { a }
+}
+
+/// What the key catcher hands over: words typed and keys (`platform`, `now` as for `key`).
+pub fn ArcRichText::key_in(self : ArcRichText, k : ui::KeyIn, platform~ : Int = editor::platform_macos, now~ : Double = 0.0) -> Unit {
+  match k {
+    ui::KeyIn::Text(s) => self.type_in(s, now=now)
+    _ =>
+    match key_code_of(k) {
+      Some((code, mods)) => { let _ = self.key(code, mods, platform=platform, now=now) }
+      None => ()
+    }
+  }
+}
+
+/// What the input method composes now (from the key catcher): shown in place as it is composed, nothing undone.
+pub fn ArcRichText::compose(self : ArcRichText, marked : String) -> Unit {
+  if (self.readonly.v)() {
+    return
+  }
+  if marked.length() == 0 {
+    self.doc.compose_cancel()
+  } else {
+    self.doc.compose_update(marked)
+  }
+}
+
+/// The pointer put the caret at (`b`, `off`), or picked from where it went down to there (`extend`).
+pub fn ArcRichText::point_at(self : ArcRichText, b : Int, off : Int, extend~ : Bool = false) -> Unit {
+  self.want_x.v = None
+  let p = editor::RichPoint::new(b, off)
+  if extend {
+    let _ = self.doc.set_selection(self.doc.selection().anchor, p)
+  } else {
+    let _ = self.doc.set_selection(p, p)
+  }
+  self.slash_follow()
+}
+
+/// The word at (`b`, `off`) picked (a double press).
+pub fn ArcRichText::pick_word(self : ArcRichText, b : Int, off : Int) -> Unit {
+  let bs = self.doc.blocks()
+  if b < 0 || b >= bs.length() {
+    return
+  }
+  let t = bs[b].text
+  let mut s = off
+  while s > 0 && is_word_byte(t.code_unit_at(s - 1)) {
+    s -= 1
+  }
+  let mut e = off
+  while e < t.length() && is_word_byte(t.code_unit_at(e)) {
+    e += 1
+  }
+  let _ = self.doc.set_selection(editor::RichPoint::new(b, s), editor::RichPoint::new(b, e))
+}

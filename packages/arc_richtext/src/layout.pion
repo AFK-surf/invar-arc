@@ -1,0 +1,513 @@
+// Where every word of the document goes: each block's type (size, weight, leading, tracking), its words broken into
+// lines at the width the editor is given, the blocks stacked with the reference's spacing (headings 1.1 em above and
+// 0.45 em below, list items 0.2 em apart, other blocks 0.6 em, rules 1.1 em each side), and the marks beside them
+// (bullets, numbers, task boxes, the quote's bar, the code block's ground, the rule). The editor draws each line as its
+// own row of words and puts its caret, selection and pointer hits by the same measures, so what is drawn and where
+// the caret goes never disagree.
+
+import "arc_tokens"
+import "editor"
+import "hostapi"
+import "text"
+import "ui"
+
+/// How a block's words are set (points).
+#derive(Eq)
+pub struct BlockType {
+  pub size : Double
+  pub weight : Int
+  pub line : Double
+  pub tracking : Double
+  pub mono : Bool
+}
+
+/// The type of a block of `kind` under scale `s`.
+pub fn block_type(s : arc_tokens::ArcScale, kind : editor::RichBlockKind) -> BlockType {
+  match kind {
+    editor::RichBlockKind::Heading(l) => {
+      let size = if l <= 1 { s.text_2xl } else if l == 2 { s.text_xl } else { s.text_lg }
+      BlockType::{ size, weight: 500, line: size * 1.1, tracking: -0.02 * size, mono: false }
+    }
+    editor::RichBlockKind::CodeBlock(_) => BlockType::{ size: s.text_sm, weight: 400, line: s.text_sm * 1.6, tracking: 0.0, mono: true }
+    _ => BlockType::{ size: s.text_base, weight: 400, line: s.text_base * 1.65, tracking: s.tracking_body * s.text_base, mono: false }
+  }
+}
+
+/// The share of the type size inline code is set at.
+pub let code_scale : Double = 0.86
+
+/// A piece of a line: words of one look, from `start` to `end` (bytes of the block's text), drawn from `x`, `w` wide.
+#derive(Eq)
+pub struct Piece {
+  pub start : Int
+  pub end : Int
+  pub x : Double
+  pub w : Double
+  pub size : Double
+  pub weight : Int
+  pub bits : Int
+  pub tracking : Double
+  /// the room a ground (inline code's) leaves before the words
+  pub lead : Double
+}
+
+/// A line of a block: bytes `start` to `end` of its text, `y` down from the block's first line, `h` tall.
+#derive(Eq)
+pub struct LineBox {
+  pub start : Int
+  pub end : Int
+  pub y : Double
+  pub h : Double
+  pub w : Double
+  pub pieces : Array[Piece]
+}
+
+/// What is drawn beside a block's words.
+#derive(Eq)
+pub enum Deco {
+  /// A list's dot: its centre and radius.
+  Bullet(Double, Double, Double)
+  /// A numbered item's number, right-aligned to `x`, its line's top `y`, `h` tall.
+  Number(String, Double, Double, Double)
+  /// A task's box: left, top, side, ticked, the block's index.
+  Check(Double, Double, Double, Bool, Int)
+  /// A quote's bar: left, top, width, height.
+  QuoteBar(Double, Double, Double, Double)
+  /// A code block's ground: left, top, width, height.
+  CodeGround(Double, Double, Double, Double)
+  /// A rule: left, top, width.
+  Rule(Double, Double, Double)
+}
+
+/// A block laid out: its words' origin (`x`, `y` in the editor), how wide they may run, its lines and its type.
+#derive(Eq)
+pub struct BlockBox {
+  pub id : Int
+  pub index : Int
+  pub kind : editor::RichBlockKind
+  pub x : Double
+  pub y : Double
+  pub w : Double
+  pub h : Double
+  pub top : Double
+  pub foot : Double
+  pub kind_type : BlockType
+  pub lines : Array[LineBox]
+  pub decos : Array[Deco]
+}
+
+/// The whole document laid out at a width.
+#derive(Eq)
+pub struct DocBox {
+  pub blocks : Array[BlockBox]
+  pub w : Double
+  pub h : Double
+}
+
+/// How wide `s` is set in a piece's look.
+fn piece_w(s : String, size : Double, weight : Int, bits : Int, tracking : Double) -> Double {
+  if s.length() == 0 {
+    0.0
+  } else {
+    ui::measure_text_width(s, size, weight=weight, style_bits=bits, tracking=tracking)
+  }
+}
+
+/// The look a run of the block's words is set in.
+fn run_look(r : text::Run, t : BlockType) -> (Double, Int, Int) {
+  let code = r.code || r.mono || t.mono
+  let size = if r.code && !t.mono { t.size * code_scale } else { t.size }
+  let weight = if r.weight >= 600 { 600 } else if r.weight > 0 { r.weight } else { t.weight }
+  let bits = (if r.italic { hostapi::style_italic } else { 0 }) | (if code { hostapi::style_mono } else { 0 })
+  (size, weight, bits)
+}
+
+/// Words of one look, one word and the spaces after it a piece, measured.
+struct Word {
+  start : Int
+  end : Int
+  w : Double
+  w_trim : Double
+  size : Double
+  weight : Int
+  bits : Int
+  tracking : Double
+  lead : Double
+}
+
+/// The room a run on a ground of its own (inline code, a highlight) has either side of its words, as the words in
+/// pieces are set: 0.3 of its size, to the half point.
+fn ground_room(r : text::Run, size : Double, t : BlockType) -> Double {
+  if t.mono || !(r.code || r.bg != 0L) {
+    0.0
+  } else {
+    (size * 0.3 * 2.0).round() / 2.0
+  }
+}
+
+fn words_of(text : String, runs : Array[text::Run], t : BlockType) -> Array[Word] {
+  let out : Array[Word] = []
+  let mut pos = 0
+  for r in runs {
+    let (size, weight, bits) = run_look(r, t)
+    let room = ground_room(r, size, t)
+    let n = r.text.length()
+    let first = out.length()
+    let mut i = 0
+    while i < n {
+      let s = i
+      while i < n && r.text.code_unit_at(i) != 32 {
+        i += 1
+      }
+      let word_end = i
+      while i < n && r.text.code_unit_at(i) == 32 {
+        i += 1
+      }
+      let piece = editor::str_slice(r.text, s, i)
+      let trimmed = editor::str_slice(r.text, s, word_end)
+      let w = piece_w(piece, size, weight, bits, t.tracking)
+      let wt = if word_end == i { w } else { piece_w(trimmed, size, weight, bits, t.tracking) }
+      out.push(Word::{ start: pos + s, end: pos + i, w, w_trim: wt, size, weight, bits, tracking: t.tracking, lead: 0.0 })
+    }
+    if room > 0.0 && out.length() > first {
+      let a = out[first]
+      out[first] = Word::{ ..a, w: a.w + room, w_trim: a.w_trim + room, lead: room }
+      let z = out[out.length() - 1]
+      out[out.length() - 1] = Word::{ ..z, w: z.w + room, w_trim: z.w_trim + room }
+    }
+    pos = pos + n
+  }
+  ignore(text)
+  out
+}
+
+fn piece_of(w : Word, x : Double) -> Piece {
+  Piece::{ start: w.start, end: w.end, x, w: w.w, size: w.size, weight: w.weight, bits: w.bits, tracking: w.tracking, lead: w.lead }
+}
+
+/// A word too wide for a line cut where it fills one, a grapheme at a time.
+fn cut_word(text : String, w : Word, max : Double) -> Array[Word] {
+  let out : Array[Word] = []
+  let mut s = w.start
+  while s < w.end {
+    let mut e = editor::next_grapheme_boundary(text, s)
+    let mut last = e
+    while e < w.end {
+      let n = editor::next_grapheme_boundary(text, e)
+      if piece_w(editor::str_slice(text, s, n), w.size, w.weight, w.bits, w.tracking) > max {
+        break
+      }
+      e = n
+      last = e
+    }
+    let e2 = if last > w.end { w.end } else { last }
+    let pw = piece_w(editor::str_slice(text, s, e2), w.size, w.weight, w.bits, w.tracking)
+    out.push(Word::{ ..w, start: s, end: e2, w: pw, w_trim: pw })
+    s = e2
+  }
+  out
+}
+
+/// The lines of a block's words at width `max` (code: its own lines, never wrapped).
+pub fn break_lines(b : editor::RichBlock, t : BlockType, max : Double) -> Array[LineBox] {
+  let text_ = b.text
+  if b.kind == editor::RichBlockKind::Divider {
+    return []
+  }
+  if t.mono {
+    let out : Array[LineBox] = []
+    let mut s = 0
+    let mut y = 0.0
+    for i in 0..=text_.length() {
+      if i == text_.length() || text_.code_unit_at(i) == 10 {
+        let seg = editor::str_slice(text_, s, i)
+        let w = piece_w(seg, t.size, t.weight, hostapi::style_mono, t.tracking)
+        let pieces = if i > s {
+          [Piece::{ start: s, end: i, x: 0.0, w, size: t.size, weight: t.weight, bits: hostapi::style_mono, tracking: t.tracking, lead: 0.0 }]
+        } else {
+          []
+        }
+        out.push(LineBox::{ start: s, end: i, y, h: t.line, w, pieces })
+        y = y + t.line
+        s = i + 1
+      }
+    }
+    return out
+  }
+  let words = words_of(text_, b.to_runs(), t)
+  let lines : Array[LineBox] = []
+  let mut cur : Array[Piece] = []
+  let mut x = 0.0
+  let mut start = 0
+  let mut y = 0.0
+  let close = fn(end : Int) {
+    lines.push(LineBox::{ start, end, y, h: t.line, w: x, pieces: cur })
+    y = y + t.line
+    start = end
+    cur = []
+    x = 0.0
+  }
+  for w0 in words {
+    let parts = if w0.w_trim > max && max > 0.0 { cut_word(text_, w0, max) } else { [w0] }
+    for w in parts {
+      if cur.length() > 0 && x + w.w_trim > max + 0.01 {
+        close(w.start)
+      }
+      cur.push(piece_of(w, x))
+      x = x + w.w
+    }
+  }
+  close(text_.length())
+  lines
+}
+
+/// Where the caret goes along a line for byte `off` of the block's text.
+pub fn line_x(text_ : String, ln : LineBox, off : Int) -> Double {
+  let mut x = 0.0
+  for p in ln.pieces {
+    if off <= p.start {
+      return p.x
+    }
+    if off < p.end {
+      return p.x + p.lead + piece_w(editor::str_slice(text_, p.start, off), p.size, p.weight, p.bits, p.tracking)
+    }
+    x = p.x + p.w
+  }
+  x
+}
+
+/// The byte nearest `x` along a line (a wrapped line's last space left before the line it breaks onto).
+pub fn line_offset(text_ : String, ln : LineBox, x : Double, last : Bool) -> Int {
+  if x <= 0.0 || ln.pieces.length() == 0 {
+    return ln.start
+  }
+  for p in ln.pieces {
+    if x < p.x + p.w {
+      let mut best = p.start
+      let mut best_d = (x - p.x).abs()
+      let mut g = p.start
+      while g < p.end {
+        g = editor::next_grapheme_boundary(text_, g)
+        let gx = p.x + p.lead + piece_w(editor::str_slice(text_, p.start, g), p.size, p.weight, p.bits, p.tracking)
+        let d = (x - gx).abs()
+        if d < best_d {
+          best = g
+          best_d = d
+        }
+        if gx > x {
+          break
+        }
+      }
+      return if !last && best >= ln.end { line_end_kept(text_, ln) } else { best }
+    }
+  }
+  if last { ln.end } else { line_end_kept(text_, ln) }
+}
+
+/// A wrapped line's end where the caret can stay on it: before the space it broke at.
+fn line_end_kept(text_ : String, ln : LineBox) -> Int {
+  if ln.end > ln.start && text_.code_unit_at(ln.end - 1) == 32 { ln.end - 1 } else { ln.end }
+}
+
+/// The line of a block that byte `off` is on (a wrapped line's end is the next line's start).
+pub fn line_at(b : BlockBox, off : Int) -> Int {
+  let n = b.lines.length()
+  for i, ln in b.lines {
+    if off < ln.end || i == n - 1 {
+      return i
+    }
+    if off == ln.end && i + 1 < n && b.lines[i + 1].start > ln.end {
+      // a code block's line, ended by its break
+      return i
+    }
+  }
+  0
+}
+
+/// The gap above block `cur` after block `prev` (collapsed with a rule's own margin below), in points.
+fn gap_between(prev : editor::RichBlockKind, cur : editor::RichBlockKind, pt : BlockType, ct : BlockType, base : Double) -> Double {
+  let list = fn(k : editor::RichBlockKind) -> Int {
+    match k {
+      editor::RichBlockKind::BulletItem => 1
+      editor::RichBlockKind::CheckItem(_) => 1
+      editor::RichBlockKind::OrderedItem => 2
+      _ => 0
+    }
+  }
+  ignore(pt)
+  let below_prev = if prev == editor::RichBlockKind::Divider { 1.1 * base } else { 0.0 }
+  let above = if cur == editor::RichBlockKind::Divider {
+    1.1 * base
+  } else if list(cur) != 0 {
+    if list(prev) == list(cur) { 0.2 * ct.size } else { 0.0 }
+  } else {
+    match cur {
+      editor::RichBlockKind::Heading(_) => 1.1 * ct.size
+      _ =>
+      match prev {
+        editor::RichBlockKind::Heading(_) => 0.45 * ct.size
+        _ => 0.6 * ct.size
+      }
+    }
+  }
+  if below_prev > above { below_prev } else { above }
+}
+
+/// The list indent (1.45 em) and an item's own padding (0.2 em).
+fn list_indent(base : Double) -> Double {
+  1.65 * base
+}
+
+/// The document laid out `w` points wide under scale `s`. `cache` keeps each block's lines by its id while its words,
+/// kind and width stay the same.
+pub fn lay_out(blocks : Array[editor::RichBlock], w : Double, s : arc_tokens::ArcScale, cache : Map[Int, (editor::RichBlock, Double, Array[LineBox])]) -> DocBox {
+  let base = s.text_base
+  let out : Array[BlockBox] = []
+  let mut y = 0.0
+  let mut prev : Option[(editor::RichBlockKind, BlockType)] = None
+  let mut number = 0
+  let seen : Map[Int, Bool] = Map::new()
+  for i, b in blocks {
+    let t = block_type(s, b.kind)
+    let (x, tw, pad_y, pad_foot) = match b.kind {
+      editor::RichBlockKind::BulletItem | editor::RichBlockKind::OrderedItem | editor::RichBlockKind::CheckItem(_) => {
+        let ind = list_indent(base)
+        (ind, w - ind, 0.0, 0.0)
+      }
+      editor::RichBlockKind::Blockquote => (16.0, w - 16.0, 0.0, 0.0)
+      editor::RichBlockKind::CodeBlock(_) => (15.0, w - 30.0, 13.0, 13.0)
+      _ => (0.0, w, 0.0, 0.0)
+    }
+    let gap = match prev {
+      None => 0.0
+      Some((pk, pt)) => gap_between(pk, b.kind, pt, t, base)
+    }
+    let top = y + gap
+    number = if b.kind == editor::RichBlockKind::OrderedItem {
+      match prev {
+        Some((editor::RichBlockKind::OrderedItem, _)) => number + 1
+        _ => 1
+      }
+    } else {
+      0
+    }
+    let lines = match cache.get(b.id) {
+      Some((ob, ow, ls)) if ob == b && ow == tw => ls
+      _ => {
+        let ls = break_lines(b, t, tw)
+        cache.set(b.id, (b, tw, ls))
+        ls
+      }
+    }
+    seen.set(b.id, true)
+    let text_h = if b.kind == editor::RichBlockKind::Divider { 1.0 } else { lines.length().to_double() * t.line }
+    let h = pad_y + text_h + pad_foot
+    let decos : Array[Deco] = []
+    let ty = top + pad_y
+    match b.kind {
+      editor::RichBlockKind::BulletItem => decos.push(Bullet(x - 17.5, ty + t.line * 0.5, 2.5))
+      editor::RichBlockKind::OrderedItem => decos.push(Number("\{number}.", x - 9.0, ty, t.line))
+      editor::RichBlockKind::CheckItem(c) => {
+        let side = 16.0
+        decos.push(Check(x - 17.5 - side * 0.5, ty + (t.line - side) * 0.5, side, c, i))
+      }
+      editor::RichBlockKind::Blockquote => decos.push(QuoteBar(0.0, top, 2.0, h))
+      editor::RichBlockKind::CodeBlock(_) => decos.push(CodeGround(0.0, top, w, h))
+      editor::RichBlockKind::Divider => decos.push(Rule(0.0, top, w))
+      _ => ()
+    }
+    out.push(BlockBox::{ id: b.id, index: i, kind: b.kind, x, y: ty, w: tw, h: text_h, top, foot: top + h, kind_type: t, lines, decos })
+    y = top + h
+    prev = Some((b.kind, t))
+  }
+  // what left the document leaves the cache
+  let gone : Array[Int] = []
+  for k in cache.keys() {
+    if !seen.contains(k) {
+      gone.push(k)
+    }
+  }
+  for k in gone {
+    cache.remove(k)
+  }
+  DocBox::{ blocks: out, w, h: y }
+}
+
+/// Where byte `off` of block `bi` is drawn: the caret's left, top and height in the editor.
+pub fn caret_box(d : DocBox, blocks : Array[editor::RichBlock], bi : Int, off : Int) -> (Double, Double, Double) {
+  if bi < 0 || bi >= d.blocks.length() {
+    return (0.0, 0.0, 0.0)
+  }
+  let b = d.blocks[bi]
+  if b.lines.length() == 0 {
+    return (b.x, b.top, b.foot - b.top)
+  }
+  let li = line_at(b, off)
+  let ln = b.lines[li]
+  (b.x + line_x(blocks[bi].text, ln, off), b.y + ln.y, ln.h)
+}
+
+/// The block and byte nearest a point (`x`, `y`) of the editor.
+pub fn hit(d : DocBox, blocks : Array[editor::RichBlock], x : Double, y : Double) -> (Int, Int) {
+  let n = d.blocks.length()
+  if n == 0 {
+    return (0, 0)
+  }
+  let mut bi = n - 1
+  for i, b in d.blocks {
+    // the gap above a block counts as its own
+    let below = if i + 1 < n { d.blocks[i + 1].top } else { b.foot }
+    if y < below {
+      bi = i
+      break
+    }
+  }
+  let b = d.blocks[bi]
+  if b.lines.length() == 0 {
+    return (bi, 0)
+  }
+  let mut li = b.lines.length() - 1
+  for i, ln in b.lines {
+    if y < b.y + ln.y + ln.h {
+      li = i
+      break
+    }
+  }
+  let ln = b.lines[li]
+  (bi, line_offset(blocks[bi].text, ln, x - b.x, li == b.lines.length() - 1))
+}
+
+/// The rectangles a selection from (`sb`, `so`) to (`eb`, `eo`) covers, line by line (left, top, width, height).
+pub fn selection_boxes(d : DocBox, blocks : Array[editor::RichBlock], sb : Int, so : Int, eb : Int, eo : Int) -> Array[(Double, Double, Double, Double)] {
+  let out : Array[(Double, Double, Double, Double)] = []
+  let mut bi = sb
+  while bi <= eb && bi < d.blocks.length() {
+    let b = d.blocks[bi]
+    let t = blocks[bi].text
+    let lo = if bi == sb { so } else { 0 }
+    let hi = if bi == eb { eo } else { t.length() }
+    if b.lines.length() == 0 {
+      // a rule picked whole
+      out.push((b.x, b.top, b.w, b.foot - b.top))
+    }
+    for li, ln in b.lines {
+      let last = li == b.lines.length() - 1
+      if hi < ln.start || lo > ln.end || (lo == ln.end && !last && lo != hi) {
+        continue
+      }
+      let a = if lo > ln.start { lo } else { ln.start }
+      let z = if hi < ln.end { hi } else { ln.end }
+      let x0 = line_x(t, ln, a)
+      let mut x1 = line_x(t, ln, z)
+      // past the line's end: the break picked too
+      if (last && bi < eb) || (!last && hi > ln.end) {
+        x1 = x1 + 4.0
+      }
+      if x1 > x0 {
+        out.push((b.x + x0, b.y + ln.y, x1 - x0, ln.h))
+      }
+    }
+    bi += 1
+  }
+  out
+}
