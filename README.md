@@ -50,7 +50,7 @@ pub fn settings(root : view::View, saving : () -> Bool, save : () -> Unit) -> Un
 }
 ```
 
-Async handlers are handed an `ArcTask` to settle: `on_action={fn(task) { start(fn(ok) { if ok { task.resolve() } else { task.reject() } }) }}`.
+`<ConfirmMorph>` can also be controlled: `state_by=>{ state.get() }` plus `on_state` to grant each change. Async handlers are handed an `ArcTask` to settle: `on_action={fn(task) { start(fn(ok) { if ok { task.resolve() } else { task.reject() } }) }}`.
 
 ## Develop
 
