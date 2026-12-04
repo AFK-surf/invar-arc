@@ -1,0 +1,615 @@
+// Prize wheel: a promo or referral wheel with real momentum. Flick the wheel and it keeps the angular velocity you
+// gave it, or hold the Spin hub to wind it back while a ring fills, then let go to throw it. A flexible pointer bends
+// against every peg and snaps back with a small wobble; the spin follows 1 - (1 - t)^3 so the last turn crawls past
+// the final pegs, and it lands on a prize drawn by weight (or by `pick_winner`): the travel is the landing spot nearest
+// the distance the throw would carry. The won segment fills with the accent and the reward card shows its detail and a
+// copyable code; the odds list beside the wheel names every prize with its chance. Keys: Enter / Space held on the hub
+// winds it, let go spins (a press from a screen reader spins at medium strength). `once` allows a single spin. Only
+// a spinning (or drifting) wheel reads the clock; reduced motion lands at once and drops the drift and the wobble.
+
+import "arc_actions"
+import "arc_parts"
+import "arc_tokens"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// A prize: its words on the wheel, its detail and code in the reward card, its relative chance, and whether it is the
+/// rare top prize.
+pub struct ArcPrize {
+  pub id : String
+  pub label : String
+  pub detail : String
+  pub code : String
+  pub weight : Double
+  pub featured : Bool
+}
+
+/// A prize of the wheel.
+pub fn prize(label : String, id~ : String = "", detail~ : String = "", code~ : String = "", weight~ : Double = 1.0, featured~ : Bool = false) -> ArcPrize {
+  ArcPrize::{ id: if id == "" { label } else { id }, label, detail, code, weight, featured }
+}
+
+/// How the slices are sized.
+#derive(Eq)
+pub enum ArcWheelSizing {
+  Equal
+  Weight
+}
+
+/// The eight launch rewards the wheel shows by default.
+pub fn default_prizes() -> Array[ArcPrize] {
+  [
+    prize("10% off", detail="Ten percent off your next order.", code="SPIN10", weight=30.0),
+    prize("Free month", detail="A month of Pro on us.", code="FREEMONTH", weight=12.0),
+    prize("20% off", detail="Twenty percent off your next order.", code="SPIN20", weight=18.0),
+    prize("Lifetime Pro", detail="Pro, for life.", code="LIFETIME", weight=1.0, featured=true),
+    prize("15% off", detail="Fifteen percent off your next order.", code="SPIN15", weight=20.0),
+    prize("Extra seat", detail="One more seat on your team.", code="SEAT1", weight=14.0),
+    prize("2x credits", detail="Double credits this month.", code="DOUBLE", weight=3.0),
+    prize("Priority help", detail="Your requests jump the queue.", code="PRIORITY", weight=2.0),
+  ]
+}
+
+/// Where each slice starts and how wide it is (radians clockwise from twelve).
+pub fn wheel_slices(prizes : Array[ArcPrize], sizing : ArcWheelSizing) -> Array[(Double, Double)] {
+  let mut total = 0.0
+  for p in prizes {
+    total = total + arc_parts::dmax(p.weight, 0.0)
+  }
+  let out : Array[(Double, Double)] = []
+  let mut at = 0.0
+  for p in prizes {
+    let w = if sizing == ArcWheelSizing::Weight && total > 0.0 { arc_parts::tau * arc_parts::dmax(p.weight, 0.0) / total } else { arc_parts::tau / prizes.length().to_double() }
+    out.push((at, w))
+    at = at + w
+  }
+  out
+}
+
+/// A prize drawn by weight from `u` (0..1).
+pub fn draw_by_weight(prizes : Array[ArcPrize], u : Double) -> Int {
+  let mut total = 0.0
+  for p in prizes {
+    total = total + arc_parts::dmax(p.weight, 0.0)
+  }
+  let mut acc = 0.0
+  for i in 0..<prizes.length() {
+    acc = acc + arc_parts::dmax(prizes[i].weight, 0.0) / arc_parts::dmax(total, 0.000001)
+    if u < acc {
+      return i
+    }
+  }
+  prizes.length() - 1
+}
+
+/// The travel (radians, signed as `dir`) from rotation `r0` that lands the pointer `off` into the slice (`start`,
+/// `width`) and goes at least `natural` far.
+pub fn landing_travel(r0 : Double, start : Double, width : Double, off : Double, natural : Double, dir : Double) -> Double {
+  // the pointer reads the wheel at -rotation; land where -r ≡ start + width * (0.5 + off)
+  let target = -(start + width * (0.5 + off))
+  let mut t = target - r0
+  if dir >= 0.0 {
+    while t < natural {
+      t = t + arc_parts::tau
+    }
+    while t - arc_parts::tau >= natural {
+      t = t - arc_parts::tau
+    }
+  } else {
+    while t > -natural {
+      t = t - arc_parts::tau
+    }
+    while t + arc_parts::tau <= -natural {
+      t = t + arc_parts::tau
+    }
+  }
+  t
+}
+
+fn fmt_pct(share : Double) -> String {
+  let p = share * 100.0
+  if p >= 1.0 || p == 0.0 { p.round().to_int().to_string() + "%" } else { "<1%" }
+}
+
+/// A prize wheel in `parent`.
+pub fn prize_wheel_node(
+  parent : view::View,
+  prizes~ : Array[ArcPrize] = default_prizes(),
+  title~ : () -> String = fn() -> String { "Spin for a reward" },
+  description~ : () -> String = fn() -> String { "Every spin wins something. Your code works at checkout." },
+  spin_label~ : String = "Spin",
+  again_label~ : String = "Spin again",
+  done_label~ : String = "Claimed",
+  odds_label~ : String = "Odds",
+  hint_label~ : String = "Flick the wheel, or hold Spin to wind it up.",
+  weak_label~ : String = "Give it a faster flick, or hold Spin.",
+  pick_winner? : (Array[ArcPrize]) -> Int,
+  on_result~ : (ArcPrize, Int) -> Unit = fn(_p : ArcPrize, _i : Int) -> Unit { () },
+  once~ : Bool = false,
+  sizing~ : ArcWheelSizing = .Equal,
+  show_odds~ : Bool = true,
+  speed~ : () -> Double = fn() -> Double { 1.0 },
+  paused~ : () -> Bool = fn() -> Bool { false },
+  accent? : () -> Int64,
+  label~ : () -> String = fn() -> String { "Prize wheel" },
+  loc~ : String = "",
+) -> view::View {
+  let slices = wheel_slices(prizes, sizing)
+  let n = prizes.length()
+  let mut total_w = 0.0
+  for p in prizes {
+    total_w = total_w + arc_parts::dmax(p.weight, 0.0)
+  }
+  let tw = arc_parts::dmax(total_w, 0.000001)
+  // The rotation: where it rests (radians), the travel of the spin running and its progress.
+  let base = ui::ref_new(0.0)
+  let travel = ui::ref_new(0.0)
+  let spin_p = motion::NodeWay::new(0.0)
+  let wind = motion::NodeWay::new(0.0)
+  let spinning = signals::signal(false)
+  let won = signals::signal(-1)
+  let spins = ui::ref_new(0)
+  let weak = signals::signal(false)
+  let said = signals::signal("")
+  let drag_from = ui::ref_new(0.0)
+  let drag_base = ui::ref_new(0.0)
+  let samples : signals::Ref[Array[(Double, Double)]] = ui::ref_new([])
+  let dragging = signals::signal(false)
+  let drift_since = ui::ref_new(0.0)
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let reduced = fn() -> Bool { arc_tokens::tokens(root).motion.reduced }
+    let locked = fn() -> Bool { once && won.get() >= 0 }
+    let drifting = fn() -> Bool { !paused() && speed() != 0.0 && spins.v == 0 && !spinning.get() && !dragging.get() && !reduced() }
+    let rot = fn() -> Double {
+      // (a drag writes the rest place and puts `wind`, which tells the bindings that read it)
+      let _ = wind.shown(root)
+      let r = base.v + travel.v * ease_out_cubic(spin_p.shown(root))
+      if drifting() { r + (clock_ms(root) - drift_since.v) / 1000.0 * 0.05 * speed() } else { r }
+    }
+    root.reacts(drifting, fn(on : Bool) -> Unit {
+      let now = root.cause_at()
+      if !on && drift_since.v > 0.0 {
+        base.v = base.v + (now - drift_since.v) / 1000.0 * 0.05 * signals::untracked(speed)
+      }
+      drift_since.v = now
+    }, at_start=false)
+    let _ = root.at_moment(root.cause_at(), fn() -> Unit { drift_since.v = root.cause_at() })
+    let ink = fn() -> Int64 {
+      match accent {
+        Some(f) => f()
+        None => arc_tokens::tokens(root).palette.accent
+      }
+    }
+    // Throw the wheel at `v` radians a second.
+    let throw = fn(v : Double) -> Unit {
+      if spinning.untracked() || signals::untracked(locked) || n == 0 {
+        return
+      }
+      if v.abs() < 1.2 {
+        weak.set(true)
+        return
+      }
+      weak.set(false)
+      let winner = match pick_winner {
+        Some(f) => arc_parts::clampd(f(prizes).to_double(), 0.0, (n - 1).to_double()).to_int()
+        None => draw_by_weight(prizes, noise01(spins.v + 1, 97))
+      }
+      spins.v = spins.v + 1
+      let r0 = base.v
+      let dur = arc_parts::clampd(3200.0 + v.abs() * 160.0, 3600.0, 7000.0)
+      let natural = v.abs() * dur / 1000.0 / 3.0
+      let (st, w) = slices[winner]
+      let off = (noise01(spins.v, 13) - 0.5) * 0.6
+      let t = landing_travel(r0, st, w, off, natural, if v >= 0.0 { 1.0 } else { -1.0 })
+      won.set(-1)
+      said.set("Spinning")
+      let finish = fn() -> Unit {
+        base.v = base.v + travel.v
+        travel.v = 0.0
+        spin_p.put(0.0)
+        spinning.set(false)
+        won.set(winner)
+        let p = prizes[winner]
+        said.set("You won " + p.label + (if p.code != "" { ". Code " + p.code } else { "" }))
+        on_result(p, winner)
+      }
+      if arc_parts::tokens_now(root).motion.reduced {
+        base.v = r0 + t
+        finish()
+        return
+      }
+      travel.v = t
+      spin_p.put(0.0)
+      spinning.set(true)
+      spin_p.go(root, 1.0, motion::tween(dur, ease=ui::Ease::Linear))
+      let _ = root.at_moment(root.cause_at() + dur, finish)
+    }
+    // The hub's hold: winds the wheel back as the ring fills; let go throws it with that strength.
+    let hold = fx_hold(fn() -> Double { 1200.0 }, fn() -> Unit { () })
+    hold.owned_by(root)
+    let charge = fn() -> Double { hold.share(root) }
+    root.reacts(fn() -> Bool { hold.held() }, fn(h : Bool) -> Unit {
+      if h {
+        return
+      }
+      let c = arc_parts::clamp01(hold.way.value_at(root.cause_at()))
+      hold.reset()
+      if c > 0.02 {
+        throw(5.0 + 16.0 * c)
+      }
+    }, at_start=false)
+    let wide = fn() -> Bool { laid(root).0 >= 736.0 }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .row(view::Live::By(wide))
+    .gap(view::Live::Is(40.0))
+    .lines_up(view::Live::By(fn() -> Option[view::Along] { Some(if wide() { view::Along::Middle } else { view::Along::Start }) }))
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Group, label=label())) }))
+    // The stage: wheel, pegs, pointer, hub.
+    let _ = root.box(fn(stage : view::View) -> Unit {
+      let side = fn() -> Double {
+        let (w, _) = laid(root)
+        if w <= 0.0 { 440.0 } else { arc_parts::dmin(440.0, if wide() { w * 0.55 } else { w }) }
+      }
+      let _ = stage
+      // (the words on the slices go round with the wheel: there and back across is the spin's)
+      .shakes_while(fn(t : Double) -> Bool { spin_p.goes_at(t) || dragging.untracked() || signals::untracked(drifting) })
+      .width(view::Live::By(fn() -> Option[Double] { Some(side()) }))
+      .height(view::Live::By(fn() -> Option[Double] { Some(side()) }))
+      .shrink(view::Live::Is(0.0))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .says(view::Live::By(fn() -> Option[view::Said] {
+        let mut words = "Prizes: "
+        for i in 0..<n {
+          words = words + prizes[i].label + " " + fmt_pct(arc_parts::dmax(prizes[i].weight, 0.0) / tw) + (if i < n - 1 { ", " } else { "" })
+        }
+        Some(view::said(view::Role::Image, label=words))
+      }))
+      let r_rim = fn() -> Double { side() * 0.5 - 6.0 }
+      let r_face = fn() -> Double { r_rim() - 24.0 }
+      let r_hub = fn() -> Double { side() * 0.13 }
+      let _ = stage.box(fn(art : view::View) -> Unit {
+        let _ = art
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+          let t = arc_tokens::tokens(art)
+          let p = t.palette
+          let dark = t.dark()
+          let c = side() * 0.5
+          let r = rot()
+          let out : Array[paint::Shape] = []
+          // rim
+          out.push(fill_of(circle_pts(c, c + 6.0, r_rim(), n=96), arc_tokens::faded(0x000000FFL, if dark { 0.4 } else { 0.08 })))
+          out.push(fill_of(circle_pts(c, c, r_rim(), n=96), if dark { 0x3A3A3CFFL } else { 0xE4E4E6FFL }))
+          out.push(stroke_of(circle_pts(c, c, r_rim(), n=96), if dark { 0x505052FFL } else { 0xD0D0D2FFL }, 1.0, closed=true))
+          // slices
+          let w_now = won.get()
+          for i in 0..<n {
+            let (st, w) = slices[i]
+            let pts : Array[(Double, Double)] = [(c, c)]
+            let steps = arc_parts::imax(2, (w / 0.06).ceil().to_int())
+            for k in 0..=steps {
+              let a = r + st + w * k.to_double() / steps.to_double()
+              pts.push((c + r_face() * a.sin(), c - r_face() * a.cos()))
+            }
+            let ground = if i == w_now {
+              ink()
+            } else if prizes[i].featured {
+              tint(p.surface, if dark { 0.22 } else { 0.16 }, ink())
+            } else if i % 2 == 0 {
+              p.surface
+            } else {
+              tint(p.surface, 0.5, p.surface_muted)
+            }
+            out.push(fill_of(flat(pts), ground))
+            out.push(stroke_of([c, c, c + r_face() * (r + st).sin(), c - r_face() * (r + st).cos()], p.border_subtle, 1.0))
+          }
+          out.push(stroke_of(circle_pts(c, c, r_face(), n=96), p.border, 1.0, closed=true))
+          // pegs on the rim at every boundary
+          for i in 0..<n {
+            let (st, _) = slices[i]
+            let a = r + st
+            let pr = r_face() + 12.0
+            out.push(fill_of(circle_pts(c + pr * a.sin(), c - pr * a.cos(), 3.6, n=14), if dark { 0xE0E0E2FFL } else { 0xFFFFFFFFL }))
+            out.push(stroke_of(circle_pts(c + pr * a.sin(), c - pr * a.cos(), 3.6, n=14), if dark { 0x606062FFL } else { 0xA8A8AAFFL }, 1.0, closed=true))
+          }
+          // the hub: a metal disc and the charge ring
+          out.push(fill_of(circle_pts(c, c + 3.0, r_hub() + 2.0, n=64), arc_tokens::faded(0x000000FFL, if dark { 0.35 } else { 0.1 })))
+          out.push(fill_of(circle_pts(c, c, r_hub(), n=64), if dark { 0x4A4A4CFFL } else { 0xEDEDEFFFL }))
+          out.push(fill_of(circle_pts(c, c - 2.0, r_hub() - 6.0, n=64), if dark { 0x58585AFFL } else { 0xF7F7F8FFL }))
+          out.push(stroke_of(circle_pts(c, c, r_hub(), n=64), if dark { 0x2E2E30FFL } else { 0xCDCDD0FFL }, 1.0, closed=true))
+          let ch = charge()
+          if ch > 0.001 {
+            out.push(stroke_of(flat(paint::arc(c, c, r_hub() + 4.0, from=-arc_parts::tau * 0.25, sweep=arc_parts::tau * ch)), ink(), 3.0))
+          }
+          // the pointer: a teardrop hanging over the top, bending against the pegs
+          let bend = if t.motion.reduced { 0.0 } else {
+            // how far the nearest peg past twelve has pushed the tip
+            let mut best = 0.0
+            for i in 0..<n {
+              let (st, _) = slices[i]
+              let a0 = r + st
+              let d = a0 - (a0 / arc_parts::tau).floor() * arc_parts::tau
+              let e = if d > arc_parts::tau * 0.5 { d - arc_parts::tau } else { d }
+              let contact = 0.16
+              let b = if e >= 0.0 && e < contact { -0.52 * e / contact } else if e >= contact && e < contact + 0.5 { -0.52 * (-(e - contact) * 9.0).exp() * ((e - contact) * 26.0).cos() } else { 0.0 }
+              if b.abs() > best.abs() {
+                best = b
+              }
+            }
+            best
+          }
+          let px = c
+          let py = c - r_rim() - 4.0
+          let tear : Array[(Double, Double)] = []
+          for k in 0..=12 {
+            let a = arc_parts::tau * 0.5 * k.to_double() / 12.0 + arc_parts::tau * 0.5
+            tear.push((px + 8.0 * a.cos(), py - 8.0 * a.sin()))
+          }
+          tear.push((px, py + 24.0))
+          let bent : Array[(Double, Double)] = []
+          for q in tear {
+            bent.push(turned(q.0, q.1, px, py, bend))
+          }
+          out.push(fill_of(flat(bent), p.foreground))
+          out.push(fill_of(circle_pts(px, py, 2.2, n=10), p.surface))
+          out
+        }))
+      })
+      // the words on the slices, each turned along its radius
+      for idx in 0..<n {
+        let i = idx
+        let (st, w) = slices[i]
+        if sizing == ArcWheelSizing::Weight && w < 0.28 {
+          continue
+        }
+        let _ = stage.box(fn(lb : view::View) -> Unit {
+          let _ = lb
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+          .points(view::Live::Is(false))
+          .offset(view::Live::By(fn() -> (Double, Double) {
+            let c = side() * 0.5
+            let a = rot() + st + w * 0.5
+            let rr = (r_face() + r_hub()) * 0.5 + 6.0
+            let (lw, lh) = laid(lb)
+            (c + rr * a.sin() - lw * 0.5, c - rr * a.cos() - lh * 0.5)
+          }))
+          .turn(view::Live::By(fn() -> Double { rot() + st + w * 0.5 - arc_parts::tau * 0.25 }))
+          .words(view::Live::Is(prizes[i].label), look=arc_parts::label_look(16.0, weight=400))
+          .ink(view::Live::By(fn() -> Int64 {
+            let p = arc_tokens::tokens(lb).palette
+            if won.get() == i { arc_parts::ink_on(ink()) } else { p.foreground }
+          }))
+        })
+      }
+      // the hub button
+      let _ = stage.box(fn(hub : view::View) -> Unit {
+        let _ = hub
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+        .center()
+        .width(view::Live::By(fn() -> Option[Double] { Some(r_hub() * 2.0) }))
+        .height(view::Live::By(fn() -> Option[Double] { Some(r_hub() * 2.0) }))
+        .offset(view::Live::By(fn() -> (Double, Double) { (side() * 0.5 - r_hub(), side() * 0.5 - r_hub()) }))
+        .radius(view::Live::By(fn() -> Double { r_hub() }))
+        .presses(view::Live::Is(true))
+        .focusable(view::Live::Is(true), keys=0)
+        .says(view::Live::By(fn() -> Option[view::Said] {
+          let words = if locked() { done_label } else if won.get() >= 0 { again_label } else { spin_label }
+          Some(view::said(view::Role::Button, label=words + " the prize wheel", description=hint_label, value=if spinning.get() { "Spinning" } else { "" }))
+        }))
+        .on_press(fn() -> Unit {
+          // a press with no hold behind it (a screen reader's) spins at medium strength
+          if !signals::untracked(fn() -> Bool { hold.held() }) && hold.way.value_at(hub.cause_at()) < 0.01 {
+            throw(11.0)
+          }
+        })
+        hub.reacts(fn() -> Bool { hub.pressed() && !spinning.get() && !locked() }, fn(down : Bool) -> Unit {
+          if down { hold.start(hub) } else { hold.stop(hub, motion::tween(10.0, ease=ui::Ease::Linear)) }
+        }, at_start=false)
+        let _ = hub.box(fn(t : view::View) -> Unit {
+          let _ = t
+          .words(view::Live::By(fn() -> String { if locked() { done_label } else if won.get() >= 0 && !spinning.get() { "Again" } else { spin_label } }), look=arc_parts::label_look(16.0))
+          .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(t).palette.foreground }))
+        })
+        let _ = hub.on_key(fn(k : view::Key) -> Bool {
+          if !arc_parts::focus_in(hub) || !key_activates(k) {
+            return false
+          }
+          if !spinning.untracked() && !signals::untracked(locked) {
+            hold.key(hub, fn() -> motion::Spec { motion::tween(10.0, ease=ui::Ease::Linear) })
+          }
+          true
+        })
+        arc_parts::focus_outline(hub, fn() -> Bool { hub.focus_shown() }, fn() -> Double { r_hub() })
+      })
+      // flicks: the wheel follows the pointer's angle round the hub; the speed of the last 100 ms throws it
+      let _ = stage.on_drag(fn(d : view::Drag) -> Unit {
+        if spinning.untracked() || signals::untracked(locked) {
+          return
+        }
+        let c = signals::untracked(side) * 0.5
+        let a = (d.x - c).atan2(c - d.y)
+        match d.kind {
+          .Down => {
+            dragging.set(true)
+            drag_from.v = a
+            drag_base.v = base.v
+            samples.v = [(d.at, a)]
+          }
+          .Moved => {
+            let mut da = a - drag_from.v
+            while da > arc_parts::tau * 0.5 {
+              da = da - arc_parts::tau
+            }
+            while da < -arc_parts::tau * 0.5 {
+              da = da + arc_parts::tau
+            }
+            base.v = drag_base.v + da
+            drag_from.v = a
+            drag_base.v = base.v
+            samples.v.push((d.at, base.v))
+            samples.v = kept(samples.v, fn(q : (Double, Double)) -> Bool { d.at - q.0 <= 100.0 })
+            wind.put(base.v)
+          }
+          _ => {
+            dragging.set(false)
+            let s = samples.v
+            if s.length() >= 2 {
+              let dt = (s[s.length() - 1].0 - s[0].0) / 1000.0
+              let v = if dt > 0.0 { (s[s.length() - 1].1 - s[0].1) / dt } else { 0.0 }
+              throw(v)
+            }
+          }
+        }
+      }, whole=true)
+    })
+    // The words: heading or the reward card, then the odds.
+    let _ = root.box(fn(panel : view::View) -> Unit {
+      let _ = panel.grow(view::Live::By(fn() -> Double { if wide() { 1.0 } else { 0.0 } })).fills_across(view::Live::By(fn() -> Bool { !wide() })).gap(view::Live::Is(10.0)).basis(view::Live::By(fn() -> Option[Double] { if wide() { Some(0.0) } else { None } }))
+      // (the reward card's room is kept before a prize lands, so the odds never jump)
+      let _ = panel.box(fn(face : view::View) -> Unit {
+        let _ = face.fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(205.0)))
+        let _ = face.switch_by(fn() -> Int { if spinning.get() { -1 } else { won.get() } }, fn(p : view::View, w : Int) -> Unit {
+          let shown = arc_parts::fades_in(p, ms=220.0)
+          let _ = p.alpha(view::Live::By(shown)).gap(view::Live::Is(6.0)).fills_across(view::Live::Is(true))
+          if w < 0 {
+            let _ = arc_parts::label_text(p, title, 18.0, fn() -> Int64 { arc_tokens::tokens(p).palette.foreground })
+            <ui::Text in={p} text_by=>{ description() } size={13.0} wrap color_by=>{ arc_tokens::tokens(p).palette.text_secondary } />
+            let _ = p.box(fn(h : view::View) -> Unit {
+              let _ = h.margin(view::Live::Is((0.0, 10.0, 0.0, 0.0)))
+              <ui::Text in={h} text_by=>{ if weak.get() { weak_label } else { hint_label } } size={13.0} wrap color_by=>{ arc_tokens::tokens(h).palette.text_muted } />
+            })
+          } else {
+            let pz = prizes[w]
+            let _ = p.box(fn(card : view::View) -> Unit {
+              let lift = arc_parts::fades_in(card, ms=360.0)
+              let _ = card
+              .fills_across(view::Live::Is(true))
+              .padding(view::Live::Is((18.0, 16.0, 18.0, 16.0)))
+              .gap(view::Live::Is(6.0))
+              .radius(view::Live::Is(30.0))
+              .offset(view::Live::By(fn() -> (Double, Double) { if arc_tokens::tokens(card).motion.reduced { (0.0, 0.0) } else { (0.0, 14.0 * (1.0 - lift())) } }))
+              .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(card).palette.surface }))
+              .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(card).palette.border) }))
+              .says(view::Live::Is(Some(view::said(view::Role::Region, label="You won " + pz.label))))
+              let _ = arc_parts::body_text(card, fn() -> String { "You won" }, 12.0, fn() -> Int64 { arc_tokens::tokens(card).palette.text_muted })
+              let _ = arc_parts::label_text(card, fn() -> String { pz.label }, 20.0, fn() -> Int64 { arc_tokens::tokens(card).palette.foreground })
+              if pz.detail != "" {
+                <ui::Text in={card} text={pz.detail} size={13.0} wrap color_by=>{ arc_tokens::tokens(card).palette.text_secondary } />
+              }
+              let _ = card.box(fn(row : view::View) -> Unit {
+                let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).fills_across(view::Live::Is(true)).margin(view::Live::Is((0.0, 6.0, 0.0, 0.0)))
+                if pz.code != "" {
+                  let _ = row.box(fn(code : view::View) -> Unit {
+                    let _ = code.center().height(view::Live::Is(Some(32.0))).padding(view::Live::Is((12.0, 0.0, 12.0, 0.0))).radius(view::Live::Is(12.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(code).palette.surface_muted }))
+                    let _ = arc_parts::label_text(code, fn() -> String { pz.code }, 13.0, fn() -> Int64 { arc_tokens::tokens(code).palette.foreground }, weight=600)
+                  })
+                  let _ = arc_actions::copy_button_node(row, fn() -> String { pz.code }, on_copied=fn() -> Unit { said.set("Code copied") })
+                }
+                let _ = row.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+                if !once {
+                  let _ = arc_actions::button_node(row, fn() -> String { again_label }, fn() -> Unit { throw(11.0) }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Ghost }, size=arc_actions::ArcButtonSize::Sm)
+                }
+              })
+            })
+          }
+        })
+      })
+      if show_odds {
+        let _ = panel.box(fn(odds : view::View) -> Unit {
+          let _ = odds.fills_across(view::Live::Is(true)).gap(view::Live::Is(6.0)).margin(view::Live::Is((0.0, 24.0, 0.0, 0.0)))
+          let _ = arc_parts::body_text(odds, fn() -> String { odds_label }, 12.0, fn() -> Int64 { arc_tokens::tokens(odds).palette.text_muted })
+          let rows = (n + 1) / 2
+          for r in 0..<rows {
+            let _ = odds.box(fn(line : view::View) -> Unit {
+              let _ = line.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(16.0))
+              for c in 0..<2 {
+                let i = r * 2 + c
+                let _ = line.box(fn(cell : view::View) -> Unit {
+                  let _ = cell
+                  .grow(view::Live::Is(1.0))
+                  .basis(view::Live::Is(Some(0.0)))
+                  .row(view::Live::Is(true))
+                  .gap(view::Live::Is(6.0))
+                  .height(view::Live::Is(Some(33.0)))
+                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  .rects(view::Live::By(fn() -> Array[paint::Rect] {
+                    let (w, _) = laid(cell)
+                    [paint::rect(0.0, 0.0, w, 1.0, color=arc_tokens::tokens(cell).palette.border_subtle)]
+                  }))
+                  if i < n {
+                    let pz = prizes[i]
+                    let _ = arc_parts::body_text(cell, fn() -> String { pz.label }, 13.0, fn() -> Int64 { if won.get() == i { arc_tokens::tokens(cell).palette.foreground } else { arc_tokens::tokens(cell).palette.text_secondary } })
+                    if pz.featured {
+                      let _ = cell.box(fn(dot : view::View) -> Unit { let _ = dot.size(5.0, 5.0).radius(view::Live::Is(2.5)).ground(view::Live::By(ink)) })
+                    }
+                    let _ = cell.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+                    let _ = arc_parts::body_text(cell, fn() -> String { fmt_pct(arc_parts::dmax(pz.weight, 0.0) / tw) }, 13.0, fn() -> Int64 { arc_tokens::tokens(cell).palette.text_muted }).words_tabular(view::Live::Is(Some(true)))
+                  }
+                })
+              }
+            })
+          }
+        })
+      }
+    })
+    status_line(root, fn() -> String { said.get() })
+  })
+}
+
+/// `<PrizeWheel prizes={default_prizes()} on_result={fn(p, i) { claim(p) }} />`
+pub fn PrizeWheel(
+  parent : view::View,
+  prizes~ : Array[ArcPrize] = default_prizes(),
+  into title~ : view::Live[String] = .Is("Spin for a reward"),
+  title_by? : () -> String,
+  into description~ : view::Live[String] = .Is("Every spin wins something. Your code works at checkout."),
+  description_by? : () -> String,
+  spin_label~ : String = "Spin",
+  again_label~ : String = "Spin again",
+  done_label~ : String = "Claimed",
+  odds_label~ : String = "Odds",
+  hint_label~ : String = "Flick the wheel, or hold Spin to wind it up.",
+  weak_label~ : String = "Give it a faster flick, or hold Spin.",
+  pick_winner? : (Array[ArcPrize]) -> Int,
+  on_result~ : (ArcPrize, Int) -> Unit = fn(_p : ArcPrize, _i : Int) -> Unit { () },
+  once~ : Bool = false,
+  sizing~ : ArcWheelSizing = .Equal,
+  show_odds~ : Bool = true,
+  into speed~ : view::Live[Double] = .Is(1.0),
+  speed_by? : () -> Double,
+  into paused~ : view::Live[Bool] = .Is(false),
+  paused_by? : () -> Bool,
+  accent? : Int64,
+  accent_by? : () -> Int64,
+  into label~ : view::Live[String] = .Is("Prize wheel"),
+  label_by? : () -> String,
+  loc~ : String = "",
+) -> view::View {
+  prize_wheel_node(
+    parent,
+    prizes~,
+    title=arc_parts::live_getter(title, title_by),
+    description=arc_parts::live_getter(description, description_by),
+    spin_label~,
+    again_label~,
+    done_label~,
+    odds_label~,
+    hint_label~,
+    weak_label~,
+    pick_winner?=pick_winner,
+    on_result~,
+    once~,
+    sizing~,
+    show_odds~,
+    speed=arc_parts::live_getter(speed, speed_by),
+    paused=arc_parts::live_getter(paused, paused_by),
+    accent?=arc_parts::opt_getter(accent, accent_by),
+    label=arc_parts::live_getter(label, label_by),
+    loc~,
+  )
+}

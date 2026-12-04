@@ -98,7 +98,7 @@ def render_llms(items):
         f"> {len(done)} of {len(items)} components are implemented; the rest are listed as pending.",
         "",
         "Import `arc` for every tag (or a micro-package: `arc_tokens`, `arc_actions`, `arc_text`, `arc_feedback`,",
-        "`arc_disclosure`, `arc_richtext`, `arc_pickers`, `arc_charts`, `arc_data`; async handlers are handed an `arc_parts::ArcTask`). Wrap a screen in",
+        "`arc_disclosure`, `arc_richtext`, `arc_pickers`, `arc_charts`, `arc_data`, `arc_fx`; async handlers are handed an `arc_parts::ArcTask`). Wrap a screen in",
         "`<ArcProvider mode={.Dark} accent={.Violet}>` to theme it; every tag reads the nearest provider.",
         "",
         "## Implemented",
