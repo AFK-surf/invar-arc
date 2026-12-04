@@ -261,6 +261,13 @@ export const CASES = {
   'gravity-well': { rules: ['gravity-well_'], cases: [] },
   'gesture-onboarding': { rules: ['gesture-onboarding_'], cases: [] },
   'cursor-trail-draw': { rules: ['cursor-trail-draw_'], cases: [] },
+  // Wave 7C-2 (GPU shaders): the whole live preview of each (preview.png) is the reference; the audit frames are
+  // packages/arc_shots/src/w7c2.pion (ARC_SHOTS_SET=w7c2-px).
+  'ink-fluid': { rules: ['ink-fluid_'], cases: [] },
+  'gradient-mesh': { rules: ['gradient-mesh_'], cases: [] },
+  'black-hole': { rules: ['black-hole_'], cases: [] },
+  'spoiler-dust': { rules: ['spoiler-dust_'], cases: [] },
+  'sand-text': { rules: ['sand-text_'], cases: [] },
   // Wave 6B (AI extras): the whole live preview of each (preview.png) is the reference; the audit frames are
   // packages/arc_shots/src/w6b_px.pion (ARC_SHOTS_SET=w6b-px).
   'provider-status': { rules: ['provider-status_'], cases: [] },

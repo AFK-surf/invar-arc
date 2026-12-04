@@ -1,0 +1,983 @@
+// Spoiler dust: hidden text and photos under shimmering particle dust. A scope (`SpoilerDust`) holds the spoilers in
+// it: hidden words (`SpoilerText` runs, which keep their place in the line, so hiding never reflows) and hidden blocks
+// such as a photo (`Spoiler` with `media`: a frosted veil under the dust). The dust is a fragment shader over each
+// paragraph or block: grains sit on a seeded grid inside each hidden line box, drift and twinkle at their own rates,
+// and part round the pointer. A tap (or Enter / Space on the focused spoiler) blows the dust away from that point:
+// each grain lets go as the wave reaches it and flies outward with drag, fading, while the words fade and unblur on
+// the same timing and a photo's veil opens as a soft circle from there. Tapping again settles fresh dust back in from
+// the tap point outward. Without children the scope renders a sample conversation with a hidden photo, door code,
+// gift and time, a revealed count and a Hide all button. The clock runs only while dust is shown and not `paused`, or
+// while a reveal, a hide or the pointer moves it; reduced motion shows still dust and toggles at once. Without GPU
+// shaders the dust is drawn as still grains.
+
+import "arc_fx"
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "icons"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// How fast a reveal or hide wave travels, in points a second.
+pub let dust_wave_speed : Double = 520.0
+
+/// How long a reveal or hide takes to finish after the wave passes the farthest grain, in ms.
+pub let dust_settle_ms : Double = 700.0
+
+/// The grain cell, in points (one grain at most per cell).
+pub let dust_cell : Double = 1.6
+
+/// The most line boxes one dust canvas draws.
+pub let dust_max_rects : Int = 6
+
+/// A spoiler scope's settings, as the spoilers in it read them.
+pub struct DustScope {
+  density : () -> Double
+  speed : () -> Double
+  paused : () -> Bool
+  said : signals::Signal[String]
+}
+
+let dust_scope : ui::Context[Option[DustScope]] = ui::Context::new(fn() -> Option[DustScope] { None }, same=fn(a, b) {
+  match (a, b) {
+    (Some(x), Some(y)) => physical_equal(x, y)
+    (None, None) => true
+    _ => false
+  }
+})
+
+/// The scope `v` sits in (a default one where there is none: spoilers still work alone).
+fn scope_of(v : view::View) -> DustScope {
+  match dust_scope.try_untracked(v) {
+    Some(Some(s)) => s
+    _ => DustScope::{ density: fn() -> Double { 1.0 }, speed: fn() -> Double { 1.0 }, paused: fn() -> Bool { false }, said: signals::signal("") }
+  }
+}
+
+/// One spoiler's state: revealed or not, and the last toggle (when, and from where in the drawing node's terms).
+pub struct DustState {
+  revealed : () -> Bool
+  set : (Bool) -> Unit
+  label : String
+  at : signals::Signal[Double]
+  ox : signals::Ref[Double]
+  oy : signals::Ref[Double]
+  // its centre in the drawing node's terms (where a change from outside plays from), and whether the change under way
+  // came from a tap or key (which set the point already)
+  centre : signals::Ref[() -> (Double, Double)]
+  toggled : signals::Ref[Bool]
+}
+
+/// Whether a toggle at `at` is still moving at `now` (its wave and settle), for a spoiler as large as `reach` points.
+pub fn dust_moving(at : Double, now : Double, reach : Double) -> Bool {
+  at >= 0.0 && now - at < reach / dust_wave_speed * 1000.0 + dust_settle_ms
+}
+
+/// How shown a word `d` points from the toggle point is `ms` after a reveal (0 → 1, 420 ms each, waiting for the
+/// wave), or after a hide (1 → 0 in 180 ms).
+pub fn dust_word_shown(revealed : Bool, d : Double, ms : Double) -> Double {
+  let wait = d / dust_wave_speed * 1000.0
+  if revealed {
+    arc_parts::clamp01((ms - wait) / 420.0)
+  } else {
+    1.0 - arc_parts::clamp01(ms / 180.0)
+  }
+}
+
+/// The dust shader. u0 = (time s, density, cell px, px a point), u1 = (ink, alpha, pointer x px, pointer y px),
+/// u2 = (pointer share, rects, seed, speed), then per rect (x, y, w, h) px and (toggle x px, y px, s since, hidden).
+pub let dust_glsl : String =
+#|vec4 invar_frag(vec2 uv) {
+#|  vec4 a0 = invar_u(0);
+#|  vec4 a1 = invar_u(1);
+#|  vec4 a2 = invar_u(2);
+#|  vec2 p = uv * invar_res;
+#|  float g = a0.z;
+#|  vec2 c0 = floor(p / g);
+#|  float acc = 0.0;
+#|  float wave = 520.0 * a0.w;
+#|  for (int dy = -5; dy <= 5; dy++) {
+#|    for (int dx = -5; dx <= 5; dx++) {
+#|      vec2 c = c0 + vec2(float(dx), float(dy));
+#|      float h = iv_hash(c + vec2(a2.z, a2.z * 0.61));
+#|      if (h < 0.34 * a0.y) {
+#|        vec2 home = (c + vec2(iv_hash(c + vec2(17.1, 3.3)), iv_hash(c + vec2(5.9, 31.7)))) * g;
+#|        for (int i = 0; i < 6; i++) {
+#|          if (float(i) < a2.y) {
+#|            vec4 r = invar_u(3 + i * 2);
+#|            vec4 s = invar_u(4 + i * 2);
+#|            if (home.x >= r.x && home.y >= r.y && home.x <= r.x + r.z && home.y <= r.y + r.w) {
+#|              float ph = h * 61.0;
+#|              float t = a0.x * a2.w;
+#|              vec2 pos = home + vec2(sin(t * 0.9 + ph), cos(t * 1.1 + ph * 1.3)) * g * 0.6;
+#|              pos = clamp(pos, r.xy, r.xy + r.zw);
+#|              float al = 0.35 + 0.65 * (0.5 + 0.5 * sin(t * (1.5 + 2.5 * fract(ph)) + ph));
+#|              vec2 d = pos - a1.zw;
+#|              float dl = length(d) + 0.001;
+#|              float rad = 14.0 * a0.w;
+#|              pos = pos + d / dl * a2.x * 6.0 * a0.w * exp(-dl * dl / (rad * rad));
+#|              vec2 o = home - s.xy;
+#|              float od = length(o) + 0.001;
+#|              float tw = s.z - od / wave;
+#|              if (s.w < 0.5 || (s.w > 1.5 && s.w < 2.5)) {
+#|                if (tw > 0.0) {
+#|                  pos = pos + o / od * 14.0 * a0.w * (1.0 - exp(-tw * 6.0));
+#|                  al = al * exp(-tw * 4.5);
+#|                }
+#|              } else {
+#|                if (tw < 0.0) {
+#|                  al = 0.0;
+#|                } else {
+#|                  pos = pos - o / od * 4.0 * a0.w * exp(-tw * 9.0);
+#|                  al = al * min(tw * 6.0, 1.0);
+#|                }
+#|              }
+#|              // (a grain is found from the cells within 5 of the pixel: it fades out before it moves past them)
+#|              al = al * clamp((4.5 * g - length(pos - home)) / g, 0.0, 1.0);
+#|              vec2 q = abs(p - pos);
+#|              float sz = g * 0.42;
+#|              if (q.x < sz && q.y < sz) {
+#|                acc = max(acc, al);
+#|              }
+#|            }
+#|          }
+#|        }
+#|      }
+#|    }
+#|  }
+#|  float tint = 0.0;
+#|  for (int i = 0; i < 6; i++) {
+#|    if (float(i) < a2.y) {
+#|      vec4 r = invar_u(3 + i * 2);
+#|      vec4 s = invar_u(4 + i * 2);
+#|      if (s.w > 1.5) {
+#|        vec2 hw = r.zw * 0.5 + vec2(2.0, 0.0) * a0.w;
+#|        vec2 q = abs(p - (r.xy + r.zw * 0.5)) - hw + 5.0 * a0.w;
+#|        float sd = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 5.0 * a0.w;
+#|        tint = max(tint, 0.09 * clamp(0.5 - sd, 0.0, 1.0));
+#|      }
+#|    }
+#|  }
+#|  float A = acc * a1.y;
+#|  float T = tint * (1.0 - A);
+#|  return vec4(iv_unpack(a1.x) * (A + T), A + T);
+#|}
+#|
+
+/// One line box of dust: where (points, in the canvas's terms) and its spoiler's state.
+pub struct DustRect {
+  x : Double
+  y : Double
+  w : Double
+  h : Double
+  st : DustState
+  hot : Bool
+}
+
+/// Dust drawn over `host` (filling it, no presses) for the boxes `rects` gives, in `ink`. The clock runs while any
+/// box is hidden (unless paused) or moving.
+fn dust_canvas(host : view::View, rects : () -> Array[DustRect], ink : () -> Int64, seed : Double, sparse~ : Double = 1.0) -> Unit {
+  let sc = scope_of(host)
+  let pass = gpu_pass(dust_glsl)
+  let canvas = gpu_canvas(host)
+  let gpu_on = signals::signal(false)
+  let px = ui::ref_new(-1000.0)
+  let py = ui::ref_new(-1000.0)
+  let stir = motion::NodeWay::new(0.0)
+  let reduced = fn() -> Bool { arc_tokens::tokens(host).motion.reduced }
+  let shown_any = fn() -> Bool {
+    for r in rects() {
+      if !(r.st.revealed)() {
+        return true
+      }
+    }
+    false
+  }
+  let moving_until = signals::signal(-1.0)
+  let running = fn() -> Bool {
+    if reduced() {
+      return false
+    }
+    (shown_any() && !(sc.paused)()) || moving_until.get() > 0.0
+  }
+  // a toggle keeps the clock running till its wave has passed and settled
+  host.reacts(fn() -> Double {
+    let mut last = -1.0
+    for r in rects() {
+      last = arc_parts::dmax(last, r.st.at.get())
+    }
+    last
+  }, fn(at : Double) -> Unit {
+    if at < 0.0 || signals::untracked(reduced) {
+      return
+    }
+    let (w, h) = arc_fx::laid(host)
+    let until = at + (w + h) / dust_wave_speed * 1000.0 + dust_settle_ms
+    moving_until.set(until)
+    let _ = host.at_moment(until, fn() -> Unit {
+      if moving_until.untracked() <= until {
+        moving_until.set(-1.0)
+      }
+    })
+  }, at_start=false)
+  let _ = host
+  .over(view::Live::Is(true), edges=(Some(-12.0), Some(-12.0), Some(-12.0), Some(-12.0)))
+  .points(view::Live::Is(false))
+  .says(view::Live::Is(None))
+  let _ = canvas.show_in(host)
+  host.reacts(fn() -> Array[Double] {
+    let (w, h) = arc_fx::laid(host)
+    let now = clock_while(host, running)
+    let t = if now >= 0.0 { now } else { host.cause_at() }
+    let k = arc_parts::dmin(arc_parts::dmax(host.pixel_scale(), 1.0), 2.0)
+    let rs = rects()
+    let out : Array[Double] = [
+      w,
+      h,
+      t / 1000.0,
+      arc_parts::clampd((sc.density)(), 0.4, 1.6) * sparse,
+      dust_cell * k,
+      k,
+      pack_rgb(ink()),
+      0.95,
+      (px.v + 12.0) * k,
+      (py.v + 12.0) * k,
+      arc_parts::clamp01(stir.shown(host)),
+      0.0,
+      seed,
+      if reduced() { 0.0 } else { (sc.speed)() },
+    ]
+    let mut n = 0
+    for r in rs {
+      if n >= dust_max_rects {
+        break
+      }
+      let at = r.st.at.get()
+      let hidden = !(r.st.revealed)()
+      let since = if at < 0.0 || reduced() { 1000.0 } else { (t - at) / 1000.0 }
+      // a revealed box whose dust has flown and faded draws nothing
+      if !hidden && since > 3.0 {
+        continue
+      }
+      out.push((r.x + 12.0) * k)
+      out.push((r.y + 12.0) * k)
+      out.push(r.w * k)
+      out.push(r.h * k)
+      out.push((r.st.ox.v + 12.0) * k)
+      out.push((r.st.oy.v + 12.0) * k)
+      out.push(since)
+      out.push((if hidden { 1.0 } else { 0.0 }) + if r.hot { 2.0 } else { 0.0 })
+      n = n + 1
+    }
+    out[11] = n.to_double()
+    out
+  }, fn(f : Array[Double]) -> Unit {
+    if f[0] < 1.0 || f[1] < 1.0 {
+      return
+    }
+    match pass.get(host) {
+      Some(sh) => {
+        let u : Array[Double] = []
+        for i in 2..<f.length() {
+          u.push(f[i])
+        }
+        if canvas.draw(sh, f[0], f[1], u) && !gpu_on.untracked() {
+          gpu_on.set(true)
+        }
+      }
+      None => ()
+    }
+  }, at_start=true)
+  // still grains where no shader runs
+  let _ = host.rects(
+    view::Live::By(fn() -> Array[paint::Rect] {
+      if gpu_on.get() {
+        return []
+      }
+      let c = ink()
+      let out : Array[paint::Rect] = []
+      for r in rects() {
+        if (r.st.revealed)() {
+          continue
+        }
+        let cols = (r.w / 2.2).floor().to_int()
+        let lines = (r.h / 2.2).floor().to_int()
+        for j in 0..<lines {
+          for i in 0..<cols {
+            let hh = arc_fx::noise01(i * 131 + j * 977, 7)
+            if hh < 0.3 {
+              let a = 0.35 + 0.6 * arc_fx::noise01(i * 31 + j, 3)
+              out.push(paint::rect(r.x + 12.0 + i.to_double() * 2.2, r.y + 12.0 + j.to_double() * 2.2, 1.2, 1.2, color=arc_parts::fade_ink(c, a)))
+            }
+          }
+        }
+      }
+      out
+    }),
+  )
+  // the pointer parts the dust round it
+  let follow = fn(x : Double, y : Double) -> Unit {
+    px.v = x
+    py.v = y
+    if signals::untracked(reduced) {
+      return
+    }
+    stir.go(host, 1.0, motion::spring(ratio=0.45, stiffness=220.0))
+  }
+  let parent = host.parent()
+  match parent {
+    Some(p) => {
+      let _ = p.on_pointer_moved(fn() -> Unit {
+        match p.pointer_here() {
+          Some((x, y)) => follow(x, y)
+          None => ()
+        }
+      })
+      p.reacts(fn() -> Bool { p.pointed_in() }, fn(inside : Bool) -> Unit {
+        if !inside {
+          stir.go(p, 0.0, motion::spring(ratio=0.45, stiffness=160.0))
+        }
+      }, at_start=false)
+    }
+    None => ()
+  }
+}
+
+/// A spoiler's state from its props, telling the sc's live region of each change.
+fn dust_state(v : view::View, label : String, revealed : Option[() -> Bool], default_revealed : Bool, on_change : (Bool) -> Unit) -> DustState {
+  let sc = scope_of(v)
+  let (get, set) = arc_parts::owned_state(revealed, default_revealed, on_change)
+  let st = DustState::{
+    revealed: get,
+    set,
+    label,
+    at: signals::signal(-1.0),
+    ox: ui::ref_new(0.0),
+    oy: ui::ref_new(0.0),
+    centre: ui::ref_new(fn() -> (Double, Double) {
+      let (w, h) = arc_fx::laid(v)
+      (w * 0.5, h * 0.5)
+    }),
+    toggled: ui::ref_new(false),
+  }
+  // a change from outside (a controlled prop, Hide all) plays from the spoiler's centre; a tap or key set the point
+  v.reacts(get, fn(_r : Bool) -> Unit {
+    if st.toggled.v {
+      st.toggled.v = false
+    } else {
+      let (x, y) = signals::untracked(st.centre.v)
+      st.ox.v = x
+      st.oy.v = y
+    }
+    st.at.set(v.cause_at())
+  }, at_start=false)
+  let _ = sc
+  st
+}
+
+/// Toggle `st` from (x, y) in its canvas's terms.
+fn dust_toggle(v : view::View, st : DustState, x : Double, y : Double) -> Unit {
+  st.ox.v = x
+  st.oy.v = y
+  let now = !signals::untracked(st.revealed)
+  st.toggled.v = true
+  (st.set)(now)
+  // (a controlled spoiler its owner did not change: nothing played, the next change from outside starts afresh)
+  if signals::untracked(st.revealed) != now {
+    st.toggled.v = false
+  }
+  scope_of(v).said.set(dust_said(st.label, now))
+}
+
+/// What the live region says when spoiler `label` is revealed or hidden: "Door code revealed" (an ASCII lower-case
+/// first letter capitalised; any other name, "剧透" say, kept whole).
+pub fn dust_said(label : String, revealed : Bool) -> String {
+  let name = if label == "" { "Spoiler" } else { label }
+  let c0 = name.code_unit_at(0)
+  let cap = if c0 >= 97 && c0 <= 122 {
+    let sb = StringBuilder::new()
+    sb.write_char((c0 - 32).unsafe_to_char())
+    sb.to_string() + name.slice(1, name.length())
+  } else {
+    name
+  }
+  cap + if revealed { " revealed" } else { " hidden" }
+}
+
+/// Whether a drag ending is a tap on its node: let go inside it, moved less than 10 points.
+fn dust_tap(d : view::Drag) -> Bool {
+  let moved = ((d.x - d.ox) * (d.x - d.ox) + (d.y - d.oy) * (d.y - d.oy)).sqrt()
+  d.kind == view::DragIs::Up && moved < 10.0 && d.x >= 0.0 && d.y >= 0.0 && d.x <= d.w && d.y <= d.h
+}
+
+/// A run of text that is plain, or hidden as a spoiler called `label`.
+pub struct ArcSpoilerRun {
+  text : String
+  hidden : Bool
+  label : String
+  revealed : Option[() -> Bool]
+  default_revealed : Bool
+  on_revealed_change : (Bool) -> Unit
+}
+
+/// Plain words.
+pub fn plain_run(text : String) -> ArcSpoilerRun {
+  ArcSpoilerRun::{ text, hidden: false, label: "", revealed: None, default_revealed: false, on_revealed_change: fn(_b : Bool) -> Unit { () } }
+}
+
+/// Words hidden as a spoiler called `label` ("Reveal <label>"): `revealed` controlled, or its own from
+/// `default_revealed`; `on_revealed_change` hears each tap, click or key.
+pub fn spoiler_run(
+  text : String,
+  label~ : String = "spoiler",
+  revealed? : () -> Bool,
+  default_revealed~ : Bool = false,
+  on_revealed_change~ : (Bool) -> Unit = fn(_b : Bool) -> Unit { () },
+) -> ArcSpoilerRun {
+  ArcSpoilerRun::{ text, hidden: true, label, revealed, default_revealed, on_revealed_change }
+}
+
+/// The words of `s`, each with the space after it.
+fn words_of(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut start = 0
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    if s.code_unit_at(i) == 32 {
+      out.push(s.slice(start, i + 1))
+      start = i + 1
+    }
+    i = i + 1
+  }
+  if start < n {
+    out.push(s.slice(start, n))
+  }
+  out
+}
+
+/// A paragraph of `runs` in `parent` (size `size`, `ink`), its hidden runs under dust.
+pub fn spoiler_text_node(
+  parent : view::View,
+  runs : Array[ArcSpoilerRun],
+  size~ : Double = 15.0,
+  ink? : () -> Int64,
+  loc~ : String = "",
+) -> view::View {
+  parent.box(loc=loc, fn(p : view::View) -> Unit {
+    let ink = match ink {
+      Some(f) => f
+      None => fn() -> Int64 { arc_tokens::tokens(p).palette.foreground }
+    }
+    let line = size * arc_parts::tokens_now(p).scale.leading_body
+    let _ = p.row(view::Live::Is(true)).wraps(view::Live::Is(Some(0.0))).fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+    let groups : Array[(DustState, Array[view::View])] = []
+    let look = view::WordsLook::of(size, line=line, wrap=false)
+    for run in runs {
+      let words = words_of(run.text)
+      if !run.hidden {
+        for w in words {
+          let _ = p.box(fn(t : view::View) -> Unit {
+            let _ = t.words(view::Live::Is(w), look=look).ink(view::Live::By(ink)).shrink(view::Live::Is(0.0))
+          })
+        }
+        continue
+      }
+      let st = dust_state(p, run.label, run.revealed, run.default_revealed, run.on_revealed_change)
+      let boxes : Array[view::View] = []
+      let first : signals::Ref[Option[view::View]] = ui::ref_new(None)
+      let reduced = fn() -> Bool { arc_tokens::tokens(p).motion.reduced }
+      for wi, w in words {
+        let _ = p.box(fn(t : view::View) -> Unit {
+          boxes.push(t)
+          if wi == 0 {
+            first.v = Some(t)
+          }
+          let shown = fn() -> Double {
+            let at = st.at.get()
+            let r = (st.revealed)()
+            if reduced() || at < 0.0 {
+              return if r { 1.0 } else { 0.0 }
+            }
+            let now = clock_while(t, fn() -> Bool { dust_moving(st.at.get(), t.cause_at(), 600.0) })
+            let ms = if now < 0.0 { 1.0e6 } else { now - at }
+            let (x, y, ww, hh) = t.placed_now()
+            let d = ((x + ww * 0.5 - st.ox.v) * (x + ww * 0.5 - st.ox.v) + (y + hh * 0.5 - st.oy.v) * (y + hh * 0.5 - st.oy.v)).sqrt()
+            dust_word_shown(r, d, ms)
+          }
+          let _ = t
+          .shrink(view::Live::Is(0.0))
+          .words(view::Live::Is(w), look=look)
+          .ink(view::Live::By(fn() -> Int64 { arc_parts::fade_ink(ink(), shown()) }))
+          .blur(view::Live::By(fn() -> Double { if reduced() { 0.0 } else { 4.0 * (1.0 - shown()) } }))
+          let _ = t.on_drag(fn(d : view::Drag) -> Unit {
+            if dust_tap(d) {
+              let (x, y, _, _) = t.placed_now()
+              dust_toggle(p, st, x + d.x, y + d.y)
+            }
+          })
+          if wi == 0 {
+            let _ = t
+            .focusable(view::Live::Is(true), keys=0)
+            .says(
+              view::Live::By(fn() -> Option[view::Said] {
+                if (st.revealed)() {
+                  Some(view::said(view::Role::Button, label=run.text, pressed=true))
+                } else {
+                  Some(view::said(view::Role::Button, label="Reveal " + run.label, pressed=false))
+                }
+              }),
+            )
+            let _ = t.on_key(fn(k : view::Key) -> Bool {
+              if !arc_parts::focus_in(t) || !arc_fx::key_activates(k) {
+                return false
+              }
+              // from the spoiler's centre
+              let (cx, cy) = (st.centre.v)()
+              dust_toggle(p, st, cx, cy)
+              true
+            })
+            arc_parts::focus_outline(t, fn() -> Bool { t.focus_shown() }, fn() -> Double { 5.0 })
+          } else {
+            let _ = t.says(view::Live::Is(None))
+          }
+        })
+      }
+      // its centre: the middle of the box round its words
+      st.centre.v = fn() -> (Double, Double) {
+        let mut x0 = 1.0e9
+        let mut x1 = -1.0e9
+        let mut y0 = 1.0e9
+        let mut y1 = -1.0e9
+        for b in boxes {
+          let (bx, by, bw, bh) = b.placed_now()
+          x0 = arc_parts::dmin(x0, bx)
+          y0 = arc_parts::dmin(y0, by)
+          x1 = arc_parts::dmax(x1, bx + bw)
+          y1 = arc_parts::dmax(y1, by + bh)
+        }
+        if x1 < x0 { (0.0, 0.0) } else { ((x0 + x1) * 0.5, (y0 + y1) * 0.5) }
+      }
+      groups.push((st, boxes))
+    }
+    if groups.length() == 0 {
+      return
+    }
+    // a spoiler is tinted while the pointer is on it or the keyboard is (its words' own grounds would sit in the
+    // bubble's corners: the tint is drawn by the dust's shader under the grains)
+    let hot_of = fn(st : DustState) -> Bool {
+      for g in groups {
+        if physical_equal(g.0, st) {
+          for b in g.1 {
+            if b.pointed_in() || b.focus_shown() {
+              return true
+            }
+          }
+        }
+      }
+      false
+    }
+    // the dust over the hidden words: one box per line each spoiler takes
+    let _ = p.box(fn(host : view::View) -> Unit {
+      dust_canvas(host, fn() -> Array[DustRect] {
+        let _ = arc_fx::laid(p)
+        let out : Array[DustRect] = []
+        for g in groups {
+          let (st, boxes) = g
+          let mut cur : Option[(Double, Double, Double, Double)] = None
+          for b in boxes {
+            let (x, y, w, h) = b.placed_now()
+            match cur {
+              Some((cx, cy, cw, ch)) if (cy - y).abs() < 0.5 => cur = Some((cx, cy, x + w - cx, ch))
+              Some((cx, cy, cw, ch)) => {
+                out.push(DustRect::{ x: cx, y: cy, w: cw, h: ch, st, hot: hot_of(st) })
+                cur = Some((x, y, w, h))
+              }
+              None => cur = Some((x, y, w, h))
+            }
+          }
+          match cur {
+            Some((cx, cy, cw, ch)) => out.push(DustRect::{ x: cx, y: cy, w: cw, h: ch, st, hot: hot_of(st) })
+            None => ()
+          }
+        }
+        out
+      }, ink, 3.7)
+    })
+  })
+}
+
+/// A hidden block called `label` in `parent` (a photo, with `media`: under a frosted veil and the dust), its content
+/// drawn by `children`.
+pub fn spoiler_node(
+  parent : view::View,
+  children : (view::View) -> Unit,
+  label~ : String = "spoiler",
+  revealed? : () -> Bool,
+  default_revealed~ : Bool = false,
+  on_revealed_change~ : (Bool) -> Unit = fn(_b : Bool) -> Unit { () },
+  media~ : Bool = false,
+  radius~ : Double = 14.0,
+  loc~ : String = "",
+) -> view::View {
+  parent.box(loc=loc, fn(m : view::View) -> Unit {
+    let st = dust_state(m, label, revealed, default_revealed, on_revealed_change)
+    let reduced = fn() -> Bool { arc_tokens::tokens(m).motion.reduced }
+    // how open the veil is round the toggle point: a circle growing from it (0 closed .. its reach, open)
+    let open = fn() -> Double {
+      let (w, h) = arc_fx::laid(m)
+      let reach = (w * w + h * h).sqrt() + 40.0
+      let at = st.at.get()
+      let r = (st.revealed)()
+      if reduced() || at < 0.0 {
+        return if r { reach } else { 0.0 }
+      }
+      let now = clock_while(m, fn() -> Bool { dust_moving(st.at.get(), m.cause_at(), reach) })
+      let ms = if now < 0.0 { 1.0e6 } else { now - at }
+      let k = arc_fx::ease_out_cubic(ms / (reach / dust_wave_speed * 1000.0 + 300.0))
+      if r { reach * k } else { reach * (1.0 - k) }
+    }
+    let _ = m
+    .clips(view::Live::Is(true))
+    .radius(view::Live::Is(radius))
+    .focusable(view::Live::Is(true), keys=0)
+    .says(view::Live::By(fn() -> Option[view::Said] {
+      if (st.revealed)() {
+        Some(view::said(view::Role::Button, label=label, pressed=true))
+      } else {
+        Some(view::said(view::Role::Button, label="Reveal " + label, pressed=false))
+      }
+    }))
+    let _ = m.box(fn(c : view::View) -> Unit {
+      let _ = c.fill().clips(view::Live::Is(true)).radius(view::Live::Is(radius))
+      let _ = c.says(view::Live::By(fn() -> Option[view::Said] { if (st.revealed)() { None } else { Some(view::said(view::Role::Group, label="")) } }))
+      // (the blur on a node inside the rounded clip, so the frosted picture keeps the corners)
+      let _ = c.box(fn(inner : view::View) -> Unit {
+        if media {
+          // (while frosted, grown 24 pt past the clip each way so the blur's soft edge falls outside it, as a backdrop
+          // blur's would; back to its own size as it clears, so a revealed picture is shown whole)
+          let _ = inner.fill()
+          let _ = inner.scale(view::Live::By(fn() -> Double {
+            let (w, h) = arc_fx::laid(m)
+            let short = arc_parts::dmin(w, h)
+            if short < 48.0 { 1.0 } else { 1.0 + 48.0 / short * media_frost(m, open) }
+          }))
+          let _ = inner.blur(view::Live::By(fn() -> Double { 22.0 * media_frost(m, open) }))
+        } else {
+          // (shown as the veil opens: faded in and out on the reveal's timing)
+          let _ = inner.fill().alpha(view::Live::By(fn() -> Double { 1.0 - media_frost(m, open) }))
+        }
+        children(inner)
+      })
+    })
+    if media {
+      // the frosted veil's tint, opening as a circle from the toggle point
+      let _ = m.box(fn(vl : view::View) -> Unit {
+        let _ = vl
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+        .points(view::Live::Is(false))
+        .says(view::Live::Is(None))
+        .clip_out(view::Live::By(fn() -> Option[(Double, Double, Double, Double, Double)] {
+          let r = open()
+          if r <= 0.5 { None } else { Some((st.ox.v - r, st.oy.v - r, r * 2.0, r * 2.0, r)) }
+        }))
+        let _ = vl.box(fn(tn : view::View) -> Unit {
+          let _ = tn
+          .fill()
+          .ground(view::Live::By(fn() -> Int64 { if m.focus_shown() || m.pointed_in() { 0x2E2E2E3DL } else { 0x2E2E2E29L } }))
+        })
+      })
+    }
+    let _ = m.box(fn(host : view::View) -> Unit {
+      dust_canvas(host, fn() -> Array[DustRect] {
+        let (w, h) = arc_fx::laid(m)
+        [DustRect::{ x: 0.0, y: 0.0, w, h, st, hot: false }]
+      }, fn() -> Int64 { if media { 0xFAFAFAFFL } else { arc_tokens::tokens(host).palette.foreground } }, 9.1, sparse=if media { 0.5 } else { 1.0 })
+    })
+    let _ = m.on_drag(fn(d : view::Drag) -> Unit {
+      if dust_tap(d) {
+        dust_toggle(m, st, d.x, d.y)
+      }
+    })
+    let _ = m.on_key(fn(k : view::Key) -> Bool {
+      if !arc_parts::focus_in(m) || !arc_fx::key_activates(k) {
+        return false
+      }
+      let (w, h) = arc_fx::laid(m)
+      dust_toggle(m, st, w * 0.5, h * 0.5)
+      true
+    })
+    arc_parts::focus_outline(m, fn() -> Bool { m.focus_shown() }, fn() -> Double { radius }, inset=true)
+  })
+}
+
+/// How frosted a block spoiler `m` is (1 hidden .. 0 revealed), from how far its veil has opened.
+fn media_frost(m : view::View, open : () -> Double) -> Double {
+  let (w, h) = arc_fx::laid(m)
+  let reach = (w * w + h * h).sqrt() + 40.0
+  1.0 - arc_parts::clamp01(open() / reach)
+}
+
+/// A spoiler sc in `parent`: `children` with spoilers anywhere inside, or the sample conversation without them.
+pub fn spoiler_dust_node(
+  parent : view::View,
+  children? : (view::View) -> Unit,
+  density~ : () -> Double = fn() -> Double { 1.0 },
+  speed~ : () -> Double = fn() -> Double { 1.0 },
+  paused~ : () -> Bool = fn() -> Bool { false },
+  accent? : () -> Int64,
+  loc~ : String = "",
+) -> view::View {
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let sc = DustScope::{ density, speed, paused, said: signals::signal("") }
+    dust_scope.provide_is(root, Some(sc))
+    let _ = root.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+    match children {
+      Some(make) => make(root)
+      None => dust_sample(root, accent)
+    }
+    arc_fx::status_line(root, fn() -> String { sc.said.get() })
+  })
+}
+
+/// The sample conversation: four spoilers, a revealed count and Hide all.
+fn dust_sample(root : view::View, accent : Option[() -> Int64]) -> Unit {
+  let lit = [signals::signal(false), signals::signal(false), signals::signal(false), signals::signal(false)]
+  let set_lit = fn(i : Int) -> (Bool) -> Unit { fn(b : Bool) -> Unit { lit[i].set(b) } }
+  let count = fn() -> Int {
+    let mut n = 0
+    for l in lit {
+      if l.get() {
+        n = n + 1
+      }
+    }
+    n
+  }
+  let mine_ground = fn(v : view::View) -> Int64 {
+    match accent {
+      Some(f) => f()
+      None => arc_tokens::tokens(v).palette.accent
+    }
+  }
+  let _ = root.box(fn(chat : view::View) -> Unit {
+    let _ = chat
+    .fills_across(view::Live::Is(true))
+    .clips(view::Live::Is(true))
+    .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(chat).scale.radius_surface }))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(chat).palette.surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(chat).palette.border) }))
+    let s = arc_parts::tokens_now(chat).scale
+    let room = signals::signal(0.0)
+    chat.reacts(fn() -> Double { arc_fx::laid(chat).0 }, fn(w : Double) -> Unit { room.set(w) }, at_start=true)
+    let wide = fn() -> Bool { room.get() >= 520.0 }
+    // the head: who, and what about
+    let _ = chat.box(fn(hd : view::View) -> Unit {
+      let _ = hd.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0)).padding(view::Live::Is((20.0, 16.0, 20.0, 16.0)))
+      let _ = hd.box(fn(av : view::View) -> Unit {
+        let _ = av.size(36.0, 36.0).shrink(view::Live::Is(0.0)).radius(view::Live::Is(18.0)).gradient(view::Live::Is(Some(paint::linear_gradient(from=0x7A4FD6FFL, to=0x5BE33BFFL, angle=150.0))))
+      })
+      let _ = hd.box(fn(who : view::View) -> Unit {
+        let _ = who.min_width(view::Live::Is(Some(0.0)))
+        let _ = arc_parts::label_text(who, fn() -> String { "Chloe Nguyen" }, s.text_sm, fn() -> Int64 { arc_tokens::tokens(who).palette.foreground })
+        let _ = arc_parts::body_text(who, fn() -> String { "Planning Sam's birthday" }, s.text_xs, fn() -> Int64 { arc_tokens::tokens(who).palette.text_muted })
+      })
+    })
+    arc_parts::hairline(chat)
+    // the thread
+    let _ = chat.box(fn(th : view::View) -> Unit {
+      let _ = th.fills_across(view::Live::Is(true)).gap(view::Live::Is(4.0)).padding(view::Live::By(fn() -> (Double, Double, Double, Double) { if wide() { (24.0, 24.0, 24.0, 24.0) } else { (16.0, 20.0, 16.0, 20.0) } }))
+      let bubble = fn(mine : Bool, group : Bool, make : (view::View, () -> Int64) -> Unit) -> Unit {
+        let _ = th.box(fn(rw : view::View) -> Unit {
+          let _ = rw.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lies_along(view::Live::Is(if mine { view::Lies::End } else { view::Lies::Start }))
+          let _ = rw.box(fn(b : view::View) -> Unit {
+            let ink = fn() -> Int64 { if mine { arc_tokens::tokens(b).palette.accent_foreground } else { arc_tokens::tokens(b).palette.foreground } }
+            let _ = b
+            .min_width(view::Live::Is(Some(0.0)))
+            .max_width(view::Live::By(fn() -> Option[Double] { Some(arc_parts::dmax(room.get() - (if wide() { 48.0 } else { 32.0 }), 0.0) * (if wide() { 0.74 } else { 0.86 })) }))
+            .padding(view::Live::Is((13.0, 8.0, 13.0, 9.0)))
+            .margin(view::Live::Is((0.0, if group { 10.0 } else { 0.0 }, 0.0, 0.0)))
+            .radius(view::Live::Is(18.0))
+            .ground(view::Live::By(fn() -> Int64 {
+              let t = arc_tokens::tokens(b)
+              if mine { mine_ground(b) } else if t.dark() { t.palette.surface_raised } else { t.palette.surface_muted }
+            }))
+            make(b, ink)
+          })
+        })
+      }
+      bubble(false, false, fn(b : view::View, ink : () -> Int64) -> Unit {
+        let _ = spoiler_text_node(b, [plain_run("Found the place for Sam's surprise. Don't open this anywhere near him.")], size=s.text_sm, ink~)
+      })
+      // the photo: a block spoiler with a caption
+      let _ = th.box(fn(ph : view::View) -> Unit {
+        let _ = ph
+        .width(view::Live::By(fn() -> Option[Double] { Some(arc_parts::dmin(if wide() { 320.0 } else { 300.0 }, arc_parts::dmax(room.get() - 40.0, 0.0) * (if wide() { 0.74 } else { 0.86 }))) }))
+        .padding(view::Live::Is((4.0, 4.0, 4.0, 4.0)))
+        .radius(view::Live::Is(18.0))
+        .ground(view::Live::By(fn() -> Int64 { let t = arc_tokens::tokens(ph); if t.dark() { t.palette.surface_raised } else { t.palette.surface_muted } }))
+        let _ = ph.box(fn(fr : view::View) -> Unit {
+          let _ = fr.fills_across(view::Live::Is(true)).height(view::Live::By(fn() -> Option[Double] { Some(arc_fx::laid(fr).0 * 0.75) }))
+          let _ = spoiler_node(fr, fn(c : view::View) -> Unit { dust_photo(c) }, label="venue photo", revealed=fn() -> Bool { lit[0].get() }, on_revealed_change=set_lit(0), media=true, radius=14.0).fill()
+        })
+        let _ = ph.box(fn(cp : view::View) -> Unit {
+          let _ = cp.padding(view::Live::Is((9.0, 7.0, 9.0, 4.0)))
+          let _ = spoiler_text_node(cp, [plain_run("The back room holds twenty, and he has never been.")], size=s.text_sm, ink=fn() -> Int64 { arc_tokens::tokens(cp).palette.foreground })
+        })
+      })
+      bubble(true, true, fn(b : view::View, ink : () -> Int64) -> Unit {
+        let _ = spoiler_text_node(b, [plain_run("Perfect. How do we get him there without him guessing?")], size=s.text_sm, ink~)
+      })
+      bubble(false, true, fn(b : view::View, ink : () -> Int64) -> Unit {
+        let _ = spoiler_text_node(b, [
+          plain_run("Tell him it's a work dinner. The side door code is "),
+          spoiler_run("4471;", label="door code", revealed=fn() -> Bool { lit[1].get() }, on_revealed_change=set_lit(1)),
+          plain_run(" it opens straight into the back room."),
+        ], size=s.text_sm, ink~)
+      })
+      bubble(true, true, fn(b : view::View, ink : () -> Int64) -> Unit {
+        let _ = spoiler_text_node(b, [
+          plain_run("And the gift is "),
+          spoiler_run("a refurbished brass telescope, signed by everyone from the studio crew.", label="gift", revealed=fn() -> Bool { lit[2].get() }, on_revealed_change=set_lit(2)),
+        ], size=s.text_sm, ink~)
+      })
+      bubble(false, true, fn(b : view::View, ink : () -> Int64) -> Unit {
+        let _ = spoiler_text_node(b, [
+          plain_run("It all starts "),
+          spoiler_run("at half past seven.", label="time", revealed=fn() -> Bool { lit[3].get() }, on_revealed_change=set_lit(3)),
+          plain_run(" I'll keep him busy until then."),
+        ], size=s.text_sm, ink~)
+      })
+    })
+    arc_parts::hairline(chat)
+    // the foot: how many are revealed, and Hide all
+    let _ = chat.box(fn(ft : view::View) -> Unit {
+      let _ = ft.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0)).padding(view::Live::Is((20.0, 12.0, 12.0, 12.0)))
+      let _ = ft.box(fn(c : view::View) -> Unit {
+        let _ = c
+        .grow(view::Live::Is(1.0))
+        .words(view::Live::By(fn() -> String { "\{count()} of 4 revealed" }), look=view::WordsLook::of(s.text_sm, line=s.text_sm * 1.5, wrap=false, tabular=Some(true)))
+        .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(c).palette.text_muted }))
+      })
+      let _ = headless::button(ft, fn() -> String { "Hide all" }, fn(_v : view::View) -> Unit {
+        let n = count()
+        for l in lit {
+          l.set(false)
+        }
+        let sc = scope_of(ft)
+        sc.said.set(if n == 1 { "1 spoiler hidden" } else { "\{n} spoilers hidden" })
+      }, fn(b : view::View, st : headless::Button) -> Unit {
+        let _ = b
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(6.0))
+        .height(view::Live::Is(Some(s.control_sm)))
+        .min_width(view::Live::Is(Some(36.0)))
+        .padding(view::Live::Is((12.0, 0.0, 14.0, 0.0)))
+        // (concentric in the card's corner, 12 pt in)
+        .radius(view::Live::Is(12.0))
+        .alpha(view::Live::By(fn() -> Double { if st.disabled() { 0.45 } else { 1.0 } }))
+        .ground(view::Live::By(fn() -> Int64 { let p = arc_tokens::tokens(b).palette; if st.hovered() && !st.disabled() { p.surface_muted } else { p.surface } }))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(b).palette.border) }))
+        let _ = icons::icon_node(b, "eye-off", size=16.0, ink=fn() -> Int64 { arc_tokens::tokens(b).palette.foreground })
+        let _ = arc_parts::label_text(b, fn() -> String { "Hide all" }, s.text_sm, fn() -> Int64 { arc_tokens::tokens(b).palette.foreground })
+        arc_parts::focus_outline(b, fn() -> Bool { st.focus_shown() }, fn() -> Double { 12.0 })
+      }, disabled=fn() -> Bool { count() == 0 })
+    })
+  })
+}
+
+/// The sample's photo: a dim room with warm light, drawn (no photographs ship with the library).
+fn dust_photo(c : view::View) -> Unit {
+  let _ = c
+  .gradient(view::Live::Is(Some(paint::linear_gradient(from=0x3B3A24FFL, to=0x26303AFFL, angle=120.0))))
+  .shapes(
+    view::Live::By(fn() -> Array[paint::Shape] {
+      let (w, h) = arc_fx::laid(c)
+      [
+        arc_fx::fill_of(arc_fx::ellipse_pts(w * 0.22, h * 0.86, w * 0.34, h * 0.22, a=-0.3), 0xC9B24AD9L),
+        arc_fx::fill_of(arc_fx::ellipse_pts(w * 0.3, h * 0.42, w * 0.2, h * 0.18, a=0.4), 0x8A7F2FB3L),
+        arc_fx::fill_of(arc_fx::ellipse_pts(w * 0.55, h * 0.22, w * 0.26, h * 0.14), 0x6F8497A6L),
+        arc_fx::fill_of(arc_fx::ellipse_pts(w * 0.92, h * 0.12, w * 0.12, h * 0.1), 0xA9B6B0B3L),
+        arc_fx::fill_of(arc_fx::ellipse_pts(w * 0.78, h * 0.7, w * 0.2, h * 0.3), 0x1D2226CCL),
+        arc_fx::fill_of(arc_fx::ellipse_pts(w * 0.08, h * 0.2, w * 0.1, h * 0.16), 0x151810CCL),
+      ]
+    }),
+  )
+}
+
+/// `<SpoilerDust>` … `</SpoilerDust>`, or the sample conversation without children.
+pub fn SpoilerDust(
+  parent : view::View,
+  into density~ : view::Live[Double] = .Is(1.0),
+  density_by? : () -> Double,
+  into speed~ : view::Live[Double] = .Is(1.0),
+  speed_by? : () -> Double,
+  into paused~ : view::Live[Bool] = .Is(false),
+  paused_by? : () -> Bool,
+  accent? : Int64,
+  loc~ : String = "",
+  children? : (view::View) -> Unit,
+) -> view::View {
+  spoiler_dust_node(
+    parent,
+    children?=children,
+    density=arc_parts::live_getter(density, density_by),
+    speed=arc_parts::live_getter(speed, speed_by),
+    paused=arc_parts::live_getter(paused, paused_by),
+    accent?=match accent {
+      Some(c) => Some(fn() -> Int64 { c })
+      None => None
+    },
+    loc~,
+  )
+}
+
+/// `<Spoiler media label="venue photo"><Photo /></Spoiler>`: a hidden block inside a `SpoilerDust`.
+pub fn Spoiler(
+  parent : view::View,
+  label~ : String = "spoiler",
+  revealed? : Bool,
+  revealed_by? : () -> Bool,
+  default_revealed~ : Bool = false,
+  on_revealed_change~ : (Bool) -> Unit = fn(_b : Bool) -> Unit { () },
+  media~ : Bool = false,
+  radius~ : Double = 14.0,
+  loc~ : String = "",
+  children~ : (view::View) -> Unit = fn(_v : view::View) -> Unit { () },
+) -> view::View {
+  spoiler_node(
+    parent,
+    children,
+    label~,
+    revealed?=arc_parts::opt_getter(revealed, revealed_by),
+    default_revealed~,
+    on_revealed_change~,
+    media~,
+    radius~,
+    loc~,
+  )
+}
+
+/// `<SpoilerText runs={[plain_run("The code is "), spoiler_run("4471", label="door code")]} />`: a paragraph whose
+/// hidden runs keep their place in the line.
+pub fn SpoilerText(
+  parent : view::View,
+  runs~ : Array[ArcSpoilerRun] = [],
+  size~ : Double = 14.0,
+  ink? : Int64,
+  loc~ : String = "",
+) -> view::View {
+  spoiler_text_node(
+    parent,
+    runs,
+    size~,
+    ink?=match ink {
+      Some(c) => Some(fn() -> Int64 { c })
+      None => None
+    },
+    loc~,
+  )
+}

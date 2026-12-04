@@ -2,7 +2,7 @@
 """Whole-preview parity: each component's live preview against its Invar audit frame, and the frames themselves where a
 wave builds them from the reference's scenes. Standard library only.
 
-  python3 scripts/parity_px.py --wave <w2a|w3a|w3b|w6a|w6b> --cand <arc_shots out> [--ref <captures>] [--out <dir>]
+  python3 scripts/parity_px.py --wave <w2a|w3a|w3b|w6a|w6b|w7b|w7c2> --cand <arc_shots out> [--ref <captures>] [--out <dir>]
                                [--only <slug> | --slugs a,b] [--themes light,dark] [--json <file>] [--search 48]
   python3 scripts/parity_px.py frames --wave w4b [--ref <captures>] [--out <file.pion>]
 
@@ -79,6 +79,7 @@ WAVES = {
         "mixture-of-experts", "speculative-decoding", "prompt-cache", "reasoning-tree",
     ]),
     "w7c1": ("content", ["holo-card", "cover-flow", "page-curl"]),
+    "w7c2": ("content", ["ink-fluid", "gradient-mesh", "black-hole", "spoiler-dust", "sand-text"]),
     "w7a": ("content", [
         "share-sheet", "action-morph", "morph-nav", "dock", "liquid-tab-bar", "orbit-menu", "gooey-menu",
         "glass-menu", "glass-segmented", "glass-card", "glass-tabbar", "sheet-stack", "wallet-stack",
