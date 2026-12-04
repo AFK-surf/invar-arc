@@ -1,0 +1,409 @@
+// CodeMagicMove: a code block that moves between versions of a snippet. Lines are paired across versions by their
+// longest common subsequence: kept lines glide to their new place, removed lines fade and lift away first, and new
+// lines type in behind an accent caret while the block grows or shrinks to the new line count. Lines a step introduced
+// carry a faint band with an accent hairline; the header names the file and counts the lines added and removed; the
+// caption names the step. Step dots, previous / next (and Left / Right, Home / End on the focused code) walk the steps;
+// autoplay walks them on its own every `interval_ms`, filling the active dot as it rests, holding while the pointer is
+// over the block and stopping for good once someone steps or presses pause. Each chosen step is announced with what it
+// changed. Lightweight highlighting colours keywords, strings, tags and component names. Reduced motion changes steps in
+// one frame (bands and counts still shown) and keeps autoplay off.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "paint"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+/// One version: its code, title, optional description and filename.
+#derive(Eq)
+pub struct ArcCodeStep {
+  pub code : String
+  pub title : String
+  pub description : String
+  pub filename : String
+}
+
+/// A step of the walkthrough (see `ArcCodeStep`).
+pub fn code_step(code : String, title : String, description~ : String = "", filename~ : String = "") -> ArcCodeStep {
+  ArcCodeStep::{ code, title, description, filename }
+}
+
+fn lines_of(code : String) -> Array[String] {
+  let out : Array[String] = []
+  for l in code.split("\n") {
+    out.push(l.to_string())
+  }
+  out
+}
+
+/// For each line of `b`, the index of its pair in `a` (by the longest common subsequence), -1 for a new line.
+pub fn pair_lines(a : Array[String], b : Array[String]) -> Array[Int] {
+  let n = a.length()
+  let m = b.length()
+  let dp : Array[Array[Int]] = []
+  for _i in 0..=n {
+    let row : Array[Int] = []
+    for _j in 0..=m {
+      row.push(0)
+    }
+    dp.push(row)
+  }
+  for i in 0..<n {
+    let ii = n - 1 - i
+    for j in 0..<m {
+      let jj = m - 1 - j
+      dp[ii][jj] = if a[ii] == b[jj] { dp[ii + 1][jj + 1] + 1 } else { arc_parts::imax(dp[ii + 1][jj], dp[ii][jj + 1]) }
+    }
+  }
+  let out : Array[Int] = []
+  for _j in 0..<m {
+    out.push(-1)
+  }
+  let mut i = 0
+  let mut j = 0
+  while i < n && j < m {
+    if a[i] == b[j] {
+      out[j] = i
+      i = i + 1
+      j = j + 1
+    } else if dp[i + 1][j] >= dp[i][j + 1] {
+      i = i + 1
+    } else {
+      j = j + 1
+    }
+  }
+  out
+}
+
+let keywords : Array[String] = ["export", "function", "return", "const", "let", "await", "async", "new", "import", "from", "if", "else", "type", "interface", "default"]
+
+/// The runs of a highlighted code line: keywords, strings, tags and component names.
+fn highlight(line : String, p : arc_tokens::ArcPalette) -> Array[text::Run] {
+  let out : Array[text::Run] = []
+  let mut word = ""
+  let mut in_str = 0
+  let mut in_tag = false
+  let push_word = fn(w : String, tag : Bool) -> Unit {
+    if w.length() == 0 {
+      return
+    }
+    let c = w.code_unit_at(0)
+    let ink = if tag { p.info } else if keywords.contains(w) { p.tone_violet } else if c >= 65 && c <= 90 { p.danger } else { p.foreground }
+    out.push(text::span(w, mono=true, color=ink))
+  }
+  for i in 0..<line.length() {
+    let c = line.code_unit_at(i)
+    let ch = line.slice(i, i + 1)
+    if in_str != 0 {
+      word = word + ch
+      if c == in_str {
+        out.push(text::span(word, mono=true, color=p.success))
+        word = ""
+        in_str = 0
+      }
+      continue
+    }
+    if c == 34 || c == 39 || c == 96 {
+      push_word(word, in_tag)
+      word = ch
+      in_str = c
+    } else if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36 {
+      word = word + ch
+    } else {
+      push_word(word, in_tag)
+      word = ""
+      if c == 60 {
+        in_tag = true
+      } else if c == 62 || c == 32 {
+        in_tag = c == 32 && in_tag && false
+      }
+      out.push(text::span(ch, mono=true, color=p.text_secondary))
+    }
+  }
+  if in_str != 0 {
+    out.push(text::span(word, mono=true, color=p.success))
+  } else {
+    push_word(word, in_tag)
+  }
+  out
+}
+
+let code_line_h : Double = 22.0
+
+/// A code walkthrough in `parent` over `steps`.
+pub fn code_magic_move_node(
+  parent : view::View,
+  steps : () -> Array[ArcCodeStep],
+  filename~ : String = "snippet.tsx",
+  value? : () -> Int,
+  default_value~ : Int = 0,
+  on_value_change~ : (Int) -> Unit = fn(_i : Int) -> Unit { () },
+  auto_play~ : Bool = true,
+  interval_ms~ : Double = 3200.0,
+  speed~ : Double = 1.0,
+  label~ : () -> String = fn() -> String { "Code walkthrough" },
+  loc~ : String = "",
+) -> view::View {
+  let all = signals::untracked(steps)
+  let n = all.length()
+  let (at, set_at) = arc_parts::owned_state(value, default_value, on_value_change)
+  let from = signals::signal(signals::untracked(at))
+  let playing = signals::signal(auto_play)
+  let said = signals::signal("")
+  let lines = fn(i : Int) -> Array[String] { if i >= 0 && i < n { lines_of(all[i].code) } else { [] } }
+  let counts = fn(a : Int, b : Int) -> (Int, Int) {
+    let la = lines(a)
+    let lb = lines(b)
+    let pairs = pair_lines(la, lb)
+    let mut added = 0
+    for p in pairs {
+      if p < 0 {
+        added = added + 1
+      }
+    }
+    (added, la.length() - (lb.length() - added))
+  }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let reduced = fn() -> Bool { arc_tokens::tokens(root).motion.reduced }
+    let go = fn(i : Int, by_hand : Bool) -> Unit {
+      let k = ((i % n) + n) % n
+      if by_hand {
+        playing.set(false)
+      }
+      from.set(signals::untracked(at))
+      set_at(k)
+      if by_hand {
+        let (a, r) = counts(from.untracked(), k)
+        said.set("Step \{k + 1} of \{n}: \{all[k].title}, \{a} lines added, \{r} removed")
+      }
+    }
+    // The move's progress, 0 -> 1 each change.
+    let prog = motion::NodeWay::new(1.0)
+    root.reacts(at, fn(_k : Int) -> Unit {
+      if arc_parts::tokens_now(root).motion.reduced {
+        prog.put(1.0)
+      } else {
+        prog.put(0.0)
+        prog.go(root, 1.0, motion::tween(1000.0 / arc_parts::dmax(speed, 0.1), ease=ui::Ease::InOut))
+      }
+    }, at_start=false)
+    // Autoplay: rest `interval_ms`, then the next step, looping; held while the pointer is over it.
+    let rest_way = motion::NodeWay::new(0.0)
+    let arm : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    arm.v = fn() -> Unit {
+      if !playing.untracked() || arc_parts::tokens_now(root).motion.reduced || !root.alive() {
+        return
+      }
+      rest_way.put(0.0)
+      rest_way.go(root, 1.0, motion::tween(interval_ms, ease=ui::Ease::Linear))
+      let _ = root.at_moment(root.cause_at() + interval_ms, fn() -> Unit {
+        if playing.untracked() && root.alive() {
+          if root.pointer_within() {
+            (arm.v)()
+          } else {
+            go(signals::untracked(at) + 1, false)
+            (arm.v)()
+          }
+        }
+      })
+    }
+    root.reacts(fn() -> Bool { playing.get() }, fn(p : Bool) -> Unit { if p { (arm.v)() } })
+    let _ = root.fills_across(view::Live::Is(true)).radius(view::Live::Is(26.0)).clips(view::Live::Is(true))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(root).palette.surface_raised }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(root).palette.border) }))
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Region, label=label())) }))
+    // Header.
+    let _ = root.box(fn(hd : view::View) -> Unit {
+      let _ = hd.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0)).height(view::Live::Is(Some(52.0))).padding(view::Live::Is((16.0, 0.0, 8.0, 0.0))).fills_across(view::Live::Is(true))
+      let _ = glyph(hd, "file-code", 18.0, secondary_ink(hd))
+      let _ = hd.box(fn(fname : view::View) -> Unit {
+        let _ = fname.words(view::Live::By(fn() -> String { let s = all[at()]; if s.filename != "" { s.filename } else { filename } }), look=arc_parts::label_look(14.0, weight=500)).ink(view::Live::By(fg_ink(fname))).grow(view::Live::Is(1.0))
+      })
+      let _ = hd.box(fn(ct : view::View) -> Unit {
+        let _ = ct.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).alpha(view::Live::By(fn() -> Double { if from.get() == at() { 0.0 } else { 1.0 } }))
+        let _ = line_text(ct, fn() -> String { "+\{counts(from.get(), at()).0}" }, 12.0, fn() -> Int64 { arc_tokens::tokens(ct).palette.success }, weight=500)
+        let _ = line_text(ct, fn() -> String { "\u{2212}\{counts(from.get(), at()).1}" }, 12.0, fn() -> Int64 { arc_tokens::tokens(ct).palette.danger }, weight=500)
+      })
+      let _ = icon_button(hd, fn() -> String { if playing.get() { "Pause walkthrough" } else { "Play walkthrough" } }, fn() -> String { if playing.get() { "pause" } else { "play" } }, fn() -> Unit { playing.set(!playing.untracked()) })
+    })
+    arc_parts::hairline(root)
+    // The code.
+    let _ = root.box(fn(code : view::View) -> Unit {
+      let count_now = fn() -> Double { lines(at()).length().to_double() }
+      let count_was = fn() -> Double { lines(from.get()).length().to_double() }
+      let _ = code
+      .fills_across(view::Live::Is(true))
+      .padding(view::Live::Is((20.0, 18.0, 20.0, 18.0)))
+      .height(view::Live::By(fn() -> Option[Double] { Some(36.0 + code_line_h * lerp(count_was(), count_now(), arc_parts::clamp01(prog.shown(root)))) }))
+      .clips(view::Live::Is(true))
+      .focusable(view::Live::Is(true))
+      .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Group, label="Step \{at() + 1} of \{n}", description=all[at()].code)) }))
+      let _ = code.on_key(fn(k : view::Key) -> Bool {
+        if !code.focused() || k.mods != 0 {
+          return false
+        }
+        let i = signals::untracked(at)
+        if k.code == ui::key_code_right || k.code == ui::key_code_down {
+          if i + 1 < n {
+            go(i + 1, true)
+          }
+        } else if k.code == ui::key_code_left || k.code == ui::key_code_up {
+          if i > 0 {
+            go(i - 1, true)
+          }
+        } else if k.code == ui::key_code_home {
+          go(0, true)
+        } else if k.code == ui::key_code_end {
+          go(n - 1, true)
+        } else {
+          return false
+        }
+        true
+      })
+      arc_parts::focus_outline(code, fn() -> Bool { code.focus_shown() }, fn() -> Double { 8.0 }, inset=true)
+      code.switch_by(fn() -> (Int, Int) { (from.get(), at()) }, fn(lay : view::View, key : (Int, Int)) -> Unit {
+        let (a, b) = key
+        let la = lines(a)
+        let lb = lines(b)
+        let pairs = pair_lines(la, lb)
+        let _ = lay.over(view::Live::Is(true), edges=(Some(20.0), Some(18.0), Some(20.0), None)).points(view::Live::Is(false))
+        let k = fn() -> Double { arc_parts::clamp01(prog.shown(root)) }
+        // Removed lines lift and fade first.
+        let kept_from : Array[Bool] = []
+        for _i in 0..<la.length() {
+          kept_from.push(false)
+        }
+        for p in pairs {
+          if p >= 0 {
+            kept_from[p] = true
+          }
+        }
+        for i in 0..<la.length() {
+          if !kept_from[i] && a != b {
+            let y = i.to_double() * code_line_h
+            let words = la[i]
+            let _ = lay.box(fn(ln : view::View) -> Unit {
+              let _ = ln.over(view::Live::Is(true), edges=(Some(30.0), Some(0.0), None, None)).height(view::Live::Is(Some(code_line_h)))
+              .offset(view::Live::By(fn() -> (Double, Double) { (0.0, y - 6.0 * arc_parts::clamp01(k() * 3.0)) }))
+              .alpha(view::Live::By(fn() -> Double { 1.0 - arc_parts::clamp01(k() * 3.0) }))
+              .words_runs(view::Live::By(fn() -> Array[text::Run] { highlight(words, arc_tokens::tokens(ln).palette) }), look=view::WordsLook::of(13.0, weight=400, wrap=false))
+            })
+          }
+        }
+        for j in 0..<lb.length() {
+          let p = pairs[j]
+          let words = lb[j]
+          let to_y = j.to_double() * code_line_h
+          let from_y = if p >= 0 { p.to_double() * code_line_h } else { to_y }
+          let fresh = p < 0 && a != b
+          // The line number.
+          let _ = lay.box(fn(num : view::View) -> Unit {
+            let _ = num.over(view::Live::Is(true), edges=(Some(0.0), Some(to_y), None, None)).width(view::Live::Is(Some(18.0))).height(view::Live::Is(Some(code_line_h)))
+            .words(view::Live::Is((j + 1).to_string()), look=arc_parts::label_look(13.0, weight=400, tracking=0.0)).ink(view::Live::By(muted_ink(num)))
+            .alpha(view::Live::By(fn() -> Double { if fresh { arc_parts::clamp01(k() * 2.0 - 0.5) } else { 1.0 } }))
+          })
+          if fresh {
+            // The band and hairline of a new line.
+            let _ = lay.box(fn(band : view::View) -> Unit {
+              let _ = band.over(view::Live::Is(true), edges=(Some(-20.0), Some(to_y), Some(-20.0), None)).height(view::Live::Is(Some(code_line_h)))
+              .ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(arc_tokens::tokens(band).palette.accent, 0.06) }))
+              .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(k() * 3.0 - 1.0) }))
+              let _ = band.box(fn(hair : view::View) -> Unit {
+                let _ = hair.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(2.0))).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(hair).palette.accent }))
+              })
+            })
+          }
+          let _ = lay.box(fn(ln : view::View) -> Unit {
+            let _ = ln.over(view::Live::Is(true), edges=(Some(30.0), Some(0.0), None, None)).height(view::Live::Is(Some(code_line_h))).clips(view::Live::Is(fresh))
+            .offset(view::Live::By(fn() -> (Double, Double) { (0.0, lerp(from_y, to_y, arc_tokens::ease_in_out(arc_parts::clamp01(k() * 1.5 - 0.25)))) }))
+            .width(view::Live::By(fn() -> Option[Double] {
+              if fresh {
+                // Typed in behind the caret, one character at a time.
+                let typed = arc_parts::clamp01(k() * 2.0 - 1.0)
+                Some(arc_parts::text_w(words, 13.0, weight=400, tracking=0.0) * 1.1 * typed + 1.0)
+              } else {
+                None
+              }
+            }))
+            .words_runs(view::Live::By(fn() -> Array[text::Run] { highlight(words, arc_tokens::tokens(ln).palette) }), look=view::WordsLook::of(13.0, weight=400, wrap=false))
+          })
+        }
+      })
+    })
+    arc_parts::hairline(root)
+    // Caption and controls.
+    let _ = root.box(fn(ft : view::View) -> Unit {
+      let _ = ft.padding(view::Live::Is((16.0, 14.0, 8.0, 8.0))).gap(view::Live::Is(4.0)).fills_across(view::Live::Is(true))
+      let _ = line_text(ft, fn() -> String { all[at()].title }, 15.0, fg_ink(ft), weight=500)
+      let _ = ft.box(fn(d : view::View) -> Unit {
+        let _ = d.words(view::Live::By(fn() -> String { all[at()].description }), look=view::WordsLook::of(13.0, weight=400, wrap=true)).ink(view::Live::By(muted_ink(d))).fills_across(view::Live::Is(true))
+      })
+      let _ = ft.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).fills_across(view::Live::Is(true)).margin(view::Live::Is((-8.0, 4.0, 0.0, 0.0)))
+        let _ = icon_button(row, fn() -> String { "Previous step" }, fn() -> String { "chevron-left" }, fn() -> Unit { go(signals::untracked(at) - 1, true) }, disabled=fn() -> Bool { at() == 0 })
+        let _ = row.box(fn(dots : view::View) -> Unit {
+          let _ = dots.grow(view::Live::Is(1.0)).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Middle)).gap(view::Live::Is(4.0))
+          for i in 0..<n {
+            let k = i
+            let _ = headless::button(dots, fn() -> String { "Step \{k + 1}: \{all[k].title}" }, fn(_v : view::View) -> Unit { go(k, true) }, fn(b : view::View, hb : headless::Button) -> Unit {
+              let _ = b.size(36.0, 36.0).center()
+              let _ = b.box(fn(dot : view::View) -> Unit {
+                let w = arc_parts::springs(dot, fn() -> Double { if at() == k { 24.0 } else { 8.0 } }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.morph })
+                let _ = dot.height(view::Live::Is(Some(8.0))).width(view::Live::By(fn() -> Option[Double] { Some(w()) })).radius(view::Live::Is(4.0)).clips(view::Live::Is(true)).points(view::Live::Is(false))
+                .ground(view::Live::By(fn() -> Int64 { let p = arc_tokens::tokens(dot).palette; if at() == k { p.border_strong } else if hb.hovered() { p.text_muted } else { p.border_strong } }))
+                .rects(view::Live::By(fn() -> Array[paint::Rect] {
+                  if at() != k {
+                    return []
+                  }
+                  let fill = if playing.get() { arc_parts::clamp01(rest_way.shown(root)) } else { 1.0 }
+                  [paint::rect(0.0, 0.0, w() * arc_parts::dmax(fill, 0.25), 8.0, color=arc_tokens::tokens(dot).palette.foreground, corners=(4.0, 4.0, 4.0, 4.0))]
+                }))
+              })
+              arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 18.0 })
+            }, value=fn() -> String { if at() == k { "Current step" } else { "" } })
+          }
+        })
+        let _ = icon_button(row, fn() -> String { "Next step" }, fn() -> String { "chevron-right" }, fn() -> Unit { go(signals::untracked(at) + 1, true) }, disabled=fn() -> Bool { at() == n - 1 })
+      })
+    })
+    let _ = root.box(fn(st : view::View) -> Unit {
+      let _ = st.over(view::Live::Is(true)).size(1.0, 1.0).points(view::Live::Is(false))
+      .says(view::Live::By(fn() -> Option[view::Said] { if said.get() == "" { None } else { Some(view::said(view::Role::Status, label=said.get())) } }))
+    })
+    let _ = reduced
+  })
+}
+
+/// `<CodeMagicMove steps={[code_step("const client = new Client();", "Create the client")]} filename="index.ts" />`
+pub fn CodeMagicMove(
+  parent : view::View,
+  steps~ : Array[ArcCodeStep] = [],
+  filename~ : String = "snippet.tsx",
+  value? : Int,
+  value_by? : () -> Int,
+  default_value~ : Int = 0,
+  on_value_change~ : (Int) -> Unit = fn(_i : Int) -> Unit { () },
+  auto_play~ : Bool = true,
+  interval_ms~ : Double = 3200.0,
+  speed~ : Double = 1.0,
+  into label~ : view::Live[String] = .Is("Code walkthrough"),
+  loc~ : String = "",
+) -> view::View {
+  code_magic_move_node(
+    parent,
+    fn() -> Array[ArcCodeStep] { steps },
+    filename=filename,
+    value?=arc_parts::opt_getter(value, value_by),
+    default_value=default_value,
+    on_value_change=on_value_change,
+    auto_play=auto_play,
+    interval_ms=interval_ms,
+    speed=speed,
+    label=label.to_getter(),
+    loc=loc,
+  )
+}

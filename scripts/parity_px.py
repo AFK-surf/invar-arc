@@ -78,6 +78,14 @@ WAVES = {
         "dns-resolution", "model-training", "multi-region-failover", "vector-search", "branch-graph", "agent-loop",
         "mixture-of-experts", "speculative-decoding", "prompt-cache", "reasoning-tree",
     ]),
+    "w7a": ("content", [
+        "share-sheet", "action-morph", "morph-nav", "dock", "liquid-tab-bar", "orbit-menu", "gooey-menu",
+        "glass-menu", "glass-segmented", "glass-card", "glass-tabbar", "sheet-stack", "wallet-stack",
+        "control-center", "card-to-article", "link-unfurl", "product-gallery", "lightbox-gallery", "photo-grid",
+        "infinite-moodboard", "now-playing", "booking-pill", "activity-rings", "time-dial", "date-reel",
+        "keycap-keyboard", "code-magic-move", "typewriter-terminal", "stretch-refresh", "feedback-morph",
+        "morph-loader", "skeleton-morph",
+    ]),
 }
 
 INSET = 24  # pixels kept off the preview frame's edge when looking for content

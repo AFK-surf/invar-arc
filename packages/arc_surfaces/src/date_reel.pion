@@ -1,0 +1,364 @@
+// DateReel: a reel date and time picker, like the wheels on a phone. Each reel is a drum whose entries keep their
+// spacing (Invar's steady-gap gate) and fade toward the edges, and the entry in the lens reads crisp
+// (in the accent while its reel has the keyboard). A drag turns a reel 1:1 and lets go onto the nearest entry; past the
+// first or last entry it stretches like rubber. A summary above reads the moment back in words ("Tomorrow at 9:00 AM")
+// with its full date; quick picks spin every reel to a preset (the matching one marked pressed); an optional confirm
+// button settles in place (`on_confirm` is handed an `ArcTask`). Each reel is a spin button (Up / Down an entry, Page
+// Up / Down a larger step, Home / End the ends, Left / Right the neighbouring reel, digits and letters jump to a
+// matching entry). The full moment is announced once the reels come to rest. Reduced motion lands every change at once.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+/// A moment the picker holds: days from 1970-01-01 and the minute of that day.
+#derive(Eq)
+pub struct ArcMoment {
+  pub day : Int
+  pub minute : Int
+}
+
+/// A moment from an ISO date and a time.
+pub fn moment(iso : String, hour : Int, minute : Int) -> ArcMoment {
+  ArcMoment::{ day: iso_days(iso), minute: hour * 60 + minute }
+}
+
+/// A quick pick: its words and the moment it spins to.
+pub struct ArcReelPreset {
+  pub label : String
+  pub at : ArcMoment
+}
+
+/// A quick pick (see `ArcReelPreset`).
+pub fn reel_preset(label : String, at : ArcMoment) -> ArcReelPreset {
+  ArcReelPreset::{ label, at }
+}
+
+fn day_name(d : Int, today : Int) -> String {
+  if d == today {
+    "Today"
+  } else {
+    let (_, m, dd) = civil_from_days(d)
+    "\{weekday_short[weekday_of(d)]}, \{month_short[m - 1]} \{dd}"
+  }
+}
+
+fn moment_words(v : ArcMoment, today : Int, h24 : Bool) -> String {
+  let diff = v.day - today
+  let day = if diff == 0 { "Today" } else if diff == 1 { "Tomorrow" } else if diff == -1 { "Yesterday" } else if diff > 1 && diff < 7 { weekday_long[weekday_of(v.day)] } else if diff > 0 { "In \{diff} days" } else { "\{-diff} days ago" }
+  day + " at " + time_text(v.minute, h24)
+}
+
+fn full_date(d : Int) -> String {
+  let (y, m, dd) = civil_from_days(d)
+  "\{weekday_long[weekday_of(d)]}, \{month_long[m - 1]} \{dd}, \{y}"
+}
+
+let reel_row : Double = 36.0
+
+/// One reel: its name, entries count, the index of the value, how it reads an entry, its big step and its width.
+struct ReelSpec {
+  name : String
+  count : () -> Int
+  index : () -> Int
+  set_index : (Int) -> Unit
+  words : (Int) -> String
+  big : Int
+  width : Double
+  align_end : Bool
+}
+
+/// A date reel in `parent`, `today` (days from 1970) the reference for words and the day range.
+pub fn date_reel_node(
+  parent : view::View,
+  today : Int,
+  value? : () -> ArcMoment,
+  default_value? : ArcMoment,
+  on_change~ : (ArcMoment) -> Unit = fn(_v : ArcMoment) -> Unit { () },
+  min_day~ : Int = -30,
+  max_day~ : Int = 365,
+  minute_step~ : Int = 5,
+  hour24~ : Bool = false,
+  presets~ : Array[ArcReelPreset] = [],
+  title~ : String = "",
+  confirm_label~ : String = "",
+  on_confirm~ : (ArcMoment, arc_parts::ArcTask) -> Unit = fn(_v : ArcMoment, t : arc_parts::ArcTask) -> Unit { t.resolve() },
+  label~ : () -> String = fn() -> String { "Date and time" },
+  loc~ : String = "",
+) -> view::View {
+  let start = match default_value {
+    Some(v) => v
+    None => ArcMoment::{ day: today, minute: 570 }
+  }
+  let (get, set) = arc_parts::owned_state(value, start, on_change)
+  let busy = signals::signal(ArcBusy::Idle)
+  let said = signals::signal("")
+  let epoch : signals::Ref[Int] = ui::ref_new(0)
+  let lo = today + min_day
+  let hi = today + max_day
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let set_m = fn(day : Int, minute : Int) -> Unit {
+      let d = if day < lo { lo } else if day > hi { hi } else { day }
+      let m = ((minute % 1440) + 1440) % 1440
+      set(ArcMoment::{ day: d, minute: m })
+    }
+    // Announce the moment once the reels rest.
+    root.reacts(get, fn(v : ArcMoment) -> Unit {
+      let _ = root.at_moment(root.cause_at() + 400.0, fn() -> Unit {
+        if signals::untracked(get) == v {
+          said.set(moment_words(v, today, hour24) + ", " + full_date(v.day))
+        }
+      })
+    }, at_start=false)
+    let reels : Array[ReelSpec] = [
+      ReelSpec::{ name: "Day", count: fn() -> Int { hi - lo + 1 }, index: fn() -> Int { get().day - lo }, set_index: fn(i : Int) -> Unit { set_m(lo + i, signals::untracked(get).minute) }, words: fn(i : Int) -> String { day_name(lo + i, today) }, big: 7, width: 132.0, align_end: true },
+      ReelSpec::{
+        name: "Hour",
+        count: fn() -> Int { if hour24 { 24 } else { 12 } },
+        index: fn() -> Int { let h = get().minute / 60; if hour24 { h } else { (h + 11) % 12 } },
+        set_index: fn(i : Int) -> Unit {
+          let now = signals::untracked(get)
+          let h = if hour24 { i } else { (i + 1) % 12 + (if now.minute >= 720 { 12 } else { 0 }) }
+          set_m(now.day, h * 60 + now.minute % 60)
+        },
+        words: fn(i : Int) -> String { if hour24 { two(i) } else { (i + 1).to_string() } },
+        big: if hour24 { 6 } else { 3 },
+        width: 40.0,
+        align_end: false,
+      },
+      ReelSpec::{
+        name: "Minute",
+        count: fn() -> Int { 60 / minute_step },
+        index: fn() -> Int { (get().minute % 60) / minute_step },
+        set_index: fn(i : Int) -> Unit { let now = signals::untracked(get); set_m(now.day, now.minute / 60 * 60 + i * minute_step) },
+        words: fn(i : Int) -> String { two(i * minute_step) },
+        big: arc_parts::imax(1, 15 / minute_step),
+        width: 44.0,
+        align_end: false,
+      },
+    ]
+    if !hour24 {
+      reels.push(ReelSpec::{
+        name: "AM or PM",
+        count: fn() -> Int { 2 },
+        index: fn() -> Int { if get().minute >= 720 { 1 } else { 0 } },
+        set_index: fn(i : Int) -> Unit { let now = signals::untracked(get); let h = now.minute / 60 % 12; set_m(now.day, (h + 12 * i) * 60 + now.minute % 60) },
+        words: fn(i : Int) -> String { if i == 0 { "AM" } else { "PM" } },
+        big: 1,
+        width: 48.0,
+        align_end: false,
+      })
+    }
+    let _ = root.fills_across(view::Live::Is(true)).padding(view::Live::Is((16.0, 16.0, 16.0, 16.0))).gap(view::Live::Is(16.0))
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Group, label=label())) }))
+    // The summary.
+    let _ = root.box(fn(hd : view::View) -> Unit {
+      let _ = hd.gap(view::Live::Is(4.0)).padding(view::Live::Is((4.0, 0.0, 4.0, 0.0)))
+      if title != "" {
+        let _ = line_text(hd, fn() -> String { title }, 13.0, secondary_ink(hd))
+      }
+      let _ = hd.box(fn(h : view::View) -> Unit {
+        let _ = h.words(view::Live::By(fn() -> String { moment_words(get(), today, hour24) }), look=arc_parts::label_look(20.0, weight=500)).words_tabular(view::Live::Is(Some(true))).ink(view::Live::By(fg_ink(h)))
+      })
+      let _ = line_text(hd, fn() -> String { full_date(get().day) }, 13.0, secondary_ink(hd))
+    })
+    // The stage: the lens and the reels.
+    let _ = root.box(fn(stage : view::View) -> Unit {
+      let _ = stage.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(reel_row * 5.6))).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Middle)).clips(view::Live::Is(true))
+      let _ = stage.box(fn(lens : view::View) -> Unit {
+        let _ = lens.over(view::Live::Is(true), edges=(Some(0.0), Some(reel_row * 2.3), Some(0.0), None)).height(view::Live::Is(Some(reel_row))).radius(view::Live::Is(8.0)).points(view::Live::Is(false))
+        .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(lens).palette.surface_muted }))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(lens).palette.border) }))
+      })
+      let nodes : Array[view::View] = []
+      for ri in 0..<reels.length() {
+        let rs = reels[ri]
+        let k = ri
+        let _ = stage.box(fn(reel : view::View) -> Unit {
+          nodes.push(reel)
+          let pos = arc_parts::springs(reel, fn() -> Double { rs.index().to_double() }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { if m.reduced { m.snappy } else { motion::spring(ratio=1.0, stiffness=260.0, threshold=0.001) } })
+          let drag = signals::signal(0.0)
+          // Whether the keyboard is on this reel, read once here for every entry (one subscriber, not one per entry).
+          let keyed = signals::signal(false)
+          reel.reacts(fn() -> Bool { reel.focus_shown() }, fn(f : Bool) -> Unit { keyed.set(f) })
+          // The drum's place, followed once here: every entry reads this one signal.
+          let place = signals::signal(signals::untracked(fn() -> Double { pos() }))
+          reel.reacts(fn() -> Double { pos() - drag.get() / reel_row }, fn(x : Double) -> Unit { place.set(x) })
+          let _ = reel.width(view::Live::Is(Some(rs.width + 16.0))).fill().padding(view::Live::Is((8.0, 0.0, 8.0, 0.0))).focusable(view::Live::Is(true))
+          .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Slider, label=rs.name, value=rs.words(rs.index()), range=(0.0, rs.index().to_double(), (rs.count() - 1).to_double()))) }))
+          let _ = reel.on_key(fn(key : view::Key) -> Bool {
+            if !reel.focused() || key.mods != 0 {
+              return false
+            }
+            let i = signals::untracked(rs.index)
+            let n = signals::untracked(rs.count)
+            let to = fn(x : Int) -> Unit { (rs.set_index)(if x < 0 { 0 } else if x > n - 1 { n - 1 } else { x }) }
+            if key.code == ui::key_code_up {
+              to(i - 1)
+            } else if key.code == ui::key_code_down {
+              to(i + 1)
+            } else if key.code == ui::key_code_page_up {
+              to(i - rs.big)
+            } else if key.code == ui::key_code_page_down {
+              to(i + rs.big)
+            } else if key.code == ui::key_code_home {
+              to(0)
+            } else if key.code == ui::key_code_end {
+              to(n - 1)
+            } else if key.code == ui::key_code_left || key.code == ui::key_code_right {
+              let j = if key.code == ui::key_code_left { k - 1 } else { k + 1 }
+              if j >= 0 && j < nodes.length() {
+                let _ = nodes[j].ask_focus(visible=true)
+              }
+            } else {
+              // Typing jumps to the first entry that starts with it.
+              let c = key_char(key)
+              if c == "" {
+                return false
+              }
+              for e in 0..<n {
+                if starts_with_ci(rs.words(e), c) || starts_with_ci(rs.words(e), "0" + c) {
+                  to(e)
+                  break
+                }
+              }
+            }
+            true
+          })
+          let start_y = ui::ref_new(0.0)
+          let _ = reel.on_drag(fn(d : view::Drag) -> Unit {
+            let n = signals::untracked(rs.count)
+            let i = signals::untracked(rs.index)
+            match d.kind {
+              view::DragIs::Down => start_y.v = d.wy
+              view::DragIs::Moved => drag.set(rubber(d.wy - start_y.v, -(n - 1 - i).to_double() * reel_row, i.to_double() * reel_row, room=reel_row))
+              view::DragIs::Up | view::DragIs::Off => {
+                let moved = (-drag.untracked() / reel_row).round().to_int()
+                drag.set(0.0)
+                let to = i + moved
+                (rs.set_index)(if to < 0 { 0 } else if to > n - 1 { n - 1 } else { to })
+              }
+            }
+          }, captures=true)
+          // The visible entries round the lens, on the drum.
+          for slot in -3..=3 {
+            let s = slot
+            let _ = reel.box(fn(e : view::View) -> Unit {
+              let at = fn() -> (Int, Double) {
+                let p = place.get()
+                let base = p.round().to_int()
+                (base + s, (base + s).to_double() - p)
+              }
+              let _ = e.over(view::Live::Is(true), edges=(Some(8.0), Some(reel_row * 2.3), Some(8.0), None)).height(view::Live::Is(Some(reel_row))).points(view::Live::Is(false))
+              .row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(if rs.align_end { view::Lies::End } else { view::Lies::Middle }))
+              .offset(view::Live::By(fn() -> (Double, Double) {
+                let (_, d) = at()
+                (0.0, d * reel_row)
+              }))
+              .alpha(view::Live::By(fn() -> Double {
+                let (i, d) = at()
+                if i < 0 || i >= rs.count() { 0.0 } else { arc_parts::clamp01(1.0 - d.abs() * 0.28) }
+              }))
+              let _ = e.box(fn(t : view::View) -> Unit {
+                let _ = t
+                .words(view::Live::By(fn() -> String { let (i, _) = at(); if i < 0 || i >= rs.count() { "" } else { rs.words(i) } }), look=arc_parts::label_look(17.0, weight=500))
+                .words_tabular(view::Live::Is(Some(true)))
+                .ink(view::Live::By(fn() -> Int64 {
+                  let p = arc_tokens::tokens(t).palette
+                  let (_, d) = at()
+                  if d.abs() < 0.5 { if keyed.get() { p.accent } else { p.foreground } } else { p.text_secondary }
+                }))
+                .shrink(view::Live::Is(0.0))
+              })
+            })
+          }
+          arc_parts::focus_outline(reel, fn() -> Bool { reel.focus_shown() }, fn() -> Double { 8.0 }, inset=true)
+        })
+      }
+    })
+    arc_parts::hairline(root)
+    // Quick picks and the confirm button.
+    let _ = root.box(fn(ft : view::View) -> Unit {
+      let _ = ft.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).fills_across(view::Live::Is(true))
+      let _ = ft.box(fn(chips : view::View) -> Unit {
+        let _ = chips.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).grow(view::Live::Is(1.0)).says(view::Live::Is(Some(view::said(view::Role::Group, label="Quick picks"))))
+        for p0 in presets {
+          let p = p0
+          let _ = headless::toggle(chips, headless::ToggleKind::Button, fn() -> String { p.label }, fn() -> Bool { get() == p.at }, fn(_on : Bool) -> Unit { set_m(p.at.day, p.at.minute) }, fn(b : view::View, tg : headless::Toggle) -> Unit {
+            let _ = b.height(view::Live::Is(Some(36.0))).padding(view::Live::Is((14.0, 0.0, 14.0, 0.0))).center().radius(view::Live::Is(18.0))
+            .ground(view::Live::By(fn() -> Int64 { let pp = arc_tokens::tokens(b).palette; if tg.on() { pp.surface_muted } else if tg.hovered() { pp.surface_muted } else { pp.surface_raised } }))
+            .edge(view::Live::By(fn() -> (Double, Int64) { let pp = arc_tokens::tokens(b).palette; (1.0, if tg.on() { pp.border_strong } else { pp.border }) }))
+            let _ = line_text(b, fn() -> String { p.label }, 13.0, fn() -> Int64 { let pp = arc_tokens::tokens(b).palette; if tg.on() { pp.foreground } else { pp.text_secondary } })
+            arc_parts::focus_outline(b, fn() -> Bool { tg.focus_shown() }, fn() -> Double { 18.0 })
+          })
+        }
+      })
+      if confirm_label != "" {
+        let _ = pill_button(ft, fn() -> String {
+          match busy.get() {
+            ArcBusy::Busy => "Scheduling"
+            ArcBusy::Done => "Scheduled"
+            ArcBusy::Fault => "Try again"
+            ArcBusy::Idle => confirm_label
+          }
+        }, fn() -> Unit {
+          if busy.untracked() == ArcBusy::Busy {
+            return
+          }
+          busy.set(ArcBusy::Busy)
+          epoch.v = epoch.v + 1
+          on_confirm(signals::untracked(get), arc_parts::task_for(epoch, fn(ok : Bool) -> Unit {
+            busy.set(if ok { ArcBusy::Done } else { ArcBusy::Fault })
+            said.set(if ok { "Scheduled for " + moment_words(signals::untracked(get), today, hour24) } else { "Could not schedule" })
+          }))
+        }, look=2, h=36.0, pad=36.0, name=fn() -> String { confirm_label })
+      }
+    })
+    let _ = root.box(fn(st : view::View) -> Unit {
+      let _ = st.over(view::Live::Is(true)).size(1.0, 1.0).points(view::Live::Is(false))
+      .says(view::Live::By(fn() -> Option[view::Said] { if said.get() == "" { None } else { Some(view::said(view::Role::Status, label=said.get())) } }))
+    })
+  })
+}
+
+/// `<DateReel today_iso="2026-09-24" default_value={moment("2026-09-25", 9, 0)} title="Send later" confirm_label="Schedule" />`
+pub fn DateReel(
+  parent : view::View,
+  today_iso~ : String = "2026-09-24",
+  value? : ArcMoment,
+  value_by? : () -> ArcMoment,
+  default_value? : ArcMoment,
+  on_change~ : (ArcMoment) -> Unit = fn(_v : ArcMoment) -> Unit { () },
+  min_day~ : Int = -30,
+  max_day~ : Int = 365,
+  minute_step~ : Int = 5,
+  hour24~ : Bool = false,
+  presets~ : Array[ArcReelPreset] = [],
+  title~ : String = "",
+  confirm_label~ : String = "",
+  on_confirm~ : (ArcMoment, arc_parts::ArcTask) -> Unit = fn(_v : ArcMoment, t : arc_parts::ArcTask) -> Unit { t.resolve() },
+  into label~ : view::Live[String] = .Is("Date and time"),
+  loc~ : String = "",
+) -> view::View {
+  date_reel_node(
+    parent,
+    iso_days(today_iso),
+    value?=arc_parts::opt_getter(value, value_by),
+    default_value?=default_value,
+    on_change=on_change,
+    min_day=min_day,
+    max_day=max_day,
+    minute_step=minute_step,
+    hour24=hour24,
+    presets=presets,
+    title=title,
+    confirm_label=confirm_label,
+    on_confirm=on_confirm,
+    label=label.to_getter(),
+    loc=loc,
+  )
+}
