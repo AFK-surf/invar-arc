@@ -11,10 +11,11 @@ changing a component.
   source: rebuild the behaviour from the specification.
 - **Reuse before writing.** Behaviour comes from `invar/headless` (`headless::button`, toggles, menus, ...), icons
   from `invar/icons` (`icons::icon_node`, names in `icons::icon_names()`), motion from `invar/motion`
-  (`NodeWay`, `motion_spring`, `tween`), tokens from `arc_tokens`. Shared parts of this repo (focus outline, press
-  scale, spinner, drawn check, fades, width springs, the hold drive, `ArcTask`) live in
-  `packages/arc_actions/src/00_parts.pion` and `01_hold.pion`. Missing framework primitives go upstream into
-  `AFK-surf/invar` first, never as a one-off here.
+  (`NodeWay`, `motion_spring`, `tween`), tokens from `arc_tokens`. Parts two or more micro-packages share (number
+  helpers, `live_getter`, `tokens_now`, focus outline, press scale, spinner, drawn check, fades, width springs, label
+  text and its measure, `ArcTask`) live in `packages/arc_parts` and nowhere else; what one package alone needs stays
+  in that package's `00_parts.pion` (the hold drive: `arc_actions/src/01_hold.pion`). Missing framework primitives go
+  upstream into `AFK-surf/invar` first, never as a one-off here.
 - **Two entry points.** A `*_node(parent, ...) -> view::View` builder taking getters (`() -> T`) and a PascalCase
   Pion-JSX tag whose props use `into x~ : view::Live[T]` + `x_by? : () -> T` and leading-dot enums. Add the tag to
   the `arc` facade too.
