@@ -239,6 +239,11 @@ export const CASES = {
   'ticket-router': { rules: ['ticket-router_'], cases: [{ id: 'rest', find: { within: 'body', sel: '#preview-canvas' }, steps: [{ wait: 1800 }] }] },
   'ask-your-data': { rules: ['ask-your-data_'], cases: [{ id: 'rest', find: { within: 'body', sel: '#preview-canvas' }, steps: [{ wait: 9000 }] }] },
   'agent-cursor': { rules: ['agent-cursor_'], cases: [{ id: 'rest', find: { within: 'body', sel: '#preview-canvas' }, steps: [{ wait: 1800 }] }] },
+  // Wave 7C-1 (3D perspective showcase): the whole live preview of each (preview.png) is the reference; the audit
+  // frames are packages/arc_shots/src/w7c1.pion (ARC_SHOTS_SET=w7c1-px).
+  'holo-card': { rules: ['holo-card_'], cases: [] },
+  'cover-flow': { rules: ['cover-flow_'], cases: [] },
+  'page-curl': { rules: ['page-curl_'], cases: [] },
   // Wave 7B (effects): the whole live preview of each (preview.png) is the reference; the audit frames are
   // packages/arc_shots/src/w7b.pion (ARC_SHOTS_SET=w7b-px).
   'celebrate-button': { rules: ['celebrate-button_'], cases: [] },

@@ -1,0 +1,930 @@
+// PageCurl: a small book that opens on its cover. Tap the right page to go forward and the left page to go back, or
+// drag a page by a corner: it lifts off along a fold whose line is the perpendicular bisector between the corner and
+// the pointer, curling through a cylinder at the crease (radius growing with the lift, gone as the page lands) into a
+// flap that lies over the page below. The turning sheet is drawn in real 3D by `ui::perspective_strips`: the page as
+// it was on screen (`ui::capture_frame_snapshot`, a GPU texture of the last frame, nothing read back) cut into
+// perspective-correct cells, finer where the sheet bends, each lit by its slope (darker as it curls away, with a shade
+// before the crease); the sheet's back is the paper, lit along the curl (a bright rim at the crease) with a soft shadow
+// on the page below at the fold. While a page turns the slots under it already show the next spread (the page below is
+// live). The page the back of the sheet carries comes into view as the sheet lands; a texture of a page not yet on
+// screen is beyond what a view can be drawn into, so the back shows the paper until then.
+//
+// Page one is the cover and sits alone on the right; spread n shows pages 2n and 2n + 1 (one-based); an even count ends
+// on a back cover alone on the left; the closed book slides to centre on its covers. The corner is held within a page
+// width of the spine. Release past the middle (or a flick) turns the page on a spring that keeps the release speed;
+// otherwise it lays back down. Taps, ← → / PageUp PageDown and the buttons turn along a lifted arc. On first view the
+// cover's corner lifts about a quarter of the page, holds and lays back (`tease`); until the first turn, the pointer
+// coming over the book repeats it at half the size, at most every 2.5 s. Hovering a page shows a chevron at its outer
+// edge for the way a tap turns. A hint ("Drag the corner") under the lower outer corner fades out for good after the
+// first drag, tap, key or button. Under the book: the page count with previous and next buttons (disabled at the
+// covers). Reduced motion swaps spreads without the curl and skips the tease. Nothing runs at rest.
+
+import "arc_fx"
+import "arc_parts"
+import "arc_surfaces"
+import "arc_tokens"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// The fold of a sheet `w` × `h` whose corner (`w`, `cy`) is held at (`px`, `py`), in the sheet's own terms (the
+/// spine at x = 0): the unit direction toward the corner (`nx`, `ny`), a point on the axis the sheet curls round
+/// (`ax`, `ay`) and the curl's radius `r`. A point `s` past the axis toward the corner is lifted.
+#derive(Eq)
+pub struct ArcCurlFold {
+  pub nx : Double
+  pub ny : Double
+  pub ax : Double
+  pub ay : Double
+  pub r : Double
+  pub flat : Bool
+}
+
+let pi : Double = 3.141592653589793
+
+/// The fold for a corner (`w`, `cy`) of a `w`-wide sheet held at (`px`, `py`).
+pub fn curl_fold(w : Double, cy : Double, px : Double, py : Double) -> ArcCurlFold {
+  let dx = w - px
+  let dy = cy - py
+  let d = (dx * dx + dy * dy).sqrt()
+  if d < 0.5 {
+    return ArcCurlFold::{ nx: 1.0, ny: 0.0, ax: w + 1000.0, ay: cy, r: 0.0, flat: true }
+  }
+  let nx = dx / d
+  let ny = dy / d
+  // The curl's radius: none as the corner leaves or lands, most half way over.
+  let r = arc_parts::clampd(d * arc_parts::dmax(2.0 * w - d, 0.0) / (2.0 * w) / 12.0, 0.0, 9.0)
+  // How far the axis is from the corner so the corner, carried round the curl, lands on the pointer.
+  let a = if r < 0.01 {
+    d * 0.5
+  } else if d >= pi * r {
+    (d + pi * r) * 0.5
+  } else {
+    let mut lo = 0.0
+    let mut hi = pi * r
+    for _i in 0..<40 {
+      let mid = (lo + hi) * 0.5
+      if mid - r * (mid / r).sin() < d { lo = mid } else { hi = mid }
+    }
+    (lo + hi) * 0.5
+  }
+  ArcCurlFold::{ nx, ny, ax: w - nx * a, ay: cy - ny * a, r, flat: false }
+}
+
+/// Where the sheet's point (`x`, `y`) is carried by `f`: (x, y, height above the page, distance past the axis).
+pub fn curl_at(f : ArcCurlFold, x : Double, y : Double) -> (Double, Double, Double, Double) {
+  let s = (x - f.ax) * f.nx + (y - f.ay) * f.ny
+  if f.flat || s <= 0.0 {
+    return (x, y, 0.0, s)
+  }
+  let (s2, z) = if f.r < 0.01 {
+    (-s, 0.0)
+  } else if s <= pi * f.r {
+    (f.r * (s / f.r).sin(), f.r * (1.0 - (s / f.r).cos()))
+  } else {
+    (-(s - pi * f.r), 2.0 * f.r)
+  }
+  (x - (s - s2) * f.nx, y - (s - s2) * f.ny, z, s)
+}
+
+/// The camera distance the turning sheet is seen from (pt).
+let curl_perspective : Double = 4000.0
+
+/// One cell of the turning sheet as drawn: its sheet rect, the rect it is drawn from (grown 0.75 pt into its
+/// neighbours, so cells meet with no seam), that rect's four corners on screen (TL, TR, BL, BR: x, y, w), its height
+/// (for the order the sheet's back is drawn in), whether its face is up, and its distance past the axis.
+struct CurlCell {
+  x0 : Double
+  y0 : Double
+  x1 : Double
+  y1 : Double
+  pts : Array[(Double, Double, Double)]
+  z : Double
+  up : Bool
+  s : Double
+}
+
+/// Where the sheet's point (`x`, `y`) folded by `f` is drawn, the spine at `spine` (book points) going `dir`, a sheet
+/// `w` × `h` seen from the camera over its middle: (x, y, perspective weight, distance past the axis).
+fn curl_project(f : ArcCurlFold, w : Double, h : Double, spine : Double, dir : Double, x : Double, y : Double) -> (Double, Double, Double, Double) {
+  let (x2, y2, z, s) = curl_at(f, x, y)
+  let pw = 1.0 - z / curl_perspective
+  let sx = w * 0.5 + (x2 - w * 0.5) / pw
+  let sy = h * 0.5 + (y2 - h * 0.5) / pw
+  (spine + dir * sx, sy, pw, s)
+}
+
+/// One cell (or, where the sheet bends, the cells it splits into) of the turning sheet: whole where it lies flat on
+/// the page or over it, 4 pt where it curls, 1.5 pt along the crest (where its face turns over).
+fn curl_split(f : ArcCurlFold, w : Double, h : Double, spine : Double, dir : Double, out : Array[CurlCell], x0 : Double, y0 : Double, x1 : Double, y1 : Double) -> Unit {
+  let band = if f.flat { 0.0 } else { pi * f.r }
+  let s_at = fn(x : Double, y : Double) -> Double { (x - f.ax) * f.nx + (y - f.ay) * f.ny }
+  let s00 = s_at(x0, y0)
+  let s10 = s_at(x1, y0)
+  let s01 = s_at(x0, y1)
+  let s11 = s_at(x1, y1)
+  let lo = arc_parts::dmin(arc_parts::dmin(s00, s10), arc_parts::dmin(s01, s11))
+  let hi = arc_parts::dmax(arc_parts::dmax(s00, s10), arc_parts::dmax(s01, s11))
+  let still = f.flat || hi <= 0.0 || lo >= band
+  let crest = lo < band * 0.5 + 2.0 && hi > band * 0.5 - 2.0
+  let most = if crest { 1.5 } else { 4.0 }
+  if !still && (x1 - x0 > most || y1 - y0 > most) {
+    if x1 - x0 >= y1 - y0 {
+      let m = (x0 + x1) * 0.5
+      curl_split(f, w, h, spine, dir, out, x0, y0, m, y1)
+      curl_split(f, w, h, spine, dir, out, m, y0, x1, y1)
+    } else {
+      let m = (y0 + y1) * 0.5
+      curl_split(f, w, h, spine, dir, out, x0, y0, x1, m)
+      curl_split(f, w, h, spine, dir, out, x0, m, x1, y1)
+    }
+    return
+  }
+  let e = 0.75
+  let ex0 = if x0 > 0.0 { x0 - e } else { x0 }
+  let ey0 = if y0 > 0.0 { y0 - e } else { y0 }
+  let ex1 = if x1 < w { x1 + e } else { x1 }
+  let ey1 = if y1 < h { y1 + e } else { y1 }
+  let p0 = curl_project(f, w, h, spine, dir, ex0, ey0)
+  let p1 = curl_project(f, w, h, spine, dir, ex1, ey0)
+  let p2 = curl_project(f, w, h, spine, dir, ex0, ey1)
+  let p3 = curl_project(f, w, h, spine, dir, ex1, ey1)
+  let cross = (p1.0 - p0.0) * (p2.1 - p0.1) - (p1.1 - p0.1) * (p2.0 - p0.0)
+  let up = if dir > 0.0 { cross > 0.0 } else { cross < 0.0 }
+  let mid = curl_at(f, (x0 + x1) * 0.5, (y0 + y1) * 0.5)
+  out.push(CurlCell::{
+    x0: ex0,
+    y0: ey0,
+    x1: ex1,
+    y1: ey1,
+    pts: [(p0.0, p0.1, p0.2), (p1.0, p1.1, p1.2), (p2.0, p2.1, p2.2), (p3.0, p3.1, p3.2)],
+    z: mid.2,
+    up,
+    s: mid.3,
+  })
+}
+
+/// The cells of a `w` × `h` sheet folded by `f`, drawn with the spine at `spine` (book points) going `dir` (1: the
+/// right page, -1: the left).
+fn curl_cells(f : ArcCurlFold, w : Double, h : Double, spine : Double, dir : Double) -> Array[CurlCell] {
+  let out : Array[CurlCell] = []
+  curl_split(f, w, h, spine, dir, out, 0.0, 0.0, w, h)
+  out
+}
+
+/// The band of the sheet between `s0` and `s1` past the axis, as drawn (book points).
+fn band_drawn(f : ArcCurlFold, w : Double, h : Double, spine : Double, dir : Double, s0 : Double, s1 : Double) -> Array[(Double, Double)] {
+  let out : Array[(Double, Double)] = []
+  for p in band_poly(f, w, h, s0, s1) {
+    let q = curl_project(f, w, h, spine, dir, p.0, p.1)
+    out.push((q.0, q.1))
+  }
+  out
+}
+
+/// How dark the face is `s` past the axis as it curls away from the viewer, for a curl of radius `r` (0 flat … 0.3 at
+/// the crest).
+fn front_shade(s : Double, r : Double) -> Double {
+  if s <= 0.0 || r <= 0.01 { 0.0 } else { 0.3 * arc_parts::clamp01(s / (pi * r * 0.5)) }
+}
+
+/// The paper's lighting on the sheet's back at `s` past the axis, on the curl: lit most at its crest (-: darker, +:
+/// lighter); the flap beyond is the paper, its rim drawn over it (`curl_rim`).
+fn back_light(s : Double, r : Double) -> Double {
+  let band = pi * r
+  if s < band {
+    // on the curl, face down: lit most at its crest
+    let t = if r > 0.01 { arc_parts::clamp01(s / band) } else { 1.0 }
+    -0.16 + 0.3 * (t * pi).sin()
+  } else {
+    0.0
+  }
+}
+
+/// The polygon of the band of a `w` × `h` sheet between `s0` and `s1` past the axis of `f` (the sheet's own terms).
+fn band_poly(f : ArcCurlFold, w : Double, h : Double, s0 : Double, s1 : Double) -> Array[(Double, Double)] {
+  // Clip the rectangle to s0 <= s <= s1 (Sutherland–Hodgman, two half planes).
+  let s_of = fn(p : (Double, Double)) -> Double { (p.0 - f.ax) * f.nx + (p.1 - f.ay) * f.ny }
+  let clip = fn(pts : Array[(Double, Double)], keep : (Double) -> Double) -> Array[(Double, Double)] {
+    let out : Array[(Double, Double)] = []
+    let n = pts.length()
+    for i in 0..<n {
+      let a = pts[i]
+      let b = pts[(i + 1) % n]
+      let ka = keep(s_of(a))
+      let kb = keep(s_of(b))
+      if ka >= 0.0 {
+        out.push(a)
+      }
+      if (ka >= 0.0) != (kb >= 0.0) {
+        let t = ka / (ka - kb)
+        out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t))
+      }
+    }
+    out
+  }
+  let rect = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)]
+  clip(clip(rect, fn(s : Double) -> Double { s - s0 }), fn(s : Double) -> Double { s1 - s })
+}
+
+/// A page turning: which way, from which spread, by which corner, whether it only lifts and lays back (a tease or a
+/// hover), the page as it was (a frame snapshot) and where on it the page was (window points).
+struct CurlTurn {
+  dir : Double
+  from : Int
+  top : Bool
+  peek : Bool
+  snap : ui::FrameSnapshot
+  px : Double
+  py : Double
+}
+
+/// The pages a spread shows (0-based, -1 for none): (left, right).
+pub fn spread_pages(spread : Int, count : Int) -> (Int, Int) {
+  let l = if spread >= 1 && 2 * spread - 1 < count { 2 * spread - 1 } else { -1 }
+  let r = if 2 * spread < count { 2 * spread } else { -1 }
+  (l, r)
+}
+
+/// The last spread of a book of `count` pages.
+pub fn last_spread(count : Int) -> Int {
+  count / 2
+}
+
+/// What the page count under a book reads at `spread`: "Cover", "Back cover", or the pages shown ("2–3", one-based).
+pub fn spread_words(spread : Int, count : Int) -> String {
+  if count <= 0 {
+    return ""
+  }
+  let (l, r) = spread_pages(spread, count)
+  if l < 0 && r == 0 {
+    "Cover"
+  } else if r < 0 && l == count - 1 && count % 2 == 0 {
+    "Back cover"
+  } else if l >= 0 && r >= 0 {
+    "\{l + 1}–\{r + 1}"
+  } else if l >= 0 {
+    "\{l + 1}"
+  } else {
+    "\{r + 1}"
+  }
+}
+
+/// What a polite status reads at `spread`: "Page 1 of 8", "Page 2 and 3 of 8".
+pub fn spread_said(spread : Int, count : Int) -> String {
+  if count <= 0 {
+    return ""
+  }
+  let (l, r) = spread_pages(spread, count)
+  if l >= 0 && r >= 0 {
+    "Page \{l + 1} and \{r + 1} of \{count}"
+  } else if l >= 0 {
+    "Page \{l + 1} of \{count}"
+  } else {
+    "Page \{r + 1} of \{count}"
+  }
+}
+
+/// A page curl book in `parent`.
+pub fn page_curl_node(
+  parent : view::View,
+  pages : Array[(view::View) -> Unit],
+  spread? : () -> Int,
+  default_spread~ : Int = 0,
+  on_spread_change~ : (Int) -> Unit = fn(_s : Int) -> Unit { () },
+  page_aspect~ : () -> Double = fn() -> Double { 0.72 },
+  label~ : () -> String = fn() -> String { "Book" },
+  tease~ : Bool = true,
+  hint~ : () -> String = fn() -> String { "Drag the corner" },
+  controls~ : Bool = true,
+  width~ : Double = 460.0,
+  loc~ : String = "",
+) -> view::View {
+  let count = pages.length()
+  let last = last_spread(count)
+  let (current, set_current) = arc_parts::owned_state(spread, default_spread, on_spread_change)
+  // The turn running (read by `turn_now`, followed through its version).
+  let turn_ref : signals::Ref[Option[CurlTurn]] = ui::ref_new(None)
+  let turn_ver = signals::signal(0)
+  let turn_now = fn() -> Option[CurlTurn] {
+    let _ = turn_ver.get()
+    turn_ref.v
+  }
+  let set_turn = fn(tn : Option[CurlTurn]) -> Unit {
+    turn_ref.v = tn
+    turn_ver.set(turn_ver.untracked() + 1)
+  }
+  // The held corner (sheet points): dragged, or carried along a lifted arc from `from` to `to` as `t` goes 0 → 1.
+  let dragging = signals::signal(false)
+  let held = signals::signal((0.0, 0.0))
+  let arc_from = ui::ref_new((0.0, 0.0))
+  let arc_to = ui::ref_new((0.0, 0.0))
+  let arc_lift = ui::ref_new(0.0)
+  let t = motion::NodeWay::new(0.0)
+  let done : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+  // The hint shows until the first interaction; the tease repeats on hover until the first turn.
+  let touched = signals::signal(false)
+  let turned_once = ui::ref_new(false)
+  let last_tease = ui::ref_new(-1.0e9)
+  let said = signals::signal("")
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let m_now = fn() -> arc_tokens::ArcMotion { arc_parts::tokens_now(root).motion }
+    let pw = width * 0.5
+    let ph = fn() -> Double { pw / arc_parts::dmax(page_aspect(), 0.1) }
+    let ph_now = fn() -> Double { signals::untracked(ph) }
+    let _ = root
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .shrink(view::Live::Is(0.0))
+    .width(view::Live::Is(Some(width)))
+    let slot_views : Array[Option[view::View]] = [None, None]
+    // Where the held corner is now (sheet points).
+    let corner_at = fn() -> (Double, Double) {
+      if dragging.get() {
+        held.get()
+      } else {
+        let k = t.shown(root)
+        let (fx, fy) = arc_from.v
+        let (tx, ty) = arc_to.v
+        (fx + (tx - fx) * k, fy + (ty - fy) * k - arc_lift.v * (k * pi).sin())
+      }
+    }
+    // Let the turn go: what it turned to stays (`commit`), its snapshot goes.
+    let end_turn = fn(commit : Bool) -> Unit {
+      (done.v)()
+      done.v = fn() -> Unit { () }
+      match turn_ref.v {
+        Some(tn) => {
+          tn.snap.release()
+          set_turn(None)
+          dragging.set(false)
+          if commit && !tn.peek {
+            let next = tn.from + (if tn.dir > 0.0 { 1 } else { -1 })
+            turned_once.v = true
+            set_current(next)
+            said.set(spread_said(next, count))
+          }
+        }
+        None => ()
+      }
+    }
+    // Start turning the right (`dir` 1) or left (-1) sheet by its top or bottom corner; false where it cannot (no
+    // page that way, a turn already running, motion reduced, no GPU layers: then a tap just changes the spread).
+    let start_turn = fn(dir : Double, top : Bool, peek : Bool) -> Bool {
+      if turn_ref.v is Some(_) {
+        return false
+      }
+      let s = signals::untracked(current)
+      let (l, r) = spread_pages(s, count)
+      if (dir > 0.0 && (r < 0 || s >= last)) || (dir < 0.0 && (l < 0 || s <= 0)) {
+        return false
+      }
+      if m_now().reduced {
+        return false
+      }
+      let slot = match slot_views[if dir > 0.0 { 1 } else { 0 }] {
+        Some(v) => v
+        None => return false
+      }
+      match ui::capture_frame_snapshot() {
+        Some(snap) => {
+          let (x, y, _, _) = slot.placed_window_now()
+          let h = ph_now()
+          let c = (pw, if top { 0.0 } else { h })
+          arc_from.v = c
+          arc_to.v = c
+          arc_lift.v = 0.0
+          t.put(0.0)
+          held.set(c)
+          set_turn(Some(CurlTurn::{ dir, from: s, top, peek, snap, px: x, py: y }))
+          true
+        }
+        None => false
+      }
+    }
+    // Carry the held corner to `to` along an arc lifted `lift` points, on `spec` (from `velocity`), then `then`.
+    let carry = fn(to : (Double, Double), lift : Double, spec : motion::Spec, velocity : Double, then : () -> Unit) -> Unit {
+      let now = signals::untracked(corner_at)
+      dragging.set(false)
+      arc_from.v = now
+      arc_to.v = to
+      arc_lift.v = lift
+      t.put(0.0)
+      t.go(root, 1.0, spec, velocity=velocity)
+      (done.v)()
+      done.v = root.at_moment(arc_parts::dmax(t.ends_at(), root.cause_at() + 16.0), then)
+    }
+    // Turn the page a whole way: along a lifted arc where it can curl, else straight to the next spread.
+    let turn_page = fn(dir : Double) -> Unit {
+      touched.set(true)
+      let s = signals::untracked(current)
+      match turn_ref.v {
+        Some(tn) if tn.peek => end_turn(false)
+        Some(_) => return
+        None => ()
+      }
+      let next = s + (if dir > 0.0 { 1 } else { -1 })
+      if next < 0 || next > last {
+        return
+      }
+      if start_turn(dir, false, false) {
+        let h = ph_now()
+        carry((-pw, h), h * 0.22, motion::motion_spring(0.7, bounce=0.0), 0.0, fn() -> Unit { end_turn(true) })
+      } else {
+        turned_once.v = true
+        set_current(next)
+        said.set(spread_said(next, count))
+      }
+    }
+    // Lift a corner by `amount` and lay it back (`hold_ms` later): the tease, a hover.
+    let peek = fn(dir : Double, amount : Double, hold_ms : Double) -> Unit {
+      if !start_turn(dir, false, true) {
+        return
+      }
+      let h = ph_now()
+      let soft = motion::motion_spring(0.8, bounce=0.0)
+      carry((pw - amount, h - amount * 0.62), 0.0, soft, 0.0, fn() -> Unit {
+        done.v = root.at_moment(root.cause_at() + hold_ms, fn() -> Unit {
+          carry((pw, h), 0.0, soft, 0.0, fn() -> Unit { end_turn(false) })
+        })
+      })
+    }
+    // A controlled spread set from outside goes there at once, letting any turn in flight go.
+    // (a turn of its own lands with no turn left running: `end_turn` lets it go before the spread changes)
+    root.reacts(current, fn(_s : Int) -> Unit { end_turn(false) }, at_start=false)
+    // The book.
+    let _ = root.box(fn(book : view::View) -> Unit {
+      let shift = motion::NodeWay::new(0.0)
+      let shift_for = fn(s : Int) -> Double {
+        let (l, r) = spread_pages(s, count)
+        if l < 0 { -pw * 0.5 } else if r < 0 { pw * 0.5 } else { 0.0 }
+      }
+      shift.put(shift_for(signals::untracked(current)))
+      book.reacts(current, fn(s : Int) -> Unit {
+        if m_now().reduced { shift.put(shift_for(s)) } else { shift.go(book, shift_for(s), m_now().smooth) }
+      }, at_start=false)
+      let _ = book
+      .width(view::Live::Is(Some(pw * 2.0)))
+      .height(view::Live::By(fn() -> Option[Double] { Some(ph()) }))
+      .shrink(view::Live::Is(0.0))
+      .offset(view::Live::By(fn() -> (Double, Double) { (shift.shown(book), 0.0) }))
+      .focusable(view::Live::Is(true), keys=0)
+      .presses(view::Live::Is(true))
+      .says(view::Live::By(fn() -> Option[view::Said] {
+        Some(view::said(view::Role::Group, label=label(), description="Book. " + spread_said(current(), count)))
+      }))
+      // The pages the slots show: the spread, or while a page turns, the one it turns to beneath the sheet.
+      let shown = fn() -> (Int, Int) {
+        let s = current()
+        match turn_now() {
+          Some(tn) => {
+            let (l0, r0) = spread_pages(tn.from, count)
+            if tn.dir > 0.0 {
+              let (_, r1) = spread_pages(tn.from + 1, count)
+              (l0, r1)
+            } else {
+              let (l1, _) = spread_pages(tn.from - 1, count)
+              (l1, r0)
+            }
+          }
+          None => spread_pages(s, count)
+        }
+      }
+      for side in [0, 1] {
+        let sd = side
+        let _ = book.box(fn(slot : view::View) -> Unit {
+          slot_views[sd] = Some(slot)
+          let _ = slot
+          .over(view::Live::Is(true), edges=(if sd == 0 { Some(0.0) } else { Some(pw) }, Some(0.0), None, Some(0.0)))
+          .width(view::Live::Is(Some(pw)))
+          .points(view::Live::Is(false))
+          slot.pick(fn() -> Int { let (l, r) = shown(); if sd == 0 { l } else { r } }, fn(pg : view::View, i : Int) -> Unit {
+            if i < 0 || i >= count {
+              return
+            }
+            let _ = pg
+            .over(view::Live::Is(true))
+            .clips(view::Live::Is(true))
+            .corners(view::Live::Is(Some(if sd == 0 { (6.0, 2.0, 2.0, 6.0) } else { (2.0, 6.0, 6.0, 2.0) })))
+            .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(pg).palette.surface_raised }))
+            .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(pg).palette.border) }))
+            .shadow_outside(view::Live::Is(true))
+            .shadow(view::Live::By(fn() -> (Double, Double, Int64) {
+              (18.0, 6.0, arc_tokens::faded(0x000000FFL, if arc_tokens::tokens(pg).dark() { 0.4 } else { 0.065 }))
+            }))
+            (pages[i])(pg)
+          }, at_once=true)
+        })
+      }
+      // The gutter: a soft shade across the spine while both pages show.
+      let _ = book.box(fn(g : view::View) -> Unit {
+        let _ = g
+        .over(view::Live::Is(true), edges=(Some(pw - 18.0), Some(0.0), None, Some(0.0)))
+        .width(view::Live::Is(Some(36.0)))
+        .points(view::Live::Is(false))
+        .row(view::Live::Is(true))
+        .alpha(view::Live::By(fn() -> Double { let (l, r) = shown(); if l >= 0 && r >= 0 { 1.0 } else { 0.0 } }))
+        for half in [0, 1] {
+          let hf = half
+          let _ = g.box(fn(b : view::View) -> Unit {
+            let _ = b.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0)))
+            .gradient(view::Live::Is(Some(paint::linear_gradient(from=if hf == 0 { 0x00000000L } else { 0x0000001AL }, to=if hf == 0 { 0x0000001AL } else { 0x00000000L }, angle=90.0))))
+          })
+        }
+      })
+      // Under the sheet: the shadow the fold casts on the page below.
+      let fold_now = fn() -> Option[(CurlTurn, ArcCurlFold)] {
+        match turn_now() {
+          Some(tn) => {
+            let (cx, cy) = corner_at()
+            // (the corner held within a page width of the spine, as paper bound on one side)
+            let sy = if tn.top { 0.0 } else { ph() }
+            let ddx = cx
+            let ddy = cy - sy
+            let dd = (ddx * ddx + ddy * ddy).sqrt()
+            let (hx, hy) = if dd > pw { (ddx / dd * pw, sy + ddy / dd * pw) } else { (cx, cy) }
+            Some((tn, curl_fold(pw, if tn.top { 0.0 } else { ph() }, hx, hy)))
+          }
+          None => None
+        }
+      }
+      let to_book = fn(tn : CurlTurn, x : Double, y : Double) -> (Double, Double) { (pw + tn.dir * x, y) }
+      let _ = book.box(fn(under : view::View) -> Unit {
+        let _ = under
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+          match fold_now() {
+            Some((tn, f)) if !f.flat => {
+              let h = ph()
+              let dark = arc_tokens::tokens(under).dark()
+              let k = if dark { 2.0 } else { 1.0 }
+              let out : Array[paint::Shape] = []
+              // .26 at the fold, .08 18 pt on, nothing by 48 (3 pt steps)
+              for i in 0..<16 {
+                let a = i.to_double() * 3.0
+                let b = a + 3.0
+                let m = a + 1.5
+                let alpha = if m < 18.0 { 0.26 - 0.18 * m / 18.0 } else { 0.08 * (1.0 - (m - 18.0) / 30.0) }
+                let poly = band_poly(f, pw, h, a, b)
+                if poly.length() >= 3 {
+                  let pts : Array[(Double, Double)] = []
+                  for p in poly {
+                    pts.push(to_book(tn, p.0, p.1))
+                  }
+                  out.push(arc_fx::fill_of(arc_fx::flat(pts), arc_tokens::faded(0x000000FFL, arc_parts::clamp01(alpha * k))))
+                }
+              }
+              out
+            }
+            _ => []
+          }
+        }))
+      })
+      // The sheet: its face as perspective-correct cells of the page as it was, lit by their slope.
+      let _ = book.box(fn(sheet : view::View) -> Unit {
+        // (a ground of its own, all but clear: a node drawing nothing of its own deep in a tree is passed over before
+        // its strips are asked for)
+        let _ = sheet.over(view::Live::Is(true)).points(view::Live::Is(false)).ground(view::Live::Is(0x00000001L))
+        ui::perspective_strips(sheet, fn(x : Double, y : Double, w : Double, _h : Double) -> Array[ui::PerspectiveStrip] {
+          // (strips are drawn in the window's pixels: `w` is the book's width at the frame's scale)
+          let k = w / (pw * 2.0)
+          match fold_now() {
+            Some((tn, f)) => {
+              let h = ph()
+              let sw = tn.snap.width()
+              let sh = tn.snap.height()
+              if sw <= 0.0 || sh <= 0.0 {
+                return []
+              }
+              let out : Array[ui::PerspectiveStrip] = []
+              for c in curl_cells(f, pw, h, pw, tn.dir) {
+                if !c.up {
+                  continue
+                }
+                let u = fn(sx : Double) -> Double { if tn.dir > 0.0 { sx } else { pw - sx } }
+                let (p0, p1, p2, p3) = (c.pts[0], c.pts[1], c.pts[2], c.pts[3])
+                let q = ui::PerspectiveQuad::from_corners(
+                  x + p0.0 * k, y + p0.1 * k, p0.2,
+                  x + p1.0 * k, y + p1.1 * k, p1.2,
+                  x + p2.0 * k, y + p2.1 * k, p2.2,
+                  x + p3.0 * k, y + p3.1 * k, p3.2,
+                  (c.x1 - c.x0) * k,
+                  (c.y1 - c.y0) * k,
+                )
+                let uv = ((tn.px + u(c.x0)) / sw, (tn.py + c.y0) / sh, (u(c.x1) - u(c.x0)) / sw, (c.y1 - c.y0) / sh)
+                out.push(ui::PerspectiveStrip::of(q, ui::PerspectiveSource::Snapshot(tn.snap), uv~))
+              }
+              out
+            }
+            None => []
+          }
+        })
+      })
+      // The shade on the sheet's face over the 22 pt before the crease (0.12 at the crease).
+      let _ = book.box(fn(shade : view::View) -> Unit {
+        let _ = shade
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+          match fold_now() {
+            Some((tn, f)) if !f.flat => {
+              let h = ph()
+              let out : Array[paint::Shape] = []
+              for i in 0..<6 {
+                let s0 = -22.0 + i.to_double() * 22.0 / 6.0
+                let poly = band_drawn(f, pw, h, pw, tn.dir, s0, s0 + 22.0 / 6.0)
+                if poly.length() >= 3 {
+                  out.push(arc_fx::fill_of(arc_fx::flat(poly), arc_tokens::faded(0x000000FFL, 0.12 * (i.to_double() + 0.5) / 6.0)))
+                }
+              }
+              // the face curling away, darker toward the crest
+              let half = pi * f.r * 0.5
+              for i in 0..<5 {
+                let s0 = half * i.to_double() / 5.0
+                let poly = band_drawn(f, pw, h, pw, tn.dir, s0, s0 + half / 5.0)
+                if poly.length() >= 3 {
+                  out.push(arc_fx::fill_of(arc_fx::flat(poly), arc_tokens::faded(0x000000FFL, front_shade(s0 + half / 10.0, f.r))))
+                }
+              }
+              out
+            }
+            _ => []
+          }
+        }))
+      })
+      // The sheet's back: the paper, lit along the curl, the higher parts drawn last.
+      let _ = book.box(fn(back : view::View) -> Unit {
+        let _ = back
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+          match fold_now() {
+            Some((tn, f)) if !f.flat => {
+              let h = ph()
+              let paper = arc_tokens::tokens(back).palette.surface_raised
+              let cells = curl_cells(f, pw, h, pw, tn.dir)
+              let downs : Array[CurlCell] = []
+              for c in cells {
+                if !c.up {
+                  downs.push(c)
+                }
+              }
+              // (by height: insertion sort, the curl's cells are few)
+              for i in 1..<downs.length() {
+                let mut j = i
+                while j > 0 && downs[j - 1].z > downs[j].z {
+                  let tmp = downs[j - 1]
+                  downs[j - 1] = downs[j]
+                  downs[j] = tmp
+                  j = j - 1
+                }
+              }
+              let out : Array[paint::Shape] = []
+              for c in downs {
+                let ink = paper
+                let pts = [(c.pts[0].0, c.pts[0].1), (c.pts[1].0, c.pts[1].1), (c.pts[3].0, c.pts[3].1), (c.pts[2].0, c.pts[2].1)]
+                out.push(arc_fx::fill_of(arc_fx::flat(pts), ink))
+              }
+              // The curl's underside, lit most at its crest; then the flap's rim at the crease: a dark line, then light,
+              // gone 26 pt on (bands over the paper).
+              let band = pi * f.r
+              for i in 0..<5 {
+                let s0 = band * 0.5 + band * 0.5 * i.to_double() / 5.0
+                let poly = band_drawn(f, pw, h, pw, tn.dir, s0, s0 + band * 0.1)
+                if poly.length() >= 3 {
+                  let l = back_light(s0 + band * 0.05, f.r)
+                  let ink = if l >= 0.0 { arc_tokens::faded(0xFFFFFFFFL, l) } else { arc_tokens::faded(0x000000FFL, -l) }
+                  out.push(arc_fx::fill_of(arc_fx::flat(poly), ink))
+                }
+              }
+              for i in 0..<13 {
+                let a = i.to_double() * 2.0
+                let b = a + 2.0
+                let m = a + 1.0
+                let l = if m < 3.0 { -0.12 + 0.1 * m / 3.0 } else if m < 7.0 { 0.2 * (m - 3.0) / 4.0 } else { 0.2 * (1.0 - (m - 7.0) / 19.0) }
+                let poly = band_drawn(f, pw, h, pw, tn.dir, band + a, band + b)
+                if poly.length() >= 3 {
+                  let ink = if l >= 0.0 { arc_tokens::faded(0xFFFFFFFFL, l) } else { arc_tokens::faded(0x000000FFL, -l) }
+                  out.push(arc_fx::fill_of(arc_fx::flat(poly), ink))
+                }
+              }
+              out
+            }
+            _ => []
+          }
+        }))
+      })
+      // The edges: a press, a drag or a hover over each page.
+      let page_of = fn(x : Double) -> Double { if x < pw { -1.0 } else { 1.0 } }
+      let down_at = ui::ref_new((0.0, 0.0))
+      let drag_dir = ui::ref_new(0.0)
+      let _ = book.on_drag(fn(d : view::Drag) -> Unit {
+        let h = ph_now()
+        match d.kind {
+          .Down => {
+            down_at.v = (d.wx, d.wy)
+            drag_dir.v = 0.0
+          }
+          .Moved => {
+            let (x0, y0) = down_at.v
+            if drag_dir.v == 0.0 && ((d.wx - x0).abs() > 4.0 || (d.wy - y0).abs() > 4.0) {
+              touched.set(true)
+              let dir = page_of(d.x - signals::untracked(fn() -> Double { shift.shown(book) }))
+              match turn_ref.v {
+                Some(tn) if tn.peek => end_turn(false)
+                _ => ()
+              }
+              if start_turn(dir, d.y < h * 0.5, false) {
+                drag_dir.v = dir
+                dragging.set(true)
+              } else {
+                drag_dir.v = 2.0
+              }
+            }
+            if drag_dir.v == 1.0 || drag_dir.v == -1.0 {
+              let bx = d.x - signals::untracked(fn() -> Double { shift.shown(book) })
+              let sx = (bx - pw) * drag_dir.v
+              held.set((sx, d.y))
+            }
+          }
+          .Up => {
+            let dir = drag_dir.v
+            if dir == 0.0 {
+              // a tap: the right page forward, the left back
+              turn_page(page_of(d.x - signals::untracked(fn() -> Double { shift.shown(book) })))
+            } else if dir == 1.0 || dir == -1.0 {
+              let (hx, _) = signals::untracked(fn() -> (Double, Double) { held.get() })
+              let vx = d.vx() * dir
+              let top = match turn_ref.v {
+                Some(tn) => tn.top
+                None => false
+              }
+              let cy = if top { 0.0 } else { h }
+              let spec = motion::motion_spring(0.55, bounce=0.0)
+              if hx < 0.0 || vx < -0.5 {
+                carry((-pw, cy), 0.0, spec, arc_parts::dmax(-vx, 0.0) / (pw * 2.0) * 1000.0, fn() -> Unit { end_turn(true) })
+              } else {
+                carry((pw, cy), 0.0, spec, 0.0, fn() -> Unit { end_turn(false) })
+              }
+            }
+          }
+          _ => {
+            if drag_dir.v == 1.0 || drag_dir.v == -1.0 {
+              let top = match turn_ref.v {
+                Some(tn) => tn.top
+                None => false
+              }
+              carry((pw, if top { 0.0 } else { h }), 0.0, m_now().smooth, 0.0, fn() -> Unit { end_turn(false) })
+            }
+          }
+        }
+      })
+      // Until the first turn, the pointer coming over the book repeats the tease at half the size (every 2.5 s at most).
+      book.reacts(fn() -> Bool { book.pointed() }, fn(p : Bool) -> Unit {
+        if p && tease && !turned_once.v && root.cause_at() - last_tease.v > 2500.0 {
+          last_tease.v = root.cause_at()
+          peek(1.0, pw * 0.125, 500.0)
+        }
+      }, at_start=false)
+      // Keys while the book has the focus.
+      let _ = book.on_key(fn(k : view::Key) -> Bool {
+        if !keys_here(book) || k.mods != 0 {
+          return false
+        }
+        if k.code == ui::key_code_right || k.code == ui::key_code_page_down {
+          turn_page(1.0)
+          true
+        } else if k.code == ui::key_code_left || k.code == ui::key_code_page_up {
+          turn_page(-1.0)
+          true
+        } else {
+          false
+        }
+      })
+      // The chevron a tap turns by, at the outer edge of the page the pointer is over.
+      for side in [0, 1] {
+        let sd = side
+        let _ = book.box(fn(cue : view::View) -> Unit {
+          let _ = cue
+          .over(view::Live::Is(true), edges=(if sd == 0 { Some(8.0) } else { None }, None, if sd == 1 { Some(8.0) } else { None }, None))
+          .size(28.0, 28.0)
+          .points(view::Live::Is(false))
+          .radius(view::Live::Is(14.0))
+          .center()
+          .ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(arc_tokens::tokens(cue).palette.surface_raised, 0.88) }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(cue).palette.border) }))
+          .margin(view::Live::By(fn() -> (Double, Double, Double, Double) { (0.0, ph() * 0.5 - 14.0, 0.0, 0.0) }))
+          .alpha(view::Live::By(fn() -> Double {
+            match book.pointer_here() {
+              Some((px, _)) if turn_now() is None => {
+                let (l, r) = shown()
+                let over_left = px - shift.shown(book) < pw
+                if sd == 0 && over_left && l >= 0 { 1.0 } else if sd == 1 && !over_left && r >= 0 && current() < last { 1.0 } else { 0.0 }
+              }
+              _ => 0.0
+            }
+          }))
+          let _ = arc_surfaces::glyph(cue, if sd == 0 { "chevron-left" } else { "chevron-right" }, 15.0, fn() -> Int64 { arc_tokens::tokens(cue).palette.foreground })
+        })
+      }
+      // The hint under the lower outer corner, until the first interaction.
+      let _ = book.box(fn(hn : view::View) -> Unit {
+        let _ = hn
+        .over(view::Live::Is(true), edges=(None, None, Some(0.0), Some(-26.0)))
+        .points(view::Live::Is(false))
+        .row(view::Live::Is(true))
+        .gap(view::Live::Is(6.0))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .laid_nowhere(view::Live::By(fn() -> Bool { hint() == "" }))
+        let gone = motion::NodeWay::new(0.0)
+        hn.reacts(fn() -> Bool { touched.get() }, fn(t0 : Bool) -> Unit {
+          if t0 {
+            gone.go(hn, 1.0, motion::tween(240.0, ease=ui::Ease::Out))
+          }
+        }, at_start=false)
+        let _ = hn
+        .alpha(view::Live::By(fn() -> Double { 1.0 - arc_parts::clamp01(gone.shown(hn)) }))
+        .offset(view::Live::By(fn() -> (Double, Double) { (0.0, -4.0 * arc_parts::clamp01(gone.shown(hn))) }))
+        <ui::Text in={hn} text_by=>{ hint() } size={12.0} color_by=>{ arc_tokens::tokens(hn).palette.text_muted } />
+        let _ = arc_surfaces::glyph(hn, "arrow-up-right", 14.0, fn() -> Int64 { arc_tokens::tokens(hn).palette.text_muted })
+      })
+      arc_parts::focus_outline(book, fn() -> Bool { book.focus_shown() }, fn() -> Double { 8.0 })
+      // The tease: once, as the book first comes into view.
+      if tease {
+        let _ = book.at_moment(book.cause_at() + 700.0, fn() -> Unit {
+          if !turned_once.v && !touched.untracked() {
+            last_tease.v = root.cause_at()
+            peek(1.0, pw * 0.25, 900.0)
+          }
+        })
+      }
+      let _ = book.owns(fn() -> Unit {
+        (done.v)()
+        match turn_ref.v {
+          Some(tn) => tn.snap.release()
+          None => ()
+        }
+      })
+    })
+    // The count and the buttons.
+    if controls {
+      let _ = root.box(fn(row : view::View) -> Unit {
+        let _ = row
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(12.0))
+        .margin(view::Live::Is((0.0, 44.0, 0.0, 0.0)))
+        let _ = arc_surfaces::icon_button(row, fn() -> String { "Previous page" }, fn() -> String { "chevron-left" }, fn() -> Unit { turn_page(-1.0) }, side=36.0, glyph_size=18.0, disabled=fn() -> Bool {
+          current() <= 0
+        })
+        let _ = row.box(fn(c : view::View) -> Unit {
+          let _ = c.row(view::Live::Is(true)).gap(view::Live::Is(5.0)).width(view::Live::Is(Some(152.0))).lies_along(view::Live::Is(view::Lies::Middle))
+          .says(view::Live::Is(None))
+          <ui::Text in={c} text_by=>{ spread_words(current(), count) } size={13.0} color_by=>{ arc_tokens::tokens(c).palette.foreground } />
+          <ui::Text in={c} text="\{count} pages" size={13.0} color_by=>{ arc_tokens::tokens(c).palette.text_muted } />
+        })
+        let _ = arc_surfaces::icon_button(row, fn() -> String { "Next page" }, fn() -> String { "chevron-right" }, fn() -> Unit { turn_page(1.0) }, side=36.0, glyph_size=18.0, disabled=fn() -> Bool {
+          current() >= last
+        })
+      })
+    }
+    arc_fx::status_line(root, fn() -> String { said.get() })
+  })
+}
+
+/// `<PageCurl label="Slow rooms" pages={[cover, intro, plate, back]} />`
+pub fn PageCurl(
+  parent : view::View,
+  pages~ : Array[(view::View) -> Unit] = [],
+  spread? : Int,
+  spread_by? : () -> Int,
+  default_spread~ : Int = 0,
+  on_spread_change~ : (Int) -> Unit = fn(_s : Int) -> Unit { () },
+  into page_aspect~ : view::Live[Double] = .Is(0.72),
+  page_aspect_by? : () -> Double,
+  into label~ : view::Live[String] = .Is("Book"),
+  label_by? : () -> String,
+  tease~ : Bool = true,
+  into hint~ : view::Live[String] = .Is("Drag the corner"),
+  hint_by? : () -> String,
+  controls~ : Bool = true,
+  width~ : Double = 460.0,
+  loc~ : String = "",
+) -> view::View {
+  page_curl_node(
+    parent,
+    pages,
+    spread?=arc_parts::opt_getter(spread, spread_by),
+    default_spread~,
+    on_spread_change~,
+    page_aspect=arc_parts::live_getter(page_aspect, page_aspect_by),
+    label=arc_parts::live_getter(label, label_by),
+    tease~,
+    hint=arc_parts::live_getter(hint, hint_by),
+    controls~,
+    width~,
+    loc~,
+  )
+}
