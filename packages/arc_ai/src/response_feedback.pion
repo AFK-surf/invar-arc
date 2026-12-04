@@ -1,0 +1,324 @@
+// ResponseFeedback: an AI reply card. The person's prompt in a bubble, the model's mark and name, the reply body
+// (paragraphs, bullet lines and `inline code`), and an action row: copy, optional regenerate, and thumbs up / down.
+// A rating opens a follow-up row of reason chips (and a note after a thumbs down) with Submit; submitting thanks the
+// person and the row folds away after `thanks_ms`. Pressing the active thumb again clears the rating. Each step is
+// reported through `on_feedback`; a rejected report shows an inline error with Try again.
+
+import "arc_actions"
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+/// A rating of a reply.
+#derive(Eq)
+pub enum ArcRating {
+  Unrated
+  ThumbsUp
+  ThumbsDown
+}
+
+/// What a feedback report says: its stage (`rating` on each thumb press, `details` when reasons or a note are sent),
+/// the rating, the reasons picked and the note.
+#derive(Eq)
+pub struct ArcFeedbackEvent {
+  pub stage : String
+  pub message_id : String
+  pub rating : ArcRating
+  pub reasons : Array[String]
+  pub note : String
+}
+
+/// A paragraph as styled runs: `code` spans set in mono on the muted surface.
+pub fn prose_runs(s : String, p : arc_tokens::ArcPalette) -> Array[text::Run] {
+  let out : Array[text::Run] = []
+  let parts = s.split("`")
+  for i, part in parts {
+    if part == "" {
+      continue
+    }
+    if i % 2 == 1 {
+      out.push(text::span(part, mono=true, scale=0.92, color=p.foreground, bg=p.surface_muted))
+    } else {
+      out.push(text::span(part, color=p.foreground))
+    }
+  }
+  out
+}
+
+/// A reply body in `parent`: blank-line separated paragraphs; lines starting `- ` are bullets.
+fn prose(parent : view::View, body : () -> String, size : Double) -> Unit {
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b.gap(view::Live::Is(10.0))
+    b.each(fn() -> Array[(Int, String)] {
+      let out : Array[(Int, String)] = []
+      for i, para in body().split("\n") {
+        if para.trim(" ").to_string() != "" {
+          out.push((i, para))
+        }
+      }
+      out
+    }, fn(k : (Int, String)) -> String { k.0.to_string() + k.1 }, fn(row : view::View, k : signals::Signal[(Int, String)]) -> Unit {
+      let line = signals::untracked(fn() -> String { k.get().1 })
+      let bullet = line.length() > 2 && line.slice(0, 2) == "- "
+      let textv = if bullet { line.slice(2, line.length()) } else { line }
+      let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(10.0)).min_width(view::Live::Is(Some(0.0)))
+      if bullet {
+        let _ = row.box(fn(d : view::View) -> Unit {
+          let _ = d.size(4.0, 4.0).radius(view::Live::Is(2.0)).margin(view::Live::Is((6.0, size * 0.8, 0.0, 0.0))).ground(view::Live::By(fn() -> Int64 { pal(d).text_muted })).shrink(view::Live::Is(0.0))
+        })
+      }
+      let _ = row.box(fn(t : view::View) -> Unit {
+        let _ = t
+        .grow(view::Live::Is(1.0))
+        .shrink(view::Live::Is(1.0))
+        .basis(view::Live::Is(Some(0.0)))
+        .min_width(view::Live::Is(Some(0.0)))
+        .words_runs(view::Live::By(fn() -> Array[text::Run] { prose_runs(textv, pal(t)) }), look=view::WordsLook::of(size, line=size * 1.75, wrap=true, tracking=view::Spacing::Points(size * -0.01)))
+      })
+    })
+  })
+}
+
+/// A reply card with feedback in `parent`.
+pub fn response_feedback_node(
+  parent : view::View,
+  body : () -> String,
+  prompt~ : () -> String = fn() -> String { "" },
+  model_name~ : () -> String = fn() -> String { "Assistant" },
+  model_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  copy_text? : () -> String,
+  on_regenerate? : () -> Unit,
+  on_feedback~ : (ArcFeedbackEvent, arc_parts::ArcTask) -> Unit = fn(_e : ArcFeedbackEvent, t : arc_parts::ArcTask) -> Unit { t.resolve() },
+  message_id~ : String = "",
+  rating_by? : () -> ArcRating,
+  default_rating~ : ArcRating = Unrated,
+  on_rating_change~ : (ArcRating) -> Unit = fn(_r : ArcRating) -> Unit { () },
+  negative_reasons~ : Array[String] = ["Inaccurate", "Not helpful", "Too long", "Unsafe", "Other"],
+  positive_reasons~ : Array[String] = ["Accurate", "Easy to follow", "Good examples", "Saved me time"],
+  allow_comment~ : Bool = true,
+  comment_placeholder~ : String = "Add details (optional)",
+  privacy_note~ : String = "Shares this reply for review",
+  thanks_message~ : String = "It helps improve future replies.",
+  thanks_ms~ : Double = 1600.0,
+  trailing~ : () -> String = fn() -> String { "" },
+  loc~ : String = "",
+) -> view::View {
+  let (rating, set_rating) = owned_state(rating_by, default_rating, on_rating_change)
+  // The follow-up: closed, asking (reasons and note), thanked, or failed.
+  let phase = signals::signal(0)
+  let picked : signals::Signal[Array[String]] = signals::signal([])
+  let note = ui::Field::new()
+  let epoch = signals::ref_new(0)
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let sm = arc_parts::tokens_now(root).scale.text_sm
+    let xs = arc_parts::tokens_now(root).scale.text_xs
+    let base = arc_parts::tokens_now(root).scale.text_sm + 0.5
+    let due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let _ = root.owns(fn() -> Unit { (due.v)() })
+    let report = fn(stage : String, then_ok : () -> Unit) -> Unit {
+      let ev = ArcFeedbackEvent::{ stage, message_id, rating: signals::untracked(rating), reasons: picked.untracked(), note: signals::untracked(fn() -> String { note.text() }) }
+      on_feedback(ev, arc_parts::task_for(epoch, fn(ok : Bool) -> Unit { if ok { then_ok() } else { phase.set(3) } }))
+    }
+    let rate = fn(r : ArcRating) -> Unit {
+      (due.v)()
+      epoch.v = epoch.v + 1
+      let now = if signals::untracked(rating) == r { Unrated } else { r }
+      set_rating(now)
+      picked.set([])
+      if now == Unrated {
+        phase.set(0)
+        return
+      }
+      let reasons = if now == ThumbsUp { positive_reasons } else { negative_reasons }
+      phase.set(if reasons.length() > 0 || now == ThumbsDown && allow_comment { 1 } else { 0 })
+      report("rating", fn() -> Unit { () })
+    }
+    let submit = fn() -> Unit {
+      report("details", fn() -> Unit {
+        phase.set(2)
+        (due.v)()
+        due.v = after(root, thanks_ms, fn() -> Unit { phase.set(0) })
+      })
+    }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .gap(view::Live::Is(12.0))
+    .padding(view::Live::Is((16.0, 16.0, 16.0, 22.0)))
+    .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(root).scale.radius_surface }))
+    .ground(view::Live::By(fn() -> Int64 { pal(root).surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(root).border) }))
+    // The prompt bubble.
+    root.show(fn() -> Bool { prompt() != "" }, fn(pb : view::View) -> Unit {
+      // (the bubble stands 24 pt from the card's corner, as round as it is)
+      let _ = pb.lines_up(view::Live::Is(Some(view::Along::End))).padding(view::Live::Is((72.0, 8.0, 8.0, 4.0)))
+      let _ = pb.box(fn(bubble : view::View) -> Unit {
+        let _ = bubble.padding(view::Live::Is((12.0, 9.0, 14.0, 9.0))).radius(view::Live::Is(18.0)).ground(view::Live::By(fn() -> Int64 { pal(bubble).surface_muted }))
+        let _ = words(bubble, prompt, base, fn() -> Int64 { pal(bubble).foreground }, wrap=true, line=base * 1.35)
+      })
+    })
+    let _ = mid_row(root, 10.0, fn(m : view::View) -> Unit {
+      let _ = glyph(m, model_mark, 18.0, fn() -> Int64 { if mark_ink != 0L { mark_ink } else { pal(m).foreground } }, stroke=2.2)
+      let _ = words(m, model_name, base, fn() -> Int64 { pal(m).foreground }, weight=500)
+    })
+    prose(root, body, base)
+    // The action row.
+    let _ = mid_row(root, 0.0, fn(acts : view::View) -> Unit {
+      let _ = acts.margin(view::Live::Is((-10.0, 4.0, 0.0, 0.0)))
+      match copy_text {
+        Some(f) => { let _ = arc_actions::copy_button_node(acts, f, label=fn() -> String { "Copy reply" }, icon_only=true, variant=arc_actions::ArcCopyVariant::Plain) }
+        None => { let _ = arc_actions::copy_button_node(acts, body, label=fn() -> String { "Copy reply" }, icon_only=true, variant=arc_actions::ArcCopyVariant::Plain) }
+      }
+      match on_regenerate {
+        Some(f) => { let _ = icon_button(acts, fn() -> String { "refresh" }, fn() -> String { "Regenerate" }, f, disk=32.0) }
+        None => ()
+      }
+      let _ = icon_button(acts, fn() -> String { "thumbs-up" }, fn() -> String { "Good response" }, fn() -> Unit { rate(ThumbsUp) }, disk=32.0, pressed_state=fn() -> Bool { rating() == ThumbsUp }, on=fn() -> Bool { rating() == ThumbsUp })
+      let _ = icon_button(acts, fn() -> String { "thumbs-down" }, fn() -> String { "Bad response" }, fn() -> Unit { rate(ThumbsDown) }, disk=32.0, pressed_state=fn() -> Bool { rating() == ThumbsDown }, on=fn() -> Bool { rating() == ThumbsDown })
+      spring(acts)
+      let _ = words(acts, trailing, xs, fn() -> Int64 { pal(acts).text_muted }, tabular=true)
+    })
+    // The follow-up.
+    folding(root, fn() -> Bool { phase.get() != 0 }, fn(fu : view::View) -> Unit {
+      let _ = fu.gap(view::Live::Is(10.0)).padding(view::Live::Is((0.0, 0.0, 0.0, 2.0)))
+      fu.switch_by(fn() -> Int { phase.get() }, fn(pv : view::View, ph : Int) -> Unit {
+        let _ = pv.gap(view::Live::Is(10.0))
+        match ph {
+          2 => {
+            let _ = mid_row(pv, 10.0, fn(r : view::View) -> Unit {
+              let _ = r.says(view::Live::Is(Some(view::said(view::Role::Status, label="Thanks for your feedback"))))
+              let _ = arc_parts::check_mark(r, 16.0, fn() -> Int64 { pal(r).success }, arc_parts::draws_in(r, fn() -> Bool { true }))
+              let _ = col(r, 0.0, fn(c : view::View) -> Unit {
+                let _ = words(c, fn() -> String { "Thanks for your feedback" }, sm, fn() -> Int64 { pal(c).foreground }, weight=500)
+                let _ = words(c, fn() -> String { thanks_message }, xs, fn() -> Int64 { pal(c).text_secondary })
+              })
+            })
+          }
+          3 => {
+            let _ = mid_row(pv, 8.0, fn(r : view::View) -> Unit {
+              let _ = r.says(view::Live::Is(Some(view::said(view::Role::Status, label="Feedback was not sent"))))
+              let _ = glyph(r, "alert-circle", 16.0, fn() -> Int64 { pal(r).danger })
+              let _ = words(r, fn() -> String { "Feedback was not sent." }, sm, fn() -> Int64 { pal(r).foreground }, grow=true)
+              let _ = chip_button(r, fn() -> String { "Try again" }, submit, kind=Outline, height=32.0)
+            })
+          }
+          _ => {
+            let down = signals::untracked(rating) == ThumbsDown
+            let reasons = if down { negative_reasons } else { positive_reasons }
+            let _ = words(pv, fn() -> String { if down { "What went wrong?" } else { "What was good?" } }, sm, fn() -> Int64 { pal(pv).text_secondary })
+            let _ = pv.box(fn(chips : view::View) -> Unit {
+              let _ = chips.row(view::Live::Is(true)).wraps(view::Live::Is(Some(8.0))).gap(view::Live::Is(8.0))
+              for r in reasons {
+                let on = fn() -> Bool { picked.get().contains(r) }
+                let _ = headless::toggle(chips, headless::ToggleKind::Button, fn() -> String { r }, on, fn(_o : Bool) -> Unit {
+                  let cur = picked.untracked()
+                  let next : Array[String] = []
+                  for x in cur {
+                    if x != r {
+                      next.push(x)
+                    }
+                  }
+                  if !cur.contains(r) {
+                    next.push(r)
+                    if r == "Other" {
+                      note.focus()
+                    }
+                  }
+                  picked.set(next)
+                }, fn(v : view::View, t : headless::Toggle) -> Unit {
+                  let _ = v
+                  .height(view::Live::Is(Some(32.0)))
+                  .min_width(view::Live::Is(Some(arc_parts::hit_least)))
+                  .padding(view::Live::Is((12.0, 0.0, 12.0, 0.0)))
+                  .center()
+                  .radius(view::Live::Is(16.0))
+                  .ground(view::Live::By(fn() -> Int64 { if on() { pal(v).foreground } else if t.hovered() { pal(v).surface_muted } else { pal(v).surface } }))
+                  .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, if on() { pal(v).foreground } else { pal(v).border }) }))
+                  let _ = words(v, fn() -> String { r }, sm, fn() -> Int64 { if on() { pal(v).background } else { pal(v).foreground } })
+                  arc_parts::focus_outline(v, fn() -> Bool { t.focus_shown() }, fn() -> Double { 16.0 })
+                })
+              }
+            })
+            if down && allow_comment {
+              let _ = pv.box(fn(fb : view::View) -> Unit {
+                let _ = fb
+                .padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
+                .radius(view::Live::Is(12.0))
+                .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, if arc_parts::focus_in(fb) { pal(fb).border_strong } else { pal(fb).border }) }))
+                let _ = ui::field(fb, note, placeholder=comment_placeholder, font_size=sm, line=sm * 1.45, min_lines=2, max_lines=5, label="Feedback note", paste_limit=0, placeholder_by=fn() -> String {
+                  if picked.get().contains("Other") { "Tell us what went wrong" } else { comment_placeholder }
+                }, colors_by=fn() -> (Int64, Int64, Int64) {
+                  let p = pal(fb)
+                  (p.foreground, p.text_muted, p.accent)
+                })
+              })
+            }
+            let _ = mid_row(pv, 10.0, fn(r : view::View) -> Unit {
+              let _ = words(r, fn() -> String { privacy_note }, xs, fn() -> Int64 { pal(r).text_muted }, grow=true, max_lines=1)
+              let _ = chip_button(r, fn() -> String { "Submit" }, submit, kind=Solid, height=32.0, off=fn() -> Bool { picked.get().length() == 0 && note.text() == "" })
+            })
+          }
+        }
+      })
+    }, gap=12.0)
+  })
+}
+
+/// `<ResponseFeedback prompt="Why is it slow?" body="Most likely ..." model_name="Model" on_feedback={...} />`
+pub fn ResponseFeedback(
+  parent : view::View,
+  into body~ : view::Live[String] = .Is(""),
+  body_by? : () -> String,
+  into prompt~ : view::Live[String] = .Is(""),
+  prompt_by? : () -> String,
+  into model_name~ : view::Live[String] = .Is("Assistant"),
+  model_name_by? : () -> String,
+  model_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  copy_text_by? : () -> String,
+  on_regenerate? : () -> Unit,
+  on_feedback~ : (ArcFeedbackEvent, arc_parts::ArcTask) -> Unit = fn(_e : ArcFeedbackEvent, t : arc_parts::ArcTask) -> Unit { t.resolve() },
+  message_id~ : String = "",
+  rating_by? : () -> ArcRating,
+  default_rating~ : ArcRating = .Unrated,
+  on_rating_change~ : (ArcRating) -> Unit = fn(_r : ArcRating) -> Unit { () },
+  negative_reasons~ : Array[String] = ["Inaccurate", "Not helpful", "Too long", "Unsafe", "Other"],
+  positive_reasons~ : Array[String] = ["Accurate", "Easy to follow", "Good examples", "Saved me time"],
+  allow_comment~ : Bool = true,
+  comment_placeholder~ : String = "Add details (optional)",
+  privacy_note~ : String = "Shares this reply for review",
+  thanks_message~ : String = "It helps improve future replies.",
+  thanks_ms~ : Double = 1600.0,
+  into trailing~ : view::Live[String] = .Is(""),
+  trailing_by? : () -> String,
+  loc~ : String = "",
+) -> view::View {
+  response_feedback_node(
+    parent,
+    arc_parts::live_getter(body, body_by),
+    prompt=arc_parts::live_getter(prompt, prompt_by),
+    model_name=arc_parts::live_getter(model_name, model_name_by),
+    model_mark=model_mark,
+    mark_ink=mark_ink,
+    copy_text?=copy_text_by,
+    on_regenerate?=on_regenerate,
+    on_feedback=on_feedback,
+    message_id=message_id,
+    rating_by?=rating_by,
+    default_rating=default_rating,
+    on_rating_change=on_rating_change,
+    negative_reasons=negative_reasons,
+    positive_reasons=positive_reasons,
+    allow_comment=allow_comment,
+    comment_placeholder=comment_placeholder,
+    privacy_note=privacy_note,
+    thanks_message=thanks_message,
+    thanks_ms=thanks_ms,
+    trailing=arc_parts::live_getter(trailing, trailing_by),
+    loc=loc,
+  )
+}

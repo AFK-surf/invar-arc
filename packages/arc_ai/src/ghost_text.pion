@@ -1,0 +1,380 @@
+// GhostText: inline AI autocomplete for a text field. When the person pauses (`delay_ms`, with at least
+// `min_length` characters before the caret), muted ghost text continues their sentence right at the caret, answered
+// (and streamed, the answer called again as it grows) by `suggest`. Right accepts the whole suggestion, Cmd / Ctrl /
+// Alt + Right one word at a time, Escape dismisses it; typing what the ghost begins with consumes it in place,
+// anything else clears it and asks again after the next pause. A chip in the footer says what is going on: the model
+// at rest, Thinking while it asks, "Tab to accept" with the other keys while a suggestion shows, an error. Answers
+// that come after the words moved on are dropped. The pause is one timeout; nothing reads the frame clock.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+/// Where a suggestion stands.
+#derive(Eq)
+pub enum ArcGhostStatus {
+  Resting
+  Asking
+  Showing
+  Unanswered
+}
+
+/// The next word of `ghost` with the spaces before it (what Cmd + Right takes), and what is left.
+pub fn ghost_next_word(ghost : String) -> (String, String) {
+  let n = ghost.length()
+  let mut i = 0
+  while i < n && ghost.code_unit_at(i) == 32 {
+    i = i + 1
+  }
+  while i < n && ghost.code_unit_at(i) != 32 {
+    i = i + 1
+  }
+  (ghost.slice(0, i), ghost.slice(i, n))
+}
+
+/// What a suggestion can say back while it is asked: its words so far (call again as they grow), or that it failed.
+pub struct ArcGhostReply {
+  give : (String) -> Unit
+  fail : () -> Unit
+}
+
+/// The suggestion so far (call again with more as it streams; an empty one is none).
+pub fn ArcGhostReply::suggest(self : ArcGhostReply, s : String) -> Unit {
+  (self.give)(s)
+}
+
+/// No suggestion could be made.
+pub fn ArcGhostReply::fail(self : ArcGhostReply) -> Unit {
+  (self.fail)()
+}
+
+/// A ghost text field in `parent`.
+pub fn ghost_text_node(
+  parent : view::View,
+  suggest : (String, ArcGhostReply) -> Unit,
+  value_by? : () -> String,
+  default_value~ : String = "",
+  on_value_change~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  delay_ms~ : Double = 450.0,
+  min_length~ : Int = 3,
+  multiline~ : Bool = true,
+  plain~ : Bool = false,
+  rows~ : Int = 3,
+  max_rows~ : Int = 10,
+  placeholder~ : String = "",
+  label~ : String = "",
+  footer~ : String = "",
+  model_name~ : String = "Autocomplete",
+  model_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  hint~ : Bool = true,
+  on_accept~ : (String, Bool) -> Unit = fn(_s : String, _all : Bool) -> Unit { () },
+  on_dismiss~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  on_status_change~ : (ArcGhostStatus) -> Unit = fn(_s : ArcGhostStatus) -> Unit { () },
+  disabled~ : () -> Bool = fn() -> Bool { false },
+  loc~ : String = "",
+) -> view::View {
+  let field = ui::Field::new(text=match value_by {
+    Some(f) => signals::untracked(f)
+    None => default_value
+  })
+  let ghost = signals::signal("")
+  let status = signals::signal(ArcGhostStatus::Resting)
+  let epoch = ui::ref_new(0)
+  let set_status = fn(s : ArcGhostStatus) -> Unit {
+    if status.untracked() != s {
+      status.set(s)
+      on_status_change(s)
+    }
+  }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let sm = arc_parts::tokens_now(root).scale.text_sm
+    let xs = arc_parts::tokens_now(root).scale.text_xs
+    let size = arc_parts::tokens_now(root).scale.text_sm + 0.5
+    let due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let _ = root.owns(fn() -> Unit { (due.v)() })
+    let at_end = fn() -> Bool { field.caret() >= field.text().length() }
+    let clear = fn() -> Unit {
+      epoch.v = epoch.v + 1
+      ghost.set("")
+      set_status(Resting)
+    }
+    let ask = fn() -> Unit {
+      (due.v)()
+      let text = field.text()
+      if text.trim(" ").to_string().length() < min_length || !at_end() || signals::untracked(disabled) {
+        return
+      }
+      epoch.v = epoch.v + 1
+      let mine = epoch.v
+      set_status(Asking)
+      suggest(text, ArcGhostReply::{
+        give: fn(s : String) -> Unit {
+          if epoch.v == mine && field.text() == text {
+            ghost.set(s)
+            set_status(if s == "" { Resting } else { Showing })
+          }
+        },
+        fail: fn() -> Unit {
+          if epoch.v == mine {
+            ghost.set("")
+            set_status(Unanswered)
+          }
+        },
+      })
+    }
+    let schedule = fn() -> Unit {
+      (due.v)()
+      due.v = after(root, delay_ms, ask)
+    }
+    let last = ui::ref_new(signals::untracked(fn() -> String { field.text() }))
+    let edited = fn(now : String) -> Unit {
+      let was = last.v
+      last.v = now
+      on_value_change(now)
+      let g = ghost.untracked()
+      // Typed what the ghost begins with: it is consumed in place.
+      if g != "" && now.length() > was.length() && now.slice(0, was.length()) == was {
+        let typed = now.slice(was.length(), now.length())
+        if g.length() >= typed.length() && g.slice(0, typed.length()) == typed {
+          let rest = g.slice(typed.length(), g.length())
+          ghost.set(rest)
+          if rest == "" {
+            set_status(Resting)
+            schedule()
+          }
+          return
+        }
+      }
+      clear()
+      schedule()
+    }
+    // A parent's value goes through the same way as typing.
+    match value_by {
+      Some(f) =>
+      root.reacts(f, fn(v : String) -> Unit {
+        if v != field.text() {
+          field.set(v)
+          edited(v)
+        }
+      }, at_start=false)
+      None => ()
+    }
+    let accept = fn(all : Bool) -> Unit {
+      let g = ghost.untracked()
+      if g == "" {
+        return
+      }
+      let (take, rest) = if all { (g, "") } else { ghost_next_word(g) }
+      let now = field.text() + take
+      field.set(now)
+      last.v = now
+      on_value_change(now)
+      on_accept(take, all)
+      ghost.set(rest)
+      if rest == "" {
+        set_status(Resting)
+        schedule()
+      }
+    }
+    let _ = root.on_key_first(fn(k : view::Key) -> Bool {
+      if ghost.untracked() == "" || !field.focused() {
+        return false
+      }
+      let word_mod = (k.mods & (ui::mod_cmd | ui::mod_ctrl | ui::mod_alt)) != 0
+      // (Tab moves the focus before any key handler hears it on this Invar: Right at the end of the words, where the
+      // caret has nowhere to go, takes the whole suggestion instead)
+      if (k.code == ui::key_tab || k.code == ui::key_code_right) && k.mods == 0 {
+        accept(true)
+        true
+      } else if k.code == ui::key_code_right && word_mod {
+        accept(false)
+        true
+      } else if k.code == ui::key_escape {
+        let g = ghost.untracked()
+        clear()
+        on_dismiss(g)
+        true
+      } else {
+        false
+      }
+    })
+    let focused = fn() -> Bool { arc_parts::focus_in(root) }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .gap(view::Live::Is(if multiline { 8.0 } else { 0.0 }))
+    .says(view::Live::By(fn() -> Option[view::Said] {
+      let st = status.get()
+      Some(view::said(view::Role::Status, label=match st {
+        Showing => "Suggestion: " + ghost.get() + ". Right arrow to accept, " + "Command Right for one word, Escape to dismiss"
+        Asking => "Thinking"
+        Unanswered => "No suggestion"
+        Resting => ""
+      }))
+    }))
+    if multiline {
+      let _ = root.padding(view::Live::Is(if plain { (0.0, 0.0, 0.0, 0.0) } else { (16.0, 12.0, 12.0, 10.0) }))
+    } else {
+      let _ = root.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).min_height(view::Live::Is(Some(40.0))).padding(view::Live::Is(if plain { (0.0, 0.0, 0.0, 0.0) } else { (12.0, 0.0, 8.0, 0.0) }))
+    }
+    if !plain {
+      let _ = root
+      .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(root).scale.radius_control }))
+      .ground(view::Live::By(fn() -> Int64 { if disabled() { pal(root).surface_muted } else { pal(root).surface } }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, if focused() { pal(root).border_strong } else if root.pointed() { pal(root).border_strong } else { pal(root).border }) }))
+      .points(view::Live::Is(true))
+    }
+    if multiline && label != "" {
+      let _ = words(root, fn() -> String { label }, xs, fn() -> Int64 { pal(root).text_muted })
+    }
+    let _ = root.box(fn(slot : view::View) -> Unit {
+      let _ = slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(60.0)))
+      let f = ui::field(
+        slot,
+        field,
+        placeholder=placeholder,
+        font_size=size,
+        line=size * 1.5,
+        min_lines=if multiline { rows } else { 1 },
+        max_lines=if multiline { max_rows } else { 1 },
+        enter_sends=!multiline,
+        // (always named: the label, else the placeholder, else what it is)
+        label=if label != "" { label } else if placeholder != "" { placeholder } else { "Text with suggestions" },
+        edited=edited,
+        // The ghost: drawn after the words in the muted ink, never part of them.
+        look=fn(text : String) -> (String, Array[(Int, Int, Int64)]) {
+          let g = ghost.get()
+          if g == "" || !multiline && g.contains("\n") {
+            (text, [])
+          } else {
+            let shown = if multiline { g } else { g.replace("\n", " ") }
+            (text + shown, [(text.length(), text.length() + shown.length(), pal(slot).text_muted)])
+          }
+        },
+        colors_by=fn() -> (Int64, Int64, Int64) {
+          let p = pal(slot)
+          (if disabled() { p.text_muted } else { p.foreground }, p.text_muted, p.foreground)
+        },
+      )
+      ui::field_focus_told(f, fn(on : Bool) -> Unit {
+        if !on && ghost.untracked() != "" {
+          clear()
+        }
+      })
+    })
+    // The chip (and the footer).
+    if hint {
+      let _ = mid_row(root, 8.0, fn(foot : view::View) -> Unit {
+        if multiline {
+          let _ = foot.min_height(view::Live::Is(Some(24.0)))
+          let _ = words(foot, fn() -> String { footer }, sm, fn() -> Int64 { pal(foot).text_muted }, grow=true, max_lines=1)
+        }
+        let _ = foot.box(fn(chip : view::View) -> Unit {
+          let _ = chip.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).shrink(view::Live::Is(0.0))
+          chip.switch_by(fn() -> ArcGhostStatus { status.get() }, fn(c : view::View, st : ArcGhostStatus) -> Unit {
+            let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+            let came = arc_parts::fades_in(c, ms=150.0)
+            let _ = c.alpha(view::Live::By(came))
+            match st {
+              Resting => {
+                let _ = glyph(c, model_mark, 14.0, fn() -> Int64 { if mark_ink != 0L { mark_ink } else { pal(c).foreground } }, stroke=2.0)
+                let _ = words(c, fn() -> String { model_name }, sm, fn() -> Int64 { pal(c).text_secondary })
+              }
+              Asking => {
+                let _ = arc_parts::spinner(c, 12.0, fn() -> Int64 { pal(c).text_muted })
+                let _ = words(c, fn() -> String { "Thinking" }, sm, fn() -> Int64 { pal(c).text_muted })
+              }
+              Showing => {
+                c.show(fn() -> Bool { c.window_w() <= 0.0 || c.window_w() >= 420.0 }, fn(more : view::View) -> Unit {
+                  let _ = more.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+                  kbd(more, "⌘→")
+                  let _ = words(more, fn() -> String { "word" }, xs, fn() -> Int64 { pal(more).text_muted })
+                  kbd(more, "Esc")
+                  let _ = words(more, fn() -> String { "dismiss" }, xs, fn() -> Int64 { pal(more).text_muted })
+                })
+                kbd(c, "→")
+                let _ = words(c, fn() -> String { "to accept" }, sm, fn() -> Int64 { pal(c).text_secondary })
+              }
+              Unanswered => {
+                let _ = glyph(c, "alert-circle", 14.0, fn() -> Int64 { pal(c).danger })
+                let _ = words(c, fn() -> String { "No suggestion" }, sm, fn() -> Int64 { pal(c).text_secondary })
+              }
+            }
+          })
+        })
+      })
+    }
+  })
+}
+
+/// A key cap: the key's name on the muted surface.
+fn kbd(parent : view::View, key : String) -> Unit {
+  let _ = parent.box(fn(k : view::View) -> Unit {
+    let _ = k
+    .height(view::Live::Is(Some(20.0)))
+    .min_width(view::Live::Is(Some(20.0)))
+    .padding(view::Live::Is((5.0, 0.0, 5.0, 0.0)))
+    .center()
+    .radius(view::Live::Is(10.0))
+    .ground(view::Live::By(fn() -> Int64 { pal(k).surface_muted }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(k).border_subtle) }))
+    let _ = words(k, fn() -> String { key }, 11.0, fn() -> Int64 { pal(k).text_secondary }, weight=500)
+  })
+}
+
+/// `<GhostText suggest={fn(text, reply) { reply.suggest(" and the rest") }} placeholder="Describe the change" />`
+pub fn GhostText(
+  parent : view::View,
+  suggest~ : (String, ArcGhostReply) -> Unit = fn(_t : String, _r : ArcGhostReply) -> Unit { () },
+  value_by? : () -> String,
+  default_value~ : String = "",
+  on_value_change~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  delay_ms~ : Double = 450.0,
+  min_length~ : Int = 3,
+  multiline~ : Bool = true,
+  plain~ : Bool = false,
+  rows~ : Int = 3,
+  max_rows~ : Int = 10,
+  placeholder~ : String = "",
+  label~ : String = "",
+  footer~ : String = "",
+  model_name~ : String = "Autocomplete",
+  model_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  hint~ : Bool = true,
+  on_accept~ : (String, Bool) -> Unit = fn(_s : String, _all : Bool) -> Unit { () },
+  on_dismiss~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  on_status_change~ : (ArcGhostStatus) -> Unit = fn(_s : ArcGhostStatus) -> Unit { () },
+  into disabled~ : view::Live[Bool] = .Is(false),
+  disabled_by? : () -> Bool,
+  loc~ : String = "",
+) -> view::View {
+  ghost_text_node(
+    parent,
+    suggest,
+    value_by?=value_by,
+    default_value=default_value,
+    on_value_change=on_value_change,
+    delay_ms=delay_ms,
+    min_length=min_length,
+    multiline=multiline,
+    plain=plain,
+    rows=rows,
+    max_rows=max_rows,
+    placeholder=placeholder,
+    label=label,
+    footer=footer,
+    model_name=model_name,
+    model_mark=model_mark,
+    mark_ink=mark_ink,
+    hint=hint,
+    on_accept=on_accept,
+    on_dismiss=on_dismiss,
+    on_status_change=on_status_change,
+    disabled=arc_parts::live_getter(disabled, disabled_by),
+    loc=loc,
+  )
+}

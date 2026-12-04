@@ -1,0 +1,399 @@
+// TldrToggle: an article card with a Full, Summary and Key points switch and a length slider. Switching streams the
+// summary (a few words at a time) or the key points in place of the article; each key point has a jump link back to
+// its paragraph in the full text. The length slider (five stops: about 35 to 130 words, or 3 to 7 points) makes one
+// new request when it settles. `summarize` answers through its reply; the built-in stand-in takes lead sentences.
+// The stream runs on timeouts; at rest nothing reads the frame clock.
+
+import "arc_parts"
+import "arc_text"
+import "arc_tokens"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+/// What the card shows.
+#derive(Eq)
+pub enum ArcTldrMode {
+  FullText
+  ShortSummary
+  KeyPoints
+}
+
+/// An article: its source, title, author, date, reading time and paragraphs (id, text).
+#derive(Eq)
+pub struct ArcArticle {
+  pub source : String
+  pub title : String
+  pub author : String
+  pub date : String
+  pub reading_time : String
+  pub paragraphs : Array[(String, String)]
+}
+
+/// An article titled `title`.
+pub fn ArcArticle::new(title : String, paragraphs : Array[(String, String)], source~ : String = "", author~ : String = "", date~ : String = "", reading_time~ : String = "") -> ArcArticle {
+  ArcArticle::{ source, title, author, date, reading_time, paragraphs }
+}
+
+/// A key point and the paragraph it comes from.
+#derive(Eq)
+pub struct ArcKeyPoint {
+  pub text : String
+  pub paragraph : String
+}
+
+/// What a summarizer answers: the summary so far (or the points), done, or a failure.
+pub struct ArcTldrReply {
+  on_text : (String) -> Unit
+  on_points : (Array[ArcKeyPoint]) -> Unit
+  on_done : () -> Unit
+  on_fail : (String) -> Unit
+}
+
+/// The summary so far.
+pub fn ArcTldrReply::text(self : ArcTldrReply, s : String) -> Unit {
+  (self.on_text)(s)
+}
+
+/// The key points so far.
+pub fn ArcTldrReply::points(self : ArcTldrReply, ps : Array[ArcKeyPoint]) -> Unit {
+  (self.on_points)(ps)
+}
+
+/// The result is whole.
+pub fn ArcTldrReply::done(self : ArcTldrReply) -> Unit {
+  (self.on_done)()
+}
+
+/// It failed.
+pub fn ArcTldrReply::fail(self : ArcTldrReply, why : String) -> Unit {
+  (self.on_fail)(why)
+}
+
+/// The words a summary of `length` (1..5) aims for.
+pub fn tldr_target_words(length : Int) -> Int {
+  match length {
+    1 => 35
+    2 => 60
+    3 => 85
+    4 => 100
+    _ => 130
+  }
+}
+
+/// The first sentence of `s`.
+fn first_sentence(s : String) -> String {
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if (c == 46 || c == 33 || c == 63) && (i + 1 >= s.length() || s.code_unit_at(i + 1) == 32) {
+      return s.slice(0, i + 1)
+    }
+  }
+  s
+}
+
+/// The stand-in summary: lead sentences of the paragraphs up to the target words.
+pub fn lead_summary(a : ArcArticle, length : Int) -> String {
+  let target = tldr_target_words(length)
+  let out : Array[String] = []
+  let mut n = 0
+  for p in a.paragraphs {
+    if n >= target {
+      break
+    }
+    let s = first_sentence(p.1)
+    out.push(s)
+    n = n + s.split(" ").length()
+  }
+  out.join(" ")
+}
+
+/// The stand-in key points: a lead sentence from each of the first 2 + `length` paragraphs.
+pub fn lead_points(a : ArcArticle, length : Int) -> Array[ArcKeyPoint] {
+  let out : Array[ArcKeyPoint] = []
+  for i, p in a.paragraphs {
+    if i < 2 + length {
+      out.push(ArcKeyPoint::{ text: first_sentence(p.1), paragraph: p.0 })
+    }
+  }
+  out
+}
+
+/// A TL;DR article card in `parent`.
+pub fn tldr_toggle_node(
+  parent : view::View,
+  article : () -> ArcArticle,
+  summarize? : (ArcTldrMode, Int, ArcTldrReply) -> Unit,
+  model_name~ : String = "Model",
+  model_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  default_mode~ : ArcTldrMode = FullText,
+  on_mode_change~ : (ArcTldrMode) -> Unit = fn(_m : ArcTldrMode) -> Unit { () },
+  default_length~ : Int = 2,
+  on_length_change~ : (Int) -> Unit = fn(_l : Int) -> Unit { () },
+  on_complete~ : (ArcTldrMode, Int, String) -> Unit = fn(_m : ArcTldrMode, _l : Int, _t : String) -> Unit { () },
+  on_jump~ : (String) -> Unit = fn(_p : String) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let mode = signals::signal(default_mode)
+  let length = signals::signal(default_length)
+  let summary = signals::signal("")
+  let points : signals::Signal[Array[ArcKeyPoint]] = signals::signal([])
+  let busy = signals::signal(false)
+  let failure = signals::signal("")
+  let epoch = ui::ref_new(0)
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let sm = arc_parts::tokens_now(root).scale.text_sm
+    let xs = arc_parts::tokens_now(root).scale.text_xs
+    let base = sm
+    let due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let _ = root.owns(fn() -> Unit { (due.v)() })
+    let run = fn() -> Unit {
+      (due.v)()
+      epoch.v = epoch.v + 1
+      let mine = epoch.v
+      let m = mode.untracked()
+      if m == FullText {
+        busy.set(false)
+        return
+      }
+      let len = length.untracked()
+      busy.set(true)
+      failure.set("")
+      summary.set("")
+      points.set([])
+      let reply = ArcTldrReply::{
+        on_text: fn(s : String) -> Unit { if epoch.v == mine { summary.set(s) } },
+        on_points: fn(ps : Array[ArcKeyPoint]) -> Unit { if epoch.v == mine { points.set(ps) } },
+        on_done: fn() -> Unit {
+          if epoch.v == mine {
+            busy.set(false)
+            on_complete(m, len, if m == ShortSummary { summary.untracked() } else { "" })
+          }
+        },
+        on_fail: fn(why : String) -> Unit {
+          if epoch.v == mine {
+            busy.set(false)
+            failure.set(why)
+          }
+        },
+      }
+      match summarize {
+        Some(f) => f(m, len, reply)
+        None => {
+          let a = signals::untracked(article)
+          if m == ShortSummary {
+            let ws = lead_summary(a, len).split(" ")
+            let at = ui::ref_new(0)
+            let step : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+            step.v = fn() -> Unit {
+              at.v = at.v + 5
+              let n = if at.v > ws.length() { ws.length() } else { at.v }
+              let part : Array[String] = []
+              for i in 0..<n {
+                part.push(ws[i])
+              }
+              reply.text(part.join(" "))
+              if n >= ws.length() { reply.done() } else { due.v = after(root, 40.0, fn() -> Unit { (step.v)() }) }
+            }
+            due.v = after(root, 200.0, fn() -> Unit { (step.v)() })
+          } else {
+            let ps = lead_points(a, len)
+            let at = ui::ref_new(0)
+            let step : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+            step.v = fn() -> Unit {
+              at.v = at.v + 1
+              let part : Array[ArcKeyPoint] = []
+              for i in 0..<at.v {
+                part.push(ps[i])
+              }
+              reply.points(part)
+              if at.v >= ps.length() { reply.done() } else { due.v = after(root, 120.0, fn() -> Unit { (step.v)() }) }
+            }
+            due.v = after(root, 200.0, fn() -> Unit { (step.v)() })
+          }
+        }
+      }
+    }
+    if default_mode != FullText {
+      signals::untracked(run)
+    }
+    let set_mode = fn(m : ArcTldrMode) -> Unit {
+      mode.set(m)
+      on_mode_change(m)
+      run()
+    }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(root).scale.radius_surface }))
+    .ground(view::Live::By(fn() -> Int64 { pal(root).surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(root).border) }))
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Region, label=article().title, value=if busy.get() { "busy" } else { "" })) }))
+    // Header.
+    let _ = col(root, 8.0, fn(h : view::View) -> Unit {
+      let _ = h.padding(view::Live::Is((24.0, 24.0, 24.0, 23.0)))
+      let _ = mid_row(h, 8.0, fn(s : view::View) -> Unit {
+        let _ = glyph(s, "layers", 14.0, fn() -> Int64 { pal(s).foreground })
+        let _ = words(s, fn() -> String { article().source }, xs + 0.5, fn() -> Int64 { pal(s).text_secondary })
+      })
+      let ttl = words(h, fn() -> String { article().title }, arc_parts::tokens_now(h).scale.text_lg - 0.5, fn() -> Int64 { pal(h).foreground }, weight=500, wrap=true, line=24.0)
+      let _ = ttl.margin(view::Live::Is((0.0, -3.0, 0.0, -2.0)))
+      let _ = mid_row(h, 8.0, fn(m : view::View) -> Unit {
+        if signals::untracked(article).author != "" {
+          avatar(m, signals::untracked(article).author, size=18.0)
+        }
+        let _ = words(m, fn() -> String {
+          let a = article()
+          let parts : Array[String] = []
+          for x in [a.author, a.date, a.reading_time] {
+            if x != "" {
+              parts.push(x)
+            }
+          }
+          parts.join(" · ")
+        }, xs + 0.5, fn() -> Int64 { pal(m).text_secondary })
+      })
+      let _ = mid_row(h, 24.0, fn(ctl : view::View) -> Unit {
+        let _ = ctl.margin(view::Live::Is((0.0, 18.0, 0.0, 0.0)))
+        segmented(ctl, "View", [("full", "Full"), ("summary", "Summary"), ("points", "Key points")], fn() -> String {
+          match mode.get() {
+            FullText => "full"
+            ShortSummary => "summary"
+            KeyPoints => "points"
+          }
+        }, fn(id : String) -> Unit { set_mode(if id == "summary" { ShortSummary } else if id == "points" { KeyPoints } else { FullText }) })
+        let _ = grow_col(ctl, 0.0, fn(lc : view::View) -> Unit {
+          let _ = mid_row(lc, 8.0, fn(r : view::View) -> Unit {
+            let _ = words(r, fn() -> String { "Length" }, sm, fn() -> Int64 { pal(r).text_secondary }, grow=true)
+            let _ = words(r, fn() -> String { if mode.get() == KeyPoints { (2 + length.get()).to_string() + " points" } else { "~" + tldr_target_words(length.get()).to_string() + " words" } }, sm, fn() -> Int64 { pal(r).text_muted }, tabular=true)
+          })
+          let _ = headless::slider(lc, fn() -> String { "Length" }, fn() -> Double { length.get().to_double() }, min=1.0, max=5.0, step=1.0, fn(x : Double) -> Unit {
+            let l = x.round().to_int()
+            if l != length.untracked() {
+              length.set(l)
+              on_length_change(l)
+              run()
+            }
+          }, fn(sv : view::View, sl : headless::Slider) -> Unit {
+            let _ = sv.height(view::Live::Is(Some(36.0))).fills_across(view::Live::Is(true)).padding(view::Live::Is((11.0, 0.0, 11.0, 0.0))).lies_along(view::Live::Is(view::Lies::Middle))
+            let _ = sv.box(fn(track : view::View) -> Unit {
+              let _ = track.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(4.0))).radius(view::Live::Is(2.0)).ground(view::Live::By(fn() -> Int64 { pal(track).border }))
+              // The stops between the ends, under the fill.
+              let _ = track.box(fn(st : view::View) -> Unit {
+                let _ = st.over(view::Live::Is(true)).row(view::Live::Is(true))
+                for i in 1..=4 {
+                  let _ = st.box(fn(seg : view::View) -> Unit {
+                    let _ = seg.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                    if i < 4 {
+                      let _ = seg.box(fn(d : view::View) -> Unit {
+                        let _ = d.size(4.0, 4.0).margin(view::Live::Is((0.0, 0.0, -2.0, 0.0))).radius(view::Live::Is(2.0)).ground(view::Live::By(fn() -> Int64 { pal(d).text_muted }))
+                      })
+                    }
+                  })
+                }
+              })
+              let _ = track.box(fn(f : view::View) -> Unit {
+                let _ = f.width_share(view::Live::By(fn() -> Double { sl.part() })).height(view::Live::Is(Some(4.0))).radius(view::Live::Is(2.0)).ground(view::Live::By(fn() -> Int64 { if mode.get() == FullText { pal(f).text_muted } else { pal(f).foreground } }))
+              })
+              let _ = track.box(fn(th : view::View) -> Unit {
+                let _ = th.size(22.0, 22.0).shrink(view::Live::Is(0.0)).margin(view::Live::Is((-11.0, 0.0, -11.0, 0.0))).radius(view::Live::Is(11.0)).ground(view::Live::By(fn() -> Int64 { pal(th).control_thumb })).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(th).border) })).shadow(view::Live::Is((2.0, 1.0, 0x0000001FL)))
+                arc_parts::focus_outline(th, fn() -> Bool { sl.focus_shown() }, fn() -> Double { 11.0 })
+              })
+            })
+          }, value_text=fn(x : Double) -> String { "~" + tldr_target_words(x.round().to_int()).to_string() + " words" }, disabled=fn() -> Bool { mode.get() == FullText })
+        })
+      })
+    })
+    hairline(root, subtle=true)
+    // The body.
+    let _ = root.box(fn(body : view::View) -> Unit {
+      let _ = body.padding(view::Live::Is((24.0, 26.0, 24.0, 28.0)))
+      body.switch_by(fn() -> ArcTldrMode { mode.get() }, fn(b : view::View, m : ArcTldrMode) -> Unit {
+        let came = arc_parts::fades_in(b, ms=180.0)
+        let _ = b.gap(view::Live::Is(if m == FullText { 12.0 } else { 14.0 })).alpha(view::Live::By(came))
+        match m {
+          FullText =>
+          b.each(fn() -> Array[(String, String)] { article().paragraphs }, fn(p : (String, String)) -> String { p.0 }, fn(row : view::View, p : signals::Signal[(String, String)]) -> Unit {
+            let _ = words(row, fn() -> String { p.get().1 }, base, fn() -> Int64 { pal(row).foreground }, wrap=true, line=22.0)
+          })
+          ShortSummary => {
+            let _ = words(b, fn() -> String { summary.get() }, base, fn() -> Int64 { pal(b).foreground }, wrap=true, line=base * 1.6)
+          }
+          KeyPoints =>
+          b.each(fn() -> Array[(Int, ArcKeyPoint)] {
+            let out : Array[(Int, ArcKeyPoint)] = []
+            for i, p in points.get() {
+              out.push((i, p))
+            }
+            out
+          }, fn(k : (Int, ArcKeyPoint)) -> Int { k.0 }, fn(row : view::View, k : signals::Signal[(Int, ArcKeyPoint)]) -> Unit {
+            let came2 = arc_parts::fades_in(row, ms=180.0)
+            let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(12.0)).alpha(view::Live::By(came2))
+            let _ = row.box(fn(n : view::View) -> Unit {
+              let _ = n.size(22.0, 22.0).center().shrink(view::Live::Is(0.0)).radius(view::Live::Is(11.0)).ground(view::Live::By(fn() -> Int64 { pal(n).surface_muted }))
+              let _ = words(n, fn() -> String { (k.get().0 + 1).to_string() }, xs, fn() -> Int64 { pal(n).text_secondary }, weight=500, tabular=true)
+            })
+            let _ = grow_col(row, 2.0, fn(c : view::View) -> Unit {
+              let _ = words(c, fn() -> String { k.get().1.text }, base, fn() -> Int64 { pal(c).foreground }, wrap=true, line=base * 1.5)
+              let _ = chip_button(c, fn() -> String { "Jump to the paragraph" }, fn() -> Unit {
+                on_jump(k.get().1.paragraph)
+                mode.set(FullText)
+                on_mode_change(FullText)
+              }, kind=Quiet, height=28.0, small=true, icon="corner-down-right")
+            })
+          })
+        }
+        b.show(fn() -> Bool { busy.get() && m != FullText }, fn(sh : view::View) -> Unit {
+          let _ = arc_text::text_shimmer_node(sh, fn() -> String { if m == ShortSummary { "Summarizing" } else { "Finding the key points" } }, size=sm, weight=400)
+        })
+        b.show(fn() -> Bool { failure.get() != "" }, fn(e : view::View) -> Unit {
+          let _ = words(e, fn() -> String { failure.get() }, sm, fn() -> Int64 { pal(e).danger }, wrap=true)
+        })
+      })
+    })
+    // Who wrote the summary: shown once there is one.
+    folding(root, fn() -> Bool { mode.get() != FullText }, fn(fw : view::View) -> Unit {
+      hairline(fw, subtle=true)
+      let _ = mid_row(fw, 8.0, fn(foot : view::View) -> Unit {
+        let _ = foot.padding(view::Live::Is((24.0, 12.0, 24.0, 14.0)))
+        let _ = glyph(foot, model_mark, 14.0, fn() -> Int64 { if mark_ink != 0L { mark_ink } else { pal(foot).foreground } })
+        let _ = words(foot, fn() -> String { if mode.get() == FullText { "Summaries by " + model_name } else { "Written by " + model_name + " from the article" } }, xs + 0.5, fn() -> Int64 { pal(foot).text_muted }, grow=true)
+      })
+    })
+  })
+}
+
+/// `<TldrToggle article={ArcArticle::new("How we made sync faster", [...])} />`
+pub fn TldrToggle(
+  parent : view::View,
+  into article~ : view::Live[ArcArticle] = .Is(ArcArticle::new("", [])),
+  article_by? : () -> ArcArticle,
+  summarize? : (ArcTldrMode, Int, ArcTldrReply) -> Unit,
+  model_name~ : String = "Model",
+  model_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  default_mode~ : ArcTldrMode = .FullText,
+  on_mode_change~ : (ArcTldrMode) -> Unit = fn(_m : ArcTldrMode) -> Unit { () },
+  default_length~ : Int = 2,
+  on_length_change~ : (Int) -> Unit = fn(_l : Int) -> Unit { () },
+  on_complete~ : (ArcTldrMode, Int, String) -> Unit = fn(_m : ArcTldrMode, _l : Int, _t : String) -> Unit { () },
+  on_jump~ : (String) -> Unit = fn(_p : String) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  tldr_toggle_node(
+    parent,
+    arc_parts::live_getter(article, article_by),
+    summarize?=summarize,
+    model_name=model_name,
+    model_mark=model_mark,
+    mark_ink=mark_ink,
+    default_mode=default_mode,
+    on_mode_change=on_mode_change,
+    default_length=default_length,
+    on_length_change=on_length_change,
+    on_complete=on_complete,
+    on_jump=on_jump,
+    loc=loc,
+  )
+}

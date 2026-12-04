@@ -1,0 +1,778 @@
+// Parts the AI components share and no other package needs: the card they sit on, its hairlines, a line of words,
+// rows and columns, the quiet icon button and the small text button of their toolbars, the run state glyph (pending,
+// live, waiting, done, failed, skipped), a height that opens and closes, owned or controlled state, timers that wake
+// only while something runs, and the number and duration words they print.
+//
+// Focus, press, spinner, check, fades, number helpers and the async task come from `arc_parts`; buttons from
+// `arc_actions`; the shimmer from `arc_text`.
+
+import "arc_actions"
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "icons"
+import "motion"
+import "paint"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+/// Where a step of a run is.
+#derive(Eq)
+pub enum ArcRunState {
+  Pending
+  Active
+  Waiting
+  Done
+  Failed
+  Skipped
+}
+
+/// The state's lower-case name, as a screen reader is told it.
+pub fn ArcRunState::name(self : ArcRunState) -> String {
+  match self {
+    Pending => "pending"
+    Active => "running"
+    Waiting => "waiting"
+    Done => "done"
+    Failed => "failed"
+    Skipped => "skipped"
+  }
+}
+
+/// Whether the state is finished one way or another.
+pub fn ArcRunState::settled(self : ArcRunState) -> Bool {
+  match self {
+    Done | Failed | Skipped => true
+    _ => false
+  }
+}
+
+/// The palette `v` draws with now (followed).
+fn pal(v : view::View) -> arc_tokens::ArcPalette {
+  arc_tokens::tokens(v).palette
+}
+
+/// Whether `v` draws dark (followed).
+fn dark_of(v : view::View) -> Bool {
+  arc_tokens::tokens(v).dark()
+}
+
+/// Whether motion is reduced where `v` is (followed).
+fn reduced_of(v : view::View) -> Bool {
+  arc_tokens::tokens(v).motion.reduced
+}
+
+/// `c` with its alpha scaled by `a` (0..1).
+fn fade(c : Int64, a : Double) -> Int64 {
+  arc_tokens::faded(c, a)
+}
+
+/// A line (or wrapping block) of words in `parent`: `size` points, `weight`, inked by `ink`. `tabular`: digits all
+/// one width (timers, counts). `grow`: it takes the rest of a row and may shrink there (`max_lines` cuts it with an
+/// ellipsis).
+fn words(
+  parent : view::View,
+  text : () -> String,
+  size : Double,
+  ink : () -> Int64,
+  weight~ : Int = 400,
+  wrap~ : Bool = false,
+  max_lines~ : Int = 0,
+  grow~ : Bool = false,
+  alpha~ : () -> Double = fn() -> Double { 1.0 },
+  line~ : Double = 0.0,
+  tabular~ : Bool = false,
+  mono~ : Bool = false,
+) -> view::View {
+  parent.box(fn(t : view::View) -> Unit {
+    let look = view::WordsLook::of(
+      size,
+      weight=weight,
+      wrap=wrap || max_lines > 0,
+      max_lines=max_lines,
+      line=line,
+      tracking=view::Spacing::Points(if mono { 0.0 } else { size * -0.01 }),
+    )
+    if mono {
+      let _ = t.words_runs(view::Live::By(fn() -> Array[text::Run] { [text::span(text(), mono=true)] }), look=look)
+    } else {
+      let _ = t.words(view::Live::By(text), look=look)
+    }
+    let _ = t.ink(view::Live::By(ink)).alpha(view::Live::By(alpha))
+    if tabular {
+      let _ = t.words_tabular(view::Live::Is(Some(true)))
+    }
+    if grow {
+      let _ = t.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+    } else if wrap {
+      let _ = t.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+    } else {
+      let _ = t.shrink(view::Live::Is(0.0)).min_width(view::Live::Is(Some(0.0)))
+    }
+    if max_lines > 0 {
+      let _ = t.ellipsis_past(view::Live::Is(true))
+    }
+  })
+}
+
+/// A column that takes the rest of a row and lets its words wrap.
+fn grow_col(parent : view::View, gap : Double, make : (view::View) -> Unit) -> view::View {
+  parent.box(fn(c : view::View) -> Unit {
+    let _ = c
+    .grow(view::Live::Is(1.0))
+    .shrink(view::Live::Is(1.0))
+    .basis(view::Live::Is(Some(0.0)))
+    .min_width(view::Live::Is(Some(0.0)))
+    .gap(view::Live::Is(gap))
+    make(c)
+  })
+}
+
+/// A row of `gap`, its children lined up along their middles.
+fn mid_row(parent : view::View, gap : Double, make : (view::View) -> Unit) -> view::View {
+  parent.box(fn(r : view::View) -> Unit {
+    let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(gap)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+    make(r)
+  })
+}
+
+/// A column of `gap`.
+fn col(parent : view::View, gap : Double, make : (view::View) -> Unit) -> view::View {
+  parent.box(fn(c : view::View) -> Unit {
+    let _ = c.gap(view::Live::Is(gap))
+    make(c)
+  })
+}
+
+/// Empty room that takes the rest of a row.
+fn spring(parent : view::View) -> Unit {
+  let _ = parent.box(fn(s : view::View) -> Unit {
+    let _ = s.grow(view::Live::Is(1.0)).points(view::Live::Is(false))
+  })
+}
+
+/// The AI card: the surface, a hairline border, the surface radius (24 pt) and the resting shadow. `width`: its
+/// width, none to fill what holds it.
+fn ai_card(parent : view::View, make : (view::View) -> Unit, width~ : Double = 0.0, radius~ : Double = 24.0) -> view::View {
+  parent.box(fn(c : view::View) -> Unit {
+    let _ = c
+    .radius(view::Live::Is(radius))
+    .ground(view::Live::By(fn() -> Int64 { pal(c).surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(c).border) }))
+    .shadow_outside(view::Live::Is(true))
+    .shadow(view::Live::By(fn() -> (Double, Double, Int64) { arc_tokens::tokens(c).shadow_resting() }))
+    .shrink(view::Live::Is(0.0))
+    if width > 0.0 {
+      let _ = c.width(view::Live::Is(Some(width))).max_width(view::Live::Is(Some(width)))
+    } else {
+      let _ = c.fills_across(view::Live::Is(true))
+    }
+    make(c)
+  })
+}
+
+/// A hairline across what holds it, in the border colour (`subtle`: the subtle border).
+fn hairline(parent : view::View, subtle~ : Bool = false, inset~ : Double = 0.0) -> Unit {
+  let _ = parent.box(fn(l : view::View) -> Unit {
+    let _ = l
+    .margin(view::Live::Is((inset, 0.0, inset, 0.0)))
+    .height(view::Live::Is(Some(1.0)))
+    .shrink(view::Live::Is(0.0))
+    .fills_across(view::Live::Is(true))
+    .points(view::Live::Is(false))
+    .ground(view::Live::By(fn() -> Int64 { if subtle { pal(l).border_subtle } else { pal(l).border } }))
+  })
+}
+
+/// An icon of `invar/icons` or a drawn AI glyph (`glyphs.pion`), `size` across.
+fn glyph(parent : view::View, name : String, size : Double, ink : () -> Int64, stroke~ : Double = 1.75) -> view::View {
+  glyph_node(parent, name, size, ink, stroke=stroke)
+}
+
+/// A disk `size` across drawn as vector strokes: filled with `fill`, ringed `edge_w` wide in `edge` (0: none).
+fn disk_lines(size : Double, fill : Int64, edge_w~ : Double = 0.0, edge~ : Int64 = 0L) -> Array[paint::Line] {
+  let c = size * 0.5
+  let r = c
+  let out : Array[paint::Line] = []
+  if (fill & 0xFFL) != 0L && r > 0.0 {
+    out.push(paint::line(paint::arc(c, c, r * 0.5, from=0.0, sweep=arc_parts::tau), width=r, color=fill))
+  }
+  if edge_w > 0.0 && (edge & 0xFFL) != 0L {
+    out.push(paint::line(paint::arc(c, c, r - edge_w * 0.5, from=0.0, sweep=arc_parts::tau), width=edge_w, color=edge))
+  }
+  out
+}
+
+/// A round quiet icon button: a 36 pt target, a `glyph_size` icon in the muted ink (the foreground while `on`), a
+/// `disk` pt ground drawn on hover, press and while `on`, the keyboard's focus outline round that ground.
+fn icon_button(
+  parent : view::View,
+  icon : () -> String,
+  label : () -> String,
+  on_press : () -> Unit,
+  disk~ : Double = 30.0,
+  glyph_size~ : Double = 16.0,
+  on~ : () -> Bool = fn() -> Bool { false },
+  ink? : (view::View) -> Int64,
+  off~ : () -> Bool = fn() -> Bool { false },
+  pressed_state? : () -> Bool,
+) -> view::View {
+  let look = fn(v : view::View, hovered : () -> Bool, pressed : () -> Bool, focus : () -> Bool) -> Unit {
+    arc_parts::press_scale(v, fn() -> Bool { !off() }, deeper=true)
+    let _ = v.size(arc_parts::hit_least, arc_parts::hit_least).shrink(view::Live::Is(0.0)).center()
+    let _ = v.box(fn(face : view::View) -> Unit {
+      let _ = face
+      .size(disk, disk)
+      .shrink(view::Live::Is(0.0))
+      .center()
+      .points(view::Live::Is(false))
+      .radius(view::Live::Is(disk * 0.5))
+      .ground(view::Live::By(fn() -> Int64 {
+        if off() { 0L } else if on() || pressed() { pal(face).surface_muted } else if hovered() { fade(pal(face).surface_muted, 0.7) } else { 0L }
+      }))
+      .alpha(view::Live::By(fn() -> Double { if off() { 0.45 } else { 1.0 } }))
+      // One node per icon name: the icon is made again as the name changes.
+      face.switch_by(icon, fn(g : view::View, name : String) -> Unit {
+        let _ = glyph(g, name, glyph_size, fn() -> Int64 {
+          match ink {
+            Some(f) => f(g)
+            None => if on() || hovered() { pal(g).foreground } else { pal(g).text_secondary }
+          }
+        })
+      })
+      arc_parts::focus_outline(face, focus, fn() -> Double { disk * 0.5 })
+    })
+  }
+  match pressed_state {
+    Some(st) =>
+    headless::toggle(
+      parent,
+      headless::ToggleKind::Button,
+      label,
+      st,
+      fn(_on : Bool) -> Unit { on_press() },
+      fn(v : view::View, t : headless::Toggle) -> Unit {
+        look(v, fn() -> Bool { t.hovered() }, fn() -> Bool { t.pressed() }, fn() -> Bool { t.focus_shown() })
+      },
+      disabled=off,
+    )
+    None =>
+    headless::button(
+      parent,
+      label,
+      fn(_v : view::View) -> Unit { on_press() },
+      fn(v : view::View, b : headless::Button) -> Unit {
+        look(v, fn() -> Bool { b.hovered() }, fn() -> Bool { b.pressed() }, fn() -> Bool { b.focus_shown() })
+      },
+      disabled=off,
+    )
+  }
+}
+
+/// How a small text button reads.
+#derive(Eq)
+enum Chip {
+  /// The foreground filled (the one main action).
+  Solid
+  /// Surface inside the border.
+  Outline
+  /// Bare, the secondary ink; the muted surface on hover.
+  Quiet
+  /// Filled in the border grey, no edge; darker on hover.
+  Soft
+  /// The accent filled.
+  Accent
+  /// The danger ink inside the border.
+  Danger
+}
+
+/// A small text button (Arc's button at its small size, 32 pt in a 36 pt target), optionally with a leading icon.
+/// `height`: the visual's height (the target is never less than 36 pt); `said`: the name read out when it differs from the
+/// visible label.
+fn chip_button(
+  parent : view::View,
+  label : () -> String,
+  on_press : () -> Unit,
+  kind~ : Chip = Outline,
+  icon~ : String = "",
+  height~ : Double = 32.0,
+  icon_only~ : Bool = false,
+  off~ : () -> Bool = fn() -> Bool { false },
+  grow~ : Bool = false,
+  pill~ : Bool = false,
+  corner? : Double,
+  icon_by? : () -> String,
+  small~ : Bool = false,
+  said? : () -> String,
+) -> view::View {
+  headless::button(
+    parent,
+    match said {
+      Some(f) => f
+      None => label
+    },
+    fn(_v : view::View) -> Unit { on_press() },
+    fn(v : view::View, b : headless::Button) -> Unit {
+      arc_parts::press_scale(v, fn() -> Bool { !off() })
+      let radius = fn() -> Double { if corner is Some(c) { c } else if pill { height * 0.5 } else { arc_parts::dmin(arc_tokens::tokens(v).scale.radius_control - 2.0, height * 0.5) } }
+      let paint = fn() -> arc_actions::ButtonPaint {
+        let p = pal(v)
+        let hov = b.hovered()
+        match kind {
+          Solid => arc_actions::button_paint(p, arc_actions::ArcButtonVariant::Primary, hov, off())
+          Outline => arc_actions::button_paint(p, arc_actions::ArcButtonVariant::Secondary, hov, off())
+          Quiet => arc_actions::button_paint(p, arc_actions::ArcButtonVariant::Ghost, hov, off())
+          Danger => arc_actions::button_paint(p, arc_actions::ArcButtonVariant::Danger, hov, off())
+          Soft => {
+            let g = if hov && !off() { p.control_track } else { p.border }
+            arc_actions::ButtonPaint::{ ground: g, edge: (0.0, g), ink: p.foreground, alpha: if off() { 0.5 } else { 1.0 } }
+          }
+          Accent => {
+            let g = if off() { fade(p.accent, 0.5) } else if hov { arc_tokens::mix(p.accent, 0.9, p.background) } else { p.accent }
+            arc_actions::ButtonPaint::{ ground: g, edge: (1.0, g), ink: p.accent_foreground, alpha: 1.0 }
+          }
+        }
+      }
+      let _ = v
+      .min_width(view::Live::Is(Some(arc_parts::hit_least)))
+      .height(view::Live::Is(Some(arc_parts::dmax(arc_parts::hit_least, height))))
+      .shrink(view::Live::Is(0.0))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      if grow {
+        let _ = v.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0)))
+      }
+      let _ = v.box(fn(face : view::View) -> Unit {
+        let _ = face
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .lies_along(view::Live::Is(view::Lies::Middle))
+        .gap(view::Live::Is(6.0))
+        .height(view::Live::Is(Some(height)))
+        .padding(view::Live::Is(if icon_only { (0.0, 0.0, 0.0, 0.0) } else if small { (10.0, 0.0, 10.0, 0.0) } else { (12.0, 0.0, 12.0, 0.0) }))
+        .radius(view::Live::By(radius))
+        .ground(view::Live::By(fn() -> Int64 { paint().ground }))
+        .edge(view::Live::By(fn() -> (Double, Int64) { paint().edge }))
+        .points(view::Live::Is(false))
+        if icon_only {
+          let _ = face.width(view::Live::Is(Some(height)))
+        }
+        if grow {
+          let _ = face.fills_across(view::Live::Is(true))
+        }
+        match icon_by {
+          Some(f) =>
+          face.switch_by(f, fn(g : view::View, name : String) -> Unit {
+            let _ = g.shrink(view::Live::Is(0.0))
+            if name != "" {
+              let _ = glyph(g, name, 16.0, fn() -> Int64 { paint().ink })
+            }
+          })
+          None =>
+          if icon != "" {
+            let _ = glyph(face, icon, 16.0, fn() -> Int64 { paint().ink })
+          }
+        }
+        if !icon_only {
+          let sc = arc_parts::tokens_now(face).scale
+          let _ = words(face, label, if small { sc.text_xs } else { sc.text_sm }, fn() -> Int64 { paint().ink }, weight=500)
+        }
+        arc_parts::focus_outline(face, fn() -> Bool { b.focus_shown() }, radius)
+      })
+    },
+    disabled=off,
+  )
+}
+
+/// The glyph of a run state `size` across: a hollow ring (pending), a turning arc (active: read from the clock only
+/// then, and slower where motion is reduced), a filled accent dot (waiting), a check in a success ring (done), a cross
+/// (failed) and a dash (skipped).
+fn state_glyph(parent : view::View, state : () -> ArcRunState, size~ : Double = 16.0) -> view::View {
+  parent.box(fn(g : view::View) -> Unit {
+    let _ = g.size(size, size).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+    g.switch_by(state, fn(s : view::View, st : ArcRunState) -> Unit {
+      let _ = s.size(size, size).over(view::Live::Is(true))
+      let c = size * 0.5
+      match st {
+        Active => {
+          let _ = s.lines(view::Live::By(fn() -> Array[paint::Line] {
+            [
+              paint::line(paint::arc(c, c, c - 1.25, from=0.0, sweep=arc_parts::tau), width=1.5, color=pal(s).border),
+              paint::line(paint::arc(c, c, c - 1.25, from=0.0, sweep=arc_parts::tau * 0.28), width=1.5, color=pal(s).foreground),
+            ]
+          }))
+          .turn(view::Live::By(fn() -> Double {
+            let period = if reduced_of(s) { 2400.0 } else { 900.0 }
+            s.cycle(period) * arc_parts::tau
+          }))
+        }
+        Waiting => {
+          let _ = s.lines(view::Live::By(fn() -> Array[paint::Line] {
+            let out = disk_lines(size, fade(pal(s).accent, 0.18))
+            out.push(paint::line(paint::arc(c, c, size * 0.15, from=0.0, sweep=arc_parts::tau), width=size * 0.3, color=pal(s).accent))
+            out
+          }))
+        }
+        Done => {
+          let _ = s.lines(view::Live::By(fn() -> Array[paint::Line] { disk_lines(size, pal(s).success) }))
+          let _ = arc_parts::check_mark(s, size, fn() -> Int64 { arc_parts::ink_on(pal(s).success) }, fn() -> Double { 1.0 }, width=2.6)
+        }
+        Failed => {
+          let _ = s.lines(view::Live::By(fn() -> Array[paint::Line] {
+            let k = size / 16.0
+            let ink = arc_parts::ink_on(pal(s).danger)
+            let out = disk_lines(size, pal(s).danger)
+            out.push(paint::line([(5.5 * k, 5.5 * k), (10.5 * k, 10.5 * k)], width=1.6, color=ink))
+            out.push(paint::line([(10.5 * k, 5.5 * k), (5.5 * k, 10.5 * k)], width=1.6, color=ink))
+            out
+          }))
+        }
+        Skipped => {
+          let _ = s.lines(view::Live::By(fn() -> Array[paint::Line] {
+            let k = size / 16.0
+            let out = disk_lines(size, 0L, edge_w=1.5, edge=pal(s).border_strong)
+            out.push(paint::line([(5.5 * k, c), (10.5 * k, c)], width=1.5, color=pal(s).text_muted))
+            out
+          }))
+        }
+        Pending => {
+          let _ = s.lines(view::Live::By(fn() -> Array[paint::Line] { disk_lines(size, 0L, edge_w=1.5, edge=pal(s).border_strong) }))
+        }
+      }
+    })
+  })
+}
+
+/// A value and its setter: the owner's (`by` given: the setter only tells `on_change`, the value is the owner's to
+/// move) or kept here from `start`.
+fn owned_state[T : Eq](by : Option[() -> T], start : T, on_change : (T) -> Unit) -> (() -> T, (T) -> Unit) {
+  let own = signals::signal(
+    match by {
+      Some(f) => signals::untracked(f)
+      None => start
+    },
+  )
+  let get = match by {
+    Some(f) => f
+    None => fn() -> T { own.get() }
+  }
+  let set = fn(x : T) -> Unit {
+    let was = signals::untracked(get)
+    if by is None {
+      own.set(x)
+    }
+    if was != x {
+      on_change(x)
+    }
+  }
+  (get, set)
+}
+
+/// A height that opens and closes with `open`: 1 open, 0 closed, on the smooth spring (at once where motion is
+/// reduced).
+struct Fold {
+  way : motion::NodeWay
+}
+
+fn fold(v : view::View, open : () -> Bool) -> Fold {
+  let f = Fold::{ way: motion::NodeWay::new(if signals::untracked(open) { 1.0 } else { 0.0 }) }
+  v.reacts(
+    open,
+    fn(now : Bool) -> Unit {
+      let m = arc_parts::tokens_now(v).motion
+      if m.reduced { f.way.put(if now { 1.0 } else { 0.0 }) } else { f.way.go(v, if now { 1.0 } else { 0.0 }, m.smooth) }
+    },
+    at_start=false,
+  )
+  f
+}
+
+/// How open it is as `v` is drawn (followed).
+fn Fold::share(self : Fold, v : view::View) -> Double {
+  arc_parts::clamp01(self.way.shown(v))
+}
+
+/// Whether it is moving or closed (what it holds must be clipped then).
+fn Fold::moving(self : Fold, v : view::View) -> Bool {
+  self.way.goes(v) || self.share(v) < 1.0
+}
+
+/// What `make` builds in `parent` while `open`: it opens and closes on the fold, clipping only while it moves (a
+/// focus outline inside shows whole at rest), and is made only while it shows.
+/// `gap`: the gap of the column it stands in, closed with it (so nothing jumps as it goes).
+fn folding(parent : view::View, open : () -> Bool, make : (view::View) -> Unit, gap~ : Double = 0.0) -> Unit {
+  let f = fold(parent, open)
+  parent.show(fn() -> Bool { open() || f.share(parent) > 0.0 || f.way.goes(parent) }, fn(room : view::View) -> Unit {
+    if gap > 0.0 {
+      let _ = room.margin(view::Live::By(fn() -> (Double, Double, Double, Double) { (0.0, -gap * (1.0 - f.share(room)), 0.0, 0.0) }))
+    }
+    let _ = room
+    .opens(view::Live::By(fn() -> Option[Double] { if f.moving(room) { Some(f.share(room)) } else { None } }))
+    .clips(view::Live::By(fn() -> Bool { f.moving(room) }))
+    .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(f.share(room) * 1.4 - 0.2) }))
+    .hides(view::Live::By(fn() -> Bool { !open() }))
+    let _ = room.box(fn(inner : view::View) -> Unit {
+      let _ = inner.shrink(view::Live::Is(0.0))
+      make(inner)
+    })
+  })
+}
+
+/// Run `f` `ms` after now on `v`'s timeline; the answer calls it off.
+fn after(v : view::View, ms : Double, f : () -> Unit) -> () -> Unit {
+  v.at_moment(v.cause_at() + arc_parts::dmax(ms, 0.0), f)
+}
+
+/// A clock that wakes every `step` ms while `live` (and never otherwise): the answer reads `clock()` as of its last
+/// wake (followed). What it shows changes four times a second at most and nothing reads the frame clock.
+fn ticking(v : view::View, live : () -> Bool, clock : () -> Double, step~ : Double = 250.0) -> () -> Double {
+  let now = signals::signal(signals::untracked(clock))
+  let wake : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+  let tick : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+  tick.v = fn() -> Unit {
+    (wake.v)()
+    wake.v = fn() -> Unit { () }
+    now.set(signals::untracked(clock))
+    if signals::untracked(live) {
+      wake.v = after(v, step, fn() -> Unit { (tick.v)() })
+    }
+  }
+  v.reacts(live, fn(_on : Bool) -> Unit { (tick.v)() })
+  let _ = v.owns(fn() -> Unit { (wake.v)() })
+  fn() -> Double { now.get() }
+}
+
+/// A whole number with `decimals` digits after the point (`12.5`, `3`).
+fn fixed(x : Double, decimals : Int) -> String {
+  if decimals <= 0 {
+    return x.round().to_int64().to_string()
+  }
+  let mut k = 1.0
+  for _i in 0..<decimals {
+    k = k * 10.0
+  }
+  let neg = x < 0.0
+  let n = (if neg { -x } else { x } * k).round().to_int64()
+  let whole = n / k.to_int64()
+  let frac = (n % k.to_int64()).to_string()
+  let mut pad = ""
+  for _i in 0..<(decimals - frac.length()) {
+    pad = pad + "0"
+  }
+  (if neg && n != 0L { "-" } else { "" }) + whole.to_string() + "." + pad + frac
+}
+
+/// `n` with two digits (`07`).
+fn two(n : Int) -> String {
+  if n < 10 { "0" + n.to_string() } else { n.to_string() }
+}
+
+/// A whole number with thousands grouped (`12,480`).
+fn grouped(n : Int64) -> String {
+  let neg = n < 0L
+  let s = (if neg { -n } else { n }).to_string()
+  let sb = StringBuilder::new()
+  let len = s.length()
+  for i in 0..<len {
+    if i > 0 && (len - i) % 3 == 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(s.slice(i, i + 1))
+  }
+  (if neg { "-" } else { "" }) + sb.to_string()
+}
+
+/// A short duration: `840ms`, `1.9s`, `42s`, `1m 12s`, `1h 4m`.
+pub fn duration_text(ms : Double) -> String {
+  if ms < 1000.0 {
+    return fixed(arc_parts::dmax(ms, 0.0), 0) + "ms"
+  }
+  let s = ms / 1000.0
+  if s < 10.0 {
+    return fixed(s, 1) + "s"
+  }
+  let whole = s.floor().to_int()
+  if whole < 60 {
+    return whole.to_string() + "s"
+  }
+  let m = whole / 60
+  if m < 60 {
+    return m.to_string() + "m " + (whole % 60).to_string() + "s"
+  }
+  (m / 60).to_string() + "h " + (m % 60).to_string() + "m"
+}
+
+/// A running timer: `0:42`, `12:03`, `1:02:03`.
+pub fn clock_text(ms : Double) -> String {
+  let whole = (arc_parts::dmax(ms, 0.0) / 1000.0).floor().to_int()
+  let h = whole / 3600
+  let m = whole / 60 % 60
+  let s = whole % 60
+  if h > 0 { h.to_string() + ":" + two(m) + ":" + two(s) } else { m.to_string() + ":" + two(s) }
+}
+
+/// A duration as it is read out: `14 seconds`, `1 minute 12 seconds`.
+pub fn spoken_duration(ms : Double) -> String {
+  let whole = (arc_parts::dmax(ms, 0.0) / 1000.0).round().to_int()
+  let plural = fn(n : Int, one : String) -> String { n.to_string() + " " + one + (if n == 1 { "" } else { "s" }) }
+  if whole < 60 {
+    plural(whole, "second")
+  } else if whole % 60 == 0 {
+    plural(whole / 60, "minute")
+  } else {
+    plural(whole / 60, "minute") + " " + plural(whole % 60, "second")
+  }
+}
+
+/// A token count as it is printed: `850`, `12.4k`, `1.2M`.
+pub fn tokens_text(n : Double) -> String {
+  if n < 1000.0 {
+    fixed(n, 0)
+  } else if n < 1000000.0 {
+    let k = n / 1000.0
+    let s = fixed(k, if k < 100.0 { 1 } else { 0 })
+    trim_zero(s) + "k"
+  } else {
+    trim_zero(fixed(n / 1000000.0, 1)) + "M"
+  }
+}
+
+/// `12.0` -> `12`.
+fn trim_zero(s : String) -> String {
+  if s.length() > 2 && s.slice(s.length() - 2, s.length()) == ".0" { s.slice(0, s.length() - 2) } else { s }
+}
+
+/// Dollars: `$0.0042` under a cent, `$1.24` otherwise.
+pub fn money_text(x : Double) -> String {
+  if x > 0.0 && x < 0.01 {
+    "$" + fixed(x, 4)
+  } else {
+    let n = (x * 100.0).round().to_int64()
+    "$" + grouped(n / 100L) + "." + two((n % 100L).to_int())
+  }
+}
+
+/// A count in tabular figures that changes in place: as wide as `widest()` is set, its figures at its end, so nothing
+/// beside it moves as it counts.
+fn reserved(parent : view::View, widest : () -> String, text : () -> String, size : Double, weight~ : Int = 400, ink? : (view::View) -> Int64) -> Unit {
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b
+    .width(view::Live::By(fn() -> Option[Double] { Some(arc_parts::text_w(widest(), size, weight=weight, tracking=size * -0.01) + 1.0) }))
+    .lines_up(view::Live::Is(Some(view::Along::End)))
+    .shrink(view::Live::Is(0.0))
+    let _ = words(b, text, size, fn() -> Int64 {
+      match ink {
+        Some(f) => f(b)
+        None => pal(b).foreground
+      }
+    }, weight=weight, tabular=true)
+  })
+}
+
+/// One choice of a select menu: its id, name, quiet meta on the right and an optional icon (and its ink, 0: the
+/// foreground).
+#derive(Eq)
+struct Choice {
+  id : String
+  name : String
+  meta : String
+  icon : String
+  ink : Int64
+}
+
+fn choice(id : String, name : String, meta~ : String = "", icon~ : String = "", ink~ : Int64 = 0L) -> Choice {
+  Choice::{ id, name, meta, icon, ink }
+}
+
+/// A select menu: a trigger made by `trigger` (given its node, whether it is open, hovered and keyboard-focused) that
+/// opens a floating list of `choices` on the window's root (Arrow up / down move, Enter picks, Escape and a press
+/// outside close it, the focus goes back to the trigger); the picked one carries a check.
+fn select_menu(
+  parent : view::View,
+  label : () -> String,
+  choices : () -> Array[Choice],
+  selected : () -> String,
+  on_pick : (String) -> Unit,
+  trigger : (view::View, () -> Bool, headless::Disclosure) -> Unit,
+  align~ : view::Along = view::Along::End,
+  min_w~ : Double = 220.0,
+) -> view::View {
+  let open = signals::signal(false)
+  let pop = headless::Popover::new(fn() -> Bool { open.get() }, fn(o : Bool) -> Unit { open.set(o) })
+  parent.box(fn(wrap : view::View) -> Unit {
+    let _ = wrap.shrink(view::Live::Is(0.0))
+    let _ = pop.trigger(wrap, label, fn(v : view::View, d : headless::Disclosure) -> Unit { trigger(v, fn() -> Bool { open.get() }, d) })
+    let mut host = wrap
+    while true {
+      match host.parent() {
+        Some(p) => host = p
+        None => break
+      }
+    }
+    pop.layer(host, label, fn(panel : view::View, opener : Option[view::View]) -> Unit {
+      arc_tokens::provide_tokens(panel, tokens_by=fn() -> arc_tokens::ArcTokens { arc_tokens::tokens(wrap) })
+      let shown = arc_parts::fades_in(panel, ms=150.0)
+      let a = arc_parts::float_surface(panel, shown, fn() -> Double { arc_tokens::tokens(panel).scale.radius_panel })
+      let _ = panel.float_beside(opener, side=view::Side::Bottom, along=align, offset=6.0, padding=8.0)
+      let _ = panel
+      .min_width(view::Live::Is(Some(min_w)))
+      .padding(view::Live::Is((5.0, 5.0, 5.0, 5.0)))
+      .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Menu, label=label())) }))
+      let rove = headless::RovingFocus::new(axis=headless::GroupAxis::Vertical, roving=true, wraps=true)
+      let _ = panel.on_key(fn(k : view::Key) -> Bool {
+        // (keys stay with their control)
+        if !signals::untracked(fn() -> Bool { arc_parts::focus_in(panel) }) {
+          return false
+        }
+        rove.step(k.code) is Some(_)
+      })
+      for c in signals::untracked(choices) {
+        let _ = headless::button(panel, fn() -> String { c.name + (if c.meta == "" { "" } else { ", " + c.meta }) }, fn(_v : view::View) -> Unit {
+          on_pick(c.id)
+          open.set(false)
+        }, fn(v : view::View, b : headless::Button) -> Unit {
+          let lit = fn() -> Bool { b.hovered() || b.focus_shown() || v.focused() }
+          let _ = v
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(10.0))
+          .min_height(view::Live::Is(Some(38.0)))
+          .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
+          .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(v).scale.radius_panel - 5.0 }))
+          .alpha(view::Live::By(a))
+          .ground(view::Live::By(fn() -> Int64 { if lit() { pal(v).surface_muted } else { 0L } }))
+          if c.icon != "" {
+            let _ = glyph(v, c.icon, 16.0, fn() -> Int64 { if c.ink != 0L { c.ink } else { pal(v).foreground } })
+          }
+          let _ = words(v, fn() -> String { c.name }, arc_parts::tokens_now(v).scale.text_sm, fn() -> Int64 { pal(v).foreground }, weight=500, grow=true, max_lines=1)
+          let _ = words(v, fn() -> String { c.meta }, arc_parts::tokens_now(v).scale.text_sm, fn() -> Int64 { pal(v).text_muted }, tabular=true)
+          let _ = v.box(fn(ck : view::View) -> Unit {
+            let _ = ck.size(16.0, 16.0).shrink(view::Live::Is(0.0)).alpha(view::Live::By(fn() -> Double { if selected() == c.id { 1.0 } else { 0.0 } }))
+            let _ = arc_parts::check_mark(ck, 15.0, fn() -> Int64 { pal(ck).accent }, fn() -> Double { 1.0 })
+          })
+          rove.add(v, preferred=fn() -> Bool { selected() == c.id })
+        })
+      }
+      let _ = rove.focus_stop(visible=false)
+    })
+  })
+}
+
+/// Where `sub` first stands in `s`, if it does.
+fn index_of(s : String, sub : String) -> Option[Int] {
+  let n = s.length()
+  let m = sub.length()
+  if m == 0 {
+    return Some(0)
+  }
+  let mut i = 0
+  while i + m <= n {
+    if s.slice(i, i + m) == sub {
+      return Some(i)
+    }
+    i = i + 1
+  }
+  None
+}

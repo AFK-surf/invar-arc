@@ -1,0 +1,464 @@
+// SourceCards and SourceCitation: the cited sources under an AI answer. Each card shows the site's mark (a lettered
+// disc unless a mark is given), its domain, the citation number and a two-line title; past `max` the rest collapse
+// into a stack of overlapping marks ("+4 more") that opens them all, as "Show all 7" does. While searching, cards fill
+// reserved slots under "Searching 3 of 7" so the row never shifts; done reads "7 sources · 2.1s"; a failed search
+// keeps what arrived and offers Retry. Hovering or focusing a card lifts a preview with the passage. An inline
+// SourceCitation ([n]) highlights its card for 2.6 s (opening the stack where it must) and turns accent with it.
+
+import "arc_parts"
+import "arc_text"
+import "arc_tokens"
+import "headless"
+import "hostapi"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// One cited source.
+#derive(Eq)
+pub struct ArcSource {
+  pub id : String
+  pub title : String
+  pub url : String
+  pub site : String
+  pub snippet : String
+  pub published : String
+  pub mark : String
+}
+
+/// A source `title` at `url`.
+pub fn ArcSource::new(
+  title : String,
+  url : String,
+  site~ : String = "",
+  snippet~ : String = "",
+  published~ : String = "",
+  mark~ : String = "",
+  id~ : String = "",
+) -> ArcSource {
+  ArcSource::{ id: if id == "" { url } else { id }, title, url, site, snippet, published, mark }
+}
+
+/// The host of `url` without its scheme and `www.` (`stripe.com`).
+pub fn source_domain(url : String) -> String {
+  let n = url.length()
+  let mut start = 0
+  for i in 0..<(n - 2) {
+    if url.code_unit_at(i) == 58 && url.code_unit_at(i + 1) == 47 && url.code_unit_at(i + 2) == 47 {
+      start = i + 3
+      break
+    }
+  }
+  let mut end = n
+  for i in start..<n {
+    if url.code_unit_at(i) == 47 {
+      end = i
+      break
+    }
+  }
+  let s = url.slice(start, end)
+  if s.length() > 4 && s.slice(0, 4) == "www." { s.slice(4, s.length()) } else { s }
+}
+
+/// How a search for sources stands.
+#derive(Eq)
+pub enum ArcSearchStatus {
+  Searching
+  Found
+  SearchFailed
+}
+
+/// What links a SourceCards to the SourceCitations in its answer: the highlighted number and whether the stack is
+/// open.
+pub struct ArcSourceLink {
+  lit : signals::Signal[Int]
+  open : signals::Signal[Bool]
+  max : signals::Ref[Int]
+  due : signals::Ref[() -> Unit]
+}
+
+/// A new link (nothing highlighted, the stack closed).
+pub fn ArcSourceLink::new() -> ArcSourceLink {
+  ArcSourceLink::{ lit: signals::signal(0), open: signals::signal(false), max: ui::ref_new(3), due: ui::ref_new(fn() -> Unit { () }) }
+}
+
+/// The highlighted source number (1-based, 0: none).
+pub fn ArcSourceLink::highlighted(self : ArcSourceLink) -> Int {
+  self.lit.get()
+}
+
+/// Highlight source `n` on `v`'s timeline for 2.6 s, opening the stack where it lies there.
+pub fn ArcSourceLink::cite(self : ArcSourceLink, v : view::View, n : Int) -> Unit {
+  (self.due.v)()
+  self.lit.set(n)
+  if n > self.max.v {
+    self.open.set(true)
+  }
+  self.due.v = after(v, 2600.0, fn() -> Unit { self.lit.set(0) })
+}
+
+/// The first letter of a domain, upper case (a lettered disc's mark).
+fn domain_letter(d : String) -> String {
+  if d.length() == 0 {
+    return "?"
+  }
+  let c = d.code_unit_at(0)
+  let up = if c >= 97 && c <= 122 { c - 32 } else { c }
+  let sb = StringBuilder::new()
+  sb.write_char(up.unsafe_to_char())
+  sb.to_string()
+}
+
+/// A source's mark `size` across: its glyph, or its domain's letter on a disc.
+fn source_mark(parent : view::View, s : ArcSource, size : Double) -> Unit {
+  let _ = parent.box(fn(m : view::View) -> Unit {
+    let _ = m.size(size, size).center().shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+    if s.mark != "" {
+      let _ = glyph(m, s.mark, size, fn() -> Int64 { pal(m).foreground })
+    } else {
+      let _ = m.radius(view::Live::Is(size * 0.5)).ground(view::Live::By(fn() -> Int64 { pal(m).surface_muted }))
+      let _ = words(m, fn() -> String { domain_letter(source_domain(s.url)) }, size * 0.64, fn() -> Int64 { pal(m).text_secondary }, weight=600)
+    }
+  })
+}
+
+/// The number chip of a source (18 pt, 11 pt figures): accent while highlighted.
+fn number_chip(parent : view::View, n : () -> Int, lit : () -> Bool) -> view::View {
+  parent.box(fn(c : view::View) -> Unit {
+    let _ = c
+    .min_width(view::Live::Is(Some(18.0)))
+    .height(view::Live::Is(Some(18.0)))
+    .padding(view::Live::Is((5.0, 0.0, 5.0, 0.0)))
+    .center()
+    .shrink(view::Live::Is(0.0))
+    .radius(view::Live::Is(6.0))
+    .points(view::Live::Is(false))
+    .ground(view::Live::By(fn() -> Int64 { if lit() { pal(c).accent_subtle } else { pal(c).surface_muted } }))
+    let _ = words(c, fn() -> String { n().to_string() }, 11.0, fn() -> Int64 { if lit() { pal(c).accent } else { pal(c).text_secondary } }, weight=500, tabular=true)
+  })
+}
+
+/// Source cards in `parent`.
+pub fn source_cards_node(
+  parent : view::View,
+  sources : () -> Array[ArcSource],
+  status~ : () -> ArcSearchStatus = fn() -> ArcSearchStatus { Found },
+  total~ : () -> Int = fn() -> Int { 0 },
+  query~ : () -> String = fn() -> String { "" },
+  duration_ms~ : () -> Double = fn() -> Double { 0.0 },
+  max~ : Int = 3,
+  link~ : ArcSourceLink = ArcSourceLink::new(),
+  on_source_click? : (ArcSource, Int) -> Unit,
+  on_retry? : () -> Unit,
+  error~ : () -> String = fn() -> String { "" },
+  hide_status~ : Bool = false,
+  answer? : (view::View) -> Unit,
+  label~ : String = "Sources",
+  loc~ : String = "",
+) -> view::View {
+  link.max.v = max
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let _ = root.owns(fn() -> Unit { (link.due.v)() })
+    let sm = arc_parts::tokens_now(root).scale.text_sm
+    let xs = arc_parts::tokens_now(root).scale.text_xs
+    let n_all = fn() -> Int { sources().length() }
+    let _ = root.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+    // The status line, and Show all.
+    if !hide_status {
+      let _ = mid_row(root, 8.0, fn(line : view::View) -> Unit {
+        let _ = line.min_height(view::Live::Is(Some(36.0))).margin(view::Live::Is((0.0, -8.0, 0.0, 8.0)))
+        let _ = line.says(view::Live::By(fn() -> Option[view::Said] {
+          let text = match status() {
+            Searching => "Searching " + n_all().to_string() + " of " + total().to_string()
+            Found => if n_all() == 0 { "No sources found" } else { n_all().to_string() + " sources" }
+            SearchFailed => "Search failed"
+          }
+          Some(view::said(view::Role::Status, label=text))
+        }))
+        line.switch_by(fn() -> (ArcSearchStatus, Bool) { (status(), n_all() == 0) }, fn(ic : view::View, k : (ArcSearchStatus, Bool)) -> Unit {
+          let _ = ic.size(14.0, 14.0).center().shrink(view::Live::Is(0.0))
+          match k.0 {
+            Searching => { let _ = arc_parts::spinner(ic, 14.0, fn() -> Int64 { pal(ic).text_muted }) }
+            SearchFailed => { let _ = glyph(ic, "alert-circle", 14.0, fn() -> Int64 { pal(ic).danger }) }
+            Found => { let _ = glyph(ic, if k.1 { "search" } else { "globe" }, 14.0, fn() -> Int64 { if k.1 { pal(ic).text_muted } else { pal(ic).text_secondary } }) }
+          }
+        })
+        let _ = line.box(fn(t : view::View) -> Unit {
+          let _ = t.row(view::Live::Is(true)).gap(view::Live::Is(4.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+          t.switch_by(status, fn(w : view::View, st : ArcSearchStatus) -> Unit {
+            let _ = w.row(view::Live::Is(true)).gap(view::Live::Is(4.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).min_width(view::Live::Is(Some(0.0)))
+            match st {
+              Searching => {
+                let _ = arc_text::text_shimmer_node(w, fn() -> String { "Searching" }, size=sm, weight=400)
+                let _ = words(w, fn() -> String { n_all().to_string() + " of " + total().to_string() }, sm, fn() -> Int64 { pal(w).text_secondary }, tabular=true)
+                let _ = words(w, query, sm, fn() -> Int64 { pal(w).text_muted }, grow=true, max_lines=1)
+              }
+              Found => {
+                let _ = words(w, fn() -> String { if n_all() == 0 { "No sources found" } else { n_all().to_string() + " sources" } }, sm, fn() -> Int64 { pal(w).foreground }, tabular=true)
+                let _ = words(w, fn() -> String { if n_all() > 0 && duration_ms() > 0.0 { "· " + duration_text(duration_ms()) } else if n_all() == 0 { query() } else { "" } }, sm, fn() -> Int64 {
+                  pal(w).text_muted
+                }, grow=true, max_lines=1)
+              }
+              SearchFailed => {
+                let _ = words(w, fn() -> String { "Search failed" }, sm, fn() -> Int64 { pal(w).foreground })
+                let _ = words(w, error, sm, fn() -> Int64 { pal(w).text_muted }, grow=true, max_lines=1)
+              }
+            }
+          })
+        })
+        match on_retry {
+          Some(f) => line.show(fn() -> Bool { status() == SearchFailed || status() == Found && n_all() == 0 }, fn(r : view::View) -> Unit {
+            let _ = chip_button(r, fn() -> String { if status() == SearchFailed { "Retry" } else { "Search again" } }, f, kind=Quiet, height=28.0, corner=10.0)
+          })
+          None => ()
+        }
+        line.show(fn() -> Bool { n_all() > max + 1 }, fn(sa : view::View) -> Unit {
+          let _ = headless::disclosure(sa, fn() -> String { if link.open.get() { "Show less" } else { "Show all " + n_all().to_string() } }, fn() -> Bool { link.open.get() }, fn(_v : view::View) -> Unit {
+            link.open.set(!link.open.untracked())
+          }, fn(v : view::View, d : headless::Disclosure) -> Unit {
+            let _ = v
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(6.0))
+            .height(view::Live::Is(Some(36.0)))
+            .padding(view::Live::Is((8.0, 0.0, 6.0, 0.0)))
+            .radius(view::Live::Is(10.0))
+            .ground(view::Live::By(fn() -> Int64 { if d.hovered() { pal(v).surface_muted } else { 0L } }))
+            let _ = words(v, fn() -> String { if link.open.get() { "Show less" } else { "Show all " + n_all().to_string() } }, sm, fn() -> Int64 {
+              if d.hovered() { pal(v).foreground } else { pal(v).text_secondary }
+            })
+            let ch = glyph(v, "chevron-down", 14.0, fn() -> Int64 { pal(v).text_muted })
+            let _ = ch.turn(view::Live::By(fn() -> Double { if link.open.get() { 3.141592653589793 } else { 0.0 } }))
+            arc_parts::focus_outline(v, fn() -> Bool { d.focus_shown() }, fn() -> Double { 10.0 })
+          })
+        })
+      })
+    }
+    match answer {
+      Some(make) => {
+        let _ = root.box(fn(a : view::View) -> Unit {
+          let _ = a.padding(view::Live::Is((0.0, 0.0, 0.0, 16.0)))
+          make(a)
+        })
+      }
+      None => ()
+    }
+    // The grid: max + 1 columns, two below 540 pt.
+    let _ = root.by_room(fn(grid : view::View, room : view::Room) -> Unit {
+      let cols = fn() -> Int { if room.width() < 540.0 { 2 } else { max + 1 } }
+      let gap = 8.0
+      let cell_w = fn() -> Double { (room.width() - gap * (cols() - 1).to_double()) / cols().to_double() }
+      let _ = grid
+      .row(view::Live::Is(true))
+      .wraps(view::Live::Is(Some(gap)))
+      .gap(view::Live::Is(gap))
+      .says(view::Live::Is(Some(view::said(view::Role::Group, label=label))))
+      // What shows: every card once open (or while there are no more than max + 1), else the first max and a stack;
+      // while searching, empty slots up to the total.
+      let shown = fn() -> Array[(Int, ArcSource)] {
+        let all = sources()
+        let open = link.open.get() || all.length() <= max + 1
+        let out : Array[(Int, ArcSource)] = []
+        for i, s in all {
+          if open || i < max {
+            out.push((i + 1, s))
+          }
+        }
+        out
+      }
+      grid.each(shown, fn(k : (Int, ArcSource)) -> String { k.1.id }, fn(cell : view::View, k : signals::Signal[(Int, ArcSource)]) -> Unit {
+        let _ = cell.width(view::Live::By(fn() -> Option[Double] { Some(cell_w()) })).shrink(view::Live::Is(0.0))
+        let came = arc_parts::fades_in(cell, ms=200.0)
+        let _ = cell.alpha(view::Live::By(came))
+        let n = fn() -> Int { k.get().0 }
+        let src = fn() -> ArcSource { k.get().1 }
+        let lit = fn() -> Bool { link.lit.get() == n() }
+        let _ = headless::button(cell, fn() -> String { n().to_string() + ". " + src().title + ", " + source_domain(src().url) }, fn(_v : view::View) -> Unit {
+          match on_source_click {
+            Some(f) => f(signals::untracked(src), signals::untracked(n))
+            None => { let _ = hostapi::open_url(signals::untracked(src).url) }
+          }
+        }, fn(v : view::View, b : headless::Button) -> Unit {
+          let _ = v
+          .height(view::Live::Is(Some(84.0)))
+          .fills_across(view::Live::Is(true))
+          .gap(view::Live::Is(4.0))
+          .padding(view::Live::Is((14.0, 14.0, 14.0, 12.0)))
+          .radius(view::Live::Is(14.0))
+          .ground(view::Live::By(fn() -> Int64 {
+            let p = pal(v)
+            if lit() { arc_tokens::mix(p.accent, 0.06, p.surface) } else if b.pressed() { p.surface_muted } else if b.hovered() { arc_tokens::mix(p.surface_muted, 0.55, p.surface) } else { p.surface }
+          }))
+          .edge(view::Live::By(fn() -> (Double, Int64) {
+            let p = pal(v)
+            (1.0, if lit() { arc_tokens::mix(p.accent, 0.7, p.border) } else if b.hovered() { p.border } else { p.border_subtle })
+          }))
+          let _ = mid_row(v, 8.0, fn(top : view::View) -> Unit {
+            let _ = top.height(view::Live::Is(Some(18.0)))
+            top.switch_by(src, fn(m : view::View, s : ArcSource) -> Unit { source_mark(m, s, 14.0) })
+            let _ = words(top, fn() -> String { source_domain(src().url) }, xs, fn() -> Int64 { pal(top).text_muted }, grow=true, max_lines=1, line=18.0)
+            let _ = number_chip(top, n, lit)
+          })
+          let _ = words(v, fn() -> String { src().title }, sm - 1.0, fn() -> Int64 { pal(v).foreground }, max_lines=2, line=18.0)
+          arc_parts::focus_outline(v, fn() -> Bool { b.focus_shown() }, fn() -> Double { 14.0 })
+          // The preview: the passage, lifted beside the card while it is pointed at or holds the keyboard's focus.
+          arc_parts::float_layer(v, fn(layer : view::View) -> Unit {
+            layer.show(fn() -> Bool { (b.hovered() || b.focus_shown()) && src().snippet != "" }, fn(pv : view::View) -> Unit {
+              let shown2 = arc_parts::fades_in(pv, ms=150.0)
+              let a = arc_parts::float_surface(pv, shown2, fn() -> Double { 16.0 })
+              let _ = pv.float_beside(Some(v), side=view::Side::Top, along=view::Along::Start, offset=8.0, padding=8.0)
+              let _ = pv.width(view::Live::Is(Some(304.0))).padding(view::Live::Is((14.0, 12.0, 14.0, 12.0))).gap(view::Live::Is(4.0)).alpha(view::Live::By(a)).points(view::Live::Is(false))
+              let _ = mid_row(pv, 8.0, fn(h : view::View) -> Unit {
+                h.switch_by(src, fn(m : view::View, s : ArcSource) -> Unit { source_mark(m, s, 16.0) })
+                let _ = words(h, fn() -> String { if src().site != "" { src().site } else { source_domain(src().url) } }, xs, fn() -> Int64 { pal(h).foreground }, grow=true, max_lines=1)
+                let _ = words(h, fn() -> String { src().published }, xs, fn() -> Int64 { pal(h).text_muted })
+              })
+              let _ = words(pv, fn() -> String { src().title }, sm, fn() -> Int64 { pal(pv).foreground }, weight=500, wrap=true)
+              let _ = words(pv, fn() -> String { src().snippet }, xs, fn() -> Int64 { pal(pv).text_secondary }, max_lines=4, line=18.0)
+            })
+          })
+        })
+      }, along_row=true)
+      // The stack of the rest.
+      grid.show(fn() -> Bool { !link.open.get() && sources().length() > max + 1 }, fn(cell : view::View) -> Unit {
+        let _ = cell.width(view::Live::By(fn() -> Option[Double] { Some(cell_w()) })).shrink(view::Live::Is(0.0))
+        let rest = fn() -> Array[ArcSource] {
+          let out : Array[ArcSource] = []
+          for i, s in sources() {
+            if i >= max {
+              out.push(s)
+            }
+          }
+          out
+        }
+        let _ = headless::disclosure(cell, fn() -> String { "Show " + rest().length().to_string() + " more sources" }, fn() -> Bool { false }, fn(_v : view::View) -> Unit { link.open.set(true) }, fn(v : view::View, d : headless::Disclosure) -> Unit {
+          let _ = v
+          .height(view::Live::Is(Some(84.0)))
+          .fills_across(view::Live::Is(true))
+          .lies_along(view::Live::Is(view::Lies::Between))
+          .padding(view::Live::Is((14.0, 14.0, 14.0, 12.0)))
+          .radius(view::Live::Is(14.0))
+          .ground(view::Live::By(fn() -> Int64 { if d.hovered() { arc_tokens::mix(pal(v).surface_muted, 0.55, pal(v).surface) } else { pal(v).surface } }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, if d.hovered() { pal(v).border } else { pal(v).border_subtle }) }))
+          let _ = v.box(fn(marks : view::View) -> Unit {
+            let _ = marks.row(view::Live::Is(true)).height(view::Live::Is(Some(18.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((1.0, 0.0, 0.0, 0.0)))
+            for i, s in signals::untracked(rest) {
+              if i < 3 {
+                let _ = marks.box(fn(m : view::View) -> Unit {
+                  let _ = m
+                  .size(20.0, 20.0)
+                  .center()
+                  .shrink(view::Live::Is(0.0))
+                  .margin(view::Live::Is((0.0, 0.0, -5.0, 0.0)))
+                  .radius(view::Live::Is(10.0))
+                  .ground(view::Live::By(fn() -> Int64 { pal(m).surface_raised }))
+                  .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(m).border_subtle) }))
+                  source_mark(m, s, 12.0)
+                })
+              }
+            }
+          })
+          let _ = v.box(fn(t : view::View) -> Unit {
+            let _ = words(t, fn() -> String { "+" + rest().length().to_string() + " more" }, sm - 1.0, fn() -> Int64 { pal(t).foreground }, line=18.0)
+            let _ = words(t, fn() -> String {
+              let names : Array[String] = []
+              for s in rest() {
+                names.push(if s.site != "" { s.site } else { source_domain(s.url) })
+              }
+              names.join(", ")
+            }, xs, fn() -> Int64 { pal(t).text_muted }, max_lines=1, line=18.0)
+          })
+          arc_parts::focus_outline(v, fn() -> Bool { d.focus_shown() }, fn() -> Double { 14.0 })
+        })
+      })
+      // Empty slots while searching, up to the total.
+      grid.each(fn() -> Array[Int] {
+        let out : Array[Int] = []
+        if status() == Searching {
+          let shown_n = if sources().length() > max + 1 && !link.open.get() { max + 1 } else { sources().length() }
+          let want = if total() > max + 1 && !link.open.get() { max + 1 } else { total() }
+          for i in shown_n..<want {
+            out.push(i)
+          }
+        }
+        out
+      }, fn(i : Int) -> Int { i }, fn(slot : view::View, _i : signals::Signal[Int]) -> Unit {
+        let _ = slot
+        .width(view::Live::By(fn() -> Option[Double] { Some(cell_w()) }))
+        .height(view::Live::Is(Some(84.0)))
+        .shrink(view::Live::Is(0.0))
+        .radius(view::Live::Is(14.0))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(slot).border_subtle) }))
+        .padding(view::Live::Is((14.0, 14.0, 14.0, 12.0)))
+        .gap(view::Live::Is(8.0))
+        let bar = fn(w : Double, h : Double) -> Unit {
+          let _ = slot.box(fn(b : view::View) -> Unit {
+            let _ = b.width_share(view::Live::Is(w)).height(view::Live::Is(Some(h))).radius(view::Live::Is(5.0)).ground(view::Live::By(fn() -> Int64 { pal(b).surface_muted }))
+          })
+        }
+        bar(0.5, 14.0)
+        bar(0.9, 12.0)
+        bar(0.6, 12.0)
+      }, along_row=true)
+    })
+  })
+}
+
+/// `<SourceCards sources={[...]} status={.Found} duration_ms={2300.0} />`
+pub fn SourceCards(
+  parent : view::View,
+  sources~ : Array[ArcSource] = [],
+  sources_by? : () -> Array[ArcSource],
+  into status~ : view::Live[ArcSearchStatus] = .Is(.Found),
+  status_by? : () -> ArcSearchStatus,
+  into total~ : view::Live[Int] = .Is(0),
+  total_by? : () -> Int,
+  into query~ : view::Live[String] = .Is(""),
+  query_by? : () -> String,
+  into duration_ms~ : view::Live[Double] = .Is(0.0),
+  duration_ms_by? : () -> Double,
+  max~ : Int = 3,
+  link~ : ArcSourceLink = ArcSourceLink::new(),
+  on_source_click? : (ArcSource, Int) -> Unit,
+  on_retry? : () -> Unit,
+  into error~ : view::Live[String] = .Is(""),
+  error_by? : () -> String,
+  hide_status~ : Bool = false,
+  answer? : (view::View) -> Unit,
+  label~ : String = "Sources",
+  loc~ : String = "",
+) -> view::View {
+  source_cards_node(
+    parent,
+    match sources_by {
+      Some(f) => f
+      None => fn() -> Array[ArcSource] { sources }
+    },
+    status=arc_parts::live_getter(status, status_by),
+    total=arc_parts::live_getter(total, total_by),
+    query=arc_parts::live_getter(query, query_by),
+    duration_ms=arc_parts::live_getter(duration_ms, duration_ms_by),
+    max=max,
+    link=link,
+    on_source_click?=on_source_click,
+    on_retry?=on_retry,
+    error=arc_parts::live_getter(error, error_by),
+    hide_status=hide_status,
+    answer?=answer,
+    label=label,
+    loc=loc,
+  )
+}
+
+/// `<SourceCitation n={2} link={link} />`: an inline [n] chip that highlights its source card.
+pub fn SourceCitation(parent : view::View, n~ : Int, link~ : ArcSourceLink, on_press~ : () -> Unit = fn() -> Unit { () }) -> view::View {
+  headless::button(parent, fn() -> String { "Source " + n.to_string() }, fn(v : view::View) -> Unit {
+    link.cite(v, n)
+    on_press()
+  }, fn(v : view::View, b : headless::Button) -> Unit {
+    let _ = v.size(arc_parts::hit_least, arc_parts::hit_least).margin(view::Live::Is((-9.0, -9.0, -9.0, -9.0))).center().shrink(view::Live::Is(0.0))
+    let chip = number_chip(v, fn() -> Int { n }, fn() -> Bool { link.lit.get() == n || b.hovered() })
+    arc_parts::focus_outline(chip, fn() -> Bool { b.focus_shown() }, fn() -> Double { 6.0 })
+  })
+}

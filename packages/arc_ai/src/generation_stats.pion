@@ -1,0 +1,351 @@
+// GenerationStats: a live stats strip for a streaming LLM response. The head shows the model's mark and name and a
+// status with icon and label (Waiting, Generating, Done in 4.18s, Stopped at 1.90s, Failed), with Details. Below it
+// four cells split by hairlines: time to first token, speed in tokens per second with a small sparkline, output
+// tokens and cost (two by two on narrow cards). Details opens the breakdown: input (cached apart), output and
+// reasoning tokens with their rates and costs. An error shows its reason with Retry. While waiting, time to first
+// token counts on a timeout a quarter second; nothing reads the frame clock. `inline` sets it as one quiet line.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// Where a response is.
+#derive(Eq)
+pub enum ArcStreamStatus {
+  NotStarted
+  WaitingFirst
+  Generating
+  Finished
+  StoppedEarly
+  StreamFailed
+}
+
+/// What a response used: tokens (input with cached included, cached, output, reasoning), time to first token, the
+/// whole duration (ms) and a cost given outright (else worked out from the pricing).
+#derive(Eq)
+pub struct ArcUsage {
+  pub input : Double
+  pub cached : Double
+  pub output : Double
+  pub reasoning : Double
+  pub ttft_ms : Double
+  pub duration_ms : Double
+  pub cost : Double
+}
+
+/// A usage record (any part may be left 0).
+pub fn ArcUsage::new(
+  input~ : Double = 0.0,
+  cached~ : Double = 0.0,
+  output~ : Double = 0.0,
+  reasoning~ : Double = 0.0,
+  ttft_ms~ : Double = 0.0,
+  duration_ms~ : Double = 0.0,
+  cost~ : Double = 0.0,
+) -> ArcUsage {
+  ArcUsage::{ input, cached, output, reasoning, ttft_ms, duration_ms, cost }
+}
+
+/// Prices in dollars per million tokens (`cached` < 0: the input price).
+#derive(Eq)
+pub struct ArcPricing {
+  pub input : Double
+  pub cached : Double
+  pub output : Double
+}
+
+/// A pricing: `input` and `output` per million tokens, `cached` input (the input price when left out).
+pub fn ArcPricing::new(input : Double, output : Double, cached~ : Double = -1.0) -> ArcPricing {
+  ArcPricing::{ input, cached, output }
+}
+
+/// The response's cost: given, or the tokens at the prices (reasoning at the output price).
+pub fn usage_cost(u : ArcUsage, p : Option[ArcPricing]) -> Double {
+  if u.cost > 0.0 {
+    return u.cost
+  }
+  match p {
+    None => 0.0
+    Some(pr) => {
+      let cached_rate = if pr.cached < 0.0 { pr.input } else { pr.cached }
+      ((u.input - u.cached) * pr.input + u.cached * cached_rate + (u.output + u.reasoning) * pr.output) / 1.0e6
+    }
+  }
+}
+
+/// Output tokens per second after the first token.
+pub fn usage_speed(u : ArcUsage, now_ms : Double) -> Double {
+  let span = (if u.duration_ms > 0.0 { u.duration_ms } else { now_ms }) - u.ttft_ms
+  if span <= 0.0 || u.output <= 0.0 { 0.0 } else { u.output / (span / 1000.0) }
+}
+
+/// A short time: `412ms`, `4.18s`.
+pub fn ms_text(ms : Double) -> String {
+  if ms < 1000.0 { fixed(arc_parts::dmax(ms, 0.0), 0) + "ms" } else { fixed(ms / 1000.0, 2) + "s" }
+}
+
+/// The status words.
+pub fn stream_words(st : ArcStreamStatus, u : ArcUsage) -> String {
+  match st {
+    NotStarted => "Ready"
+    WaitingFirst => "Waiting"
+    Generating => "Streaming"
+    Finished => "Done in " + ms_text(u.duration_ms)
+    StoppedEarly => "Stopped at " + ms_text(u.duration_ms)
+    StreamFailed => "Failed"
+  }
+}
+
+/// Generation stats in `parent`.
+pub fn generation_stats_node(
+  parent : view::View,
+  status : () -> ArcStreamStatus,
+  model_name~ : () -> String = fn() -> String { "Model" },
+  model_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  started_at~ : () -> Double = fn() -> Double { 0.0 },
+  usage~ : () -> ArcUsage = fn() -> ArcUsage { ArcUsage::new() },
+  pricing? : ArcPricing,
+  speed_samples~ : () -> Array[Double] = fn() -> Array[Double] { [] },
+  error~ : () -> String = fn() -> String { "" },
+  on_retry? : () -> Unit,
+  inline~ : Bool = false,
+  expanded_by? : () -> Bool,
+  default_expanded~ : Bool = false,
+  on_expanded_change~ : (Bool) -> Unit = fn(_e : Bool) -> Unit { () },
+  note~ : String = "",
+  clock~ : () -> Double = ui::wall_ms,
+  loc~ : String = "",
+) -> view::View {
+  let (open, set_open) = owned_state(expanded_by, default_expanded, on_expanded_change)
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let sm = arc_parts::tokens_now(root).scale.text_sm
+    let xs = arc_parts::tokens_now(root).scale.text_xs
+    let base = arc_parts::tokens_now(root).scale.text_base
+    let live = fn() -> Bool {
+      let st = status()
+      st == WaitingFirst || st == Generating
+    }
+    let now = ticking(root, live, clock)
+    let since = fn() -> Double { if started_at() > 0.0 { arc_parts::dmax(now() - started_at(), 0.0) } else { 0.0 } }
+    let ttft = fn() -> Double { if status() == WaitingFirst { since() } else { usage().ttft_ms } }
+    let speed = fn() -> Double { usage_speed(usage(), since()) }
+    let cost = fn() -> Double { usage_cost(usage(), pricing) }
+    let quiet = fn() -> Bool {
+      let st = status()
+      st == NotStarted || st == StreamFailed || st == StoppedEarly
+    }
+    let _ = root.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).says(view::Live::By(fn() -> Option[view::Said] {
+      Some(view::said(view::Role::Status, label=model_name() + ": " + stream_words(status(), usage())))
+    }))
+    if inline {
+      let _ = mid_row(root, 6.0, fn(line : view::View) -> Unit {
+        let _ = line.wraps(view::Live::Is(Some(2.0)))
+        let _ = words(line, fn() -> String {
+          ms_text(ttft()) + " to first token · " + fixed(speed(), 0) + " tok/s · " + grouped(usage().output.round().to_int64()) + " tokens" + (if pricing is Some(_) || usage().cost > 0.0 { " · " + money_text(cost()) } else { "" })
+        }, xs, fn() -> Int64 { pal(line).text_muted }, tabular=true, wrap=true)
+      })
+      return
+    }
+    let _ = root
+    .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(root).scale.radius_panel }))
+    .ground(view::Live::By(fn() -> Int64 { pal(root).surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(root).border) }))
+    // Head.
+    let _ = mid_row(root, 10.0, fn(head : view::View) -> Unit {
+      let _ = head.min_height(view::Live::Is(Some(44.0))).padding(view::Live::Is((18.0, 8.0, 8.0, 0.0)))
+      let _ = glyph(head, model_mark, 18.0, fn() -> Int64 { if mark_ink != 0L { mark_ink } else { pal(head).foreground } })
+      let _ = words(head, model_name, sm, fn() -> Int64 { pal(head).foreground }, weight=500, max_lines=1)
+      let _ = head.box(fn(st : view::View) -> Unit {
+        let _ = st.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        st.switch_by(status, fn(ic : view::View, s : ArcStreamStatus) -> Unit {
+          let _ = ic.size(14.0, 14.0).center().shrink(view::Live::Is(0.0))
+          match s {
+            WaitingFirst | Generating => { let _ = arc_parts::spinner(ic, 13.0, fn() -> Int64 { pal(ic).text_muted }) }
+            Finished => { let _ = arc_parts::check_mark(ic, 14.0, fn() -> Int64 { pal(ic).success }, fn() -> Double { 1.0 }) }
+            StoppedEarly => { let _ = glyph(ic, "stop-square", 14.0, fn() -> Int64 { pal(ic).text_muted }) }
+            StreamFailed => { let _ = glyph(ic, "alert-circle", 14.0, fn() -> Int64 { pal(ic).danger }) }
+            NotStarted => { let _ = glyph(ic, "circle", 14.0, fn() -> Int64 { pal(ic).text_muted }) }
+          }
+        })
+        let _ = words(st, fn() -> String { stream_words(status(), usage()) }, xs + 1.0, fn() -> Int64 { pal(st).text_secondary }, tabular=true, grow=true, max_lines=1)
+      })
+      let _ = headless::disclosure(head, fn() -> String { "Details" }, open, fn(_v : view::View) -> Unit { set_open(!signals::untracked(open)) }, fn(v : view::View, d : headless::Disclosure) -> Unit {
+        let _ = v
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(6.0))
+        .height(view::Live::Is(Some(36.0)))
+        .padding(view::Live::Is((12.0, 0.0, 10.0, 0.0)))
+        .radius(view::Live::Is(12.0))
+        .ground(view::Live::By(fn() -> Int64 { if d.hovered() { pal(v).surface_muted } else { 0L } }))
+        let _ = words(v, fn() -> String { "Details" }, sm, fn() -> Int64 { pal(v).text_secondary })
+        let ch = glyph(v, "chevron-down", 16.0, fn() -> Int64 { pal(v).text_secondary })
+        let _ = ch.turn(view::Live::By(fn() -> Double { if open() { 3.141592653589793 } else { 0.0 } }))
+        arc_parts::focus_outline(v, fn() -> Bool { d.focus_shown() }, fn() -> Double { 12.0 })
+      })
+    })
+    // The cells: four across, two by two where the card is narrow.
+    let _ = root.by_room(fn(cells : view::View, room : view::Room) -> Unit {
+      let narrow = fn() -> Bool { room.width() < 600.0 }
+      let _ = cells.row(view::Live::Is(true)).wraps(view::Live::Is(Some(16.0))).padding(view::Live::Is((18.0, 12.0, 18.0, 16.0)))
+      let cell = fn(i : Int, label : String, value : () -> String, unit : String, spark : Bool) -> Unit {
+        let _ = cells.box(fn(c : view::View) -> Unit {
+          let left = fn() -> Bool { if narrow() { i % 2 == 0 } else { i == 0 } }
+          let _ = c
+          .width_share(view::Live::By(fn() -> Double { if narrow() { 0.5 } else { 0.25 } }))
+          .gap(view::Live::Is(2.0))
+          .padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (if left() { 0.0 } else { 16.0 }, 0.0, 16.0, 0.0) }))
+          .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Group, label=label + ": " + value() + (if unit == "" { "" } else { " " + unit }))) }))
+          let _ = c.lines(view::Live::By(fn() -> Array[paint::Line] {
+            if left() { [] } else { [paint::line([(0.5, 0.0), (0.5, 42.0)], width=1.0, color=pal(c).border_subtle)] }
+          }))
+          let _ = words(c, fn() -> String { label }, xs, fn() -> Int64 { pal(c).text_muted }, max_lines=1, line=16.0)
+          let _ = mid_row(c, 4.0, fn(v : view::View) -> Unit {
+            let _ = v.height(view::Live::Is(Some(24.0)))
+            let _ = words(v, value, base, fn() -> Int64 { if quiet() { pal(v).text_secondary } else { pal(v).foreground } }, tabular=true)
+            if unit != "" {
+              let _ = words(v, fn() -> String { unit }, sm, fn() -> Int64 { pal(v).text_muted })
+            }
+            if spark {
+              let _ = v.box(fn(sp : view::View) -> Unit {
+                let _ = sp.size(48.0, 16.0).margin(view::Live::Is((8.0, 0.0, 0.0, 0.0))).lines(view::Live::By(fn() -> Array[paint::Line] {
+                  let p = pal(sp)
+                  let xs0 = speed_samples()
+                  let out = [paint::line([(0.0, 15.5), (48.0, 15.5)], width=1.0, color=p.border_subtle)]
+                  if xs0.length() >= 2 {
+                    let mut top = 1.0
+                    for x in xs0 {
+                      top = arc_parts::dmax(top, x)
+                    }
+                    let pts : Array[(Double, Double)] = []
+                    for i2, x in xs0 {
+                      pts.push((i2.to_double() / (xs0.length() - 1).to_double() * 48.0 * 0.6, 14.0 - x / top * 12.0))
+                    }
+                    let ink = if quiet() { p.text_muted } else { p.accent }
+                    out.push(paint::line(pts, width=1.5, color=ink))
+                    let (lx, ly) = pts[pts.length() - 1]
+                    out.push(paint::line(paint::arc(lx, ly, 1.0, from=0.0, sweep=arc_parts::tau), width=2.0, color=ink))
+                  }
+                  out
+                }))
+              })
+            }
+          })
+        })
+      }
+      cell(0, "First token", fn() -> String { if ttft() > 0.0 { ms_text(ttft()) } else { "—" } }, "", false)
+      cell(1, "Speed", fn() -> String { if speed() > 0.0 { fixed(speed(), 0) } else { "—" } }, "tok/s", true)
+      cell(2, "Output tokens", fn() -> String { grouped(usage().output.round().to_int64()) }, "", false)
+      cell(3, "Cost", fn() -> String { if pricing is Some(_) || usage().cost > 0.0 { money_text(cost()) } else { "—" } }, "", false)
+    })
+    // The error.
+    root.show(fn() -> Bool { status() == StreamFailed }, fn(e : view::View) -> Unit {
+      let _ = mid_row(e, 10.0, fn(r : view::View) -> Unit {
+        let _ = r
+        .min_height(view::Live::Is(Some(48.0)))
+        .margin(view::Live::Is((8.0, 0.0, 8.0, 8.0)))
+        .padding(view::Live::Is((10.0, 6.0, 8.0, 6.0)))
+        .radius(view::Live::Is(12.0))
+        .ground(view::Live::By(fn() -> Int64 { arc_tokens::mix(pal(r).danger, 0.08, pal(r).surface) }))
+        let _ = glyph(r, "alert-circle", 16.0, fn() -> Int64 { pal(r).danger })
+        let _ = words(r, error, sm, fn() -> Int64 { pal(r).foreground }, wrap=true, grow=true)
+        match on_retry {
+          Some(f) => { let _ = chip_button(r, fn() -> String { "Retry" }, f, kind=Outline, icon="refresh", corner=4.0) }
+          None => ()
+        }
+      })
+    })
+    // The breakdown.
+    folding(root, open, fn(panel : view::View) -> Unit {
+      hairline(panel, subtle=true)
+      let _ = col(panel, 0.0, fn(t : view::View) -> Unit {
+        let _ = t.padding(view::Live::Is((18.0, 8.0, 18.0, 14.0))).says(view::Live::Is(Some(view::said(view::Role::Table, label="Usage breakdown"))))
+        let row = fn(label : String, tokens : () -> Double, rate : () -> Double) -> Unit {
+          let _ = mid_row(t, 12.0, fn(r : view::View) -> Unit {
+            let _ = r.min_height(view::Live::Is(Some(30.0)))
+            let _ = words(r, fn() -> String { label }, sm, fn() -> Int64 { pal(r).text_secondary }, grow=true)
+            let _ = words(r, fn() -> String { grouped(tokens().round().to_int64()) }, sm, fn() -> Int64 { pal(r).foreground }, tabular=true)
+            if pricing is Some(_) {
+              let _ = r.box(fn(c : view::View) -> Unit {
+                let _ = c.width(view::Live::Is(Some(80.0))).lines_up(view::Live::Is(Some(view::Along::End)))
+                let _ = words(c, fn() -> String { "$" + fixed(rate(), 2) + "/M" }, xs, fn() -> Int64 { pal(c).text_muted }, tabular=true)
+              })
+              let _ = r.box(fn(c : view::View) -> Unit {
+                let _ = c.width(view::Live::Is(Some(72.0))).lines_up(view::Live::Is(Some(view::Along::End)))
+                let _ = words(c, fn() -> String { money_text(tokens() * rate() / 1.0e6) }, sm, fn() -> Int64 { pal(c).foreground }, tabular=true)
+              })
+            }
+          })
+        }
+        let pr = pricing.unwrap_or(ArcPricing::new(0.0, 0.0))
+        row("Input", fn() -> Double { usage().input - usage().cached }, fn() -> Double { pr.input })
+        row("Cached input", fn() -> Double { usage().cached }, fn() -> Double { if pr.cached < 0.0 { pr.input } else { pr.cached } })
+        row("Output", fn() -> Double { usage().output }, fn() -> Double { pr.output })
+        row("Reasoning", fn() -> Double { usage().reasoning }, fn() -> Double { pr.output })
+        if note != "" {
+          let _ = t.box(fn(n : view::View) -> Unit {
+            let _ = n.padding(view::Live::Is((0.0, 6.0, 0.0, 0.0)))
+            let _ = words(n, fn() -> String { note }, xs, fn() -> Int64 { pal(n).text_muted }, wrap=true)
+          })
+        }
+      })
+    })
+  })
+}
+
+/// `<GenerationStats status={.Finished} model_name="Model" usage={ArcUsage::new(output=284.0, ttft_ms=412.0, duration_ms=3640.0)} />`
+pub fn GenerationStats(
+  parent : view::View,
+  into status~ : view::Live[ArcStreamStatus] = .Is(.NotStarted),
+  status_by? : () -> ArcStreamStatus,
+  into model_name~ : view::Live[String] = .Is("Model"),
+  model_name_by? : () -> String,
+  model_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  into started_at~ : view::Live[Double] = .Is(0.0),
+  started_at_by? : () -> Double,
+  into usage~ : view::Live[ArcUsage] = .Is(ArcUsage::new()),
+  usage_by? : () -> ArcUsage,
+  pricing? : ArcPricing,
+  speed_samples~ : Array[Double] = [],
+  speed_samples_by? : () -> Array[Double],
+  into error~ : view::Live[String] = .Is(""),
+  error_by? : () -> String,
+  on_retry? : () -> Unit,
+  inline~ : Bool = false,
+  expanded_by? : () -> Bool,
+  default_expanded~ : Bool = false,
+  on_expanded_change~ : (Bool) -> Unit = fn(_e : Bool) -> Unit { () },
+  note~ : String = "",
+  clock~ : () -> Double = ui::wall_ms,
+  loc~ : String = "",
+) -> view::View {
+  generation_stats_node(
+    parent,
+    arc_parts::live_getter(status, status_by),
+    model_name=arc_parts::live_getter(model_name, model_name_by),
+    model_mark=model_mark,
+    mark_ink=mark_ink,
+    started_at=arc_parts::live_getter(started_at, started_at_by),
+    usage=arc_parts::live_getter(usage, usage_by),
+    pricing?=pricing,
+    speed_samples=match speed_samples_by {
+      Some(f) => f
+      None => fn() -> Array[Double] { speed_samples }
+    },
+    error=arc_parts::live_getter(error, error_by),
+    on_retry?=on_retry,
+    inline=inline,
+    expanded_by?=expanded_by,
+    default_expanded=default_expanded,
+    on_expanded_change=on_expanded_change,
+    note=note,
+    clock=clock,
+    loc=loc,
+  )
+}

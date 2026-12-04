@@ -1,0 +1,1229 @@
+// AskYourData: natural language to chart in one card. A question field with its data source; a Generated SQL panel
+// where the query streams in with SQL tints (laid out whole first, so it holds its final size); the run with a rolling
+// row count; then the result as stacked bars, lines or a table with a legend, a readout that follows the pointer or the
+// arrow keys, and a one line insight streamed underneath. `generate_sql` and `run_query` answer through their jobs; the
+// stand-ins answer three sample questions over sample data.
+
+import "arc_parts"
+import "arc_text"
+import "arc_tokens"
+import "headless"
+import "hostapi"
+import "motion"
+import "paint"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+/// One series of a result: its id, label, one value per category, and its colour (0: the palette's next series ink).
+#derive(Eq)
+pub struct ArcDataSeries {
+  pub id : String
+  pub label : String
+  pub values : Array[Double]
+  pub color : Int64
+}
+
+/// A series `id` called `label`.
+pub fn ArcDataSeries::new(id : String, label : String, values : Array[Double], color~ : Int64 = 0L) -> ArcDataSeries {
+  ArcDataSeries::{ id, label, values, color }
+}
+
+/// A result shaped for the chart. `stacked`: the series add up (bars stack; totals show). `legend_value`: what follows
+/// each legend label (`sum`, `last`, `none`; empty: sum when stacked). `chart`: the view to open on (`bar`, `line`,
+/// `table`; empty: the card's). `format`: how values read (`number`, `money_k`, `percent`).
+#derive(Eq)
+pub struct ArcDataResult {
+  pub title : String
+  pub subtitle : String
+  pub categories : Array[String]
+  pub series : Array[ArcDataSeries]
+  pub stacked : Bool
+  pub legend_value : String
+  pub chart : String
+  pub category_label : String
+  pub format : String
+  pub insight : String
+  pub row_count : Int
+  pub duration_ms : Int
+}
+
+/// A result titled `title`.
+pub fn ArcDataResult::new(
+  title : String,
+  categories : Array[String],
+  series : Array[ArcDataSeries],
+  subtitle~ : String = "",
+  stacked~ : Bool = true,
+  legend_value~ : String = "",
+  chart~ : String = "",
+  category_label~ : String = "Category",
+  format~ : String = "number",
+  insight~ : String = "",
+  row_count~ : Int = 0,
+  duration_ms~ : Int = 0,
+) -> ArcDataResult {
+  ArcDataResult::{ title, subtitle, categories, series, stacked, legend_value, chart, category_label, format, insight, row_count, duration_ms }
+}
+
+/// Writing the SQL: the source; answer with chunks as they come, or the whole query at once, or a failure.
+pub struct ArcSqlJob {
+  pub question : String
+  pub source : String
+  on_chunk : (String) -> Unit
+  on_done : (String) -> Unit
+  on_fail : (String) -> Unit
+}
+
+/// More of the query, as the model writes it.
+pub fn ArcSqlJob::chunk(self : ArcSqlJob, s : String) -> Unit {
+  (self.on_chunk)(s)
+}
+
+/// The query is written (the whole of it when no chunks came: the card streams it in at a fixed size).
+pub fn ArcSqlJob::done(self : ArcSqlJob, sql~ : String = "") -> Unit {
+  (self.on_done)(sql)
+}
+
+/// Writing failed.
+pub fn ArcSqlJob::fail(self : ArcSqlJob, why : String) -> Unit {
+  (self.on_fail)(why)
+}
+
+/// Running the query: report rows scanned (and the total, which reserves its width), then the result or the database
+/// error.
+pub struct ArcQueryJob {
+  pub question : String
+  pub sql : String
+  on_progress : (Int, Int) -> Unit
+  on_done : (ArcDataResult) -> Unit
+  on_fail : (String) -> Unit
+}
+
+/// Rows scanned so far, of `total` (0: unknown).
+pub fn ArcQueryJob::progress(self : ArcQueryJob, scanned : Int, total~ : Int = 0) -> Unit {
+  (self.on_progress)(scanned, total)
+}
+
+/// The result.
+pub fn ArcQueryJob::done(self : ArcQueryJob, result : ArcDataResult) -> Unit {
+  (self.on_done)(result)
+}
+
+/// The query failed: the database's message.
+pub fn ArcQueryJob::fail(self : ArcQueryJob, why : String) -> Unit {
+  (self.on_fail)(why)
+}
+
+/// The three sample questions.
+pub fn ask_data_suggestions() -> Array[String] {
+  ["Weekly signups by plan since August", "MRR by plan this year", "Trial conversion by week"]
+}
+
+fn ayd_weeks() -> Array[String] {
+  ["Aug 3", "Aug 10", "Aug 17", "Aug 24", "Aug 31", "Sep 7", "Sep 14", "Sep 21", "Sep 28", "Oct 5", "Oct 12", "Oct 19"]
+}
+
+fn ayd_d(xs : Array[Int]) -> Array[Double] {
+  let out : Array[Double] = []
+  for x in xs {
+    out.push(x.to_double())
+  }
+  out
+}
+
+/// Which sample a question asks for (`signups`, `mrr`, `trials`), or empty.
+fn ayd_topic(q : String) -> String {
+  let l = lower_ascii(q)
+  if index_of(l, "signup") is Some(_) || index_of(l, "sign up") is Some(_) {
+    "signups"
+  } else if index_of(l, "mrr") is Some(_) || index_of(l, "revenue") is Some(_) {
+    "mrr"
+  } else if index_of(l, "trial") is Some(_) || index_of(l, "conversion") is Some(_) {
+    "trials"
+  } else {
+    ""
+  }
+}
+
+/// The sample SQL for a topic.
+fn ayd_sample_sql(topic : String) -> String {
+  match topic {
+    "mrr" => "-- Monthly recurring revenue by plan, this year\nselect\n  date_trunc('month', s.period_start)::date as month,\n  p.name as plan,\n  sum(s.amount_cents) / 100.0 as mrr\nfrom subscriptions s\njoin plans p on p.id = s.plan_id\nwhere s.status = 'active'\n  and s.period_start >= date_trunc('year', now())\ngroup by 1, 2\norder by 1, 2;"
+    "trials" => "-- Trial to paid conversion by week\nselect\n  date_trunc('week', t.started_at)::date as week,\n  avg((t.converted_at is not null)::int) * 100 as rate\nfrom trials t\nwhere t.started_at >= date '2026-08-03'\ngroup by 1\norder by 1;"
+    _ => "-- Weekly signups by plan, full weeks since August\nselect\n  date_trunc('week', u.created_at)::date as week,\n  p.name as plan,\n  count(*) as signups\nfrom users u\njoin plans p on p.id = u.plan_id\nwhere u.created_at >= date '2026-08-03'\n  and u.created_at < date_trunc('week', now())\n  and not u.is_test\ngroup by 1, 2\norder by 1, 2;"
+  }
+}
+
+/// The sample result for a topic.
+pub fn ask_data_sample(topic : String) -> ArcDataResult {
+  match topic {
+    "mrr" =>
+    ArcDataResult::new("MRR by plan", ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct"], [
+      ArcDataSeries::new("pro", "Pro", ayd_d([92, 98, 103, 109, 114, 121, 127, 134, 140, 148])),
+      ArcDataSeries::new("team", "Team", ayd_d([61, 64, 70, 73, 79, 84, 88, 95, 101, 110])),
+      ArcDataSeries::new("enterprise", "Enterprise", ayd_d([38, 38, 44, 44, 51, 51, 51, 63, 63, 72])),
+    ], subtitle="Jan to Oct · thousands of dollars", stacked=false, legend_value="last", chart="line", category_label="Month", format="money_k", insight="Every plan grew this year. Team is up 80% since January, and Enterprise jumps with each annual renewal batch.", row_count=30, duration_ms=168)
+    "trials" =>
+    ArcDataResult::new("Trial conversion by week", ayd_weeks(), [
+      ArcDataSeries::new("rate", "Converted", ayd_d([18, 19, 17, 21, 16, 22, 24, 23, 25, 24, 27, 26])),
+    ], subtitle="Aug 3 to Oct 25 · share of trials that paid", stacked=false, legend_value="none", chart="line", category_label="Week", format="percent", insight="Conversion climbed from 18% to 26% after the onboarding checklist shipped in mid September.", row_count=12, duration_ms=97)
+    _ =>
+    ArcDataResult::new("Weekly signups by plan", ayd_weeks(), [
+      ArcDataSeries::new("free", "Free", ayd_d([57, 61, 55, 62, 45, 60, 64, 59, 62, 57, 61, 58])),
+      ArcDataSeries::new("pro", "Pro", ayd_d([24, 25, 27, 29, 25, 31, 33, 34, 36, 36, 38, 40])),
+      ArcDataSeries::new("team", "Team", ayd_d([9, 10, 11, 12, 12, 13, 14, 14, 16, 17, 18, 19])),
+      ArcDataSeries::new("enterprise", "Enterprise", ayd_d([3, 2, 3, 2, 3, 3, 4, 4, 4, 4, 5, 3])),
+    ], subtitle="Aug 3 to Oct 25 · 1,284 signups", category_label="Week", insight="Pro is up 67% since August, from 24 to 40 a week, and Team more than doubled. Free held flat near 60, with a dip in Labor Day week.", row_count=48, duration_ms=214)
+  }
+}
+
+/// `v` as `format` reads it.
+fn ayd_fmt(format : String, v : Double) -> String {
+  match format {
+    "money_k" => "$" + grouped(v.round().to_int64()) + "k"
+    "percent" => trim_zero(((v * 10.0).round() / 10.0).to_string()) + "%"
+    _ => grouped(v.round().to_int64())
+  }
+}
+
+let ayd_sql_words : Array[String] = [
+  "select", "from", "join", "left", "inner", "on", "where", "and", "or", "not", "group", "by", "order", "as", "is", "null",
+  "date", "limit", "having", "with", "case", "when", "then", "else", "end", "distinct", "asc", "desc", "in", "int",
+]
+
+/// One SQL line tinted (keywords, strings, numbers, called names, comments), the first `shown` units drawn and the rest
+/// laid out but clear, so the panel holds its final size as it streams.
+fn ayd_sql_runs(line : String, shown : Int, p : arc_tokens::ArcPalette) -> Array[text::Run] {
+  let kw = arc_tokens::mix(p.tone_violet, 0.85, p.foreground)
+  let str = arc_tokens::mix(p.tone_green, 0.85, p.foreground)
+  let num = arc_tokens::mix(p.tone_amber, 0.8, p.foreground)
+  let call = arc_tokens::mix(p.tone_sky, 0.85, p.foreground)
+  let pieces : Array[(Int, Int, Int64)] = []
+  let n = line.length()
+  if n >= 2 && line.trim(" ").to_string().length() >= 2 && starts(line.trim(" ").to_string(), "--") {
+    pieces.push((0, n, p.text_muted))
+  } else {
+    let ident = fn(c : Int) -> Bool { c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 }
+    let mut i = 0
+    let mut plain = 0
+    while i < n {
+      let c = line.code_unit_at(i)
+      if c == 39 {
+        if i > plain {
+          pieces.push((plain, i, p.foreground))
+        }
+        let mut j = i + 1
+        while j < n && line.code_unit_at(j) != 39 {
+          j = j + 1
+        }
+        let e = if j < n { j + 1 } else { n }
+        pieces.push((i, e, str))
+        i = e
+        plain = i
+      } else if c >= 48 && c <= 57 && (i == 0 || !ident(line.code_unit_at(i - 1))) {
+        if i > plain {
+          pieces.push((plain, i, p.foreground))
+        }
+        let mut j = i
+        while j < n && (line.code_unit_at(j) >= 48 && line.code_unit_at(j) <= 57 || line.code_unit_at(j) == 46) {
+          j = j + 1
+        }
+        pieces.push((i, j, num))
+        i = j
+        plain = i
+      } else if ident(c) {
+        let mut j = i
+        while j < n && (ident(line.code_unit_at(j)) || line.code_unit_at(j) >= 48 && line.code_unit_at(j) <= 57) {
+          j = j + 1
+        }
+        let w = line.slice(i, j)
+        let ink = if ayd_sql_words.contains(lower_ascii(w)) && (i == 0 || line.code_unit_at(i - 1) != 46) {
+          Some(kw)
+        } else if j < n && line.code_unit_at(j) == 40 {
+          Some(call)
+        } else {
+          None
+        }
+        match ink {
+          Some(k) => {
+            if i > plain {
+              pieces.push((plain, i, p.foreground))
+            }
+            pieces.push((i, j, k))
+            plain = j
+          }
+          None => ()
+        }
+        i = j
+      } else {
+        i = i + 1
+      }
+    }
+    if n > plain {
+      pieces.push((plain, n, p.foreground))
+    }
+  }
+  let out : Array[text::Run] = []
+  for pc in pieces {
+    let (a, b, ink) = pc
+    if shown >= b {
+      out.push(text::span(line.slice(a, b), mono=true, color=ink))
+    } else if shown <= a {
+      out.push(text::span(line.slice(a, b), mono=true, color=0L))
+    } else {
+      out.push(text::span(line.slice(a, shown), mono=true, color=ink))
+      out.push(text::span(line.slice(shown, b), mono=true, color=0L))
+    }
+  }
+  if out.length() == 0 {
+    out.push(text::span(" ", mono=true))
+  }
+  out
+}
+
+fn ayd_imin(a : Int, b : Int) -> Int {
+  if a < b { a } else { b }
+}
+
+/// A round step for a chart's axis: 1, 2, 2.5 or 5 times a power of ten, so `top` fits in three steps.
+fn ayd_step(top : Double) -> Double {
+  if top <= 0.0 {
+    return 1.0
+  }
+  let raw = top / 3.0
+  let mut p = 1.0
+  while p * 10.0 <= raw {
+    p = p * 10.0
+  }
+  while p > raw {
+    p = p / 10.0
+  }
+  for m in [1.0, 2.0, 2.5, 5.0, 10.0] {
+    if p * m >= raw {
+      return p * m
+    }
+  }
+  p * 10.0
+}
+
+/// Where the card is.
+#derive(Eq)
+enum AskStage {
+  AskIdle
+  WritingSql
+  RunningQuery
+  Charted
+  AskFailed
+  AskStopped
+}
+
+/// An ask-your-data card in `parent`.
+pub fn ask_your_data_node(
+  parent : view::View,
+  question? : () -> String,
+  default_question~ : String = "Weekly signups by plan since August",
+  on_question_change~ : (String) -> Unit = fn(_q : String) -> Unit { () },
+  placeholder~ : String = "Ask a question about your data",
+  source_name~ : String = "analytics",
+  source_dialect~ : String = "PostgreSQL",
+  suggestions~ : Array[String] = ask_data_suggestions(),
+  generate_sql? : (ArcSqlJob) -> Unit,
+  run_query? : (ArcQueryJob) -> Unit,
+  on_result~ : (ArcDataResult, String, String) -> Unit = fn(_r : ArcDataResult, _q : String, _s : String) -> Unit { () },
+  on_error~ : (String, String, String) -> Unit = fn(_e : String, _q : String, _st : String) -> Unit { () },
+  chart? : () -> String,
+  default_chart~ : String = "bar",
+  on_chart_change~ : (String) -> Unit = fn(_c : String) -> Unit { () },
+  auto_run? : Bool,
+  keep_sql_open~ : Bool = false,
+  loc~ : String = "",
+) -> view::View {
+  let simulated = generate_sql is None && run_query is None
+  let autorun = match auto_run {
+    Some(a) => a
+    None => generate_sql is None
+  }
+  let field = ui::Field::new(text=match question {
+    Some(f) => signals::untracked(f)
+    None => default_question
+  })
+  let stage = signals::signal(AskIdle)
+  let sql = signals::signal("")
+  let sql_shown = signals::signal(0)
+  let sql_open = signals::signal(false)
+  let sql_touched = ui::ref_new(false)
+  let scanned = signals::signal(0)
+  let scan_total = signals::signal(0)
+  let result : signals::Signal[Option[ArcDataResult]] = signals::signal(None)
+  let insight_shown = signals::signal(0)
+  let failure = signals::signal("")
+  let fail_stage = signals::signal("")
+  let asked = signals::signal("")
+  let own_chart = signals::signal("")
+  let readout = signals::signal(-1)
+  let copied = signals::signal(false)
+  let epoch = ui::ref_new(0)
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let sm = arc_parts::tokens_now(root).scale.text_sm
+    let xs = arc_parts::tokens_now(root).scale.text_xs
+    let dues : signals::Ref[Array[() -> Unit]] = ui::ref_new([])
+    let _ = root.owns(fn() -> Unit {
+      for d in dues.v {
+        d()
+      }
+    })
+    let reduced = fn() -> Bool { reduced_of(root) }
+    let view_of = fn() -> String {
+      match chart {
+        Some(f) => f()
+        None => {
+          let o = own_chart.get()
+          if o != "" {
+            o
+          } else {
+            match result.get() {
+              Some(r) if r.chart != "" => r.chart
+              _ => default_chart
+            }
+          }
+        }
+      }
+    }
+    let set_view = fn(c : String) -> Unit {
+      own_chart.set(c)
+      readout.set(-1)
+      on_chart_change(c)
+    }
+    // Stream `text` into `shown`, four words a tick (whole with reduced motion), then `next`.
+    let stream = fn(text : String, shown : signals::Signal[Int], mine : Int, next : () -> Unit) -> Unit {
+      if signals::untracked(reduced) {
+        shown.set(text.length())
+        next()
+        return
+      }
+      let cuts : Array[Int] = []
+      let mut words_seen = 0
+      for i in 0..<text.length() {
+        let c = text.code_unit_at(i)
+        if c == 32 || c == 10 {
+          words_seen = words_seen + 1
+          if words_seen % 4 == 0 {
+            cuts.push(i + 1)
+          }
+        }
+      }
+      cuts.push(text.length())
+      for k, cut in cuts {
+        dues.v.push(after(root, (k + 1).to_double() * 34.0, fn() -> Unit { if epoch.v == mine { shown.set(cut) } }))
+      }
+      dues.v.push(after(root, (cuts.length() + 1).to_double() * 34.0, fn() -> Unit { if epoch.v == mine { next() } }))
+    }
+    let fail = fn(why : String, st : String, mine : Int) -> Unit {
+      if epoch.v != mine {
+        return
+      }
+      failure.set(why)
+      fail_stage.set(st)
+      if st == "sql" {
+        sql_open.set(false)
+      }
+      stage.set(AskFailed)
+      on_error(why, asked.untracked(), st)
+    }
+    let charted = fn(r : ArcDataResult, mine : Int) -> Unit {
+      if epoch.v != mine {
+        return
+      }
+      result.set(Some(r))
+      insight_shown.set(0)
+      stage.set(Charted)
+      on_result(r, asked.untracked(), sql.untracked())
+      stream(r.insight, insight_shown, mine, fn() -> Unit { () })
+    }
+    let run = fn(mine : Int) -> Unit {
+      if epoch.v != mine {
+        return
+      }
+      stage.set(RunningQuery)
+      scanned.set(0)
+      scan_total.set(0)
+      if !keep_sql_open && !sql_touched.v {
+        sql_open.set(false)
+      }
+      let job = ArcQueryJob::{
+        question: asked.untracked(),
+        sql: sql.untracked(),
+        on_progress: fn(n : Int, total : Int) -> Unit {
+          if epoch.v == mine {
+            scanned.set(n)
+            if total > 0 {
+              scan_total.set(total)
+            }
+          }
+        },
+        on_done: fn(r : ArcDataResult) -> Unit { charted(r, mine) },
+        on_fail: fn(why : String) -> Unit { fail(why, "query", mine) },
+      }
+      match run_query {
+        Some(f) => f(job)
+        None => {
+          let topic = ayd_topic(asked.untracked())
+          let total = 1284
+          for k in 1..=8 {
+            dues.v.push(after(root, k.to_double() * 110.0, fn() -> Unit { job.progress(total * k / 8, total=total) }))
+          }
+          dues.v.push(after(root, 1000.0, fn() -> Unit { job.done(ask_data_sample(topic)) }))
+        }
+      }
+    }
+    let ask = fn(q : String) -> Unit {
+      let t = q.trim(" ").to_string()
+      if t == "" {
+        return
+      }
+      epoch.v = epoch.v + 1
+      let mine = epoch.v
+      asked.set(t)
+      result.set(None)
+      readout.set(-1)
+      sql.set("")
+      sql_shown.set(0)
+      sql_touched.v = false
+      sql_open.set(true)
+      own_chart.set("")
+      failure.set("")
+      stage.set(WritingSql)
+      let job = ArcSqlJob::{
+        question: t,
+        source: source_name,
+        on_chunk: fn(s : String) -> Unit {
+          if epoch.v == mine {
+            sql.set(sql.untracked() + s)
+            sql_shown.set(sql.untracked().length())
+          }
+        },
+        on_done: fn(whole : String) -> Unit {
+          if epoch.v != mine {
+            return
+          }
+          if whole != "" {
+            sql.set(whole)
+            sql_shown.set(0)
+            stream(whole, sql_shown, mine, fn() -> Unit { run(mine) })
+          } else {
+            run(mine)
+          }
+        },
+        on_fail: fn(why : String) -> Unit { fail(why, "sql", mine) },
+      }
+      match generate_sql {
+        Some(f) => f(job)
+        None => {
+          let topic = ayd_topic(t)
+          dues.v.push(after(root, 300.0, fn() -> Unit {
+            if topic == "" {
+              job.fail("No table in " + source_name + " answers that. Try one of these.")
+            } else {
+              job.done(sql=ayd_sample_sql(topic))
+            }
+          }))
+        }
+      }
+    }
+    let stop = fn() -> Unit {
+      let s = stage.untracked()
+      if s == WritingSql || s == RunningQuery {
+        epoch.v = epoch.v + 1
+        stage.set(AskStopped)
+      }
+    }
+    let busy = fn() -> Bool {
+      let s = stage.get()
+      s == WritingSql || s == RunningQuery
+    }
+    match question {
+      Some(f) => root.reacts(f, fn(q : String) -> Unit { if q != field.text() { field.set(q) } })
+      None => ()
+    }
+    if autorun {
+      dues.v.push(after(root, 400.0, fn() -> Unit { ask(field.text()) }))
+    }
+    // Escape stops a run in progress (the chart's own Escape clears its readout first).
+    let _ = root.on_key(fn(k : view::Key) -> Bool {
+      // (keys stay with their control)
+      if !signals::untracked(fn() -> Bool { arc_parts::focus_in(root) }) {
+        return false
+      }
+      if k.code == ui::key_escape && signals::untracked(busy) {
+        stop()
+        true
+      } else {
+        false
+      }
+    })
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(root).scale.radius_surface }))
+    .ground(view::Live::By(fn() -> Int64 { pal(root).surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(root).border) }))
+    .says(view::Live::By(fn() -> Option[view::Said] {
+      let note = match stage.get() {
+        WritingSql => "Writing SQL"
+        RunningQuery => "Running the query"
+        Charted =>
+        match result.get() {
+          Some(r) => r.title + ", " + r.row_count.to_string() + " rows, " + r.duration_ms.to_string() + "ms. " + r.insight + (if simulated { " Simulated with sample data, nothing was queried." } else { "" })
+          None => ""
+        }
+        AskFailed => failure.get()
+        AskStopped => "Stopped"
+        AskIdle => ""
+      }
+      Some(view::said(view::Role::Region, label="Ask " + source_name, value=note))
+    }))
+    let _ = root.by_room(fn(body : view::View, room : view::Room) -> Unit {
+      let _ = body.fills_across(view::Live::Is(true))
+      // (the card's own width: narrow below 540, its content under 520 once inset)
+      let narrow = fn() -> Bool { room.width() < 540.0 }
+      // The question.
+      let _ = body.box(fn(qb : view::View) -> Unit {
+        let _ = qb.padding(view::Live::Is((13.0, 13.0, 13.0, 13.0)))
+        let _ = mid_row(qb, 10.0, fn(bar : view::View) -> Unit {
+          let _ = bar
+          .min_height(view::Live::Is(Some(44.0)))
+          .padding(view::Live::Is((14.0, 0.0, 4.0, 0.0)))
+          // (11 and the button's 5: concentric with the card's 24 at 13 in, and with this at 6 in)
+          .radius(view::Live::Is(11.0))
+          .ground(view::Live::By(fn() -> Int64 { pal(bar).background }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, if field.focused() { pal(bar).accent } else { pal(bar).border }) }))
+          let _ = glyph(bar, "database", 16.0, fn() -> Int64 { pal(bar).text_secondary })
+          bar.show(fn() -> Bool { !narrow() }, fn(sn : view::View) -> Unit {
+            let _ = words(sn, fn() -> String { source_name }, xs + 0.5, fn() -> Int64 { pal(sn).text_muted })
+          })
+          let _ = bar.box(fn(sep : view::View) -> Unit { let _ = sep.size(1.0, 20.0).ground(view::Live::By(fn() -> Int64 { pal(sep).border })) })
+          let _ = bar.box(fn(fs : view::View) -> Unit {
+            let _ = fs.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0)))
+            let _ = ui::field(fs, field, placeholder=placeholder, font_size=sm + 1.0, max_lines=1, enter_sends=true, label="Question for " + source_name, submitted=fn(s : String) -> Unit {
+              if signals::untracked(busy) { stop() } else { ask(s) }
+            }, edited=fn(s : String) -> Unit { on_question_change(s) }, colors_by=fn() -> (Int64, Int64, Int64) {
+              let p = pal(fs)
+              (p.foreground, p.text_muted, p.accent)
+            })
+          })
+          let _ = headless::button(bar, fn() -> String { if busy() { "Stop" } else { "Ask" } }, fn(_v : view::View) -> Unit {
+            if signals::untracked(busy) { stop() } else { ask(field.text()) }
+          }, fn(v : view::View, b : headless::Button) -> Unit {
+            arc_parts::press_scale(v, fn() -> Bool { true })
+            let _ = v.size(36.0, 36.0).center().shrink(view::Live::Is(0.0))
+            let _ = v.box(fn(face : view::View) -> Unit {
+              let _ = face.size(32.0, 32.0).center().radius(view::Live::Is(5.0)).ground(view::Live::By(fn() -> Int64 { if b.hovered() { pal(face).accent_strong } else { pal(face).accent } }))
+              face.switch_by(busy, fn(g : view::View, on : Bool) -> Unit {
+                let _ = glyph(g, if on { "stop-square" } else { "arrow-up" }, 16.0, fn() -> Int64 { pal(g).accent_foreground })
+              })
+            })
+            arc_parts::focus_outline(v, fn() -> Bool { b.focus_shown() }, fn() -> Double { 8.0 })
+          })
+        })
+      })
+      // The SQL: a row that opens and folds the panel.
+      body.show(fn() -> Bool { stage.get() != AskIdle }, fn(sq : view::View) -> Unit {
+        hairline(sq)
+        let _ = mid_row(sq, 8.0, fn(hd : view::View) -> Unit {
+          let _ = hd.padding(view::Live::Is((14.0, 0.0, 12.0, 0.0))).min_height(view::Live::Is(Some(48.0)))
+          let _ = headless::disclosure(hd, fn() -> String {
+            let meta = match result.get() {
+              Some(r) => source_dialect + " · " + r.row_count.to_string() + " rows · " + r.duration_ms.to_string() + "ms"
+              None => source_dialect
+            }
+            "Generated SQL, " + meta
+          }, fn() -> Bool { sql_open.get() }, fn(_v : view::View) -> Unit {
+            sql_touched.v = true
+            sql_open.set(!sql_open.untracked())
+          }, fn(v : view::View, d : headless::Disclosure) -> Unit {
+            let _ = v.row(view::Live::Is(true)).gap(view::Live::Is(10.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(36.0))).radius(view::Live::Is(8.0))
+            let _ = glyph(v, "database", 16.0, fn() -> Int64 { pal(v).tone_sky })
+            let _ = words(v, fn() -> String { "Generated SQL" }, sm + 0.5, fn() -> Int64 { pal(v).foreground }, weight=500)
+            let _ = words(v, fn() -> String {
+              match stage.get() {
+                WritingSql => if sql.get() == "" { source_name } else { sql.get().split("\n").length().to_string() + " lines" }
+                Charted =>
+                match result.get() {
+                  Some(r) => if narrow() { r.row_count.to_string() + " rows" } else { source_dialect + " · " + r.row_count.to_string() + " rows · " + duration_text(r.duration_ms.to_double()) }
+                  None => ""
+                }
+                _ => sql.get().split("\n").length().to_string() + " lines"
+              }
+            }, sm, fn() -> Int64 { pal(v).text_muted }, grow=true, max_lines=1)
+            arc_parts::focus_outline(v, fn() -> Bool { d.focus_shown() }, fn() -> Double { 8.0 })
+          })
+          hd.switch_by(fn() -> AskStage { stage.get() }, fn(st : view::View, s : AskStage) -> Unit {
+            let _ = st.size(20.0, 20.0).center()
+            match s {
+              WritingSql | RunningQuery => { let _ = arc_parts::spinner(st, 16.0, fn() -> Int64 { pal(st).text_secondary }) }
+              Charted => { let _ = arc_parts::check_mark(st, 16.0, fn() -> Int64 { pal(st).success }, arc_parts::fades_in(st, ms=240.0)) }
+              AskFailed => { let _ = glyph(st, "alert-circle", 16.0, fn() -> Int64 { pal(st).danger }) }
+              AskStopped => { let _ = glyph(st, "stop-square", 14.0, fn() -> Int64 { pal(st).text_secondary }) }
+              AskIdle => ()
+            }
+          })
+          let _ = icon_button(hd, fn() -> String { if copied.get() { "check" } else { "copy" } }, fn() -> String { if copied.get() { "Copied" } else { "Copy SQL" } }, fn() -> Unit {
+            hostapi::clipboard_set(sql.untracked())
+            copied.set(true)
+            dues.v.push(after(root, 1500.0, fn() -> Unit { copied.set(false) }))
+          }, disk=30.0, glyph_size=16.0, ink=fn(v : view::View) -> Int64 { pal(v).text_secondary })
+          let _ = icon_button(hd, fn() -> String { if sql_open.get() { "chevron-up" } else { "chevron-down" } }, fn() -> String { if sql_open.get() { "Fold the SQL" } else { "Open the SQL" } }, fn() -> Unit {
+            sql_touched.v = true
+            sql_open.set(!sql_open.untracked())
+          }, disk=30.0, glyph_size=16.0, ink=fn(v : view::View) -> Int64 { pal(v).text_secondary })
+        })
+        folding(sq, fn() -> Bool { sql_open.get() }, fn(pn : view::View) -> Unit {
+          let _ = pn.padding(view::Live::Is((13.0, 0.0, 13.0, 13.0)))
+          let _ = pn.box(fn(code : view::View) -> Unit {
+            let _ = code.padding(view::Live::Is((12.0, 12.0, 12.0, 12.0))).radius(view::Live::Is(10.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::mix(pal(code).surface_muted, 0.6, pal(code).surface) })).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(code).border_subtle) }))
+            .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Text, label=sql.get().slice(0, ayd_imin(sql_shown.get(), sql.get().length())))) }))
+            code.each(fn() -> Array[(Int, Int, String)] {
+              let out : Array[(Int, Int, String)] = []
+              let mut at = 0
+              for i, l in sql.get().split("\n") {
+                out.push((i, at, l))
+                at = at + l.length() + 1
+              }
+              out
+            }, fn(k : (Int, Int, String)) -> String { k.0.to_string() + ":" + k.2 }, fn(row : view::View, ks : signals::Signal[(Int, Int, String)]) -> Unit {
+              let k = signals::untracked(fn() -> (Int, Int, String) { ks.get() })
+              let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(14.0))
+              let _ = row.box(fn(nb : view::View) -> Unit {
+                let _ = nb.width(view::Live::Is(Some(14.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::End)))
+                let _ = words(nb, fn() -> String { (k.0 + 1).to_string() }, xs, fn() -> Int64 { pal(nb).text_muted }, mono=true, line=20.0)
+              })
+              let _ = row.box(fn(lt : view::View) -> Unit {
+                let _ = lt.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).words_runs(view::Live::By(fn() -> Array[text::Run] {
+                  ayd_sql_runs(k.2, sql_shown.get() - k.1, pal(lt))
+                }), look=view::WordsLook::of(xs + 0.5, line=20.0, wrap=false))
+              })
+            })
+          })
+        })
+      })
+      // The stage: the run, the result, or what went wrong.
+      let _ = body.box(fn(stg : view::View) -> Unit {
+        hairline(stg)
+        let _ = stg.box(fn(inner : view::View) -> Unit {
+          // (24 under the controls of a failure or the suggestions: clear of the card's 24 pt corners)
+          let _ = inner.padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (13.0, 20.0, 13.0, if stage.get() == Charted || busy() { 18.0 } else { 24.0 }) })).gap(view::Live::Is(16.0))
+          inner.switch_by(fn() -> AskStage { stage.get() }, fn(s : view::View, st : AskStage) -> Unit {
+            let came = arc_parts::fades_in(s, ms=160.0)
+            let _ = s.alpha(view::Live::By(came)).gap(view::Live::Is(if st == Charted { 12.0 } else { 16.0 }))
+            match st {
+              WritingSql | RunningQuery => ayd_working(s, st == RunningQuery, source_name, scanned, scan_total, sm, xs)
+              Charted =>
+              match signals::untracked(fn() -> Option[ArcDataResult] { result.get() }) {
+                Some(r) => ayd_result(s, r, view_of, set_view, readout, insight_shown, narrow, room, sm, xs)
+                None => ()
+              }
+              AskFailed | AskStopped | AskIdle => {
+                let _ = mid_row(s, 10.0, fn(h : view::View) -> Unit {
+                  // (the icon on the message's first line)
+                  let _ = h.lines_up(view::Live::Is(Some(view::Along::Start)))
+                  let gi = glyph(h, if st == AskFailed { "alert-circle" } else if st == AskStopped { "stop-square" } else { "sparkles" }, 16.0, fn() -> Int64 { if st == AskFailed { pal(h).danger } else { pal(h).text_secondary } })
+                  let _ = gi.margin(view::Live::Is((0.0, 1.0, 0.0, 0.0)))
+                  let _ = words(h, fn() -> String {
+                    match st {
+                      AskFailed => if fail_stage.get() == "sql" { failure.get() } else { "The query failed: " + failure.get() }
+                      AskStopped => "Stopped. Nothing was charted."
+                      _ => "Ask anything about " + source_name + "."
+                    }
+                  }, sm, fn() -> Int64 { if st == AskFailed { pal(h).danger } else { pal(h).text_secondary } }, grow=true, wrap=true)
+                  if st != AskIdle {
+                    let _ = chip_button(h, fn() -> String { "Try again" }, fn() -> Unit { ask(asked.untracked()) }, kind=Outline, height=32.0, icon="rotate-ccw")
+                  }
+                })
+                if suggestions.length() > 0 && (st == AskIdle || st == AskFailed && fail_stage.get() == "sql") {
+                  let _ = s.box(fn(sg : view::View) -> Unit {
+                    let _ = sg.row(view::Live::Is(true)).wraps(view::Live::Is(Some(8.0))).gap(view::Live::Is(8.0)).says(view::Live::Is(Some(view::said(view::Role::Group, label="Suggested questions"))))
+                    for q in suggestions {
+                      let _ = chip_button(sg, fn() -> String { q }, fn() -> Unit {
+                        field.set(q)
+                        on_question_change(q)
+                        ask(q)
+                      }, kind=Outline, height=32.0, pill=true, small=true)
+                    }
+                  })
+                }
+              }
+            }
+          })
+        })
+      })
+    })
+  })
+}
+
+/// The working stage: writing the SQL or running the query (a rolling row count in reserved width), over a breathing
+/// skeleton of the chart to come.
+fn ayd_working(s : view::View, running : Bool, source : String, scanned : signals::Signal[Int], total : signals::Signal[Int], sm : Double, xs : Double) -> Unit {
+  let _ = mid_row(s, 12.0, fn(h : view::View) -> Unit {
+    let _ = arc_parts::spinner(h, 16.0, fn() -> Int64 { pal(h).text_secondary })
+    let _ = col(h, 2.0, fn(c : view::View) -> Unit {
+      if running {
+        let _ = mid_row(c, 6.0, fn(r : view::View) -> Unit {
+          let _ = arc_text::text_shimmer_node(r, fn() -> String { "Running query" }, size=sm, weight=500)
+          // (the count once the first rows are in, in the room of the total when it is known)
+          r.switch_by(fn() -> Int { if total.get() > 0 { total.get() } else if scanned.get() > 0 { -1 } else { 0 } }, fn(cn : view::View, t : Int) -> Unit {
+            if t == 0 {
+              return
+            }
+            let _ = cn.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            let _ = words(cn, fn() -> String { "·" }, sm, fn() -> Int64 { pal(cn).text_muted })
+            reserved(cn, fn() -> String { grouped((if t > 0 { t } else { 99999999 }).to_int64()) }, fn() -> String { grouped(scanned.get().to_int64()) }, sm, ink=fn(v : view::View) -> Int64 { pal(v).text_secondary })
+            let _ = words(cn, fn() -> String { "rows" }, sm, fn() -> Int64 { pal(cn).text_secondary })
+          })
+        })
+        let _ = words(c, fn() -> String { "Read only on " + source }, xs + 0.5, fn() -> Int64 { pal(c).text_muted })
+      } else {
+        let _ = arc_text::text_shimmer_node(c, fn() -> String { "Writing SQL" }, size=sm, weight=500)
+        let _ = words(c, fn() -> String { "Reading the " + source + " schema" }, xs + 0.5, fn() -> Int64 { pal(c).text_muted })
+      }
+    })
+  })
+  // The skeleton: legend pills, bars and an insight line on the muted ground.
+  let _ = mid_row(s, 16.0, fn(lg : view::View) -> Unit {
+    for _i in 0..<3 {
+      let _ = lg.box(fn(p : view::View) -> Unit { let _ = p.size(72.0, 8.0).radius(view::Live::Is(4.0)).ground(view::Live::By(fn() -> Int64 { pal(p).surface_muted })) })
+    }
+  })
+  let _ = s.box(fn(bars : view::View) -> Unit {
+    let _ = bars.row(view::Live::Is(true)).height(view::Live::Is(Some(232.0))).gap(view::Live::Is(16.0)).lines_up(view::Live::Is(Some(view::Along::End))).padding(view::Live::Is((44.0, 0.0, 0.0, 22.0)))
+    for h in [0.42, 0.58, 0.52, 0.68, 0.48, 0.71, 0.79, 0.68, 0.86, 0.76, 0.92, 0.88] {
+      let _ = bars.box(fn(b : view::View) -> Unit {
+        let _ = b.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(200.0 * h))).radius(view::Live::Is(4.0)).ground(view::Live::By(fn() -> Int64 { pal(b).surface_muted }))
+      })
+    }
+  })
+  let _ = s.box(fn(il : view::View) -> Unit { let _ = il.size(300.0, 8.0).margin(view::Live::Is((22.0, 0.0, 0.0, 0.0))).radius(view::Live::Is(4.0)).ground(view::Live::By(fn() -> Int64 { pal(il).surface_muted })) })
+}
+
+/// The ink of series `i` of `r` on `p`.
+fn ayd_ink(r : ArcDataResult, i : Int, p : arc_tokens::ArcPalette) -> Int64 {
+  if r.series[i].color != 0L {
+    return r.series[i].color
+  }
+  match i % 4 {
+    0 => p.series_1
+    1 => p.series_2
+    2 => p.series_3
+    _ => p.series_4
+  }
+}
+
+/// The result: the title, the view switch, the legend, the chart (or the table) and the insight.
+fn ayd_result(
+  s : view::View,
+  r : ArcDataResult,
+  view_of : () -> String,
+  set_view : (String) -> Unit,
+  readout : signals::Signal[Int],
+  insight_shown : signals::Signal[Int],
+  narrow : () -> Bool,
+  room : view::Room,
+  sm : Double,
+  xs : Double,
+) -> Unit {
+  let n = r.categories.length()
+  let total_at = fn(i : Int) -> Double {
+    let mut t = 0.0
+    for se in r.series {
+      if i < se.values.length() {
+        t = t + se.values[i]
+      }
+    }
+    t
+  }
+  let _ = mid_row(s, 12.0, fn(h : view::View) -> Unit {
+    let _ = grow_col(h, 0.0, fn(c : view::View) -> Unit {
+      let _ = words(c, fn() -> String { r.title }, sm + 1.0, fn() -> Int64 { pal(c).foreground }, weight=500, max_lines=1)
+      if r.subtitle != "" {
+        let _ = words(c, fn() -> String { r.subtitle }, sm, fn() -> Int64 { pal(c).text_muted }, max_lines=1)
+      }
+    })
+    h.show(fn() -> Bool { !narrow() }, fn(sw : view::View) -> Unit {
+      segmented(sw, "Chart type", [("bar", "Bar"), ("line", "Line"), ("table", "Table")], view_of, set_view)
+    })
+  })
+  s.show(narrow, fn(sw : view::View) -> Unit {
+    segmented(sw, "Chart type", [("bar", "Bar"), ("line", "Line"), ("table", "Table")], view_of, set_view, fill=true)
+  })
+  s.switch_by(view_of, fn(vw : view::View, kind : String) -> Unit {
+    let came = arc_parts::fades_in(vw, ms=160.0)
+    let _ = vw.alpha(view::Live::By(came)).gap(view::Live::Is(10.0))
+    if kind == "table" {
+      ayd_table(vw, r, total_at, sm, xs)
+      return
+    }
+    // The legend.
+    let _ = vw.box(fn(lg : view::View) -> Unit {
+      let _ = lg.row(view::Live::Is(true)).wraps(view::Live::Is(Some(6.0))).gap(view::Live::Is(18.0)).says(view::Live::Is(Some(view::said(view::Role::Group, label="Series"))))
+      for i, se in r.series {
+        let _ = mid_row(lg, 6.0, fn(it : view::View) -> Unit {
+          let _ = it.box(fn(sw : view::View) -> Unit { let _ = sw.size(8.0, 8.0).radius(view::Live::Is(2.0)).ground(view::Live::By(fn() -> Int64 { ayd_ink(r, i, pal(sw)) })) })
+          let _ = words(it, fn() -> String { se.label }, sm, fn() -> Int64 { pal(it).text_secondary })
+          let lv = if r.legend_value != "" { r.legend_value } else if r.stacked { "sum" } else { "none" }
+          if lv != "none" {
+            let mut v = 0.0
+            if lv == "last" {
+              v = if se.values.length() > 0 { se.values[se.values.length() - 1] } else { 0.0 }
+            } else {
+              for x in se.values {
+                v = v + x
+              }
+            }
+            let _ = words(it, fn() -> String { ayd_fmt(r.format, v) }, sm, fn() -> Int64 { pal(it).foreground }, tabular=true, weight=500)
+          }
+        })
+      }
+    })
+    // The chart: the axis on the left, gridlines and marks in one drawing, the readout over the picked column.
+    let top = {
+      let mut m = 0.0
+      for i in 0..<n {
+        if r.stacked && kind == "bar" {
+          m = arc_parts::dmax(m, total_at(i))
+        } else {
+          for se in r.series {
+            if i < se.values.length() {
+              m = arc_parts::dmax(m, se.values[i])
+            }
+          }
+        }
+      }
+      m
+    }
+    let step = ayd_step(top)
+    let ceil = step * 3.0
+    let plot_h = 192.0
+    let label_h = 18.0
+    let axis_w = 44.0
+    let grow = motion::NodeWay::new(0.0)
+    grow.go(vw, 1.0, motion::tween(if reduced_of(vw) { 1.0 } else { 520.0 }, ease=ui::Ease::Out))
+    let _ = vw.box(fn(ch : view::View) -> Unit {
+      let _ = ch.row(view::Live::Is(true))
+      let _ = ch.box(fn(ax : view::View) -> Unit {
+        let _ = ax.width(view::Live::Is(Some(axis_w))).shrink(view::Live::Is(0.0)).height(view::Live::Is(Some(plot_h + label_h))).lies_along(view::Live::Is(view::Lies::Between)).lines_up(view::Live::Is(Some(view::Along::End))).padding(view::Live::Is((0.0, 0.0, 10.0, 0.0)))
+        for k in [3, 2, 1, 0] {
+          let _ = words(ax, fn() -> String { ayd_fmt(r.format, step * k.to_double()) }, sm, fn() -> Int64 { pal(ax).text_muted }, tabular=true, line=label_h)
+        }
+      })
+      let _ = ch.box(fn(pl : view::View) -> Unit {
+        let _ = pl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0)))
+        let _ = pl.box(fn(plot : view::View) -> Unit {
+          let w = fn() -> Double { arc_parts::dmax(room.width() - 26.0 - axis_w, 40.0) }
+          let slot = fn() -> Double { w() / n.to_double() }
+          let y_of = fn(v : Double) -> Double { label_h * 0.5 + plot_h * (1.0 - v / ceil) }
+          let _ = plot
+          .height(view::Live::Is(Some(plot_h + label_h)))
+          .fills_across(view::Live::Is(true))
+          .points(view::Live::Is(true))
+          .focusable(view::Live::Is(true))
+          .says(view::Live::By(fn() -> Option[view::Said] {
+            let i = readout.get()
+            let read = if i < 0 || i >= n {
+              ""
+            } else {
+              let parts : Array[String] = []
+              for se in r.series {
+                parts.push(se.label + " " + ayd_fmt(r.format, se.values[i]))
+              }
+              r.categories[i] + ": " + parts.join(", ") + (if r.stacked && r.series.length() > 1 { ", total " + ayd_fmt(r.format, total_at(i)) } else { "" })
+            }
+            Some(view::said(view::Role::Group, label=r.title + ", " + kind + " chart. Use the left and right arrow keys to read each " + lower_ascii(r.category_label) + ".", value=read))
+          }))
+          let _ = plot.on_key(fn(k : view::Key) -> Bool {
+            // (keys stay with their control)
+            if !signals::untracked(fn() -> Bool { arc_parts::focus_in(plot) }) {
+              return false
+            }
+            let i = readout.untracked()
+            if k.code == ui::key_code_right {
+              readout.set(if i < 0 { 0 } else { ayd_imin(i + 1, n - 1) })
+              true
+            } else if k.code == ui::key_code_left {
+              readout.set(if i < 0 { n - 1 } else { arc_parts::imax(i - 1, 0) })
+              true
+            } else if k.code == ui::key_code_home {
+              readout.set(0)
+              true
+            } else if k.code == ui::key_code_end {
+              readout.set(n - 1)
+              true
+            } else if k.code == ui::key_escape && i >= 0 {
+              readout.set(-1)
+              true
+            } else {
+              false
+            }
+          })
+          // The column under the pointer.
+          plot.reacts(fn() -> Int {
+            plot.pointer_piece(fn(x : Double, _y : Double) -> Int {
+              let i = (x / slot()).floor().to_int()
+              if i >= 0 && i < n { i } else { -1 }
+            })
+          }, fn(i : Int) -> Unit { if i >= 0 || !plot.focused() { readout.set(i) } })
+          let _ = plot.rects(view::Live::By(fn() -> Array[paint::Rect] {
+            let p = pal(plot)
+            let out : Array[paint::Rect] = []
+            let ri = readout.get()
+            if ri >= 0 && ri < n {
+              out.push(paint::Rect::{ x: ri.to_double() * slot() + 2.0, y: label_h * 0.5, w: slot() - 4.0, h: plot_h, color: arc_tokens::mix(p.foreground, 0.05, p.surface), corners: (6.0, 6.0, 6.0, 6.0) })
+            }
+            if kind == "bar" {
+              let t = grow.shown(plot)
+              let groups = if r.stacked { 1 } else { r.series.length() }
+              let bw = slot() * 0.6
+              for i in 0..<n {
+                let rise = if reduced_of(plot) { 1.0 } else { arc_parts::clamp01((t * 520.0 - i.to_double() * 15.0) / 320.0) }
+                let x0 = i.to_double() * slot() + (slot() - bw) * 0.5
+                let mut base = 0.0
+                for si, se in r.series {
+                  let v = if i < se.values.length() { se.values[i] } else { 0.0 }
+                  let (x, ww, from) = if r.stacked { (x0, bw, base) } else { (x0 + bw / groups.to_double() * si.to_double(), bw / groups.to_double() - 1.0, 0.0) }
+                  let y_top = y_of((from + v) * rise)
+                  let y_bot = y_of(from * rise)
+                  let last = !r.stacked || si == r.series.length() - 1
+                  let gap = if r.stacked && si > 0 { 1.0 } else { 0.0 }
+                  if y_bot - y_top - gap > 0.0 {
+                    out.push(paint::Rect::{ x, y: y_top, w: ww, h: y_bot - y_top - gap, color: ayd_ink(r, si, p), corners: if last { (3.0, 3.0, 0.0, 0.0) } else { (0.0, 0.0, 0.0, 0.0) } })
+                  }
+                  base = base + v
+                }
+              }
+            }
+            out
+          }))
+          let _ = plot.lines(view::Live::By(fn() -> Array[paint::Line] {
+            let p = pal(plot)
+            let out : Array[paint::Line] = []
+            for k in 0..=3 {
+              let y = y_of(step * k.to_double())
+              out.push(paint::line([(0.0, y), (w(), y)], width=1.0, color=if k == 0 { p.border } else { p.border_subtle }))
+            }
+            if kind == "line" {
+              let t = grow.shown(plot)
+              for si, se in r.series {
+                let pts : Array[(Double, Double)] = []
+                let mut base = 0.0
+                for i in 0..<n {
+                  let v = if i < se.values.length() { se.values[i] } else { 0.0 }
+                  let _ = base
+                  pts.push(((i.to_double() + 0.5) * slot(), y_of(v)))
+                }
+                out.push(paint::line(pts, width=2.0, color=ayd_ink(r, si, p), upto=if reduced_of(plot) { 1.0 } else { arc_parts::clamp01(t * 520.0 / 460.0) }))
+                base = 0.0
+              }
+              let ri = readout.get()
+              if ri >= 0 && ri < n {
+                let x = (ri.to_double() + 0.5) * slot()
+                out.push(paint::line([(x, label_h * 0.5), (x, label_h * 0.5 + plot_h)], width=1.0, color=p.border_strong))
+              }
+            }
+            out
+          }))
+          // The readout: the column's values, on whichever side has room.
+          plot.show(fn() -> Bool { readout.get() >= 0 && readout.get() < n }, fn(tip : view::View) -> Unit {
+            let _ = tip
+            .over_at(
+              view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
+                let i = arc_parts::imax(0, ayd_imin(readout.get(), n - 1))
+                let right = i.to_double() < n.to_double() / 2.0
+                let x = if right { (i.to_double() + 1.0) * slot() + 4.0 } else { i.to_double() * slot() - 164.0 }
+                (Some(arc_parts::dmax(0.0, x)), Some(label_h * 0.5 + 4.0), None, None)
+              }),
+            )
+            .width(view::Live::Is(Some(160.0)))
+            .padding(view::Live::Is((10.0, 8.0, 10.0, 8.0)))
+            .gap(view::Live::Is(4.0))
+            .radius(view::Live::Is(10.0))
+            .ground(view::Live::By(fn() -> Int64 { pal(tip).surface_raised }))
+            .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(tip).border) }))
+            .shadow(view::Live::Is((8.0, 2.0, 0x0000001AL)))
+            .points(view::Live::Is(false))
+            let _ = words(tip, fn() -> String { r.categories[arc_parts::imax(0, ayd_imin(readout.get(), n - 1))] }, xs + 0.5, fn() -> Int64 { pal(tip).text_secondary }, weight=500)
+            for si, se in r.series {
+              let _ = mid_row(tip, 6.0, fn(rw : view::View) -> Unit {
+                let _ = rw.box(fn(sw : view::View) -> Unit { let _ = sw.size(8.0, 8.0).radius(view::Live::Is(2.0)).ground(view::Live::By(fn() -> Int64 { ayd_ink(r, si, pal(sw)) })) })
+                let _ = words(rw, fn() -> String { se.label }, xs + 0.5, fn() -> Int64 { pal(rw).text_secondary }, grow=true)
+                let _ = words(rw, fn() -> String { ayd_fmt(r.format, se.values[arc_parts::imax(0, ayd_imin(readout.get(), n - 1))]) }, xs + 0.5, fn() -> Int64 { pal(rw).foreground }, tabular=true)
+              })
+            }
+            if r.stacked && r.series.length() > 1 {
+              let _ = mid_row(tip, 6.0, fn(rw : view::View) -> Unit {
+                let _ = words(rw, fn() -> String { "Total" }, xs + 0.5, fn() -> Int64 { pal(rw).text_secondary }, grow=true, weight=500)
+                let _ = words(rw, fn() -> String { ayd_fmt(r.format, total_at(arc_parts::imax(0, ayd_imin(readout.get(), n - 1)))) }, xs + 0.5, fn() -> Int64 { pal(rw).foreground }, tabular=true, weight=500)
+              })
+            }
+          })
+          arc_parts::focus_outline(plot, fn() -> Bool { plot.focused() && readout.get() < 0 }, fn() -> Double { 8.0 })
+        })
+        // The x labels: thinned to keep 46 pt apart, each centred under its column.
+        let _ = pl.box(fn(xl : view::View) -> Unit {
+          // (12 pt under the baseline, which sits half a label above the plot's foot)
+          let _ = xl.row(view::Live::Is(true)).height(view::Live::Is(Some(20.0))).margin(view::Live::Is((0.0, -7.0, 0.0, 0.0)))
+          let w = fn() -> Double { arc_parts::dmax(room.width() - 26.0 - axis_w, 40.0) }
+          let every = fn() -> Int {
+            let slot = w() / n.to_double()
+            let mut k = 1
+            while slot * k.to_double() < 46.0 && k < n {
+              k = k + 1
+            }
+            k
+          }
+          xl.each(fn() -> Array[Int] {
+            let out : Array[Int] = []
+            let e = every()
+            let mut i = 0
+            while i < n {
+              out.push(i)
+              i = i + e
+            }
+            out
+          }, fn(i : Int) -> String { i.to_string() }, fn(cell : view::View, at_i : signals::Signal[Int]) -> Unit {
+            let i = signals::untracked(fn() -> Int { at_i.get() })
+            let _ = cell
+            .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
+              let slot = w() / n.to_double()
+              (Some((i.to_double() + 0.5) * slot - 40.0), Some(0.0), None, None)
+            }))
+            .width(view::Live::Is(Some(80.0)))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .points(view::Live::Is(false))
+            let _ = words(cell, fn() -> String { r.categories[i] }, sm, fn() -> Int64 { pal(cell).text_muted }, max_lines=1)
+          })
+        })
+      })
+    })
+  })
+  // The insight, two lines reserved, streamed in.
+  if r.insight != "" {
+    let _ = s.box(fn(ins : view::View) -> Unit {
+      let _ = ins.row(view::Live::Is(true)).gap(view::Live::Is(10.0)).lines_up(view::Live::Is(Some(view::Along::Start)))
+      let _ = glyph(ins, "sparkles", 16.0, fn() -> Int64 { pal(ins).text_secondary })
+      let _ = ins.box(fn(t : view::View) -> Unit {
+        let _ = t.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).words_runs(view::Live::By(fn() -> Array[text::Run] {
+          let p = pal(t)
+          let k = ayd_imin(insight_shown.get(), r.insight.length())
+          [text::span(r.insight.slice(0, k), color=p.text_secondary), text::span(r.insight.slice(k, r.insight.length()), color=0L)]
+        }), look=view::WordsLook::of(sm, line=20.0, wrap=true))
+        .says(view::Live::Is(Some(view::said(view::Role::Text, label=r.insight))))
+      })
+    })
+  }
+}
+
+/// The table view: the category and each series (and the total when they stack), scrolling inside its own well.
+fn ayd_table(vw : view::View, r : ArcDataResult, total_at : (Int) -> Double, sm : Double, xs : Double) -> Unit {
+  let n = r.categories.length()
+  let with_total = r.stacked && r.series.length() > 1
+  let _ = vw.box(fn(tb : view::View) -> Unit {
+    let _ = tb.height(view::Live::Is(Some(256.0))).radius(view::Live::Is(10.0)).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(tb).border_subtle) })).clips(view::Live::Is(true))
+    .says(view::Live::Is(Some(view::said(view::Role::Table, label=r.title))))
+    let _ = tb.scroll_box(fn(sc : view::View) -> Unit {
+      let row_of = fn(parent : view::View, cells : Array[String], head : Bool) -> Unit {
+        let _ = parent.box(fn(rw : view::View) -> Unit {
+          let _ = rw.row(view::Live::Is(true)).padding(view::Live::Is((12.0, 0.0, 12.0, 0.0))).min_height(view::Live::Is(Some(32.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .ground(view::Live::By(fn() -> Int64 { if head { pal(rw).surface_muted } else { 0L } }))
+          .says(view::Live::Is(Some(view::said(view::Role::Row, label=cells.join(", ")))))
+          for ci, c in cells {
+            let _ = rw.box(fn(cl : view::View) -> Unit {
+              let _ = cl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(if ci == 0 { view::Along::Start } else { view::Along::End })))
+              .says(view::Live::Is(Some(view::said(if head { view::Role::ColumnHeader } else { view::Role::Cell }, label=c))))
+              let _ = words(cl, fn() -> String { c }, if head { xs + 0.5 } else { sm }, fn() -> Int64 { if head { pal(cl).text_secondary } else if ci == 0 { pal(cl).text_secondary } else { pal(cl).foreground } }, tabular=ci > 0, weight=if head { 500 } else { 400 }, max_lines=1)
+            })
+          }
+        })
+      }
+      let head : Array[String] = [r.category_label]
+      for se in r.series {
+        head.push(se.label)
+      }
+      if with_total {
+        head.push("Total")
+      }
+      row_of(sc, head, true)
+      for i in 0..<n {
+        hairline(sc, subtle=true)
+        let cells : Array[String] = [r.categories[i]]
+        for se in r.series {
+          cells.push(ayd_fmt(r.format, if i < se.values.length() { se.values[i] } else { 0.0 }))
+        }
+        if with_total {
+          cells.push(ayd_fmt(r.format, total_at(i)))
+        }
+        row_of(sc, cells, false)
+      }
+    })
+  })
+}
+
+/// `<AskYourData run_query={fn(job) { job.done(result) }} />`
+pub fn AskYourData(
+  parent : view::View,
+  into question~ : view::Live[String] = .Is(""),
+  question_by? : () -> String,
+  default_question~ : String = "Weekly signups by plan since August",
+  on_question_change~ : (String) -> Unit = fn(_q : String) -> Unit { () },
+  placeholder~ : String = "Ask a question about your data",
+  source_name~ : String = "analytics",
+  source_dialect~ : String = "PostgreSQL",
+  suggestions~ : Array[String] = ask_data_suggestions(),
+  generate_sql? : (ArcSqlJob) -> Unit,
+  run_query? : (ArcQueryJob) -> Unit,
+  on_result~ : (ArcDataResult, String, String) -> Unit = fn(_r : ArcDataResult, _q : String, _s : String) -> Unit { () },
+  on_error~ : (String, String, String) -> Unit = fn(_e : String, _q : String, _st : String) -> Unit { () },
+  into chart~ : view::Live[String] = .Is(""),
+  chart_by? : () -> String,
+  default_chart~ : String = "bar",
+  on_chart_change~ : (String) -> Unit = fn(_c : String) -> Unit { () },
+  auto_run? : Bool,
+  keep_sql_open~ : Bool = false,
+  loc~ : String = "",
+) -> view::View {
+  // (controlled only when a value or getter is given)
+  let q_getter : Option[() -> String] = match question_by {
+    Some(f) => Some(f)
+    None =>
+    match question {
+      view::Live::Is(s) => if s == "" { None } else { Some(fn() -> String { s }) }
+      _ => None
+    }
+  }
+  let c_getter : Option[() -> String] = match chart_by {
+    Some(f) => Some(f)
+    None =>
+    match chart {
+      view::Live::Is(s) => if s == "" { None } else { Some(fn() -> String { s }) }
+      _ => None
+    }
+  }
+  ask_your_data_node(
+    parent,
+    question?=q_getter,
+    default_question=default_question,
+    on_question_change=on_question_change,
+    placeholder=placeholder,
+    source_name=source_name,
+    source_dialect=source_dialect,
+    suggestions=suggestions,
+    generate_sql?=generate_sql,
+    run_query?=run_query,
+    on_result=on_result,
+    on_error=on_error,
+    chart?=c_getter,
+    default_chart=default_chart,
+    on_chart_change=on_chart_change,
+    auto_run?=auto_run,
+    keep_sql_open=keep_sql_open,
+    loc=loc,
+  )
+}

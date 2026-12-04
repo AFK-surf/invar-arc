@@ -2,7 +2,7 @@
 """Whole-preview parity: each component's live preview against its Invar audit frame, and the frames themselves where a
 wave builds them from the reference's scenes. Standard library only.
 
-  python3 scripts/parity_px.py --wave <w2a|w3a|w3b> --cand <arc_shots out> [--ref <captures>] [--out <dir>]
+  python3 scripts/parity_px.py --wave <w2a|w3a|w3b|w6a> --cand <arc_shots out> [--ref <captures>] [--out <dir>]
                                [--only <slug> | --slugs a,b] [--themes light,dark] [--json <file>] [--search 48]
   python3 scripts/parity_px.py frames --wave w4b [--ref <captures>] [--out <file.pion>]
 
@@ -57,6 +57,14 @@ WAVES = {
         "elastic-slider", "range-histogram-slider", "ruler-slider", "window-range", "lens-range", "calendar",
         "date-picker", "date-range-picker", "time-picker", "color-picker", "emoji-picker", "signature-pad",
         "file-dropzone", "avatar-upload",
+    ]),
+    "w6a": ("content", [
+        "agent-status", "tool-call", "agent-plan", "agent-timeline", "context-window", "reasoning-block",
+        "source-cards", "model-card", "ai-workflow", "code-suggestion", "ghost-text", "response-feedback",
+        "generation-stats", "dictation-button", "speech-player", "meeting-summary", "reply-draft",
+        "image-generation", "agent-handoff", "pii-redaction", "provider-keys", "llm-cost-calculator",
+        "ai-translate", "tldr-toggle", "connector-setup", "smart-form-fill", "enrich-column", "ticket-router",
+        "ask-your-data", "agent-cursor",
     ]),
 }
 

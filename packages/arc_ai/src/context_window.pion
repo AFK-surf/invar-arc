@@ -1,0 +1,543 @@
+// ContextWindow: a model's context window as a fixed budget of 200 cells filling in reading order (system prompt,
+// tools, files and memory, the summary, the conversation), then free space, the output reserve held as outlined cells
+// at the end and a dashed line at the compaction threshold. A legend lists each part's tokens and share (pointing at
+// a row lights its cells and quiets the rest). Send message and Attach file add tokens; crossing the threshold,
+// switching to a smaller model or Compact now folds the older messages into a short summary. Every change is said on
+// one polite status line.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// A part of what is in a context window.
+#derive(Eq)
+pub enum ArcContextKind {
+  System
+  Tools
+  Files
+  Summary
+  Messages
+}
+
+/// One thing in the window.
+#derive(Eq)
+pub struct ArcContextItem {
+  pub id : String
+  pub kind : ArcContextKind
+  pub label : String
+  pub tokens : Double
+}
+
+/// An item `id` of `kind`, `tokens` long.
+pub fn ArcContextItem::new(id : String, kind : ArcContextKind, label : String, tokens : Double) -> ArcContextItem {
+  ArcContextItem::{ id, kind, label, tokens }
+}
+
+/// A model to switch between: its window and output reserve in tokens, its mark.
+#derive(Eq)
+pub struct ArcContextModel {
+  pub id : String
+  pub name : String
+  pub window : Double
+  pub reserve : Double
+  pub mark : String
+  pub mark_ink : Int64
+}
+
+/// A model `id` called `name` with a `window` and a `reserve` (tokens).
+pub fn ArcContextModel::new(id : String, name : String, window : Double, reserve~ : Double = 0.0, mark~ : String = "mark", mark_ink~ : Int64 = 0L) -> ArcContextModel {
+  ArcContextModel::{ id, name, window, reserve, mark, mark_ink }
+}
+
+/// Something Send message or Attach file adds: a label and its tokens.
+#derive(Eq)
+pub struct ArcContextTurn {
+  pub label : String
+  pub tokens : Double
+}
+
+/// A turn or a file `label`, `tokens` long.
+pub fn ArcContextTurn::new(label : String, tokens : Double) -> ArcContextTurn {
+  ArcContextTurn::{ label, tokens }
+}
+
+/// What a compaction did: how many messages it folded, the summary's size, and the tokens before and after.
+#derive(Eq)
+pub struct ArcCompaction {
+  pub folded : Int
+  pub summary : Double
+  pub before : Double
+  pub after : Double
+  pub automatic : Bool
+}
+
+let cells : Int = 200
+
+let columns : Int = 20
+
+/// The tokens of `kind` in `items`.
+pub fn context_tokens(items : Array[ArcContextItem], kind : ArcContextKind) -> Double {
+  let mut n = 0.0
+  for it in items {
+    if it.kind == kind {
+      n = n + it.tokens
+    }
+  }
+  n
+}
+
+/// All the tokens in `items`.
+pub fn context_used(items : Array[ArcContextItem]) -> Double {
+  let mut n = 0.0
+  for it in items {
+    n = n + it.tokens
+  }
+  n
+}
+
+/// A token count as the context window prints it: `4.1K`, `32K`, `1M`.
+pub fn context_count(n : Double) -> String {
+  if n >= 1000000.0 {
+    trim_zero(fixed(n / 1000000.0, if n % 1000000.0 == 0.0 { 0 } else { 1 })) + "M"
+  } else if n >= 10000.0 {
+    fixed(n / 1000.0, 0) + "K"
+  } else if n >= 1000.0 {
+    trim_zero(fixed(n / 1000.0, 1)) + "K"
+  } else {
+    fixed(n, 0)
+  }
+}
+
+/// A share as the legend prints it: `0.4%`, `3.2%`, `10%`.
+fn share_text(x : Double) -> String {
+  let p = x * 100.0
+  if p >= 10.0 || p == 0.0 { fixed(p, 0) + "%" } else { trim_zero(fixed(p, 1)) + "%" }
+}
+
+/// The summary size for `folded` messages: about 6 % of them, between 4K and 24K.
+pub fn default_summary(folded : Double) -> Double {
+  arc_parts::clampd((folded * 0.06 / 100.0).round() * 100.0, 4000.0, 24000.0)
+}
+
+/// `items` with all but the newest `keep` messages folded into one summary (added to any summary there): the items
+/// and what was folded.
+pub fn context_compacted(items : Array[ArcContextItem], keep : Int, summarize : (Double) -> Double) -> (Array[ArcContextItem], Int, Double) {
+  let msgs : Array[ArcContextItem] = []
+  for it in items {
+    if it.kind == Messages {
+      msgs.push(it)
+    }
+  }
+  let fold_n = if msgs.length() > keep { msgs.length() - keep } else { 0 }
+  if fold_n == 0 {
+    return (items, 0, 0.0)
+  }
+  let mut folded = 0.0
+  for i in 0..<fold_n {
+    folded = folded + msgs[i].tokens
+  }
+  let size = summarize(folded)
+  let out : Array[ArcContextItem] = []
+  let mut had = 0.0
+  let mut seen = 0
+  for it in items {
+    match it.kind {
+      Summary => had = had + it.tokens
+      Messages => {
+        if seen >= fold_n {
+          out.push(it)
+        }
+        seen = seen + 1
+      }
+      _ => out.push(it)
+    }
+  }
+  out.push(ArcContextItem::new("summary", Summary, "Summary", had + size))
+  (out, fold_n, size)
+}
+
+/// The kind of each of the 200 cells: a part's index (0..4), 5 free, 6 free past the threshold, 7 the reserve.
+pub fn context_cells(items : Array[ArcContextItem], window : Double, reserve : Double, threshold : Double) -> Array[Int] {
+  let per = window / cells.to_double()
+  let out : Array[Int] = []
+  let kinds = [System, Tools, Files, Summary, Messages]
+  for i, k in kinds {
+    let n = (context_tokens(items, k) / per).round().to_int()
+    let n2 = if context_tokens(items, k) > 0.0 && n == 0 { 1 } else { n }
+    for _j in 0..<n2 {
+      if out.length() < cells {
+        out.push(i)
+      }
+    }
+  }
+  let res = (reserve / per).ceil().to_int()
+  let late = (threshold * cells.to_double()).round().to_int()
+  while out.length() < cells - res {
+    out.push(if out.length() >= late { 6 } else { 5 })
+  }
+  while out.length() < cells {
+    out.push(7)
+  }
+  out
+}
+
+fn kind_ink(p : arc_tokens::ArcPalette, k : Int) -> Int64 {
+  match k {
+    0 => p.series_2
+    1 => p.series_3
+    2 => p.series_4
+    3 => arc_tokens::mix(p.series_1, 0.42, p.surface)
+    4 => p.series_1
+    5 => p.surface_muted
+    6 => arc_tokens::mix(p.surface_muted, 0.5, p.surface)
+    _ => 0L
+  }
+}
+
+/// A context window in `parent`.
+pub fn context_window_node(
+  parent : view::View,
+  models : Array[ArcContextModel],
+  items : Array[ArcContextItem],
+  default_model_id~ : String = "",
+  on_model_change~ : (ArcContextModel) -> Unit = fn(_m : ArcContextModel) -> Unit { () },
+  threshold~ : Double = 0.8,
+  turns~ : Array[ArcContextTurn] = [],
+  files~ : Array[ArcContextTurn] = [],
+  summarize~ : (Double) -> Double = default_summary,
+  on_compact~ : (ArcCompaction) -> Unit = fn(_c : ArcCompaction) -> Unit { () },
+  on_items_change~ : (Array[ArcContextItem]) -> Unit = fn(_i : Array[ArcContextItem]) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let ms = if models.length() == 0 { [ArcContextModel::new("model", "Model", 200000.0)] } else { models }
+  let model_id = signals::signal({
+    let mut id = ms[0].id
+    for m in ms {
+      if m.id == default_model_id {
+        id = m.id
+      }
+    }
+    id
+  })
+  let model = fn() -> ArcContextModel {
+    let id = model_id.get()
+    for m in ms {
+      if m.id == id {
+        return m
+      }
+    }
+    ms[0]
+  }
+  let now = signals::signal(items)
+  let turn_at = ui::ref_new(0)
+  let file_at = ui::ref_new(0)
+  let status = signals::signal("Compacts on its own at " + fixed(threshold * 100.0, 0) + "%")
+  let lit = signals::signal(-1)
+  let set_items = fn(xs : Array[ArcContextItem]) -> Unit {
+    now.set(xs)
+    on_items_change(xs)
+  }
+  let compact = fn(automatic : Bool) -> Unit {
+    let before = context_used(now.untracked())
+    let (xs, n, size) = context_compacted(now.untracked(), 2, summarize)
+    if n == 0 {
+      status.set("Nothing to compact yet")
+      return
+    }
+    set_items(xs)
+    let after = context_used(xs)
+    on_compact(ArcCompaction::{ folded: n, summary: size, before, after, automatic })
+    status.set((if automatic { "Compacted on its own: " } else { "Compacted: " }) + n.to_string() + " messages into a " + context_count(size) + " summary, " + context_count(before - after) + " freed")
+  }
+  let over = fn() -> Bool {
+    let m = signals::untracked(model)
+    context_used(now.untracked()) > m.window * threshold
+  }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let sm = arc_parts::tokens_now(root).scale.text_sm
+    let xs = arc_parts::tokens_now(root).scale.text_xs
+    let used = fn() -> Double { context_used(now.get()) }
+    let free = fn() -> Double { arc_parts::dmax(model().window - used() - model().reserve, 0.0) }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .gap(view::Live::Is(22.0))
+    .padding(view::Live::Is((20.0, 20.0, 20.0, 24.0)))
+    .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(root).scale.radius_surface }))
+    .ground(view::Live::By(fn() -> Int64 { pal(root).surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(root).border) }))
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Region, label="Context window")) }))
+    // Header: the readout and the model menu.
+    let _ = root.box(fn(head : view::View) -> Unit {
+      // (the model pill stands 24 pt from the card's right edge: a capsule nearer the 24 pt corner than its radius
+      // would ask the card to be rounder)
+      let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(16.0)).padding(view::Live::Is((0.0, 0.0, 4.0, 0.0)))
+      let _ = grow_col(head, 4.0, fn(read : view::View) -> Unit {
+        let _ = read.box(fn(u : view::View) -> Unit {
+          let _ = u.row(view::Live::Is(true)).lines_up_baseline(view::Live::Is(true)).gap(view::Live::Is(8.0)).wraps(view::Live::Is(Some(4.0)))
+          let big = arc_parts::tokens_now(u).scale.text_3xl
+          let _ = u.box(fn(n : view::View) -> Unit {
+            let _ = n
+            .words(view::Live::By(fn() -> String { context_count(used()) }), look=view::WordsLook::of(big, line=big * 1.1, wrap=false, tracking=view::Spacing::Points(big * -0.03)))
+            .ink(view::Live::By(fn() -> Int64 { pal(n).foreground }))
+            .words_tabular(view::Live::Is(Some(true)))
+            .shrink(view::Live::Is(0.0))
+          })
+          let _ = words(u, fn() -> String { "of " + context_count(model().window) + " tokens" }, sm, fn() -> Int64 { pal(u).text_secondary })
+        })
+        let _ = mid_row(read, 6.0, fn(m : view::View) -> Unit {
+          let _ = words(m, fn() -> String { share_text(used() / model().window) + " used" }, sm, fn() -> Int64 { pal(m).text_secondary }, tabular=true)
+          let _ = m.box(fn(d : view::View) -> Unit {
+            let _ = d.size(3.0, 3.0).radius(view::Live::Is(1.5)).ground(view::Live::By(fn() -> Int64 { pal(d).text_muted }))
+          })
+          let _ = words(m, fn() -> String { context_count(free()) + " free" }, sm, fn() -> Int64 { pal(m).text_secondary }, tabular=true)
+        })
+      })
+      let _ = select_menu(head, fn() -> String { "Model: " + model().name + ", " + context_count(model().window) + " tokens" }, fn() -> Array[Choice] {
+        let out : Array[Choice] = []
+        for m in ms {
+          out.push(choice(m.id, m.name, meta=context_count(m.window), icon=m.mark, ink=m.mark_ink))
+        }
+        out
+      }, fn() -> String { model_id.get() }, fn(id : String) -> Unit {
+        model_id.set(id)
+        let m = signals::untracked(model)
+        on_model_change(m)
+        if over() {
+          compact(true)
+        } else {
+          status.set("Switched to " + m.name + ", " + context_count(m.window) + " tokens")
+        }
+      }, fn(v : view::View, open : () -> Bool, d : headless::Disclosure) -> Unit {
+        let _ = v
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(8.0))
+        .height(view::Live::Is(Some(36.0)))
+        .padding(view::Live::Is((12.0, 0.0, 10.0, 0.0)))
+        .radius(view::Live::Is(18.0))
+        .ground(view::Live::By(fn() -> Int64 { if open() || d.hovered() { pal(v).surface_muted } else { pal(v).surface } }))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, if open() || d.hovered() { pal(v).border_strong } else { pal(v).border }) }))
+        v.switch_by(fn() -> String { model().mark }, fn(g : view::View, name : String) -> Unit {
+          let _ = glyph(g, name, 16.0, fn() -> Int64 { if model().mark_ink != 0L { model().mark_ink } else { pal(g).foreground } })
+        })
+        let _ = words(v, fn() -> String { model().name }, sm, fn() -> Int64 { pal(v).foreground }, weight=500)
+        let _ = words(v, fn() -> String { context_count(model().window) }, sm, fn() -> Int64 { pal(v).text_muted }, tabular=true)
+        let ch = glyph(v, "chevron-down", 15.0, fn() -> Int64 { pal(v).text_muted })
+        let _ = ch.turn(view::Live::By(fn() -> Double { if open() { 3.141592653589793 } else { 0.0 } }))
+        arc_parts::focus_outline(v, fn() -> Bool { d.focus_shown() }, fn() -> Double { 18.0 })
+      })
+    })
+    // The grid of cells, made by the width it is given.
+    let _ = root.box(fn(gw : view::View) -> Unit {
+      let _ = gw.gap(view::Live::Is(12.0))
+      let _ = gw.by_room(fn(g : view::View, room : view::Room) -> Unit {
+        let gap = 3.0
+        let size = fn() -> Double { (room.width() - gap * (columns - 1).to_double()) / columns.to_double() }
+        let late_row = fn() -> Int { (threshold * cells.to_double() / columns.to_double()).floor().to_int() }
+        let line_room = 7.0
+        let _ = g
+        .height(view::Live::By(fn() -> Option[Double] { Some(size() * 10.0 + gap * 9.0 + line_room) }))
+        .says(view::Live::By(fn() -> Option[view::Said] {
+          let its = now.get()
+          let parts = [("system prompt", System), ("tools", Tools), ("files and memory", Files), ("summary", Summary), ("messages", Messages)]
+          let said : Array[String] = []
+          for p in parts {
+            said.push(p.0 + " " + context_count(context_tokens(its, p.1)))
+          }
+          Some(view::said(view::Role::Image, label=model().name + ": " + context_count(used()) + " of " + context_count(model().window) + " tokens used; " + said.join(", ") + "; compacts at " + fixed(threshold * 100.0, 0) + "%"))
+        }))
+        .rects(view::Live::By(fn() -> Array[paint::Rect] {
+          let p = pal(g)
+          let s = size()
+          let ks = context_cells(now.get(), model().window, model().reserve, threshold)
+          let l = lit.get()
+          let out : Array[paint::Rect] = []
+          for i, k in ks {
+            let r = i / columns
+            let c = i % columns
+            let y = r.to_double() * (s + gap) + (if r >= late_row() { line_room } else { 0.0 })
+            let x = c.to_double() * (s + gap)
+            let dim = l >= 0 && k != l && !(l == 5 && k == 6)
+            let ink = kind_ink(p, k)
+            if k == 7 {
+              // The reserve: an outline (the border-strong edge, the surface inside).
+              let edge = if dim { fade(p.border_strong, 0.28) } else { p.border_strong }
+              out.push(paint::Rect::{ x, y, w: s, h: s, color: edge, corners: (3.0, 3.0, 3.0, 3.0) })
+              out.push(paint::Rect::{ x: x + 1.0, y: y + 1.0, w: s - 2.0, h: s - 2.0, color: p.surface, corners: (2.0, 2.0, 2.0, 2.0) })
+            } else {
+              out.push(paint::Rect::{ x, y, w: s, h: s, color: if dim { fade(ink, 0.28) } else { ink }, corners: (3.0, 3.0, 3.0, 3.0) })
+            }
+          }
+          out
+        }))
+        .lines(view::Live::By(fn() -> Array[paint::Line] {
+          // The threshold: a dashed line between the rows it falls between.
+          let s = size()
+          let y = late_row().to_double() * (s + gap) - gap + (line_room + gap) * 0.5
+          let out : Array[paint::Line] = []
+          let mut x = 0.0
+          while x < room.width() {
+            out.push(paint::line([(x, y), (arc_parts::dmin(x + 4.0, room.width()), y)], width=1.5, color=pal(g).text_muted))
+            x = x + 7.0
+          }
+          out
+        }))
+      })
+      let _ = mid_row(gw, 16.0, fn(note : view::View) -> Unit {
+        let _ = words(note, fn() -> String { "Each cell is " + context_count(model().window / cells.to_double()) + " tokens" }, xs, fn() -> Int64 { pal(note).text_muted }, grow=true)
+        let _ = mid_row(note, 6.0, fn(k : view::View) -> Unit {
+          let _ = k.box(fn(sw : view::View) -> Unit {
+            let _ = sw.size(14.0, 2.0).lines(view::Live::By(fn() -> Array[paint::Line] {
+              [paint::line([(0.0, 1.0), (4.0, 1.0)], width=1.5, color=pal(sw).text_muted), paint::line([(6.5, 1.0), (10.5, 1.0)], width=1.5, color=pal(sw).text_muted), paint::line([(13.0, 1.0), (14.0, 1.0)], width=1.5, color=pal(sw).text_muted)]
+            }))
+          })
+          let _ = words(k, fn() -> String { "Compacts at " + fixed(threshold * 100.0, 0) + "%" }, xs, fn() -> Int64 { pal(k).text_muted })
+        })
+      })
+    })
+    // The legend.
+    let _ = root.box(fn(legend : view::View) -> Unit {
+      let _ = legend.says(view::Live::Is(Some(view::said(view::Role::Group, label="Legend"))))
+      let rows : Array[(Int, String)] = [(0, "System prompt"), (1, "Tools"), (2, "Files and memory"), (3, "Summary"), (4, "Messages"), (5, "Free"), (7, "Reserved for output")]
+      for i, kr in rows {
+        let (k, name) = kr
+        let tokens = fn() -> Double {
+          match k {
+            0 => context_tokens(now.get(), System)
+            1 => context_tokens(now.get(), Tools)
+            2 => context_tokens(now.get(), Files)
+            3 => context_tokens(now.get(), Summary)
+            4 => context_tokens(now.get(), Messages)
+            5 => free()
+            _ => model().reserve
+          }
+        }
+        let _ = legend.box(fn(row : view::View) -> Unit {
+          let _ = row
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(10.0))
+          .min_height(view::Live::Is(Some(33.0)))
+          .points(view::Live::Is(true))
+          .alpha(view::Live::By(fn() -> Double { if lit.get() >= 0 && lit.get() != k { 0.45 } else { 1.0 } }))
+          .says(view::Live::By(fn() -> Option[view::Said] {
+            Some(view::said(view::Role::Group, label=name + ", " + (if tokens() == 0.0 && k == 3 { "none yet" } else { context_count(tokens()) + " tokens, " + share_text(tokens() / model().window) })))
+          }))
+          row.reacts(fn() -> Bool { row.pointed() }, fn(on : Bool) -> Unit {
+            if on {
+              lit.set(k)
+            } else if lit.untracked() == k {
+              lit.set(-1)
+            }
+          }, at_start=false)
+          let _ = row.box(fn(sw : view::View) -> Unit {
+            let _ = sw
+            .size(10.0, 10.0)
+            .radius(view::Live::Is(3.0))
+            .shrink(view::Live::Is(0.0))
+            .ground(view::Live::By(fn() -> Int64 { if k == 7 { 0L } else { kind_ink(pal(sw), k) } }))
+            .edge(view::Live::By(fn() -> (Double, Int64) { if k == 7 { (1.0, pal(sw).border_strong) } else { (0.0, 0L) } }))
+          })
+          let _ = words(row, fn() -> String { name }, sm, fn() -> Int64 { pal(row).foreground }, grow=true, max_lines=1)
+          let _ = words(row, fn() -> String { if tokens() == 0.0 && k == 3 { "None yet" } else { context_count(tokens()) } }, sm, fn() -> Int64 {
+            if tokens() == 0.0 { pal(row).text_muted } else { pal(row).foreground }
+          }, tabular=true)
+          let _ = row.box(fn(pc : view::View) -> Unit {
+            let _ = pc.width(view::Live::Is(Some(sm * 3.4))).lines_up(view::Live::Is(Some(view::Along::End))).shrink(view::Live::Is(0.0))
+            let _ = words(pc, fn() -> String { if tokens() == 0.0 { "" } else { share_text(tokens() / model().window) } }, sm, fn() -> Int64 { pal(pc).text_muted }, tabular=true)
+          })
+        })
+        if i < rows.length() - 1 {
+          hairline(legend, subtle=i != 4)
+        }
+      }
+    })
+    // The footer: the actions and the status line.
+    let _ = root.box(fn(foot : view::View) -> Unit {
+      let _ = foot.gap(view::Live::Is(12.0))
+      hairline(foot, subtle=true)
+      let _ = mid_row(foot, 8.0, fn(acts : view::View) -> Unit {
+        let _ = acts.margin(view::Live::Is((0.0, 4.0, 0.0, 0.0))).wraps(view::Live::Is(Some(8.0)))
+        let _ = chip_button(acts, fn() -> String { "Send message" }, fn() -> Unit {
+          if turns.length() == 0 {
+            return
+          }
+          let tn = turns[turn_at.v % turns.length()]
+          turn_at.v = turn_at.v + 1
+          let next : Array[ArcContextItem] = []
+          for it in now.untracked() {
+            next.push(it)
+          }
+          next.push(ArcContextItem::new("turn-" + turn_at.v.to_string(), Messages, tn.label, tn.tokens))
+          set_items(next)
+          if over() {
+            compact(true)
+          } else {
+            status.set("Sent: " + tn.label + ", " + context_count(tn.tokens) + " tokens")
+          }
+        }, kind=Solid, icon="send", corner=12.0)
+        let _ = chip_button(acts, fn() -> String { "Attach file" }, fn() -> Unit {
+          if files.length() == 0 {
+            return
+          }
+          let f = files[file_at.v % files.length()]
+          file_at.v = file_at.v + 1
+          let next : Array[ArcContextItem] = []
+          for it in now.untracked() {
+            next.push(it)
+          }
+          next.push(ArcContextItem::new("file-" + file_at.v.to_string(), Files, f.label, f.tokens))
+          set_items(next)
+          if over() {
+            compact(true)
+          } else {
+            status.set("Attached " + f.label + ", " + context_count(f.tokens) + " tokens")
+          }
+        }, kind=Outline, icon="file-plus", corner=12.0)
+        spring(acts)
+        let _ = chip_button(acts, fn() -> String { "Compact now" }, fn() -> Unit { compact(false) }, kind=Quiet, icon="minimize", corner=12.0)
+      })
+      let _ = mid_row(foot, 8.0, fn(st : view::View) -> Unit {
+        let _ = st.says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Status, label=status.get())) }))
+        let _ = glyph(st, "info", 16.0, fn() -> Int64 { pal(st).text_muted })
+        let came = arc_parts::arrives(st, fn() -> String { status.get() })
+        let _ = words(st, fn() -> String { status.get() }, sm, fn() -> Int64 { pal(st).text_secondary }, grow=true, wrap=true, alpha=came)
+      })
+    })
+  })
+}
+
+/// `<ContextWindow models={[...]} items={[...]} turns={[...]} files={[...]} />`
+pub fn ContextWindow(
+  parent : view::View,
+  models~ : Array[ArcContextModel] = [],
+  items~ : Array[ArcContextItem] = [],
+  default_model_id~ : String = "",
+  on_model_change~ : (ArcContextModel) -> Unit = fn(_m : ArcContextModel) -> Unit { () },
+  threshold~ : Double = 0.8,
+  turns~ : Array[ArcContextTurn] = [],
+  files~ : Array[ArcContextTurn] = [],
+  summarize~ : (Double) -> Double = default_summary,
+  on_compact~ : (ArcCompaction) -> Unit = fn(_c : ArcCompaction) -> Unit { () },
+  on_items_change~ : (Array[ArcContextItem]) -> Unit = fn(_i : Array[ArcContextItem]) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  context_window_node(
+    parent,
+    models,
+    items,
+    default_model_id=default_model_id,
+    on_model_change=on_model_change,
+    threshold=threshold,
+    turns=turns,
+    files=files,
+    summarize=summarize,
+    on_compact=on_compact,
+    on_items_change=on_items_change,
+    loc=loc,
+  )
+}

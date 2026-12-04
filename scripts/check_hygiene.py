@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Public-repository hygiene gate: no machine-local paths, personal addresses or secrets in tracked files.
 
+Sample data may use the reserved example domains (RFC 2606: example.com, example.org, example.net).
+
   python3 scripts/check_hygiene.py
 """
 import re
@@ -10,7 +12,7 @@ import sys
 PATTERNS = [
     (re.compile(r"/Users/[A-Za-z0-9_.-]+/"), "a macOS home path"),
     (re.compile(r"/home/[A-Za-z0-9_.-]+/"), "a Linux home path"),
-    (re.compile(r"[A-Za-z0-9._%+-]+@(?!users\.noreply\.github\.com)[A-Za-z0-9.-]+\.[A-Za-z]{2,}"), "an email address"),
+    (re.compile(r"[A-Za-z0-9._%+-]+@(?!users\.noreply\.github\.com)(?!(?:[A-Za-z0-9-]+\.)*example\.(?:com|org|net)(?:$|[^A-Za-z0-9.-]|\.(?![A-Za-z0-9])))[A-Za-z0-9.-]+\.[A-Za-z]{2,}"), "an email address"),
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), "a private key"),
     (re.compile(r"\b(?:ghp|gho|ghs|github_pat)_[A-Za-z0-9_]{20,}"), "a GitHub token"),
     (re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,}"), "a live API key"),

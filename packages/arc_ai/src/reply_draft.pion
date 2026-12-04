@@ -1,0 +1,393 @@
+// ReplyDraft: a received email with an AI reply under it. The message (subject, sender, when, body), quick reply
+// chips that steer a fresh draft, the draft streaming into an editable box with the model and its state, tone
+// (Friendly, Concise, Formal) and length (Short, Medium, Long) switches that rewrite it, Regenerate and Insert (which
+// hands over the draft with the reader's edits). The draft is written by `generate`, streamed through its reply; the
+// built-in stand-in writes from the message on timeouts and never reads the frame clock.
+
+import "arc_parts"
+import "arc_text"
+import "arc_tokens"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+/// A received email.
+#derive(Eq)
+pub struct ArcEmail {
+  pub from_name : String
+  pub from_email : String
+  pub subject : String
+  pub body : String
+  pub received : String
+}
+
+/// An email from `from_name` about `subject`.
+pub fn ArcEmail::new(from_name : String, subject : String, body : String, from_email~ : String = "", received~ : String = "") -> ArcEmail {
+  ArcEmail::{ from_name, from_email, subject, body, received }
+}
+
+/// What a draft is asked for: the tone, the length, the quick reply steering it, whether it rewrites, and the
+/// current text.
+#derive(Eq)
+pub struct ArcDraftRequest {
+  pub tone : String
+  pub length : String
+  pub suggestion : String
+  pub rewrite : Bool
+  pub previous : String
+}
+
+/// What a draft writer answers: the text so far (call again as it grows), that it is done, or that it failed.
+pub struct ArcDraftReply {
+  on_write : (String) -> Unit
+  on_done : () -> Unit
+  on_fail : (String) -> Unit
+}
+
+/// The draft so far.
+pub fn ArcDraftReply::write(self : ArcDraftReply, s : String) -> Unit {
+  (self.on_write)(s)
+}
+
+/// The draft is done.
+pub fn ArcDraftReply::done(self : ArcDraftReply) -> Unit {
+  (self.on_done)()
+}
+
+/// The draft could not be written.
+pub fn ArcDraftReply::fail(self : ArcDraftReply, why : String) -> Unit {
+  (self.on_fail)(why)
+}
+
+/// The stand-in writer's text for a request to `name`.
+pub fn sample_draft(name : String, req : ArcDraftRequest) -> String {
+  let parts = name.split(" ")
+  let first = if parts.length() > 0 { parts[0] } else { name }
+  let greet = if req.tone == "Formal" { "Dear " + first + "," } else if req.tone == "Concise" { first + "," } else { "Hi " + first + "," }
+  let body = if req.suggestion == "" { "Thanks for the note. I'll get back to you shortly." } else { req.suggestion + "." }
+  let more = match req.length {
+    "Short" => ""
+    "Long" => " I've also put a short summary of next steps below so nothing slips, and I'm happy to adjust anything before then."
+    _ => " Happy to send anything you need beforehand."
+  }
+  let close = if req.tone == "Formal" { "Kind regards," } else if req.tone == "Concise" { "Thanks," } else { "Talk soon," }
+  greet + "\n\n" + body + more + "\n\n" + close
+}
+
+/// A reply draft in `parent`.
+pub fn reply_draft_node(
+  parent : view::View,
+  message : () -> ArcEmail,
+  suggestions~ : Array[String] = [],
+  default_suggestion~ : String = "",
+  on_suggestion_select~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  model_name~ : String = "",
+  model_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  default_tone~ : String = "Friendly",
+  on_tone_change~ : (String) -> Unit = fn(_t : String) -> Unit { () },
+  default_length~ : String = "Medium",
+  on_length_change~ : (String) -> Unit = fn(_l : String) -> Unit { () },
+  generate? : (ArcDraftRequest, ArcDraftReply) -> Unit,
+  on_insert~ : (String, arc_parts::ArcTask) -> Unit = fn(_s : String, t : arc_parts::ArcTask) -> Unit { t.resolve() },
+  on_draft~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  auto_start~ : Bool = true,
+  signature~ : String = "",
+  loc~ : String = "",
+) -> view::View {
+  let tone = signals::signal(default_tone)
+  let length = signals::signal(default_length)
+  let picked = signals::signal(if default_suggestion != "" { default_suggestion } else if suggestions.length() > 0 { suggestions[0] } else { "" })
+  // 0 empty, 1 writing, 2 ready, 3 failed, 4 inserted
+  let phase = signals::signal(0)
+  let failure = signals::signal("")
+  let draft = ui::Field::new()
+  let epoch = ui::ref_new(0)
+  let inserting = signals::signal(false)
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let sm = arc_parts::tokens_now(root).scale.text_sm
+    let xs = arc_parts::tokens_now(root).scale.text_xs
+    let base = sm
+    let due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let _ = root.owns(fn() -> Unit { (due.v)() })
+    let write = fn(rewrite : Bool) -> Unit {
+      (due.v)()
+      epoch.v = epoch.v + 1
+      let mine = epoch.v
+      phase.set(1)
+      let req = ArcDraftRequest::{ tone: tone.untracked(), length: length.untracked(), suggestion: picked.untracked(), rewrite, previous: draft.text() }
+      let reply = ArcDraftReply::{
+        on_write: fn(s : String) -> Unit {
+          if epoch.v == mine {
+            draft.set(s)
+          }
+        },
+        on_done: fn() -> Unit {
+          if epoch.v == mine {
+            phase.set(2)
+            on_draft(draft.text())
+          }
+        },
+        on_fail: fn(why : String) -> Unit {
+          if epoch.v == mine {
+            failure.set(why)
+            phase.set(3)
+          }
+        },
+      }
+      match generate {
+        Some(g) => g(req, reply)
+        None => {
+          // The stand-in: the sample text a few words at a time.
+          let full = sample_draft(signals::untracked(message).from_name, req) + (if signature == "" { "" } else { "\n" + signature })
+          let ws = full.split(" ")
+          let at = ui::ref_new(0)
+          let step : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+          step.v = fn() -> Unit {
+            at.v = at.v + 4
+            let n = if at.v > ws.length() { ws.length() } else { at.v }
+            let part : Array[String] = []
+            for i in 0..<n {
+              part.push(ws[i])
+            }
+            reply.write(part.join(" "))
+            if n >= ws.length() {
+              reply.done()
+            } else {
+              due.v = after(root, 40.0, fn() -> Unit { (step.v)() })
+            }
+          }
+          due.v = after(root, 120.0, fn() -> Unit { (step.v)() })
+        }
+      }
+    }
+    if auto_start {
+      signals::untracked(fn() -> Unit { write(false) })
+    }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .gap(view::Live::Is(16.0))
+    .padding(view::Live::Is((24.0, 24.0, 24.0, 24.0)))
+    .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(root).scale.radius_surface }))
+    .ground(view::Live::By(fn() -> Int64 { pal(root).surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(root).border) }))
+    // The message.
+    let _ = mid_row(root, 12.0, fn(h : view::View) -> Unit {
+      let _ = words(h, fn() -> String { message().subject }, arc_parts::tokens_now(h).scale.text_base + 1.0, fn() -> Int64 { pal(h).foreground }, weight=500, grow=true, wrap=true)
+      let _ = glyph(h, "mail", 18.0, fn() -> Int64 { pal(h).text_secondary })
+    })
+    let _ = root.box(fn(m : view::View) -> Unit {
+      let _ = m.row(view::Live::Is(true)).gap(view::Live::Is(12.0))
+      let _ = m.box(fn(a : view::View) -> Unit {
+        let _ = a.size(36.0, 36.0).center().shrink(view::Live::Is(0.0)).radius(view::Live::Is(18.0)).ground(view::Live::By(fn() -> Int64 { pal(a).tone_violet }))
+        let _ = words(a, fn() -> String { if message().from_name == "" { "?" } else { message().from_name.slice(0, 1) } }, 15.0, fn() -> Int64 { 0xFFFFFFFFL }, weight=600)
+      })
+      let _ = grow_col(m, 10.0, fn(c : view::View) -> Unit {
+        let _ = mid_row(c, 8.0, fn(r : view::View) -> Unit {
+          let _ = words(r, fn() -> String { message().from_name }, base, fn() -> Int64 { pal(r).foreground }, weight=500)
+          let _ = words(r, fn() -> String { message().from_email }, sm, fn() -> Int64 { pal(r).text_muted }, grow=true, max_lines=1)
+          let _ = words(r, fn() -> String { message().received }, sm, fn() -> Int64 { pal(r).text_muted }, tabular=true)
+        })
+        let _ = c.margin(view::Live::Is((0.0, 0.0, 0.0, 0.0)))
+        let _ = words(c, fn() -> String { "to me" }, sm, fn() -> Int64 { pal(c).text_muted })
+        prose_plain(c, fn() -> String { message().body }, base)
+      })
+    })
+    hairline(root, subtle=true)
+    // Quick replies.
+    if suggestions.length() > 0 {
+      let _ = root.box(fn(chips : view::View) -> Unit {
+        let _ = chips.row(view::Live::Is(true)).wraps(view::Live::Is(Some(8.0))).gap(view::Live::Is(8.0)).says(view::Live::Is(Some(view::said(view::Role::Group, label="Quick replies"))))
+        for s in suggestions {
+          let on = fn() -> Bool { picked.get() == s }
+          let _ = headless::toggle(chips, headless::ToggleKind::Button, fn() -> String { s }, on, fn(_o : Bool) -> Unit {
+            picked.set(s)
+            on_suggestion_select(s)
+            write(false)
+          }, fn(v : view::View, t : headless::Toggle) -> Unit {
+            let _ = v
+            .height(view::Live::Is(Some(32.0)))
+            .padding(view::Live::Is((14.0, 0.0, 14.0, 0.0)))
+            .center()
+            .radius(view::Live::Is(16.0))
+            .ground(view::Live::By(fn() -> Int64 { if on() { pal(v).surface_muted } else if t.hovered() { arc_tokens::mix(pal(v).surface_muted, 0.5, pal(v).surface) } else { pal(v).surface } }))
+            .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, if on() { pal(v).border_strong } else { pal(v).border }) }))
+            let _ = words(v, fn() -> String { s }, sm, fn() -> Int64 { pal(v).foreground })
+            arc_parts::focus_outline(v, fn() -> Bool { t.focus_shown() }, fn() -> Double { 16.0 })
+          })
+        }
+      })
+    }
+    // The draft box.
+    let _ = root.box(fn(bx : view::View) -> Unit {
+      let _ = bx
+      .radius(view::Live::Is(18.0))
+      .clips(view::Live::Is(true))
+      .ground(view::Live::By(fn() -> Int64 { arc_tokens::mix(pal(bx).surface_muted, 0.4, pal(bx).surface) }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(bx).border) }))
+      .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Group, label="Draft reply", value=if phase.get() == 1 { "busy" } else { "" })) }))
+      let _ = mid_row(bx, 8.0, fn(h : view::View) -> Unit {
+        let _ = h.padding(view::Live::Is((16.0, 14.0, 16.0, 0.0)))
+        let _ = glyph(h, model_mark, 16.0, fn() -> Int64 { if mark_ink != 0L { mark_ink } else { pal(h).foreground } })
+        let _ = words(h, fn() -> String { model_name }, sm, fn() -> Int64 { pal(h).text_secondary }, grow=true, max_lines=1)
+        h.switch_by(fn() -> Int { phase.get() }, fn(s : view::View, ph : Int) -> Unit {
+          let _ = s.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          match ph {
+            1 => { let _ = arc_text::text_shimmer_node(s, fn() -> String { "Writing" }, size=sm, weight=400) }
+            2 => {
+              let _ = arc_parts::check_mark(s, 14.0, fn() -> Int64 { pal(s).text_secondary }, fn() -> Double { 1.0 })
+              let _ = words(s, fn() -> String { "Draft ready" }, sm, fn() -> Int64 { pal(s).text_secondary })
+            }
+            3 => {
+              let _ = glyph(s, "alert-circle", 14.0, fn() -> Int64 { pal(s).danger })
+              let _ = words(s, fn() -> String { "Draft failed" }, sm, fn() -> Int64 { pal(s).text_secondary })
+            }
+            4 => {
+              let _ = arc_parts::check_mark(s, 14.0, fn() -> Int64 { pal(s).success }, fn() -> Double { 1.0 })
+              let _ = words(s, fn() -> String { "Inserted" }, sm, fn() -> Int64 { pal(s).text_secondary })
+            }
+            _ => ()
+          }
+        })
+      })
+      let _ = bx.box(fn(fd : view::View) -> Unit {
+        let _ = fd.padding(view::Live::Is((16.0, 10.0, 16.0, 14.0))).min_height(view::Live::Is(Some(120.0)))
+        fd.show(fn() -> Bool { phase.get() == 0 }, fn(e : view::View) -> Unit {
+          let _ = chip_button(e, fn() -> String { "Draft reply" }, fn() -> Unit { write(false) }, kind=Outline, icon="sparkles")
+        })
+        fd.show(fn() -> Bool { phase.get() == 3 }, fn(e : view::View) -> Unit {
+          let _ = words(e, fn() -> String { failure.get() }, sm, fn() -> Int64 { pal(e).danger }, wrap=true)
+        })
+        fd.show(fn() -> Bool { phase.get() != 0 && phase.get() != 3 }, fn(e : view::View) -> Unit {
+          let _ = ui::field(e, draft, font_size=base, line=base * 1.75, min_lines=4, max_lines=14, label="Draft reply", colors_by=fn() -> (Int64, Int64, Int64) {
+            let p = pal(e)
+            (p.foreground, p.text_muted, p.accent)
+          })
+        })
+      })
+      hairline(bx, subtle=true)
+      let _ = mid_row(bx, 4.0, fn(sw : view::View) -> Unit {
+        let _ = sw.padding(view::Live::Is((4.0, 4.0, 12.0, 4.0))).wraps(view::Live::Is(Some(4.0)))
+        let pill = fn(group : signals::Signal[String], name : String, on_change : (String) -> Unit) -> Unit {
+          let on = fn() -> Bool { group.get() == name }
+          let _ = headless::toggle(sw, headless::ToggleKind::Button, fn() -> String { name }, on, fn(_o : Bool) -> Unit {
+            group.set(name)
+            on_change(name)
+            write(true)
+          }, fn(v : view::View, t : headless::Toggle) -> Unit {
+            let _ = v
+            .height(view::Live::Is(Some(28.0)))
+            .min_width(view::Live::Is(Some(arc_parts::hit_least)))
+            .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
+            .center()
+            .radius(view::Live::Is(14.0))
+            .ground(view::Live::By(fn() -> Int64 { if on() { pal(v).surface } else { 0L } }))
+            .edge(view::Live::By(fn() -> (Double, Int64) { if on() { (1.0, pal(v).border) } else { (0.0, 0L) } }))
+            let _ = words(v, fn() -> String { name }, sm, fn() -> Int64 { if on() { pal(v).foreground } else { pal(v).text_secondary } })
+            arc_parts::focus_outline(v, fn() -> Bool { t.focus_shown() }, fn() -> Double { 14.0 })
+          })
+        }
+        for n in ["Friendly", "Concise", "Formal"] {
+          pill(tone, n, on_tone_change)
+        }
+        let _ = sw.box(fn(sep : view::View) -> Unit {
+          let _ = sep.size(1.0, 16.0).margin(view::Live::Is((8.0, 0.0, 8.0, 0.0))).ground(view::Live::By(fn() -> Int64 { pal(sep).border }))
+        })
+        for n in ["Short", "Medium", "Long"] {
+          pill(length, n, on_length_change)
+        }
+      })
+    })
+    // Regenerate and Insert.
+    let _ = mid_row(root, 8.0, fn(foot : view::View) -> Unit {
+      let _ = chip_button(foot, fn() -> String { "Regenerate" }, fn() -> Unit { write(false) }, kind=Quiet, icon="rotate-ccw", height=32.0)
+      spring(foot)
+      let _ = chip_button(foot, fn() -> String { if inserting.get() { "Inserting" } else { "Insert" } }, fn() -> Unit {
+        if phase.untracked() != 2 || inserting.untracked() {
+          return
+        }
+        inserting.set(true)
+        on_insert(draft.text(), arc_parts::task_for(epoch, fn(ok : Bool) -> Unit {
+          inserting.set(false)
+          if ok {
+            phase.set(4)
+          }
+        }))
+      }, kind=Solid, height=32.0, off=fn() -> Bool { phase.get() != 2 })
+    })
+  })
+}
+
+/// Plain paragraphs (blank lines split them), in the secondary ink.
+fn prose_plain(parent : view::View, body : () -> String, size : Double) -> Unit {
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b.gap(view::Live::Is(12.0))
+    b.each(fn() -> Array[(Int, String)] {
+      let out : Array[(Int, String)] = []
+      let mut para = ""
+      let mut i = 0
+      for line in body().split("\n") {
+        if line.trim(" ").to_string() == "" {
+          if para != "" {
+            out.push((i, para))
+            i = i + 1
+            para = ""
+          }
+        } else {
+          para = if para == "" { line } else { para + "\n" + line }
+        }
+      }
+      if para != "" {
+        out.push((i, para))
+      }
+      out
+    }, fn(k : (Int, String)) -> String { k.0.to_string() + k.1 }, fn(row : view::View, k : signals::Signal[(Int, String)]) -> Unit {
+      let _ = words(row, fn() -> String { k.get().1 }, size, fn() -> Int64 { pal(row).text_secondary }, wrap=true, line=size * 1.6)
+    })
+  })
+}
+
+/// `<ReplyDraft message={ArcEmail::new("Diane Foster", "Renewal call", "Hi Ryan, ...")} suggestions={["Thursday works"]} />`
+pub fn ReplyDraft(
+  parent : view::View,
+  into message~ : view::Live[ArcEmail] = .Is(ArcEmail::new("", "", "")),
+  message_by? : () -> ArcEmail,
+  suggestions~ : Array[String] = [],
+  default_suggestion~ : String = "",
+  on_suggestion_select~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  model_name~ : String = "",
+  model_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  default_tone~ : String = "Friendly",
+  on_tone_change~ : (String) -> Unit = fn(_t : String) -> Unit { () },
+  default_length~ : String = "Medium",
+  on_length_change~ : (String) -> Unit = fn(_l : String) -> Unit { () },
+  generate? : (ArcDraftRequest, ArcDraftReply) -> Unit,
+  on_insert~ : (String, arc_parts::ArcTask) -> Unit = fn(_s : String, t : arc_parts::ArcTask) -> Unit { t.resolve() },
+  on_draft~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  auto_start~ : Bool = true,
+  signature~ : String = "",
+  loc~ : String = "",
+) -> view::View {
+  reply_draft_node(
+    parent,
+    arc_parts::live_getter(message, message_by),
+    suggestions=suggestions,
+    default_suggestion=default_suggestion,
+    on_suggestion_select=on_suggestion_select,
+    model_name=model_name,
+    model_mark=model_mark,
+    mark_ink=mark_ink,
+    default_tone=default_tone,
+    on_tone_change=on_tone_change,
+    default_length=default_length,
+    on_length_change=on_length_change,
+    generate?=generate,
+    on_insert=on_insert,
+    on_draft=on_draft,
+    auto_start=auto_start,
+    signature=signature,
+    loc=loc,
+  )
+}

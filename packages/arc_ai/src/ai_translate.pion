@@ -1,0 +1,363 @@
+// AiTranslate: an inline translator for one message or paragraph. A byline (avatar, name, role and time) with a
+// language chip ("Detected French", or "Written in" when given) sits above the text; below it a language picker
+// (the source reads Original), a Show original toggle and a status line crediting the model ("Translated from
+// French", a shimmering "Translating" while it streams, or what went wrong). Translations are cached per language;
+// switching crossfades the text. `translate` streams through its reply; given `translations` stand in for it.
+
+import "arc_parts"
+import "arc_text"
+import "arc_tokens"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+/// The languages the picker knows: code and name in that language.
+pub let translate_languages : Array[(String, String)] = [("en", "English"), ("de", "Deutsch"), ("fr", "Français"), ("es", "Español"), ("ja", "日本語"), ("pt", "Português")]
+
+/// A language's English name (for "Translated from French").
+pub fn language_english(code : String) -> String {
+  match code {
+    "en" => "English"
+    "de" => "German"
+    "fr" => "French"
+    "es" => "Spanish"
+    "ja" => "Japanese"
+    "pt" => "Portuguese"
+    _ => code
+  }
+}
+
+fn language_own(code : String) -> String {
+  for l in translate_languages {
+    if l.0 == code {
+      return l.1
+    }
+  }
+  code
+}
+
+/// The language of `text` by a light stopword count (English when nothing stands out).
+pub fn detect_language(text : String) -> String {
+  let lower = " " + lower_ascii(text).replace(",", " ").replace(".", " ").replace("?", " ").replace("!", " ") + " "
+  let words_of = fn(ws : Array[String]) -> Int {
+    let mut n = 0
+    for w in ws {
+      let mut from = 0
+      while from < lower.length() {
+        match index_of(lower.slice(from, lower.length()), " " + w + " ") {
+          Some(k) => {
+            n = n + 1
+            from = from + k + w.length() + 1
+          }
+          None => from = lower.length()
+        }
+      }
+    }
+    n
+  }
+  // Japanese: any kana.
+  for i in 0..<text.length() {
+    let c = text.code_unit_at(i)
+    if c == 0xE3 || c >= 0x3040 && c <= 0x30FF {
+      return "ja"
+    }
+  }
+  let scores = [
+    ("fr", words_of(["le", "la", "les", "des", "est", "et", "une", "pour", "avec", "nous"])),
+    ("de", words_of(["der", "die", "das", "und", "ist", "nicht", "mit", "wir", "ein", "auf"])),
+    ("es", words_of(["el", "los", "las", "es", "y", "una", "para", "con", "que", "por"])),
+    ("pt", words_of(["o", "os", "as", "é", "e", "uma", "para", "com", "não", "por"])),
+    ("en", words_of(["the", "and", "is", "to", "of", "a", "for", "with", "we", "on"])),
+  ]
+  let mut best = ("en", 0)
+  for s in scores {
+    if s.1 > best.1 {
+      best = s
+    }
+  }
+  best.0
+}
+
+/// What a translator answers: the text so far (call again as it grows), done, or a failure.
+pub struct ArcTranslateReply {
+  on_write : (String) -> Unit
+  on_done : () -> Unit
+  on_fail : (String) -> Unit
+}
+
+/// The translation so far.
+pub fn ArcTranslateReply::write(self : ArcTranslateReply, s : String) -> Unit {
+  (self.on_write)(s)
+}
+
+/// The translation is whole.
+pub fn ArcTranslateReply::done(self : ArcTranslateReply) -> Unit {
+  (self.on_done)()
+}
+
+/// It failed.
+pub fn ArcTranslateReply::fail(self : ArcTranslateReply, why : String) -> Unit {
+  (self.on_fail)(why)
+}
+
+/// An inline translator in `parent`.
+pub fn ai_translate_node(
+  parent : view::View,
+  text : () -> String,
+  source_language~ : String = "",
+  languages~ : Array[String] = ["en", "de", "fr", "es", "ja", "pt"],
+  default_value~ : String = "",
+  on_value_change~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  translate? : (String, String, String, ArcTranslateReply) -> Unit,
+  translations~ : Array[(String, String)] = [],
+  on_translate~ : (String, String, String) -> Unit = fn(_f : String, _t : String, _x : String) -> Unit { () },
+  author_name~ : String = "",
+  author_role~ : String = "",
+  timestamp~ : String = "",
+  model_name~ : String = "Model",
+  model_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  loc~ : String = "",
+) -> view::View {
+  let source = fn() -> String { if source_language != "" { source_language } else { detect_language(text()) } }
+  let lang = signals::signal(default_value)
+  let cache : signals::Signal[Array[(String, String)]] = signals::signal([])
+  let status = signals::signal(0) // 0 idle, 1 translating, 2 failed
+  let failure = signals::signal("")
+  let live = signals::signal("")
+  let epoch = ui::ref_new(0)
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let sm = arc_parts::tokens_now(root).scale.text_sm
+    let xs = arc_parts::tokens_now(root).scale.text_xs
+    let base = sm + 2.0
+    let due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let _ = root.owns(fn() -> Unit { (due.v)() })
+    root.reacts(text, fn(_t : String) -> Unit { cache.set([]) }, at_start=false)
+    let cached = fn(code : String) -> Option[String] {
+      for kv in cache.get() {
+        if kv.0 == code {
+          return Some(kv.1)
+        }
+      }
+      None
+    }
+    let show = fn(code : String) -> Unit {
+      (due.v)()
+      epoch.v = epoch.v + 1
+      let mine = epoch.v
+      lang.set(code)
+      on_value_change(code)
+      let src = signals::untracked(source)
+      if code == "" || code == src || signals::untracked(fn() -> Option[String] { cached(code) }) is Some(_) {
+        status.set(0)
+        return
+      }
+      status.set(1)
+      live.set("")
+      let reply = ArcTranslateReply::{
+        on_write: fn(s : String) -> Unit { if epoch.v == mine { live.set(s) } },
+        on_done: fn() -> Unit {
+          if epoch.v == mine {
+            let out : Array[(String, String)] = []
+            for kv in cache.untracked() {
+              out.push(kv)
+            }
+            out.push((code, live.untracked()))
+            cache.set(out)
+            status.set(0)
+            on_translate(src, code, live.untracked())
+          }
+        },
+        on_fail: fn(why : String) -> Unit {
+          if epoch.v == mine {
+            failure.set(why)
+            status.set(2)
+          }
+        },
+      }
+      match translate {
+        Some(f) => f(signals::untracked(text), src, code, reply)
+        None => {
+          // Given translations stream in a few words at a time.
+          let mut given = ""
+          for kv in translations {
+            if kv.0 == code {
+              given = kv.1
+            }
+          }
+          if given == "" {
+            due.v = after(root, 400.0, fn() -> Unit { reply.fail("No translation into " + language_english(code) + " is available") })
+          } else {
+            let ws = given.split(" ")
+            let at = ui::ref_new(0)
+            let step : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+            step.v = fn() -> Unit {
+              at.v = at.v + 5
+              let n = if at.v > ws.length() { ws.length() } else { at.v }
+              let part : Array[String] = []
+              for i in 0..<n {
+                part.push(ws[i])
+              }
+              reply.write(part.join(" "))
+              if n >= ws.length() {
+                reply.done()
+              } else {
+                due.v = after(root, 60.0, fn() -> Unit { (step.v)() })
+              }
+            }
+            due.v = after(root, 240.0, fn() -> Unit { (step.v)() })
+          }
+        }
+      }
+    }
+    if default_value != "" {
+      signals::untracked(fn() -> Unit { show(default_value) })
+    }
+    let on_original = fn() -> Bool { lang.get() == "" || lang.get() == source() }
+    let shown_text = fn() -> String {
+      if on_original() {
+        text()
+      } else {
+        match cached(lang.get()) {
+          Some(s) => s
+          None => if status.get() == 1 { live.get() } else { text() }
+        }
+      }
+    }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .gap(view::Live::Is(12.0))
+    .padding(view::Live::Is((24.0, 20.0, 24.0, 24.0)))
+    .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(root).scale.radius_surface }))
+    .ground(view::Live::By(fn() -> Int64 { pal(root).surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(root).border) }))
+    // Byline and the language chip.
+    let _ = mid_row(root, 12.0, fn(by : view::View) -> Unit {
+      if author_name != "" {
+        avatar(by, author_name, size=36.0)
+        let _ = grow_col(by, 0.0, fn(c : view::View) -> Unit {
+          let _ = words(c, fn() -> String { author_name }, sm, fn() -> Int64 { pal(c).foreground }, weight=500)
+          let _ = words(c, fn() -> String { author_role + (if timestamp == "" { "" } else { " · " + timestamp }) }, xs + 0.5, fn() -> Int64 { pal(c).text_secondary }, max_lines=1)
+        })
+      } else {
+        spring(by)
+      }
+      let _ = mid_row(by, 4.0, fn(chip : view::View) -> Unit {
+        let _ = chip.height(view::Live::Is(Some(26.0))).padding(view::Live::Is((10.0, 0.0, 10.0, 0.0))).radius(view::Live::Is(13.0)).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(chip).border) })).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        let _ = words(chip, fn() -> String { if source_language != "" { "Written in" } else { "Detected" } }, xs + 0.5, fn() -> Int64 { pal(chip).text_secondary })
+        let _ = words(chip, fn() -> String { language_english(source()) }, xs + 0.5, fn() -> Int64 { pal(chip).foreground })
+      })
+    })
+    // The text, crossfading as the language changes.
+    let _ = root.box(fn(tx : view::View) -> Unit {
+      let came = arc_parts::arrives(tx, fn() -> String { lang.get() }, ms=200.0)
+      let _ = tx.alpha(view::Live::By(came)).says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Text, label=shown_text(), value=if status.get() == 1 { "busy" } else { "" })) }))
+      let _ = words(tx, shown_text, base, fn() -> Int64 { pal(tx).foreground }, wrap=true, line=base * 1.6)
+    })
+    // The toolbar.
+    let _ = mid_row(root, 8.0, fn(bar : view::View) -> Unit {
+      let _ = bar.wraps(view::Live::Is(Some(6.0)))
+      let _ = select_menu(bar, fn() -> String { "Translate to" }, fn() -> Array[Choice] {
+        let out : Array[Choice] = []
+        for code in languages {
+          out.push(choice(code, language_own(code), meta=if code == source() { "Original" } else { "" }))
+        }
+        out
+      }, fn() -> String { if lang.get() == "" { source() } else { lang.get() } }, show, fn(v : view::View, open : () -> Bool, d : headless::Disclosure) -> Unit {
+        let _ = v
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(8.0))
+        .height(view::Live::Is(Some(36.0)))
+        .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
+        .radius(view::Live::Is(14.0))
+        .ground(view::Live::By(fn() -> Int64 { if open() || d.hovered() { pal(v).surface_muted } else { pal(v).surface } }))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(v).border) }))
+        let _ = glyph(v, "languages", 16.0, fn() -> Int64 { pal(v).text_secondary })
+        let _ = words(v, fn() -> String { language_own(if lang.get() == "" { source() } else { lang.get() }) }, sm, fn() -> Int64 { pal(v).foreground })
+        let _ = glyph(v, "chevron-down", 14.0, fn() -> Int64 { pal(v).text_muted })
+        arc_parts::focus_outline(v, fn() -> Bool { d.focus_shown() }, fn() -> Double { 14.0 })
+      }, align=view::Along::Start)
+      bar.show(fn() -> Bool { !on_original() }, fn(so : view::View) -> Unit {
+        let _ = chip_button(so, fn() -> String { "Show original" }, fn() -> Unit { show(signals::untracked(source)) }, kind=Outline, height=36.0, corner=14.0)
+      })
+      spring(bar)
+      let _ = mid_row(bar, 6.0, fn(st : view::View) -> Unit {
+        let _ = st.says(view::Live::By(fn() -> Option[view::Said] {
+          Some(view::said(view::Role::Status, label=match status.get() {
+            1 => "Translating"
+            2 => failure.get()
+            _ => if on_original() { model_name } else { "Translated from " + language_english(source()) }
+          }))
+        }))
+        let _ = glyph(st, model_mark, 14.0, fn() -> Int64 { if mark_ink != 0L { mark_ink } else { pal(st).foreground } }, stroke=2.2)
+        st.switch_by(fn() -> Int { status.get() }, fn(w : view::View, s : Int) -> Unit {
+          match s {
+            1 => { let _ = arc_text::text_shimmer_node(w, fn() -> String { "Translating" }, size=xs + 0.5, weight=400) }
+            2 => { let _ = words(w, fn() -> String { failure.get() }, xs + 0.5, fn() -> Int64 { pal(w).danger }, max_lines=1) }
+            _ => {
+              let _ = words(w, fn() -> String { if on_original() { model_name } else { "Translated from " + language_english(source()) } }, xs + 0.5, fn() -> Int64 { pal(w).text_secondary }, max_lines=1)
+            }
+          }
+        })
+      })
+    })
+  })
+}
+
+/// `<AiTranslate text="Bonjour à tous..." translations={[("en", "Hi everyone...")]} />`
+pub fn AiTranslate(
+  parent : view::View,
+  into text~ : view::Live[String] = .Is(""),
+  text_by? : () -> String,
+  source_language~ : String = "",
+  languages~ : Array[String] = ["en", "de", "fr", "es", "ja", "pt"],
+  default_value~ : String = "",
+  on_value_change~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  translate? : (String, String, String, ArcTranslateReply) -> Unit,
+  translations~ : Array[(String, String)] = [],
+  on_translate~ : (String, String, String) -> Unit = fn(_f : String, _t : String, _x : String) -> Unit { () },
+  author_name~ : String = "",
+  author_role~ : String = "",
+  timestamp~ : String = "",
+  model_name~ : String = "Model",
+  model_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  loc~ : String = "",
+) -> view::View {
+  ai_translate_node(
+    parent,
+    arc_parts::live_getter(text, text_by),
+    source_language=source_language,
+    languages=languages,
+    default_value=default_value,
+    on_value_change=on_value_change,
+    translate?=translate,
+    translations=translations,
+    on_translate=on_translate,
+    author_name=author_name,
+    author_role=author_role,
+    timestamp=timestamp,
+    model_name=model_name,
+    model_mark=model_mark,
+    mark_ink=mark_ink,
+    loc=loc,
+  )
+}
+
+/// `s` with its ASCII capitals lowered.
+fn lower_ascii(s : String) -> String {
+  let sb = StringBuilder::new()
+  let mut from = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 65 && c <= 90 {
+      sb.write_string(s.slice(from, i))
+      sb.write_string(["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z"][c - 65])
+      from = i + 1
+    }
+  }
+  sb.write_string(s.slice(from, s.length()))
+  sb.to_string()
+}

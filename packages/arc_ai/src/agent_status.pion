@@ -1,0 +1,766 @@
+// AgentStatus: a compact live status pill for a running agent. Collapsed it shows the agent's mark inside a thin live
+// ring, the current activity with its icon (shimmering while working), the step count in place ("8 of 12") and an
+// elapsed timer in tabular figures that leaves out paused and failed time. A press opens the pill in place into a
+// floating panel (on the window's root, over the page) with the latest steps, a segmented step bar and Pause / Resume,
+// Stop and Open run; Escape or a press outside closes it. Needs input shows an accent dot with inline Deny and
+// Approve; failed shows Retry; done closes the ring and draws a check, then settles back to Ready after
+// `settle_after_ms`. The timer wakes four times a second only while the run is live; the ring turns only while it
+// works. Reduced motion drops the turn, the ping and the shimmer and keeps every state and word.
+
+import "arc_parts"
+import "arc_text"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// The state of an agent's run.
+#derive(Eq)
+pub enum ArcAgentRun {
+  Idle
+  Working
+  NeedsInput
+  Paused
+  Done
+  Failed
+  Stopped
+}
+
+/// What the agent is doing now: a present-tense label, an icon (`invar/icons` or an AI glyph), and a count `value` of
+/// `total` (`total` 0: none).
+#derive(Eq)
+pub struct ArcAgentActivity {
+  pub label : String
+  pub icon : String
+  pub value : Int
+  pub total : Int
+}
+
+/// An activity `label` with `icon` and a count `value` of `total` (`total` 0: no count).
+pub fn ArcAgentActivity::new(label : String, icon~ : String = "", value~ : Int = 0, total~ : Int = 0) -> ArcAgentActivity {
+  ArcAgentActivity::{ label, icon, value, total }
+}
+
+/// One step of an agent's run: `started_at` (ms on the clock) for a live one, `duration_ms` for a finished one.
+#derive(Eq)
+pub struct ArcAgentStep {
+  pub id : String
+  pub label : String
+  pub icon : String
+  pub state : ArcRunState
+  pub started_at : Double
+  pub duration_ms : Double
+}
+
+/// A step `id` saying `label`, in `state`.
+pub fn ArcAgentStep::new(
+  id : String,
+  label : String,
+  state~ : ArcRunState = Pending,
+  icon~ : String = "",
+  started_at~ : Double = 0.0,
+  duration_ms~ : Double = 0.0,
+) -> ArcAgentStep {
+  ArcAgentStep::{ id, label, icon, state, started_at, duration_ms }
+}
+
+/// Which edge of the pill its panel grows from.
+#derive(Eq)
+pub enum ArcPanelAlign {
+  Start
+  Center
+  End
+}
+
+/// The handlers a run supports: each control shows only where its handler is given.
+pub struct ArcAgentControls {
+  on_pause : Option[() -> Unit]
+  on_resume : Option[() -> Unit]
+  on_stop : Option[() -> Unit]
+  on_approve : Option[() -> Unit]
+  on_deny : Option[() -> Unit]
+  on_retry : Option[() -> Unit]
+  on_open_run : Option[() -> Unit]
+}
+
+/// The handlers of a run (each control shows only where its handler is given).
+pub fn ArcAgentControls::new(
+  on_pause? : () -> Unit,
+  on_resume? : () -> Unit,
+  on_stop? : () -> Unit,
+  on_approve? : () -> Unit,
+  on_deny? : () -> Unit,
+  on_retry? : () -> Unit,
+  on_open_run? : () -> Unit,
+) -> ArcAgentControls {
+  ArcAgentControls::{ on_pause, on_resume, on_stop, on_approve, on_deny, on_retry, on_open_run }
+}
+
+/// The milliseconds of a run that count: from `started_at` to `now` (or `ended_at` once ended), less `paused_ms`.
+pub fn agent_elapsed(started_at : Double, now : Double, ended_at : Double, paused_ms : Double) -> Double {
+  if started_at <= 0.0 {
+    return 0.0
+  }
+  let end = if ended_at > 0.0 { ended_at } else { now }
+  arc_parts::dmax(end - started_at - paused_ms, 0.0)
+}
+
+/// How many steps are finished (done, failed or skipped).
+pub fn steps_finished(steps : Array[ArcAgentStep]) -> Int {
+  let mut n = 0
+  for s in steps {
+    if s.state.settled() {
+      n = n + 1
+    }
+  }
+  n
+}
+
+/// The words the pill shows for a state: what it says after the agent, in the pill and to a screen reader.
+pub fn agent_status_words(run : ArcAgentRun, activity : ArcAgentActivity, elapsed_ms : Double) -> String {
+  match run {
+    Idle => "Ready"
+    Working => if activity.label == "" { "Working" } else { activity.label }
+    NeedsInput => if activity.label == "" { "Needs your approval" } else { activity.label }
+    Paused => "Paused"
+    Done => "Done in " + duration_text(elapsed_ms) + (if activity.label == "" { "" } else { " · " + activity.label })
+    Failed => if activity.label == "" { "Failed" } else { activity.label }
+    Stopped => "Stopped after " + duration_text(elapsed_ms)
+  }
+}
+
+let pill_h : Double = 40.0
+
+let panel_min_w : Double = 384.0
+
+/// An agent status pill in `parent`.
+pub fn agent_status_node(
+  parent : view::View,
+  status : () -> ArcAgentRun,
+  activity~ : () -> ArcAgentActivity = fn() -> ArcAgentActivity { ArcAgentActivity::new("") },
+  steps~ : () -> Array[ArcAgentStep] = fn() -> Array[ArcAgentStep] { [] },
+  started_at~ : () -> Double = fn() -> Double { 0.0 },
+  ended_at~ : () -> Double = fn() -> Double { 0.0 },
+  agent_name~ : () -> String = fn() -> String { "Agent" },
+  agent_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  controls~ : ArcAgentControls = ArcAgentControls::new(),
+  settle_after_ms~ : Double = 4000.0,
+  align~ : ArcPanelAlign = Center,
+  expanded_by? : () -> Bool,
+  default_expanded~ : Bool = false,
+  on_expanded_change~ : (Bool) -> Unit = fn(_e : Bool) -> Unit { () },
+  max_steps~ : Int = 5,
+  notice~ : () -> String = fn() -> String { "" },
+  clock~ : () -> Double = ui::wall_ms,
+  loc~ : String = "",
+) -> view::View {
+  let (expanded, set_expanded) = owned_state(expanded_by, default_expanded, on_expanded_change)
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    // Time spent paused or failed is left out; a run that ends stops the clock where it ended.
+    let paused_ms = signals::signal(0.0)
+    let paused_from = ui::ref_new(0.0)
+    let ended_here = signals::signal(0.0)
+    // After done or stopped, the pill settles back to Ready (the panel keeps the run's steps).
+    let settled = signals::signal(false)
+    let settle_due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let _ = root.owns(fn() -> Unit { (settle_due.v)() })
+    let on_state = fn(st : ArcAgentRun) -> Unit {
+      let now = signals::untracked(clock)
+      let holds = st == Paused || st == Failed
+      if holds && paused_from.v == 0.0 {
+        paused_from.v = now
+      } else if !holds && paused_from.v > 0.0 {
+        paused_ms.set(paused_ms.untracked() + (now - paused_from.v))
+        paused_from.v = 0.0
+      }
+      if st == Done || st == Stopped {
+        if ended_here.untracked() == 0.0 {
+          ended_here.set(now)
+        }
+      } else if st == Working || st == Idle {
+        ended_here.set(0.0)
+      }
+      (settle_due.v)()
+      settle_due.v = fn() -> Unit { () }
+      settled.set(false)
+      if (st == Done || st == Stopped) && settle_after_ms >= 0.0 {
+        settle_due.v = after(root, settle_after_ms, fn() -> Unit { settled.set(true) })
+      }
+    }
+    on_state(signals::untracked(status))
+    root.reacts(status, on_state, at_start=false)
+    // What the pill shows: Ready once settled.
+    let face = fn() -> ArcAgentRun {
+      let st = status()
+      if settled.get() { Idle } else { st }
+    }
+    let live = fn() -> Bool {
+      let st = face()
+      st == Working || st == NeedsInput
+    }
+    let now = ticking(root, live, clock)
+    let elapsed = fn() -> Double {
+      let end = if ended_at() > 0.0 { ended_at() } else { ended_here.get() }
+      let held = if paused_from.v > 0.0 && end == 0.0 { now() - paused_from.v } else { 0.0 }
+      agent_elapsed(started_at(), now(), end, paused_ms.get() + arc_parts::dmax(held, 0.0))
+    }
+    let label = fn() -> String { agent_status_words(face(), activity(), elapsed()) }
+    let count = fn() -> String {
+      let a = activity()
+      if face() == Working && a.total > 0 { a.value.to_string() + " of " + a.total.to_string() } else { "" }
+    }
+    let timer_shown = fn() -> Bool {
+      let st = face()
+      started_at() > 0.0 && (st == Working || st == Paused || st == NeedsInput)
+    }
+    let pop = headless::Popover::new(expanded, set_expanded)
+    let _ = root
+    .shrink(view::Live::Is(0.0))
+    .height(view::Live::Is(Some(pill_h)))
+    .max_width(view::Live::Is(Some(1.0e9)))
+    .says(
+      view::Live::By(fn() -> Option[view::Said] {
+        // The polite status: each new activity and the outcome, not each tick.
+        let n = notice()
+        Some(view::said(view::Role::Status, label=agent_name() + ": " + agent_status_words(face(), activity(), 0.0) + (if n == "" { "" } else { ". " + n })))
+      }),
+    )
+    let name_of = fn() -> String {
+      let c = count()
+      let t = if timer_shown() { ", " + spoken_duration(elapsed()) } else { "" }
+      agent_name() + ", " + label() + (if c == "" { "" } else { ", " + c }) + t
+    }
+    let pill = root.box(fn(surface : view::View) -> Unit {
+      let _ = surface
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .height(view::Live::Is(Some(pill_h)))
+      .radius(view::Live::Is(20.0))
+      .ground(view::Live::By(fn() -> Int64 { pal(surface).surface }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(surface).border) }))
+      .padding(view::Live::Is((1.0, 1.0, 1.0, 1.0)))
+      .min_width(view::Live::Is(Some(0.0)))
+      let head = pop.trigger(surface, name_of, fn(v : view::View, d : headless::Disclosure) -> Unit {
+        head_row(v, face, activity, label, count, elapsed, timer_shown, agent_mark, mark_ink, actions_present=fn() -> Bool {
+          inline_actions(face(), controls)
+        })
+        let _ = v
+        .radius(view::Live::Is(19.0))
+        .ground(view::Live::By(fn() -> Int64 {
+          if d.pressed() { pal(v).surface_muted } else if d.hovered() && !expanded() { arc_tokens::mix(pal(v).surface_muted, 0.7, pal(v).surface) } else { 0L }
+        }))
+        // The pill is in no clipping room: the outline shows just inside its edge, as the reference's.
+        arc_parts::focus_outline(v, fn() -> Bool { d.focus_shown() }, fn() -> Double { 19.0 }, inset=true)
+      })
+      let _ = head
+      // Inline Deny and Approve, or Retry.
+      surface.show(fn() -> Bool { inline_actions(face(), controls) }, fn(acts : view::View) -> Unit {
+        let _ = acts
+        .row(view::Live::Is(true))
+        .gap(view::Live::Is(4.0))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        let narrow = fn() -> Bool {
+          let w = root.window_w()
+          w > 0.0 && w < 400.0
+        }
+        // (an icon button's 30 pt face is centred in its 36 pt target: 1 pt more makes the 5 pt the face keeps
+        // from the pill's edge on every side, concentric with it)
+        let _ = acts.padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (0.0, 0.0, if narrow() { 1.0 } else { 4.0 }, 0.0) })).shrink(view::Live::Is(0.0))
+        acts.switch_by(fn() -> (ArcAgentRun, Bool) { (face(), narrow()) }, fn(row : view::View, k : (ArcAgentRun, Bool)) -> Unit {
+          let (st, small) = k
+          let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(4.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          if st == NeedsInput {
+            match controls.on_deny {
+              Some(f) => { let _ = chip_button(row, fn() -> String { "Deny" }, f, kind=Outline, height=30.0, pill=true, icon=if small { "x" } else { "" }, icon_only=small) }
+              None => ()
+            }
+            match controls.on_approve {
+              Some(f) => { let _ = chip_button(row, fn() -> String { "Approve" }, f, kind=Accent, height=30.0, pill=true, icon=if small { "check" } else { "" }, icon_only=small) }
+              None => ()
+            }
+          } else if st == Failed {
+            match controls.on_retry {
+              Some(f) => { let _ = chip_button(row, fn() -> String { "Retry" }, f, kind=Accent, height=30.0, pill=true, icon=if small { "refresh" } else { "" }, icon_only=small) }
+              None => ()
+            }
+          }
+        })
+      })
+    })
+    // The panel: on the window's root, laid over the pill from its top so the head row stays where it is.
+    pop.layer(top_host(root), fn() -> String { agent_name() + " run" }, fn(panel : view::View, _opener : Option[view::View]) -> Unit {
+      arc_tokens::provide_tokens(panel, tokens_by=fn() -> arc_tokens::ArcTokens { arc_tokens::tokens(root) })
+      let shown = arc_parts::fades_in(panel, ms=arc_parts::tokens_now(root).motion.standard_ms)
+      let along = match align {
+        Start => view::Along::Start
+        Center => view::Along::Middle
+        End => view::Along::End
+      }
+      let _ = panel.float_beside(Some(pill), side=view::Side::Bottom, along=along, offset=-pill_h, padding=8.0)
+      let width = fn() -> Double {
+        let ww = root.window_w()
+        arc_parts::dmin(arc_parts::dmax(panel_min_w, signals::untracked(fn() -> Double { pill.laid_size().0 })), arc_parts::dmax(ww - 16.0, 200.0))
+      }
+      let _ = panel
+      .width(view::Live::By(fn() -> Option[Double] { Some(width()) }))
+      .radius(view::Live::Is(22.0))
+      .ground(view::Live::By(fn() -> Int64 { pal(panel).surface }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(panel).border) }))
+      .shadow_outside(view::Live::Is(true))
+      .shadow(view::Live::By(fn() -> (Double, Double, Int64) {
+        if dark_of(panel) { (27.5, 22.0, 0x00000057L) } else { (24.0, 20.0, 0x0000001BL) }
+      }))
+      .padding(view::Live::Is((1.0, 1.0, 1.0, 1.0)))
+      .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(shown() * 1.6) }))
+      // The head again, where the pill's is: a press there closes the panel.
+      let _ = headless::button(panel, name_of, fn(_v : view::View) -> Unit { set_expanded(false) }, fn(v : view::View, b : headless::Button) -> Unit {
+        head_row(v, face, activity, label, count, elapsed, timer_shown, agent_mark, mark_ink, actions_present=fn() -> Bool { false })
+        arc_parts::focus_outline(v, fn() -> Bool { b.focus_shown() }, fn() -> Double { 19.0 }, inset=true)
+      })
+      let _ = panel.box(fn(body : view::View) -> Unit {
+        let _ = body.gap(view::Live::Is(12.0)).padding(view::Live::Is((12.0, 6.0, 12.0, 10.0))).alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(shown() * 2.0 - 0.6) }))
+        panel_body(body, steps, agent_name, face, controls, max_steps, clock)
+      })
+      let _ = panel.on_key(fn(k : view::Key) -> Bool {
+        // (keys stay with their control)
+        if !signals::untracked(fn() -> Bool { arc_parts::focus_in(panel) }) {
+          return false
+        }
+        if k.code == ui::key_escape {
+          set_expanded(false)
+          let _ = pill
+          true
+        } else {
+          false
+        }
+      })
+    })
+  })
+}
+
+/// Whether inline actions show in `st`.
+fn inline_actions(st : ArcAgentRun, c : ArcAgentControls) -> Bool {
+  match st {
+    NeedsInput => c.on_approve is Some(_) || c.on_deny is Some(_)
+    Failed => c.on_retry is Some(_)
+    _ => false
+  }
+}
+
+/// The pill's head: the orb, the activity, the count and the timer.
+fn head_row(
+  v : view::View,
+  face : () -> ArcAgentRun,
+  activity : () -> ArcAgentActivity,
+  label : () -> String,
+  count : () -> String,
+  elapsed : () -> Double,
+  timer_shown : () -> Bool,
+  mark : String,
+  mark_ink : Int64,
+  actions_present~ : () -> Bool,
+) -> Unit {
+  let _ = v
+  .row(view::Live::Is(true))
+  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+  .gap(view::Live::Is(8.0))
+  .height(view::Live::Is(Some(38.0)))
+  .padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (7.0, 0.0, if actions_present() { 10.0 } else { 14.0 }, 0.0) }))
+  .shrink(view::Live::Is(1.0))
+  .min_width(view::Live::Is(Some(0.0)))
+  orb(v, face, mark, mark_ink)
+  // The activity: its icon and its words, rolling in as it changes.
+  let _ = v.box(fn(slot : view::View) -> Unit {
+    let _ = slot
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(6.0))
+    .height(view::Live::Is(Some(20.0)))
+    .shrink(view::Live::Is(1.0))
+    .min_width(view::Live::Is(Some(0.0)))
+    .clips(view::Live::Is(true))
+    let key = fn() -> String { label() }
+    let arrived = arc_parts::arrives(slot, key, ms=180.0)
+    let _ = slot.offset(view::Live::By(fn() -> (Double, Double) { if reduced_of(slot) { (0.0, 0.0) } else { (0.0, 10.0 * (1.0 - arrived())) } }))
+    let _ = slot.alpha(view::Live::By(arrived))
+    slot.switch_by(fn() -> String {
+      let st = face()
+      if st == Working || st == NeedsInput || st == Failed { activity().icon } else { "" }
+    }, fn(ic : view::View, name : String) -> Unit {
+      let _ = ic.shrink(view::Live::Is(0.0))
+      if name != "" {
+        let _ = glyph(ic, name, 16.0, fn() -> Int64 { pal(ic).text_secondary })
+      }
+    })
+    slot.switch_by(fn() -> Bool { face() == Working }, fn(t : view::View, working : Bool) -> Unit {
+      let _ = t.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      if working {
+        let _ = arc_text::text_shimmer_node(t, label, active=fn() -> Bool { true }, duration_ms=2400.0, size=arc_parts::tokens_now(t).scale.text_sm, weight=400)
+      } else {
+        let _ = words(t, label, arc_parts::tokens_now(t).scale.text_sm, fn() -> Int64 {
+          match face() {
+            Idle | Paused | Stopped => pal(t).text_secondary
+            _ => pal(t).foreground
+          }
+        }, max_lines=1)
+      }
+    })
+    let _ = words(slot, count, arc_parts::tokens_now(slot).scale.text_sm, fn() -> Int64 { pal(slot).text_secondary }, tabular=true)
+  })
+  v.show(timer_shown, fn(t : view::View) -> Unit {
+    let _ = t.margin(view::Live::Is((0.0, 0.0, 0.0, 0.0))).padding(view::Live::Is((4.0, 0.0, 0.0, 0.0))).shrink(view::Live::Is(0.0))
+    let _ = words(t, fn() -> String { clock_text(elapsed()) }, arc_parts::tokens_now(t).scale.text_sm, fn() -> Int64 { pal(t).text_muted }, tabular=true)
+  })
+}
+
+/// The orb: the agent's mark (12 pt) in a 24 pt live ring. Working: a short arc turns; paused: it holds still in the
+/// muted ink; needs input: an accent dot pings once; done / failed: the ring closes and the mark turns into a check or
+/// a cross.
+fn orb(parent : view::View, face : () -> ArcAgentRun, mark : String, mark_ink : Int64) -> Unit {
+  let _ = parent.box(fn(o : view::View) -> Unit {
+    let _ = o.size(24.0, 24.0).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+    let closed = arc_parts::draws_in(o, fn() -> Bool {
+      let st = face()
+      st == Done || st == Failed
+    }, ms=360.0)
+    let _ = o.lines(
+      view::Live::By(fn() -> Array[paint::Line] {
+        let p = pal(o)
+        let st = face()
+        let out : Array[paint::Line] = []
+        if st == Working || st == Paused || st == NeedsInput {
+          out.push(paint::line(paint::arc(12.0, 12.0, 11.25, from=0.0, sweep=arc_parts::tau), width=1.5, color=p.border))
+        }
+        if st == Done || st == Failed {
+          let ink = if st == Done { p.success } else { p.danger }
+          out.push(paint::line(paint::arc(12.0, 12.0, 11.25, from=-arc_parts::tau * 0.25, sweep=arc_parts::tau * closed()), width=1.5, color=ink))
+        }
+        out
+      }),
+    )
+    // The turning arc, on the clock only while working.
+    o.show(fn() -> Bool {
+      let st = face()
+      st == Working || st == Paused
+    }, fn(a : view::View) -> Unit {
+      let _ = a
+      .size(24.0, 24.0)
+      .over(view::Live::Is(true))
+      .lines(view::Live::By(fn() -> Array[paint::Line] {
+        let ink = if face() == Paused { pal(a).text_muted } else { pal(a).foreground }
+        [paint::line(paint::arc(12.0, 12.0, 11.25, from=-arc_parts::tau * 0.25, sweep=arc_parts::tau * 0.25), width=1.5, color=ink)]
+      }))
+      .turn(view::Live::By(fn() -> Double {
+        if face() == Working && !reduced_of(a) { a.cycle(900.0) * arc_parts::tau } else { 0.0 }
+      }))
+    })
+    // The glyph: the mark, or a check / cross once done or failed; the stop square once stopped.
+    let _ = o.box(fn(g : view::View) -> Unit {
+      let _ = g.over(view::Live::Is(true)).center()
+      g.switch_by(face, fn(m : view::View, st : ArcAgentRun) -> Unit {
+        let _ = m.center()
+        match st {
+          Done => { let _ = arc_parts::check_mark(m, 14.0, fn() -> Int64 { pal(m).success }, arc_parts::stroke_drawn(m, closed), width=2.0 * 24.0 / 14.0 * 0.85) }
+          Failed => { let _ = glyph(m, "x", 14.0, fn() -> Int64 { pal(m).danger }, stroke=2.0 * 24.0 / 14.0 * 0.85) }
+          Stopped => {
+            let _ = m.box(fn(sq : view::View) -> Unit {
+              let _ = sq.size(8.0, 8.0).radius(view::Live::Is(2.0)).ground(view::Live::By(fn() -> Int64 { pal(sq).text_secondary }))
+            })
+          }
+          _ => {
+            let _ = glyph(m, mark, 12.0, fn() -> Int64 { if mark_ink != 0L { mark_ink } else { pal(m).foreground } })
+            let _ = m.alpha(view::Live::Is(if st == Paused { 0.5 } else { 1.0 }))
+          }
+        }
+      })
+    })
+    // Needs input: an accent dot at the top right, ringed in the surface, pinging once as it comes.
+    o.show(fn() -> Bool { face() == NeedsInput }, fn(d : view::View) -> Unit {
+      let ping = arc_parts::fades_in(d, ms=900.0)
+      let _ = d
+      .over(view::Live::Is(true), edges=(None, Some(-1.0), Some(-1.0), None))
+      .size(12.0, 12.0)
+      .lines(view::Live::By(fn() -> Array[paint::Line] {
+        let p = pal(d)
+        let out = disk_lines(12.0, p.surface)
+        out.push(paint::line(paint::arc(6.0, 6.0, 2.0, from=0.0, sweep=arc_parts::tau), width=4.0, color=p.accent))
+        let k = ping()
+        if k < 1.0 && !reduced_of(d) {
+          out.push(paint::line(paint::arc(6.0, 6.0, 4.0 + 2.0 * k, from=0.0, sweep=arc_parts::tau), width=1.0, color=fade(p.accent, 1.0 - k)))
+        }
+        out
+      }))
+    })
+  })
+}
+
+/// The panel's body: the step bar with the agent and the count, the latest steps, and the controls.
+fn panel_body(
+  body : view::View,
+  steps : () -> Array[ArcAgentStep],
+  agent_name : () -> String,
+  face : () -> ArcAgentRun,
+  c : ArcAgentControls,
+  max_steps : Int,
+  clock : () -> Double,
+) -> Unit {
+  let finished = fn() -> Int { steps_finished(steps()) }
+  // The step bar.
+  let _ = body.box(fn(prog : view::View) -> Unit {
+    let _ = prog.gap(view::Live::Is(8.0)).padding(view::Live::Is((0.0, 2.0, 0.0, 0.0)))
+    let meta = fn() -> String { finished().to_string() + " of " + steps().length().to_string() + " steps finished" }
+    let _ = prog.says(view::Live::By(fn() -> Option[view::Said] {
+      Some(view::said(view::Role::ProgressBar, label="Run progress", value=meta()))
+    }))
+    let _ = mid_row(prog, 12.0, fn(row : view::View) -> Unit {
+      let _ = row.padding(view::Live::Is((2.0, 0.0, 2.0, 0.0)))
+      let xs = arc_parts::tokens_now(row).scale.text_xs
+      let _ = words(row, agent_name, xs, fn() -> Int64 { pal(row).text_muted }, grow=true, max_lines=1)
+      let _ = words(row, fn() -> String { finished().to_string() + " of " + steps().length().to_string() }, xs, fn() -> Int64 { pal(row).text_muted }, tabular=true)
+    })
+    let _ = prog.box(fn(segs : view::View) -> Unit {
+      let _ = segs.row(view::Live::Is(true)).gap(view::Live::Is(3.0)).height(view::Live::Is(Some(3.0)))
+      segs.each(steps, fn(s : ArcAgentStep) -> String { s.id }, fn(seg : view::View, s : signals::Signal[ArcAgentStep]) -> Unit {
+        let filled = arc_parts::eases_to(seg, fn() -> Bool { s.get().state.settled() }, ms=360.0)
+        let _ = seg
+        .grow(view::Live::Is(1.0))
+        .basis(view::Live::Is(Some(0.0)))
+        .radius(view::Live::Is(1.5))
+        .clips(view::Live::Is(true))
+        .ground(view::Live::By(fn() -> Int64 {
+          let p = pal(seg)
+          match s.get().state {
+            Active | Waiting => arc_tokens::mix(p.accent, 0.24, p.border)
+            _ => p.border
+          }
+        }))
+        let _ = seg.box(fn(f : view::View) -> Unit {
+          let _ = f
+          .width_share(view::Live::By(fn() -> Double { filled() }))
+          .ground(view::Live::By(fn() -> Int64 {
+            let p = pal(f)
+            match s.get().state {
+              Failed => p.danger
+              Skipped => p.text_muted
+              _ => p.accent
+            }
+          }))
+        })
+      }, along_row=true)
+    })
+  })
+  // The latest steps.
+  let latest = fn() -> Array[ArcAgentStep] {
+    let all = steps()
+    let shown : Array[ArcAgentStep] = []
+    for s in all {
+      if s.state != Pending {
+        shown.push(s)
+      }
+    }
+    let from = if shown.length() > max_steps { shown.length() - max_steps } else { 0 }
+    let out : Array[ArcAgentStep] = []
+    for i in from..<shown.length() {
+      out.push(shown[i])
+    }
+    out
+  }
+  let now = ticking(body, fn() -> Bool {
+    let st = face()
+    st == Working || st == NeedsInput
+  }, clock, step=1000.0)
+  let _ = body.box(fn(list : view::View) -> Unit {
+    let _ = list.says(view::Live::Is(Some(view::said(view::Role::Group, label="Steps"))))
+    list.show(fn() -> Bool { latest().length() == 0 }, fn(e : view::View) -> Unit {
+      let _ = e.padding(view::Live::Is((2.0, 4.0, 2.0, 0.0)))
+      let _ = words(e, fn() -> String { "No steps yet" }, arc_parts::tokens_now(e).scale.text_sm, fn() -> Int64 { pal(e).text_secondary })
+    })
+    list.each(latest, fn(s : ArcAgentStep) -> String { s.id }, fn(row : view::View, s : signals::Signal[ArcAgentStep]) -> Unit {
+      let came = arc_parts::fades_in(row, ms=200.0)
+      let _ = row
+      .row(view::Live::Is(true))
+      .gap(view::Live::Is(12.0))
+      .lines_up(view::Live::Is(Some(view::Along::Start)))
+      .padding(view::Live::Is((0.0, 4.0, 0.0, 4.0)))
+      .alpha(view::Live::By(came))
+      .says(view::Live::By(fn() -> Option[view::Said] {
+        let st = s.get()
+        Some(view::said(view::Role::Group, label=st.label + ", " + st.state.name()))
+      }))
+      let _ = row.box(fn(ic : view::View) -> Unit {
+        let _ = ic.size(16.0, 20.0).center().shrink(view::Live::Is(0.0))
+        ic.switch_by(fn() -> (String, ArcRunState) { (s.get().icon, s.get().state) }, fn(g : view::View, k : (String, ArcRunState)) -> Unit {
+          let (name, st) = k
+          if name == "" {
+            let _ = state_glyph(g, fn() -> ArcRunState { st }, size=14.0)
+          } else {
+            let _ = glyph(g, name, 16.0, fn() -> Int64 {
+              let p = pal(g)
+              match st {
+                Waiting => p.accent
+                Failed => p.danger
+                Active => p.foreground
+                _ => p.text_muted
+              }
+            })
+          }
+        })
+      })
+      let _ = words(row, fn() -> String { s.get().label }, arc_parts::tokens_now(row).scale.text_sm, fn() -> Int64 {
+        let p = pal(row)
+        match s.get().state {
+          Waiting | Failed => p.foreground
+          Skipped => p.text_muted
+          _ => p.text_secondary
+        }
+      }, wrap=true, grow=true, line=20.0)
+      let _ = words(row, fn() -> String {
+        let st = s.get()
+        match st.state {
+          Active | Waiting => if st.started_at > 0.0 { duration_text(arc_parts::dmax(now() - st.started_at, 0.0)) } else { "" }
+          Done | Failed => if st.duration_ms > 0.0 { duration_text(st.duration_ms) } else { "" }
+          _ => ""
+        }
+      }, arc_parts::tokens_now(row).scale.text_xs, fn() -> Int64 { pal(row).text_muted }, tabular=true, line=20.0)
+    })
+  })
+  // The controls.
+  let _ = body.box(fn(foot : view::View) -> Unit {
+    let _ = foot.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).min_height(view::Live::Is(Some(32.0)))
+    // Pause and Resume share one button (the focus stays put).
+    if c.on_pause is Some(_) || c.on_resume is Some(_) {
+      foot.show(fn() -> Bool { face() == Working || face() == Paused }, fn(b : view::View) -> Unit {
+        let _ = chip_button(b, fn() -> String { if face() == Paused { "Resume" } else { "Pause" } }, fn() -> Unit {
+          if signals::untracked(face) == Paused {
+            match c.on_resume {
+              Some(f) => f()
+              None => ()
+            }
+          } else {
+            match c.on_pause {
+              Some(f) => f()
+              None => ()
+            }
+          }
+        }, kind=Outline, corner=9.0)
+      })
+    }
+    match c.on_stop {
+      Some(f) => foot.show(fn() -> Bool { face() == Working || face() == Paused }, fn(b : view::View) -> Unit {
+        let _ = chip_button(b, fn() -> String { "Stop" }, f, kind=Outline, corner=9.0)
+      })
+      None => ()
+    }
+    match c.on_deny {
+      Some(f) => foot.show(fn() -> Bool { face() == NeedsInput }, fn(b : view::View) -> Unit {
+        let _ = chip_button(b, fn() -> String { "Deny" }, f, kind=Outline, corner=9.0)
+      })
+      None => ()
+    }
+    match c.on_approve {
+      Some(f) => foot.show(fn() -> Bool { face() == NeedsInput }, fn(b : view::View) -> Unit {
+        let _ = chip_button(b, fn() -> String { "Approve" }, f, kind=Accent, corner=9.0)
+      })
+      None => ()
+    }
+    match c.on_retry {
+      Some(f) => foot.show(fn() -> Bool { face() == Failed }, fn(b : view::View) -> Unit {
+        let _ = chip_button(b, fn() -> String { "Retry" }, f, kind=Accent, corner=9.0)
+      })
+      None => ()
+    }
+    spring(foot)
+    match c.on_open_run {
+      Some(f) => {
+        let opened = signals::signal(false)
+        let due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+        let _ = foot.owns(fn() -> Unit { (due.v)() })
+        let narrow = foot.window_w() < 400.0
+        let _ = chip_button(foot, fn() -> String { if opened.get() { "Opened" } else { "Open run" } }, fn() -> Unit {
+          f()
+          opened.set(true)
+          (due.v)()
+          due.v = after(foot, 1500.0, fn() -> Unit { opened.set(false) })
+        }, kind=Quiet, corner=9.0, icon=if narrow { "external-link" } else { "" }, icon_only=narrow)
+      }
+      None => ()
+    }
+  })
+}
+
+/// Climbs to the window's root (what floats is hosted there, over the whole page).
+fn top_host(v : view::View) -> view::View {
+  let mut cur = v
+  while true {
+    match cur.parent() {
+      Some(p) => cur = p
+      None => return cur
+    }
+  }
+  cur
+}
+
+/// `<AgentStatus status={.Working} agent_name="Builder" activity={ArcAgentActivity::new("Running tests", icon="flask", value=8, total=12)} />`
+pub fn AgentStatus(
+  parent : view::View,
+  into status~ : view::Live[ArcAgentRun] = .Is(.Idle),
+  status_by? : () -> ArcAgentRun,
+  into activity~ : view::Live[ArcAgentActivity] = .Is(ArcAgentActivity::new("")),
+  activity_by? : () -> ArcAgentActivity,
+  steps~ : Array[ArcAgentStep] = [],
+  steps_by? : () -> Array[ArcAgentStep],
+  into started_at~ : view::Live[Double] = .Is(0.0),
+  started_at_by? : () -> Double,
+  into ended_at~ : view::Live[Double] = .Is(0.0),
+  ended_at_by? : () -> Double,
+  into agent_name~ : view::Live[String] = .Is("Agent"),
+  agent_name_by? : () -> String,
+  agent_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  on_pause? : () -> Unit,
+  on_resume? : () -> Unit,
+  on_stop? : () -> Unit,
+  on_approve? : () -> Unit,
+  on_deny? : () -> Unit,
+  on_retry? : () -> Unit,
+  on_open_run? : () -> Unit,
+  settle_after_ms~ : Double = 4000.0,
+  align~ : ArcPanelAlign = .Center,
+  expanded_by? : () -> Bool,
+  default_expanded~ : Bool = false,
+  on_expanded_change~ : (Bool) -> Unit = fn(_e : Bool) -> Unit { () },
+  max_steps~ : Int = 5,
+  into notice~ : view::Live[String] = .Is(""),
+  notice_by? : () -> String,
+  clock~ : () -> Double = ui::wall_ms,
+  loc~ : String = "",
+) -> view::View {
+  agent_status_node(
+    parent,
+    arc_parts::live_getter(status, status_by),
+    activity=arc_parts::live_getter(activity, activity_by),
+    steps=match steps_by {
+      Some(f) => f
+      None => fn() -> Array[ArcAgentStep] { steps }
+    },
+    started_at=arc_parts::live_getter(started_at, started_at_by),
+    ended_at=arc_parts::live_getter(ended_at, ended_at_by),
+    agent_name=arc_parts::live_getter(agent_name, agent_name_by),
+    agent_mark=agent_mark,
+    mark_ink=mark_ink,
+    controls=ArcAgentControls::new(on_pause?=on_pause, on_resume?=on_resume, on_stop?=on_stop, on_approve?=on_approve, on_deny?=on_deny, on_retry?=on_retry, on_open_run?=on_open_run),
+    settle_after_ms=settle_after_ms,
+    align=align,
+    expanded_by?=expanded_by,
+    default_expanded=default_expanded,
+    on_expanded_change=on_expanded_change,
+    max_steps=max_steps,
+    notice=arc_parts::live_getter(notice, notice_by),
+    clock=clock,
+    loc=loc,
+  )
+}

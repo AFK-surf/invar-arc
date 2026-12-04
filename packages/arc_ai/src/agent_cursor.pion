@@ -1,0 +1,879 @@
+// AgentCursor: a live document where an agent edits like a collaborator. Its labelled cursor travels to each edit,
+// selects a paragraph and streams in a rewrite, adds a heading, fixes a flagged typo; a teammate's cursor rests in the
+// doc. Changes stay tinted until someone accepts or undoes them from a floating review bar. `run` answers with the
+// edits; the stand-in plays a sample brief (and loops it: the teammate accepts, the doc resets).
+
+import "arc_parts"
+import "arc_text"
+import "arc_tokens"
+import "motion"
+import "paint"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+/// A block of the document: `title`, `heading` or `paragraph`.
+#derive(Eq)
+pub struct ArcDocBlock {
+  pub id : String
+  pub kind : String
+  pub text : String
+}
+
+/// A block `id` saying `text`.
+pub fn ArcDocBlock::new(id : String, text : String, kind~ : String = "paragraph") -> ArcDocBlock {
+  ArcDocBlock::{ id, kind, text }
+}
+
+/// One edit: `rewrite` (block `block` gets `text`), `insert` (a block `new_id` of `new_kind` saying `text` goes after
+/// `block`) or `fix` (the word `find` in `block` becomes `text`). `status`: what the header says while it plays.
+#derive(Eq)
+pub struct ArcAgentEdit {
+  pub kind : String
+  pub block : String
+  pub text : String
+  pub find : String
+  pub new_id : String
+  pub new_kind : String
+  pub status : String
+}
+
+/// An edit of `kind` on `block`.
+pub fn ArcAgentEdit::new(kind : String, block : String, text : String, find~ : String = "", new_id~ : String = "", new_kind~ : String = "paragraph", status~ : String = "") -> ArcAgentEdit {
+  ArcAgentEdit::{ kind, block, text, find, new_id, new_kind, status }
+}
+
+/// What a run answers through: the edits, or why it failed.
+pub struct ArcCursorRunReply {
+  on_done : (Array[ArcAgentEdit]) -> Unit
+  on_fail : (String) -> Unit
+}
+
+/// The edits to play.
+pub fn ArcCursorRunReply::done(self : ArcCursorRunReply, edits : Array[ArcAgentEdit]) -> Unit {
+  (self.on_done)(edits)
+}
+
+/// The run failed.
+pub fn ArcCursorRunReply::fail(self : ArcCursorRunReply, why : String) -> Unit {
+  (self.on_fail)(why)
+}
+
+/// The sample brief.
+pub fn agent_cursor_blocks() -> Array[ArcDocBlock] {
+  [
+    ArcDocBlock::new("title", "Usage-based billing launch", kind="title"),
+    ArcDocBlock::new("intro", "On November 18 every Team workspace moves to usage-based billing: seats plus metered agent runs, invoiced monthly through Stripe."),
+    ArcDocBlock::new("goals-h", "Goals", kind="heading"),
+    ArcDocBlock::new("goals", "So basically the main thing we are trying to do here is make it so customers can actually see what they are going to pay before the invoice shows up, because a lot of people were surprised by their bills last quarter and that turned into a lot of support tickets."),
+    ArcDocBlock::new("rollout", "Week one goes to 5% of workpsaces behind the usage_billing flag. We widen to 50% once refund requests stay under 0.4% for seven days, then ship to everyone on December 2."),
+  ]
+}
+
+/// The sample edits: tighten the goals, add a heading, fix a typo.
+pub fn agent_cursor_edits() -> Array[ArcAgentEdit] {
+  [
+    ArcAgentEdit::new("rewrite", "goals", "Customers should see what they will pay before the invoice arrives. Surprise bills drove 31% of billing tickets in Q3, so a live usage meter and spend alerts ship on day one.", status="Tightening the goals"),
+    ArcAgentEdit::new("insert", "goals", "Rollout", new_id="rollout-h", new_kind="heading", status="Adding a heading"),
+    ArcAgentEdit::new("fix", "rollout", "workspaces", find="workpsaces", status="Fixing a typo"),
+  ]
+}
+
+/// Where the run is.
+#derive(Eq)
+enum AcPhase {
+  AcIdle
+  AcThinking
+  AcEditing
+  AcReview
+  AcAccepted
+  AcReverted
+  AcStopped
+  AcError
+}
+
+/// The phase's name as `on_phase_change` says it.
+fn ac_phase_name(p : AcPhase) -> String {
+  match p {
+    AcIdle => "idle"
+    AcThinking => "thinking"
+    AcEditing => "editing"
+    AcReview => "review"
+    AcAccepted => "accepted"
+    AcReverted => "reverted"
+    AcStopped => "stopped"
+    AcError => "error"
+  }
+}
+
+/// The lines `text` wraps to in `width` at `size`: each line's first and past-the-end unit (greedy, word by word, as the
+/// words lay out).
+fn ac_lines(text : String, width : Double, size : Double, weight : Int) -> Array[(Int, Int)] {
+  let out : Array[(Int, Int)] = []
+  let n = text.length()
+  let mut start = 0
+  let mut last_break = -1
+  let mut i = 0
+  while i < n {
+    if text.code_unit_at(i) == 32 {
+      let w = arc_parts::text_w(text.slice(start, i), size, weight=weight, tracking=size * -0.01)
+      if w > width && last_break > start {
+        out.push((start, last_break))
+        start = last_break + 1
+      }
+      last_break = i
+    }
+    i = i + 1
+  }
+  let w = arc_parts::text_w(text.slice(start, n), size, weight=weight, tracking=size * -0.01)
+  if w > width && last_break > start {
+    out.push((start, last_break))
+    start = last_break + 1
+  }
+  out.push((start, n))
+  out
+}
+
+/// Where unit `at` of `text` sits in a block `width` wide: its x and its line.
+fn ac_xy(text : String, at : Int, width : Double, size : Double, weight : Int) -> (Double, Int) {
+  let lines = ac_lines(text, width, size, weight)
+  for li, l in lines {
+    if at <= l.1 || li == lines.length() - 1 {
+      let a = arc_parts::imax(l.0, at)
+      let k = if a > l.1 { l.1 } else { a }
+      return (arc_parts::text_w(text.slice(l.0, k), size, weight=weight, tracking=size * -0.01), li)
+    }
+  }
+  (0.0, 0)
+}
+
+/// An agent cursor document in `parent`.
+pub fn agent_cursor_node(
+  parent : view::View,
+  blocks~ : Array[ArcDocBlock] = agent_cursor_blocks(),
+  meta~ : String = "Emma Collins · Target Nov 18, 2026",
+  edits~ : Array[ArcAgentEdit] = agent_cursor_edits(),
+  run? : (ArcCursorRunReply) -> Unit,
+  agent_name~ : String = "Agent",
+  agent_mark~ : String = "mark",
+  agent_color~ : Int64 = 0xD97757FFL,
+  collaborator~ : String = "Emma Collins",
+  collaborator_color~ : Int64 = 0x7A3FD0FFL,
+  auto_play~ : Bool = true,
+  loop_run? : Bool,
+  speed~ : Double = 1.0,
+  on_accept~ : (Array[ArcDocBlock]) -> Unit = fn(_b : Array[ArcDocBlock]) -> Unit { () },
+  on_undo~ : (Array[ArcDocBlock]) -> Unit = fn(_b : Array[ArcDocBlock]) -> Unit { () },
+  on_phase_change~ : (String) -> Unit = fn(_p : String) -> Unit { () },
+  simulated? : Bool,
+  loc~ : String = "",
+) -> view::View {
+  let sample = run is None
+  let looping = match loop_run {
+    Some(l) => l
+    None => sample
+  }
+  let is_simulated = match simulated {
+    Some(s) => s
+    None => sample
+  }
+  let doc : signals::Signal[Array[ArcDocBlock]] = signals::signal(blocks)
+  // Per block: units revealed (streaming), the selection, the tinted ranges, the flagged word.
+  let shown : signals::Signal[Array[(String, Int)]] = signals::signal([])
+  let selection : signals::Signal[(String, Int, Int)] = signals::signal(("", 0, 0))
+  let tinted : signals::Signal[Array[(String, Int, Int)]] = signals::signal([])
+  let flagged : signals::Signal[Array[(String, String)]] = signals::signal([])
+  let fading = signals::signal("")
+  let phase = signals::signal(AcIdle)
+  let status = signals::signal("")
+  let changes = signals::signal(0)
+  let error = signals::signal("")
+  let cursor_on = signals::signal(false)
+  let epoch = ui::ref_new(0)
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let sm = arc_parts::tokens_now(root).scale.text_sm
+    let xs = arc_parts::tokens_now(root).scale.text_xs
+    let body = sm + 2.0
+    let line_h = 24.0
+    let dues : signals::Ref[Array[() -> Unit]] = ui::ref_new([])
+    let _ = root.owns(fn() -> Unit {
+      for d in dues.v {
+        d()
+      }
+    })
+    let ms = fn(x : Double) -> Double { x / (if speed > 0.0 { speed } else { 1.0 }) }
+    let reduced = fn() -> Bool { reduced_of(root) }
+    let views : signals::Ref[Array[(String, view::View)]] = ui::ref_new([])
+    let doc_view : signals::Ref[Option[view::View]] = ui::ref_new(None)
+    let ax = motion::NodeWay::new(-100.0)
+    let ay = motion::NodeWay::new(-100.0)
+    let set_phase = fn(p : AcPhase) -> Unit {
+      phase.set(p)
+      on_phase_change(ac_phase_name(p))
+    }
+    let block_of = fn(id : String) -> ArcDocBlock {
+      for b in doc.untracked() {
+        if b.id == id {
+          return b
+        }
+      }
+      ArcDocBlock::new(id, "")
+    }
+    let size_of = fn(kind : String) -> (Double, Int) {
+      match kind {
+        "title" => (arc_parts::tokens_now(root).scale.text_lg + 4.0, 500)
+        "heading" => (body, 600)
+        _ => (body, 400)
+      }
+    }
+    // Where unit `at` of block `id` is in the doc's terms (the block's place, then the line it wraps to).
+    let point_of = fn(id : String, at : Int) -> (Double, Double) {
+      let b = block_of(id)
+      let (size, weight) = size_of(b.kind)
+      let mut bx = 0.0
+      let mut by = 0.0
+      let mut bw = 300.0
+      match doc_view.v {
+        Some(dv) => {
+          let (dx, dy, _dw, _dh) = dv.laid_window_now()
+          for v in views.v {
+            if v.0 == id {
+              let (x, y, w, _h) = v.1.laid_window_now()
+              bx = x - dx
+              by = y - dy
+              bw = w
+            }
+          }
+        }
+        None => ()
+      }
+      let (x, li) = ac_xy(b.text, at, bw, size, weight)
+      (bx + x, by + li.to_double() * line_h + line_h * 0.5)
+    }
+    let travel = fn(to : (Double, Double), then : () -> Unit) -> Unit {
+      cursor_on.set(true)
+      if signals::untracked(reduced) {
+        ax.put(to.0)
+        ay.put(to.1)
+        then()
+        return
+      }
+      let fx = ax.target()
+      let fy = ay.target()
+      let d = ((to.0 - fx) * (to.0 - fx) + (to.1 - fy) * (to.1 - fy)).sqrt()
+      let t = ms(arc_parts::dmax(280.0, arc_parts::dmin(600.0, 280.0 + d * 0.8)))
+      ax.go(root, to.0, motion::tween(t, ease=ui::Ease::InOut))
+      ay.go(root, to.1, motion::tween(t, ease=ui::Ease::InOut))
+      dues.v.push(after(root, t, then))
+    }
+    let set_shown = fn(id : String, k : Int) -> Unit {
+      let out : Array[(String, Int)] = []
+      for s in shown.untracked() {
+        if s.0 != id {
+          out.push(s)
+        }
+      }
+      if k >= 0 {
+        out.push((id, k))
+      }
+      shown.set(out)
+    }
+    let set_text = fn(id : String, t : String) -> Unit {
+      let out : Array[ArcDocBlock] = []
+      for b in doc.untracked() {
+        if b.id == id {
+          out.push(ArcDocBlock::{ ..b, text: t })
+        } else {
+          out.push(b)
+        }
+      }
+      doc.set(out)
+    }
+    let tint = fn(id : String, a : Int, b : Int) -> Unit {
+      let out : Array[(String, Int, Int)] = []
+      for x in tinted.untracked() {
+        if x.0 != id || x.2 <= a || x.1 >= b {
+          out.push(x)
+        }
+      }
+      out.push((id, a, b))
+      tinted.set(out)
+      changes.set(changes.untracked() + 1)
+    }
+    // Stream `t` into block `id`, a few words a tick, then `next`.
+    let stream = fn(id : String, t : String, mine : Int, next : () -> Unit) -> Unit {
+      set_text(id, t)
+      if signals::untracked(reduced) {
+        set_shown(id, -1)
+        next()
+        return
+      }
+      set_shown(id, 0)
+      let cuts : Array[Int] = []
+      let mut words_seen = 0
+      for i in 0..<t.length() {
+        if t.code_unit_at(i) == 32 {
+          words_seen = words_seen + 1
+          if words_seen % 4 == 0 {
+            cuts.push(i + 1)
+          }
+        }
+      }
+      cuts.push(t.length())
+      for k, c in cuts {
+        dues.v.push(after(root, ms((k + 1).to_double() * 34.0), fn() -> Unit { if epoch.v == mine { set_shown(id, c) } }))
+      }
+      dues.v.push(after(root, ms((cuts.length() + 1).to_double() * 34.0), fn() -> Unit {
+        if epoch.v == mine {
+          set_shown(id, -1)
+          next()
+        }
+      }))
+    }
+    let finish = fn() -> Unit {
+      status.set(if changes.untracked() == 0 { "No changes" } else { changes.untracked().to_string() + " edit" + (if changes.untracked() == 1 { "" } else { "s" }) + " ready for review" })
+      set_phase(AcReview)
+    }
+    let play : signals::Ref[(Array[ArcAgentEdit], Int, Int) -> Unit] = ui::ref_new(fn(_e : Array[ArcAgentEdit], _i : Int, _m : Int) -> Unit { () })
+    play.v = fn(es : Array[ArcAgentEdit], i : Int, mine : Int) -> Unit {
+      if epoch.v != mine {
+        return
+      }
+      if i >= es.length() {
+        finish()
+        return
+      }
+      let e = es[i]
+      let next = fn() -> Unit { dues.v.push(after(root, ms(260.0), fn() -> Unit { (play.v)(es, i + 1, mine) })) }
+      status.set(if e.status != "" { e.status } else { "Editing" })
+      match e.kind {
+        "rewrite" => {
+          let old = block_of(e.block).text
+          travel(point_of(e.block, 0), fn() -> Unit {
+            if epoch.v != mine {
+              return
+            }
+            // Select line by line as the cursor drags to the end.
+            let lines = signals::untracked(fn() -> Int { old.split(" ").length() / 10 + 1 })
+            let steps = arc_parts::imax(lines, 2)
+            for k in 1..=steps {
+              dues.v.push(after(root, ms(k.to_double() * 110.0), fn() -> Unit { if epoch.v == mine { selection.set((e.block, 0, old.length() * k / steps)) } }))
+            }
+            travel(point_of(e.block, old.length()), fn() -> Unit {
+              dues.v.push(after(root, ms(steps.to_double() * 110.0), fn() -> Unit {
+                if epoch.v != mine {
+                  return
+                }
+                fading.set(e.block)
+                dues.v.push(after(root, ms(110.0), fn() -> Unit {
+                  if epoch.v != mine {
+                    return
+                  }
+                  fading.set("")
+                  selection.set(("", 0, 0))
+                  tint(e.block, 0, e.text.length())
+                  stream(e.block, e.text, mine, fn() -> Unit { travel(point_of(e.block, e.text.length()), next) })
+                }))
+              }))
+            })
+          })
+        }
+        "insert" => {
+          let anchor = block_of(e.block)
+          travel(point_of(e.block, anchor.text.length()), fn() -> Unit {
+            if epoch.v != mine {
+              return
+            }
+            let out : Array[ArcDocBlock] = []
+            for b in doc.untracked() {
+              out.push(b)
+              if b.id == e.block {
+                out.push(ArcDocBlock::new(e.new_id, "", kind=e.new_kind))
+              }
+            }
+            doc.set(out)
+            dues.v.push(after(root, ms(260.0), fn() -> Unit {
+              if epoch.v != mine {
+                return
+              }
+              tint(e.new_id, 0, e.text.length())
+              stream(e.new_id, e.text, mine, fn() -> Unit { travel(point_of(e.new_id, e.text.length()), next) })
+            }))
+          })
+        }
+        _ => {
+          let b = block_of(e.block)
+          match index_of(b.text, e.find) {
+            Some(at) =>
+            travel(point_of(e.block, at + e.find.length()), fn() -> Unit {
+              if epoch.v != mine {
+                return
+              }
+              selection.set((e.block, at, at + e.find.length()))
+              dues.v.push(after(root, ms(240.0), fn() -> Unit {
+                if epoch.v != mine {
+                  return
+                }
+                selection.set(("", 0, 0))
+                let rest : Array[(String, String)] = []
+                for f in flagged.untracked() {
+                  if f.0 != e.block || f.1 != e.find {
+                    rest.push(f)
+                  }
+                }
+                flagged.set(rest)
+                set_text(e.block, b.text.slice(0, at) + e.text + b.text.slice(at + e.find.length(), b.text.length()))
+                tint(e.block, at, at + e.text.length())
+                travel(point_of(e.block, at + e.text.length()), next)
+              }))
+            })
+            None => next()
+          }
+        }
+      }
+    }
+    let reset = fn() -> Unit {
+      epoch.v = epoch.v + 1
+      doc.set(blocks)
+      shown.set([])
+      selection.set(("", 0, 0))
+      tinted.set([])
+      flagged.set([])
+      fading.set("")
+      changes.set(0)
+      error.set("")
+      cursor_on.set(false)
+    }
+    let start_run : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    start_run.v = fn() -> Unit {
+      reset()
+      let mine = epoch.v
+      set_phase(AcThinking)
+      status.set("Reading the doc")
+      let go = fn(es : Array[ArcAgentEdit]) -> Unit {
+        if epoch.v != mine {
+          return
+        }
+        if es.length() == 0 {
+          status.set("Nothing to change")
+          set_phase(AcReview)
+          return
+        }
+        // The fixes are flagged first, with a wavy underline.
+        let fl : Array[(String, String)] = []
+        for e in es {
+          if e.kind == "fix" {
+            fl.push((e.block, e.find))
+          }
+        }
+        flagged.set(fl)
+        set_phase(AcEditing)
+        (play.v)(es, 0, mine)
+      }
+      let reply = ArcCursorRunReply::{
+        on_done: go,
+        on_fail: fn(why : String) -> Unit {
+          if epoch.v == mine {
+            error.set(why)
+            status.set(why)
+            set_phase(AcError)
+          }
+        },
+      }
+      match run {
+        Some(f) => f(reply)
+        None => dues.v.push(after(root, ms(500.0), fn() -> Unit { reply.done(edits) }))
+      }
+    }
+    let held = ui::ref_new(false)
+    let accept = fn(by : String) -> Unit {
+      let n = changes.untracked()
+      epoch.v = epoch.v + 1
+      tinted.set([])
+      cursor_on.set(false)
+      status.set((if by == "" { "Accepted " } else { by + " accepted " }) + n.to_string() + " edit" + (if n == 1 { "" } else { "s" }))
+      set_phase(AcAccepted)
+      on_accept(doc.untracked())
+      if looping {
+        let mine = epoch.v
+        dues.v.push(after(root, ms(1600.0), fn() -> Unit { if epoch.v == mine && !held.v { (start_run.v)() } }))
+      }
+    }
+    let undo = fn() -> Unit {
+      let n = changes.untracked()
+      reset()
+      status.set("Undid " + n.to_string() + " edit" + (if n == 1 { "" } else { "s" }))
+      set_phase(AcReverted)
+      on_undo(doc.untracked())
+    }
+    let stop = fn() -> Unit {
+      epoch.v = epoch.v + 1
+      selection.set(("", 0, 0))
+      fading.set("")
+      shown.set([])
+      status.set("Stopped" + (if changes.untracked() > 0 { ". " + changes.untracked().to_string() + " edit" + (if changes.untracked() == 1 { "" } else { "s" }) + " kept for review" } else { "" }))
+      set_phase(if changes.untracked() > 0 { AcReview } else { AcStopped })
+    }
+    // The demo loop: in review, the teammate accepts after a pause (never while the card is pointed at or focused).
+    if looping {
+      root.reacts(fn() -> AcPhase { phase.get() }, fn(p : AcPhase) -> Unit {
+        if p == AcReview && changes.untracked() > 0 {
+          let mine = epoch.v
+          dues.v.push(after(root, ms(2400.0), fn() -> Unit { if epoch.v == mine && phase.untracked() == AcReview && !held.v { accept(first_name(collaborator)) } }))
+        }
+      })
+    }
+    if auto_play {
+      dues.v.push(after(root, ms(400.0), fn() -> Unit { (start_run.v)() }))
+    }
+    let busy = fn() -> Bool {
+      let p = phase.get()
+      p == AcThinking || p == AcEditing
+    }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(root).scale.radius_surface }))
+    .ground(view::Live::By(fn() -> Int64 { pal(root).surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(root).border) }))
+    .points(view::Live::Is(true))
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Status, label=status.get() + (if is_simulated && status.get() != "" { ". Simulated, nothing was saved." } else { "" }))) }))
+    root.reacts(fn() -> Bool { root.pointed_in() || arc_parts::focus_in(root) }, fn(h : Bool) -> Unit { held.v = h })
+    // The header: who is in the doc, what the agent is doing, Stop / Run again.
+    let _ = mid_row(root, 10.0, fn(h : view::View) -> Unit {
+      // (the avatars 24 in, the action 15 in both ways at a 9 pt corner: clear of the card's 24 pt corners)
+      let _ = h.padding(view::Live::Is((24.0, 0.0, 15.0, 0.0))).min_height(view::Live::Is(Some(62.0)))
+      let _ = h.box(fn(st : view::View) -> Unit {
+        let _ = st.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        let _ = st.box(fn(m : view::View) -> Unit {
+          let _ = m.size(28.0, 28.0).center().radius(view::Live::Is(14.0)).ground(view::Live::By(fn() -> Int64 { pal(m).surface_muted })).edge(view::Live::By(fn() -> (Double, Int64) { (1.5, pal(m).surface) }))
+          let _ = glyph(m, agent_mark, 16.0, fn() -> Int64 { agent_color })
+        })
+        if collaborator != "" {
+          let _ = st.box(fn(a : view::View) -> Unit {
+            let _ = a.margin(view::Live::Is((-6.0, 0.0, 0.0, 0.0))).size(28.0, 28.0).center().radius(view::Live::Is(14.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::mix(collaborator_color, 0.25, pal(a).surface) })).edge(view::Live::By(fn() -> (Double, Int64) { (1.5, pal(a).surface) }))
+            let _ = words(a, fn() -> String { collaborator.slice(0, 1) }, 12.0, fn() -> Int64 { collaborator_color }, weight=600)
+          })
+        }
+      })
+      let _ = h.box(fn(sl : view::View) -> Unit {
+        let _ = sl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        sl.switch_by(fn() -> (AcPhase, String) { (phase.get(), status.get()) }, fn(w : view::View, k : (AcPhase, String)) -> Unit {
+          let (p, s) = k
+          let came = arc_parts::fades_in(w, ms=160.0)
+          let _ = w.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).alpha(view::Live::By(came)).grow(view::Live::Is(1.0))
+          match p {
+            AcThinking | AcEditing => { let _ = arc_text::text_shimmer_node(w, fn() -> String { s }, size=sm, weight=400) }
+            AcAccepted => {
+              let _ = arc_parts::check_mark(w, 14.0, fn() -> Int64 { pal(w).success }, fn() -> Double { 1.0 })
+              let _ = words(w, fn() -> String { s }, sm, fn() -> Int64 { pal(w).text_secondary }, max_lines=1, grow=true)
+            }
+            AcError => {
+              let _ = glyph(w, "alert-circle", 14.0, fn() -> Int64 { pal(w).danger })
+              let _ = words(w, fn() -> String { s }, sm, fn() -> Int64 { pal(w).danger }, max_lines=1, grow=true)
+            }
+            AcReverted => {
+              let _ = glyph(w, "rotate-ccw", 14.0, fn() -> Int64 { pal(w).text_secondary })
+              let _ = words(w, fn() -> String { s }, sm, fn() -> Int64 { pal(w).text_secondary }, max_lines=1, grow=true)
+            }
+            _ => { let _ = words(w, fn() -> String { s }, sm, fn() -> Int64 { pal(w).text_muted }, max_lines=1, grow=true) }
+          }
+        })
+      })
+      h.switch_by(fn() -> Int {
+        match phase.get() {
+          AcThinking | AcEditing => 1
+          AcError => 2
+          AcIdle => 3
+          AcReview => 4
+          _ => 0
+        }
+      }, fn(a : view::View, k : Int) -> Unit {
+        if k == 1 {
+          let _ = chip_button(a, fn() -> String { "Stop" }, stop, kind=Quiet, height=32.0, corner=9.0, icon="square")
+        } else if k == 2 {
+          let _ = chip_button(a, fn() -> String { "Retry" }, fn() -> Unit { (start_run.v)() }, kind=Quiet, height=32.0, corner=9.0, icon="rotate-ccw")
+        } else if k == 3 {
+          let _ = chip_button(a, fn() -> String { "Ask " + agent_name }, fn() -> Unit { (start_run.v)() }, kind=Quiet, height=32.0, corner=9.0, icon="sparkles")
+        } else if k == 0 {
+          let _ = chip_button(a, fn() -> String { "Run again" }, fn() -> Unit { (start_run.v)() }, kind=Quiet, height=32.0, corner=9.0, icon="rotate-ccw")
+        }
+      })
+    })
+    hairline(root, subtle=true)
+    // The document, with the cursors and the review bar over it.
+    let _ = root.by_room(fn(dv : view::View, droom : view::Room) -> Unit {
+      doc_view.v = Some(dv)
+      let _ = dv.fills_across(view::Live::Is(true))
+      let _ = dv
+      .padding(view::Live::Is((32.0, 20.0, 32.0, 78.0)))
+      .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Region, label=block_of("title").text, value=if busy() { "busy" } else { "" })) }))
+      let lay_block = fn(bv : view::View, b : signals::Signal[ArcDocBlock]) -> Unit {
+        let id = signals::untracked(fn() -> String { b.get().id })
+        let kind = signals::untracked(fn() -> String { b.get().kind })
+        views.v.push((id, bv))
+        let (size, weight) = size_of(kind)
+        let _ = bv
+        .fills_across(view::Live::Is(true))
+        // (a paragraph runs straight on under its heading; 12 between paragraphs, 20 above a heading)
+        .margin(view::Live::By(fn() -> (Double, Double, Double, Double) {
+          let mut prev = ""
+          for x in doc.get() {
+            if x.id == id {
+              break
+            }
+            prev = x.kind
+          }
+          match kind {
+            "title" => (0.0, 0.0, 0.0, 0.0)
+            "heading" => (0.0, 20.0, 0.0, 0.0)
+            _ => (0.0, if prev == "heading" { 0.0 } else { 12.0 }, 0.0, 0.0)
+          }
+        }))
+        .alpha(view::Live::By(fn() -> Double { if fading.get() == id { 0.0 } else if phase.get() == AcAccepted && looping { 0.45 } else { 1.0 } }))
+        .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(if kind == "paragraph" { view::Role::Text } else { view::Role::Heading }, label=b.get().text)) }))
+        .words_runs(view::Live::By(fn() -> Array[text::Run] {
+          let p = pal(bv)
+          let t = b.get().text
+          let mut k = t.length()
+          for s in shown.get() {
+            if s.0 == id {
+              k = ayd_imin(s.1, t.length())
+            }
+          }
+          let sel = selection.get()
+          let tints = tinted.get()
+          let tint_bg = arc_tokens::mix(agent_color, 0.14, p.surface)
+          let sel_bg = arc_tokens::mix(agent_color, 0.28, p.surface)
+          // Cut the text where any range starts or ends, then colour each piece.
+          let cuts : Array[Int] = [0, t.length(), k]
+          if sel.0 == id {
+            cuts.push(ayd_imin(sel.1, t.length()))
+            cuts.push(ayd_imin(sel.2, t.length()))
+          }
+          for r in tints {
+            if r.0 == id {
+              cuts.push(ayd_imin(r.1, t.length()))
+              cuts.push(ayd_imin(r.2, t.length()))
+            }
+          }
+          let sorted : Array[Int] = []
+          for c in cuts {
+            if !sorted.contains(c) {
+              sorted.push(c)
+            }
+          }
+          for i in 1..<sorted.length() {
+            let mut j = i
+            while j > 0 && sorted[j - 1] > sorted[j] {
+              let tmp = sorted[j]
+              sorted[j] = sorted[j - 1]
+              sorted[j - 1] = tmp
+              j = j - 1
+            }
+          }
+          let ink = if kind == "paragraph" || kind == "heading" || kind == "title" { p.foreground } else { p.foreground }
+          let out : Array[text::Run] = []
+          for i in 1..<sorted.length() {
+            let a = sorted[i - 1]
+            let z = sorted[i]
+            if z <= a {
+              continue
+            }
+            let in_sel = sel.0 == id && a >= sel.1 && z <= sel.2
+            let mut in_tint = false
+            for r in tints {
+              if r.0 == id && a >= r.1 && z <= r.2 {
+                in_tint = true
+              }
+            }
+            let bg = if in_sel { sel_bg } else if in_tint { tint_bg } else { 0L }
+            let color = if a >= k { 0L } else { ink }
+            out.push(text::span(t.slice(a, z), color=color, bg=bg))
+          }
+          if out.length() == 0 {
+            out.push(text::span(" ", color=0L))
+          }
+          out
+        }), look=view::WordsLook::of(size, weight=weight, wrap=true, line=if kind == "title" { 30.0 } else { line_h }, tracking=view::Spacing::Points(size * -0.01)))
+        // The flagged words: a wavy underline in the danger ink.
+        let _ = bv.lines(view::Live::By(fn() -> Array[paint::Line] {
+          let out : Array[paint::Line] = []
+          let t = b.get().text
+          for f in flagged.get() {
+            if f.0 == id {
+              match index_of(t, f.1) {
+                Some(at) => {
+                  let w = bv.laid_size().0
+                  let (x0, li) = ac_xy(t, at, w, size, weight)
+                  let (x1, _l) = ac_xy(t, at + f.1.length(), w, size, weight)
+                  let y = li.to_double() * line_h + line_h - 2.0
+                  let pts : Array[(Double, Double)] = []
+                  let mut x = x0
+                  let mut up = true
+                  while x <= x1 {
+                    pts.push((x, if up { y - 1.5 } else { y + 1.5 }))
+                    x = x + 3.0
+                    up = !up
+                  }
+                  out.push(paint::line(pts, width=1.0, color=pal(bv).danger))
+                }
+                None => ()
+              }
+            }
+          }
+          out
+        }))
+      }
+      dv.each(fn() -> Array[ArcDocBlock] {
+        let out : Array[ArcDocBlock] = []
+        for b in doc.get() {
+          if b.kind == "title" {
+            out.push(b)
+          }
+        }
+        out
+      }, fn(b : ArcDocBlock) -> String { b.id }, lay_block)
+      if meta != "" {
+        let mt = words(dv, fn() -> String { meta }, xs + 0.5, fn() -> Int64 { pal(dv).text_muted })
+        let _ = mt.margin(view::Live::Is((0.0, 0.0, 0.0, 4.0)))
+      }
+      dv.each(fn() -> Array[ArcDocBlock] {
+        let out : Array[ArcDocBlock] = []
+        for b in doc.get() {
+          if b.kind != "title" {
+            out.push(b)
+          }
+        }
+        out
+      }, fn(b : ArcDocBlock) -> String { b.id }, lay_block)
+      // The teammate's cursor, resting after the first paragraph.
+      if collaborator != "" {
+        let _ = dv.box(fn(cc : view::View) -> Unit {
+          let _ = cc.over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
+            let _ = doc.get()
+            let first = {
+              let mut id = ""
+              for b in blocks {
+                if b.kind == "paragraph" && id == "" {
+                  id = b.id
+                }
+              }
+              id
+            }
+            let (x, y) = signals::untracked(fn() -> (Double, Double) { point_of(first, block_of(first).text.length()) })
+            (Some(x - 4.0), Some(y + 2.0), None, None)
+          })).points(view::Live::Is(false))
+          ac_cursor(cc, first_name(collaborator), collaborator_color, "", true, xs)
+        })
+      }
+      // The agent's cursor.
+      dv.show(fn() -> Bool { cursor_on.get() }, fn(ac : view::View) -> Unit {
+        let _ = ac
+        .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) { (Some(ax.shown(ac) - 4.0), Some(ay.shown(ac) + 2.0), None, None) }))
+        .points(view::Live::Is(false))
+        ac_cursor(ac, agent_name, agent_color, agent_mark, false, xs)
+      })
+      // The review bar: rises and fades in over the doc's foot.
+      dv.show(fn() -> Bool { phase.get() == AcReview && changes.get() > 0 }, fn(rb : view::View) -> Unit {
+        let came = arc_parts::fades_in(rb, ms=200.0)
+        let _ = rb
+        .over_at(view::Live::Is((Some(0.0), None, Some(0.0), Some(26.0))))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .alpha(view::Live::By(came))
+        .offset(view::Live::By(fn() -> (Double, Double) { (0.0, 8.0 * (1.0 - came())) }))
+        let _ = mid_row(rb, 6.0, fn(bar : view::View) -> Unit {
+          let _ = bar
+          // (22: concentric with its 32 pt pills 6 pt in)
+          .padding(view::Live::Is((14.0, 4.0, 6.0, 4.0)))
+          .radius(view::Live::Is(22.0))
+          .ground(view::Live::By(fn() -> Int64 { pal(bar).surface_raised }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(bar).border) }))
+          .shadow(view::Live::Is((16.0, 4.0, 0x0000001FL)))
+          .says(view::Live::Is(Some(view::said(view::Role::Group, label="Review"))))
+          let _ = bar.box(fn(dot : view::View) -> Unit { let _ = dot.size(8.0, 8.0).radius(view::Live::Is(4.0)).ground(view::Live::Is(agent_color)) })
+          // (under 480 pt the bar drops "by" and the agent, to stay on one line)
+          let _ = words(bar, fn() -> String {
+            let n = changes.get()
+            n.to_string() + " change" + (if n == 1 { "" } else { "s" }) + (if droom.width() >= 480.0 { " by " + agent_name } else { "" })
+          }, sm, fn() -> Int64 { pal(bar).foreground }, max_lines=1)
+          let _ = chip_button(bar, fn() -> String { "Undo" }, undo, kind=Quiet, height=32.0, pill=true)
+          let _ = chip_button(bar, fn() -> String { "Accept changes" }, fn() -> Unit { accept("") }, kind=Solid, height=32.0, pill=true)
+        })
+      })
+    })
+  })
+}
+
+/// A cursor: an arrow in `ink` with a tag beside it (the agent's mark or the person's initial, then the name).
+fn ac_cursor(c : view::View, name : String, ink : Int64, mark : String, person : Bool, xs : Double) -> Unit {
+  let _ = c.box(fn(arrow : view::View) -> Unit {
+    let _ = arrow.size(18.0, 18.0).shapes(view::Live::By(fn() -> Array[paint::Shape] {
+      [paint::shape_of([([2.0, 1.0, 16.0, 7.0, 9.5, 9.5, 7.0, 16.5], true)], fill=ink, stroke=pal(arrow).surface, width=1.25)]
+    }))
+  })
+  let _ = mid_row(c, 6.0, fn(tag : view::View) -> Unit {
+    let _ = tag
+    .margin(view::Live::Is((14.0, -2.0, 0.0, 0.0)))
+    .padding(view::Live::Is((3.0, 3.0, 10.0, 3.0)))
+    .radius(view::Live::Is(12.0))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::mix(ink, 0.12, pal(tag).surface) }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::mix(ink, 0.35, pal(tag).surface)) }))
+    .shadow(view::Live::Is((6.0, 1.0, 0x00000014L)))
+    if person {
+      let _ = tag.box(fn(av : view::View) -> Unit {
+        let _ = av.size(18.0, 18.0).center().radius(view::Live::Is(9.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::mix(ink, 0.3, pal(av).surface) }))
+        let _ = words(av, fn() -> String { name.slice(0, 1) }, 10.0, fn() -> Int64 { ink }, weight=600)
+      })
+    } else {
+      let _ = tag.box(fn(mk : view::View) -> Unit {
+        let _ = mk.size(18.0, 18.0).center()
+        let _ = glyph(mk, mark, 14.0, fn() -> Int64 { ink })
+      })
+    }
+    let _ = words(tag, fn() -> String { name }, xs + 1.0, fn() -> Int64 { pal(tag).foreground }, weight=500)
+  })
+}
+
+/// `<AgentCursor run={fn(reply) { reply.done(edits) }} agent_name="Atlas" />`
+pub fn AgentCursor(
+  parent : view::View,
+  blocks~ : Array[ArcDocBlock] = agent_cursor_blocks(),
+  meta~ : String = "Emma Collins · Target Nov 18, 2026",
+  edits~ : Array[ArcAgentEdit] = agent_cursor_edits(),
+  run? : (ArcCursorRunReply) -> Unit,
+  agent_name~ : String = "Agent",
+  agent_mark~ : String = "mark",
+  agent_color~ : Int64 = 0xD97757FFL,
+  collaborator~ : String = "Emma Collins",
+  collaborator_color~ : Int64 = 0x7A3FD0FFL,
+  auto_play~ : Bool = true,
+  loop_run? : Bool,
+  speed~ : Double = 1.0,
+  on_accept~ : (Array[ArcDocBlock]) -> Unit = fn(_b : Array[ArcDocBlock]) -> Unit { () },
+  on_undo~ : (Array[ArcDocBlock]) -> Unit = fn(_b : Array[ArcDocBlock]) -> Unit { () },
+  on_phase_change~ : (String) -> Unit = fn(_p : String) -> Unit { () },
+  simulated? : Bool,
+  loc~ : String = "",
+) -> view::View {
+  agent_cursor_node(
+    parent,
+    blocks=blocks,
+    meta=meta,
+    edits=edits,
+    run?=run,
+    agent_name=agent_name,
+    agent_mark=agent_mark,
+    agent_color=agent_color,
+    collaborator=collaborator,
+    collaborator_color=collaborator_color,
+    auto_play=auto_play,
+    loop_run?=loop_run,
+    speed=speed,
+    on_accept=on_accept,
+    on_undo=on_undo,
+    on_phase_change=on_phase_change,
+    simulated?=simulated,
+    loc=loc,
+  )
+}

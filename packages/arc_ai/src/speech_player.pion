@@ -1,0 +1,338 @@
+// SpeechPlayer: read aloud for an AI reply. The reply sits above an action row with Read aloud, Copy, Good response
+// and Bad response. Read aloud crossfades the row into a compact player of the same height: play / pause, the
+// elapsed time, a thin scrubbable progress bar, the total time, the speed (1×, 1.5×, 2×), the voice menu and Stop
+// reading. As it reads, the spoken word is lit and what was read settles to the foreground. Words are timed at an
+// even pace (or by `timings`); playback moves on a tween only while it plays, never reading the frame clock at rest.
+
+import "arc_actions"
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+/// A voice to read with.
+#derive(Eq)
+pub struct ArcVoice {
+  pub id : String
+  pub name : String
+  pub description : String
+}
+
+/// A voice `id` called `name`.
+pub fn ArcVoice::new(id : String, name : String, description~ : String = "") -> ArcVoice {
+  ArcVoice::{ id, name, description }
+}
+
+/// The words of `text` (paragraphs split on blank lines), each with its paragraph's index.
+pub fn speech_words(text : String) -> Array[(Int, String)] {
+  let out : Array[(Int, String)] = []
+  let mut para = 0
+  for line in text.split("\n") {
+    if line.trim(" ").to_string() == "" {
+      if out.length() > 0 && out[out.length() - 1].0 == para {
+        para = para + 1
+      }
+      continue
+    }
+    for w in line.split(" ") {
+      if w != "" {
+        out.push((para, w))
+      }
+    }
+  }
+  out
+}
+
+/// Word start times (ms on the 1× timeline) at an even pace: a word's length plus a pause after punctuation.
+pub fn speech_timings(words : Array[(Int, String)], ms_per_char~ : Double = 62.0) -> Array[Double] {
+  let out : Array[Double] = []
+  let mut t = 0.0
+  for w in words {
+    out.push(t)
+    let n = w.1.length().to_double()
+    let last = w.1.code_unit_at(w.1.length() - 1)
+    t = t + 90.0 + n * ms_per_char + (if last == 46 || last == 44 || last == 58 { 220.0 } else { 0.0 })
+  }
+  out.push(t)
+  out
+}
+
+/// The index of the word spoken at `t` ms.
+pub fn word_at(starts : Array[Double], t : Double) -> Int {
+  let mut i = 0
+  while i + 1 < starts.length() - 1 && starts[i + 1] <= t {
+    i = i + 1
+  }
+  i
+}
+
+/// A speech player in `parent`.
+pub fn speech_player_node(
+  parent : view::View,
+  text : () -> String,
+  voices~ : Array[ArcVoice] = [ArcVoice::new("ava", "Ava", description="Warm and conversational"), ArcVoice::new("leo", "Leo", description="Calm and clear")],
+  default_voice~ : String = "",
+  on_voice_change~ : (ArcVoice) -> Unit = fn(_v : ArcVoice) -> Unit { () },
+  default_speed~ : Double = 1.0,
+  on_speed_change~ : (Double) -> Unit = fn(_s : Double) -> Unit { () },
+  on_play~ : (Double) -> Unit = fn(_t : Double) -> Unit { () },
+  on_pause~ : (Double) -> Unit = fn(_t : Double) -> Unit { () },
+  on_end~ : () -> Unit = fn() -> Unit { () },
+  on_close~ : () -> Unit = fn() -> Unit { () },
+  author_name~ : String = "",
+  author_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  actions~ : Bool = true,
+  auto_play~ : Bool = false,
+  plain~ : Bool = false,
+  loc~ : String = "",
+) -> view::View {
+  let voice = signals::signal(if default_voice != "" { default_voice } else if voices.length() > 0 { voices[0].id } else { "" })
+  let speed = signals::signal(default_speed)
+  let reading = signals::signal(auto_play)
+  let playing = signals::signal(false)
+  let rated = signals::signal(0)
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let sm = arc_parts::tokens_now(root).scale.text_sm
+    let xs = arc_parts::tokens_now(root).scale.text_xs
+    let base = sm + 2.0
+    let ws = fn() -> Array[(Int, String)] { speech_words(text()) }
+    let starts = fn() -> Array[Double] { speech_timings(ws()) }
+    let total = fn() -> Double {
+      let s = starts()
+      s[s.length() - 1]
+    }
+    // The time on the 1× timeline: a tween to the end while it plays.
+    let now = motion::NodeWay::new(0.0)
+    let due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let _ = root.owns(fn() -> Unit { (due.v)() })
+    let at = fn() -> Double { signals::untracked(fn() -> Double { now.shown(root) }) }
+    let pause = fn() -> Unit {
+      now.put(at())
+      (due.v)()
+      due.v = fn() -> Unit { () }
+      if playing.untracked() {
+        playing.set(false)
+        on_pause(at())
+      }
+    }
+    let play = fn() -> Unit {
+      let end = signals::untracked(total)
+      let from = if at() >= end - 1.0 { 0.0 } else { at() }
+      now.put(from)
+      let ms = (end - from) / speed.untracked()
+      now.go(root, end, motion::tween(ms, ease=ui::Ease::Linear))
+      playing.set(true)
+      on_play(from)
+      (due.v)()
+      due.v = after(root, ms, fn() -> Unit {
+        playing.set(false)
+        on_end()
+      })
+    }
+    let seek = fn(t : Double) -> Unit {
+      let was = playing.untracked()
+      pause()
+      now.put(arc_parts::clampd(t, 0.0, signals::untracked(total)))
+      if was {
+        play()
+      }
+    }
+    if auto_play && !arc_parts::tokens_now(root).motion.reduced {
+      signals::untracked(play)
+    }
+    let t = fn() -> Double { now.shown(root) }
+    let spoken = fn() -> Int { if reading.get() && (playing.get() || t() > 0.0) { word_at(starts(), t()) } else { -1 } }
+    let _ = root.fills_across(view::Live::Is(true)).gap(view::Live::Is(10.0))
+    if !plain {
+      let _ = root
+      .padding(view::Live::Is((16.0, 16.0, 16.0, 14.0)))
+      .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(root).scale.radius_surface }))
+      .ground(view::Live::By(fn() -> Int64 { pal(root).surface }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(root).border) }))
+    }
+    if author_name != "" {
+      let _ = mid_row(root, 10.0, fn(a : view::View) -> Unit {
+        let _ = glyph(a, author_mark, 18.0, fn() -> Int64 { if mark_ink != 0L { mark_ink } else { pal(a).foreground } }, stroke=2.2)
+        let _ = words(a, fn() -> String { author_name }, sm + 1.0, fn() -> Int64 { pal(a).foreground }, weight=500)
+      })
+    }
+    // The reply: the spoken word lit, what was read in the ink, the rest secondary while reading.
+    let _ = root.box(fn(body : view::View) -> Unit {
+      let _ = body.gap(view::Live::Is(14.0))
+      body.each(fn() -> Array[Int] {
+        let out : Array[Int] = []
+        for w in ws() {
+          if out.length() == 0 || out[out.length() - 1] != w.0 {
+            out.push(w.0)
+          }
+        }
+        out
+      }, fn(p : Int) -> Int { p }, fn(pv : view::View, p : signals::Signal[Int]) -> Unit {
+        let _ = pv.words_runs(view::Live::By(fn() -> Array[text::Run] {
+          let pl = pal(pv)
+          let all = ws()
+          let lit = spoken()
+          let out : Array[text::Run] = []
+          for i, w in all {
+            if w.0 != p.get() {
+              continue
+            }
+            let ink = if lit < 0 || i <= lit { pl.foreground } else { pl.text_secondary }
+            if out.length() > 0 {
+              out.push(text::span(" ", color=ink))
+            }
+            out.push(if i == lit { text::span(w.1, color=pl.foreground, bg=pl.surface_muted) } else { text::span(w.1, color=ink) })
+          }
+          out
+        }), look=view::WordsLook::of(base, line=base * 1.75, wrap=true, tracking=view::Spacing::Points(base * -0.01)))
+        .fills_across(view::Live::Is(true))
+      })
+    })
+    // The row: actions, or the player in the same height.
+    let _ = root.box(fn(row : view::View) -> Unit {
+      let _ = row.height(view::Live::Is(Some(44.0))).margin(view::Live::Is((-2.0, 4.0, 0.0, 0.0)))
+      row.switch_by(fn() -> Bool { reading.get() }, fn(r : view::View, on : Bool) -> Unit {
+        let came = arc_parts::fades_in(r, ms=160.0)
+        let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).fills_across(view::Live::Is(true)).alpha(view::Live::By(came))
+        if !on {
+          // (Read aloud's glyph lines up with the author's mark over it)
+          let _ = r.margin(view::Live::Is((-10.0, 0.0, 0.0, 0.0)))
+          let _ = chip_button(r, fn() -> String { "Read aloud" }, fn() -> Unit {
+            reading.set(true)
+            play()
+          }, kind=Quiet, icon="volume", height=32.0)
+          if actions {
+            let _ = arc_actions::copy_button_node(r, text, label=fn() -> String { "Copy" }, icon_only=true, variant=arc_actions::ArcCopyVariant::Plain)
+            let _ = icon_button(r, fn() -> String { "thumbs-up" }, fn() -> String { "Good response" }, fn() -> Unit { rated.set(if rated.untracked() == 1 { 0 } else { 1 }) }, disk=32.0, pressed_state=fn() -> Bool { rated.get() == 1 }, on=fn() -> Bool { rated.get() == 1 })
+            let _ = icon_button(r, fn() -> String { "thumbs-down" }, fn() -> String { "Bad response" }, fn() -> Unit { rated.set(if rated.untracked() == 2 { 0 } else { 2 }) }, disk=32.0, pressed_state=fn() -> Bool { rated.get() == 2 }, on=fn() -> Bool { rated.get() == 2 })
+          }
+          return
+        }
+        let _ = headless::button(r, fn() -> String { if playing.get() { "Pause" } else { "Play" } }, fn(_v : view::View) -> Unit {
+          if playing.untracked() { pause() } else { play() }
+        }, fn(v : view::View, b : headless::Button) -> Unit {
+          let _ = v.size(36.0, 36.0).center().shrink(view::Live::Is(0.0))
+          let _ = v.box(fn(face : view::View) -> Unit {
+            let _ = face.size(32.0, 32.0).center().radius(view::Live::Is(16.0)).ground(view::Live::By(fn() -> Int64 { pal(face).foreground })).points(view::Live::Is(false))
+            face.switch_by(fn() -> Bool { playing.get() }, fn(g : view::View, on2 : Bool) -> Unit {
+              let _ = glyph(g, if on2 { "pause" } else { "play" }, 14.0, fn() -> Int64 { pal(g).background }, stroke=2.4)
+            })
+            arc_parts::focus_outline(face, fn() -> Bool { b.focus_shown() }, fn() -> Double { 16.0 })
+          })
+        })
+        let _ = words(r, fn() -> String { clock_text(t() / speed.get()) }, sm, fn() -> Int64 { pal(r).text_muted }, tabular=true)
+        let _ = headless::slider(r, fn() -> String { "Position" }, t, min=0.0, max=signals::untracked(total), step=5000.0, seek, fn(sv : view::View, sl : headless::Slider) -> Unit {
+          let _ = sv.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(36.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+          let _ = sv.box(fn(track : view::View) -> Unit {
+            let _ = track.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(4.0))).radius(view::Live::Is(2.0)).clips(view::Live::Is(true)).ground(view::Live::By(fn() -> Int64 { pal(track).border }))
+            let _ = track.box(fn(f : view::View) -> Unit {
+              let _ = f.width_share(view::Live::By(fn() -> Double { sl.part() })).ground(view::Live::By(fn() -> Int64 { pal(f).foreground }))
+            })
+            arc_parts::focus_outline(track, fn() -> Bool { sl.focus_shown() }, fn() -> Double { 2.0 })
+          })
+        }, value_text=fn(v : Double) -> String { clock_text(v / signals::untracked(fn() -> Double { speed.get() })) + " of " + clock_text(signals::untracked(total) / signals::untracked(fn() -> Double { speed.get() })) })
+        let _ = words(r, fn() -> String { clock_text(total() / speed.get()) }, sm, fn() -> Int64 { pal(r).text_muted }, tabular=true)
+        let _ = chip_button(r, fn() -> String { trim_zero(fixed(speed.get(), 1)) + "×" }, fn() -> Unit {
+          let next = if speed.untracked() == 1.0 { 1.5 } else if speed.untracked() == 1.5 { 2.0 } else { 1.0 }
+          let was = playing.untracked()
+          pause()
+          speed.set(next)
+          on_speed_change(next)
+          if was {
+            play()
+          }
+        }, kind=Quiet, height=32.0)
+        let _ = select_menu(r, fn() -> String { "Voice" }, fn() -> Array[Choice] {
+          let out : Array[Choice] = []
+          for v in voices {
+            out.push(choice(v.id, v.name, meta=v.description))
+          }
+          out
+        }, fn() -> String { voice.get() }, fn(id : String) -> Unit {
+          voice.set(id)
+          for v in voices {
+            if v.id == id {
+              on_voice_change(v)
+            }
+          }
+        }, fn(v : view::View, open : () -> Bool, d : headless::Disclosure) -> Unit {
+          let _ = v
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(4.0))
+          .height(view::Live::Is(Some(36.0)))
+          .padding(view::Live::Is((10.0, 0.0, 8.0, 0.0)))
+          .radius(view::Live::Is(12.0))
+          .ground(view::Live::By(fn() -> Int64 { if open() || d.hovered() { pal(v).surface_muted } else { 0L } }))
+          let _ = words(v, fn() -> String {
+            let mut n = ""
+            for x in voices {
+              if x.id == voice.get() {
+                n = x.name
+              }
+            }
+            n
+          }, sm, fn() -> Int64 { pal(v).foreground })
+          let _ = glyph(v, "chevron-down", 14.0, fn() -> Int64 { pal(v).text_muted })
+          arc_parts::focus_outline(v, fn() -> Bool { d.focus_shown() }, fn() -> Double { 12.0 })
+        }, min_w=240.0)
+        let _ = icon_button(r, fn() -> String { "x" }, fn() -> String { "Stop reading" }, fn() -> Unit {
+          pause()
+          now.put(0.0)
+          reading.set(false)
+          on_close()
+        }, disk=32.0, glyph_size=16.0)
+      })
+    })
+    let _ = xs
+  })
+}
+
+/// `<SpeechPlayer text="Your flight leaves Thursday..." author_name="Model" />`
+pub fn SpeechPlayer(
+  parent : view::View,
+  into text~ : view::Live[String] = .Is(""),
+  text_by? : () -> String,
+  voices~ : Array[ArcVoice] = [ArcVoice::new("ava", "Ava", description="Warm and conversational"), ArcVoice::new("leo", "Leo", description="Calm and clear")],
+  default_voice~ : String = "",
+  on_voice_change~ : (ArcVoice) -> Unit = fn(_v : ArcVoice) -> Unit { () },
+  default_speed~ : Double = 1.0,
+  on_speed_change~ : (Double) -> Unit = fn(_s : Double) -> Unit { () },
+  on_play~ : (Double) -> Unit = fn(_t : Double) -> Unit { () },
+  on_pause~ : (Double) -> Unit = fn(_t : Double) -> Unit { () },
+  on_end~ : () -> Unit = fn() -> Unit { () },
+  on_close~ : () -> Unit = fn() -> Unit { () },
+  author_name~ : String = "",
+  author_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  actions~ : Bool = true,
+  auto_play~ : Bool = false,
+  plain~ : Bool = false,
+  loc~ : String = "",
+) -> view::View {
+  speech_player_node(
+    parent,
+    arc_parts::live_getter(text, text_by),
+    voices=voices,
+    default_voice=default_voice,
+    on_voice_change=on_voice_change,
+    default_speed=default_speed,
+    on_speed_change=on_speed_change,
+    on_play=on_play,
+    on_pause=on_pause,
+    on_end=on_end,
+    on_close=on_close,
+    author_name=author_name,
+    author_mark=author_mark,
+    mark_ink=mark_ink,
+    actions=actions,
+    auto_play=auto_play,
+    plain=plain,
+    loc=loc,
+  )
+}

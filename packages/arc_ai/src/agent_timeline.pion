@@ -1,0 +1,728 @@
+// AgentTimeline: one orchestrated agent run on a shared time axis. Each row is an agent (a colour dot, its name and
+// model), the orchestrator on top; spans show thinking (a tint of the agent's colour), tool calls (solid) and waiting
+// (hatched); elbow connectors show work handed to a subagent and results coming back, with a dot where they meet.
+// The run replays: a playhead sweeps, the active span grows with a square leading edge, counts of time, tokens and
+// cost follow, and the run settles on a summary with a check. Spans are one tab stop (arrows move by row and time,
+// Home / End, Enter or Space pins a span and shows its card, Escape unpins); a scrubber slider moves the time; play /
+// pause, restart and the speed control sit under it, with a legend. Playback moves on a tween only while it plays;
+// at rest nothing reads the clock. Reduced motion starts finished.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// What an agent is doing in a span.
+#derive(Eq)
+pub enum ArcSpanKind {
+  Thinking
+  Tool
+  Waiting
+}
+
+/// One agent of a run: its colour (0: the neutral ink for the first, the series colours after) and blended price per
+/// million tokens (for the cost).
+#derive(Eq)
+pub struct ArcTimelineAgent {
+  pub id : String
+  pub name : String
+  pub model : String
+  pub color : Int64
+  pub price : Double
+}
+
+/// An agent `id` called `name`.
+pub fn ArcTimelineAgent::new(id : String, name : String, model~ : String = "", color~ : Int64 = 0L, price~ : Double = 0.0) -> ArcTimelineAgent {
+  ArcTimelineAgent::{ id, name, model, color, price }
+}
+
+/// One span of an agent's work, in seconds from the run's start (`end` < 0: still open).
+#derive(Eq)
+pub struct ArcTimelineSpan {
+  pub id : String
+  pub agent_id : String
+  pub kind : ArcSpanKind
+  pub start : Double
+  pub end : Double
+  pub label : String
+  pub tool : String
+  pub tokens : Double
+  pub cost : Double
+  pub failed : Bool
+  pub retry : Bool
+}
+
+/// A span `id` of agent `agent_id` from `start` to `end` seconds.
+pub fn ArcTimelineSpan::new(
+  id : String,
+  agent_id : String,
+  kind : ArcSpanKind,
+  start : Double,
+  end : Double,
+  label : String,
+  tool~ : String = "",
+  tokens~ : Double = 0.0,
+  cost~ : Double = 0.0,
+  failed~ : Bool = false,
+  retry~ : Bool = false,
+) -> ArcTimelineSpan {
+  ArcTimelineSpan::{ id, agent_id, kind, start, end, label, tool, tokens, cost, failed, retry }
+}
+
+/// Work handed from agent `from` to agent `to` at `at` seconds.
+#derive(Eq)
+pub struct ArcHandoff {
+  pub from : String
+  pub to : String
+  pub at : Double
+}
+
+/// A handoff from `from` to `to` at `at` seconds.
+pub fn ArcHandoff::new(from : String, to : String, at : Double) -> ArcHandoff {
+  ArcHandoff::{ from, to, at }
+}
+
+/// The run's length: its latest span end (or start).
+pub fn timeline_duration(spans : Array[ArcTimelineSpan]) -> Double {
+  let mut d = 0.0
+  for s in spans {
+    d = arc_parts::dmax(d, arc_parts::dmax(s.start, s.end))
+  }
+  d
+}
+
+/// The tokens used by `t` seconds (a span counts its share as it runs).
+pub fn timeline_tokens(spans : Array[ArcTimelineSpan], t : Double) -> Double {
+  let mut n = 0.0
+  for s in spans {
+    if s.start < t {
+      let len = s.end - s.start
+      let k = if len <= 0.0 { 1.0 } else { arc_parts::clamp01((t - s.start) / len) }
+      n = n + s.tokens * k
+    }
+  }
+  n
+}
+
+/// The cost by `t` seconds: each span's own, or its tokens at its agent's price.
+pub fn timeline_cost(agents : Array[ArcTimelineAgent], spans : Array[ArcTimelineSpan], t : Double) -> Double {
+  let mut c = 0.0
+  for s in spans {
+    if s.start < t {
+      let len = s.end - s.start
+      let k = if len <= 0.0 { 1.0 } else { arc_parts::clamp01((t - s.start) / len) }
+      let mut price = 0.0
+      for a in agents {
+        if a.id == s.agent_id {
+          price = a.price
+        }
+      }
+      c = c + (if s.cost > 0.0 { s.cost } else { s.tokens * price / 1000000.0 }) * k
+    }
+  }
+  c
+}
+
+/// How long the run would take one span after another (waiting left out), in seconds.
+pub fn timeline_sequential(spans : Array[ArcTimelineSpan]) -> Double {
+  let mut d = 0.0
+  for s in spans {
+    if s.kind != Waiting && s.end > s.start {
+      d = d + (s.end - s.start)
+    }
+  }
+  d
+}
+
+/// The colour of agent `i` of the run on `p`.
+fn agent_ink(p : arc_tokens::ArcPalette, a : ArcTimelineAgent, i : Int) -> Int64 {
+  if a.color != 0L {
+    return a.color
+  }
+  match i {
+    0 => p.text_secondary
+    1 => p.series_1
+    2 => p.series_2
+    3 => p.series_3
+    _ => p.series_4
+  }
+}
+
+fn kind_word(k : ArcSpanKind) -> String {
+  match k {
+    Thinking => "Thinking"
+    Tool => "Tool call"
+    Waiting => "Waiting"
+  }
+}
+
+let row_h : Double = 44.0
+
+let bar_h : Double = 16.0
+
+let label_w : Double = 128.0
+
+/// An agent timeline in `parent`.
+pub fn agent_timeline_node(
+  parent : view::View,
+  agents : () -> Array[ArcTimelineAgent],
+  spans : () -> Array[ArcTimelineSpan],
+  handoffs~ : () -> Array[ArcHandoff] = fn() -> Array[ArcHandoff] { [] },
+  title~ : () -> String = fn() -> String { "Agent run" },
+  auto_play~ : Bool = false,
+  speeds~ : Array[Double] = [1.0, 2.0],
+  on_span_select~ : (Option[ArcTimelineSpan]) -> Unit = fn(_s : Option[ArcTimelineSpan]) -> Unit { () },
+  on_complete~ : () -> Unit = fn() -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let duration = fn() -> Double { arc_parts::dmax(timeline_duration(spans()), 0.001) }
+  let pinned = signals::signal("")
+  let speed = signals::signal(if speeds.length() > 0 { speeds[0] } else { 1.0 })
+  let playing = signals::signal(false)
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    // The time: a tween from where it is to the end while it plays, held still otherwise.
+    let now = motion::NodeWay::new(0.0)
+    let reduced0 = arc_parts::tokens_now(root).motion.reduced
+    if !auto_play || reduced0 {
+      now.put(signals::untracked(duration))
+    }
+    let done_due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let _ = root.owns(fn() -> Unit { (done_due.v)() })
+    let play = fn() -> Unit {
+      let d = signals::untracked(duration)
+      let at = signals::untracked(fn() -> Double { now.shown(root) })
+      let from = if at >= d - 0.0001 { 0.0 } else { at }
+      now.put(from)
+      let ms = (d - from) * 1000.0 / signals::untracked(fn() -> Double { speed.get() })
+      now.go(root, d, motion::tween(ms, ease=ui::Ease::Linear))
+      playing.set(true)
+      (done_due.v)()
+      done_due.v = after(root, ms, fn() -> Unit {
+        playing.set(false)
+        on_complete()
+      })
+    }
+    let pause = fn() -> Unit {
+      now.put(signals::untracked(fn() -> Double { now.shown(root) }))
+      (done_due.v)()
+      done_due.v = fn() -> Unit { () }
+      playing.set(false)
+    }
+    let seek = fn(t : Double) -> Unit {
+      let was = signals::untracked(fn() -> Bool { playing.get() })
+      pause()
+      now.put(arc_parts::clampd(t, 0.0, signals::untracked(duration)))
+      if was {
+        play()
+      }
+    }
+    if auto_play && !reduced0 {
+      signals::untracked(play)
+    }
+    root.reacts(fn() -> Double { speed.get() }, fn(_s : Double) -> Unit {
+      if signals::untracked(fn() -> Bool { playing.get() }) {
+        pause()
+        play()
+      }
+    }, at_start=false)
+    let t = fn() -> Double { now.shown(root) }
+    let finished = fn() -> Bool { !playing.get() && t() >= duration() - 0.0001 }
+    let sm = arc_parts::tokens_now(root).scale.text_sm
+    let xs = arc_parts::tokens_now(root).scale.text_xs
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .gap(view::Live::Is(16.0))
+    .padding(view::Live::Is((16.0, 18.0, 16.0, 24.0)))
+    .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(root).scale.radius_surface }))
+    .ground(view::Live::By(fn() -> Int64 { pal(root).surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(root).border) }))
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Region, label=title())) }))
+    // Header: the title and the status line.
+    let _ = root.box(fn(head : view::View) -> Unit {
+      let _ = head.gap(view::Live::Is(2.0))
+      let _ = words(head, title, arc_parts::tokens_now(head).scale.text_base, fn() -> Int64 { pal(head).foreground }, weight=500, wrap=true)
+      let _ = mid_row(head, 0.0, fn(st : view::View) -> Unit {
+        let _ = st.wraps(view::Live::Is(Some(0.0)))
+        st.show(finished, fn(ic : view::View) -> Unit {
+          let _ = ic.margin(view::Live::Is((0.0, 0.0, 6.0, 0.0)))
+          let _ = glyph(ic, "check-circle", 16.0, fn() -> Int64 { pal(ic).success })
+        })
+        st.switch_by(finished, fn(line : view::View, end : Bool) -> Unit {
+          let _ = line.row(view::Live::Is(true)).wraps(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          if end {
+            // The summary: agents, the run's time, how much faster than one after another, the cost.
+            let _ = line.says(view::Live::Is(Some(view::said(view::Role::Status, label="Finished"))))
+            let _ = words(line, fn() -> String {
+              let n = agents().length()
+              let seq = timeline_sequential(spans())
+              let d = duration()
+              n.to_string() + (if n == 1 { " agent" } else { " agents" }) + " · " + fixed(d, 1) + "s" + (if seq > d * 1.05 { " · " + fixed(seq / d, 1) + "x faster than sequential" } else { "" }) + " · " + money_text(timeline_cost(agents(), spans(), d))
+            }, sm, fn() -> Int64 { pal(line).foreground }, wrap=true, grow=true)
+          } else {
+            let _ = words(line, fn() -> String { if playing.get() { "Running · " } else { "Paused · " } }, sm, fn() -> Int64 { pal(line).text_secondary })
+            reserved(line, fn() -> String { fixed(duration(), 1) + "s" }, fn() -> String { fixed(t(), 1) + "s" }, sm)
+            let _ = words(line, fn() -> String { " · " }, sm, fn() -> Int64 { pal(line).text_secondary })
+            reserved(line, fn() -> String { grouped(timeline_tokens(spans(), duration()).round().to_int64()) + " tokens" }, fn() -> String {
+              grouped(timeline_tokens(spans(), t()).round().to_int64()) + " tokens"
+            }, sm)
+            let _ = words(line, fn() -> String { " · " }, sm, fn() -> Int64 { pal(line).text_secondary })
+            reserved(line, fn() -> String { money_text(timeline_cost(agents(), spans(), duration())) }, fn() -> String { money_text(timeline_cost(agents(), spans(), t())) }, sm)
+          }
+        })
+      })
+    })
+    // Body: the labels, and the plot made by the width it is given.
+    let rove = headless::RovingFocus::new(axis=headless::GroupAxis::Both, roving=true)
+    let span_nodes : Array[(String, view::View)] = []
+    let _ = root.box(fn(body : view::View) -> Unit {
+      let _ = body.row(view::Live::Is(true))
+      let _ = body.box(fn(labels : view::View) -> Unit {
+        let _ = labels.width(view::Live::Is(Some(label_w))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 6.0, 0.0, 0.0)))
+        labels.each(agents, fn(a : ArcTimelineAgent) -> String { a.id }, fn(l : view::View, a : signals::Signal[ArcTimelineAgent]) -> Unit {
+          let index = fn() -> Int {
+            for i, x in agents() {
+              if x.id == a.get().id {
+                return i
+              }
+            }
+            0
+          }
+          let _ = mid_row(l, 10.0, fn(r : view::View) -> Unit {
+            let _ = r.height(view::Live::Is(Some(row_h)))
+            let _ = r.box(fn(d : view::View) -> Unit {
+              let _ = d.size(8.0, 8.0).radius(view::Live::Is(4.0)).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() -> Int64 { agent_ink(pal(d), a.get(), index()) }))
+            })
+            let _ = grow_col(r, 0.0, fn(c : view::View) -> Unit {
+              let _ = words(c, fn() -> String { a.get().name }, sm, fn() -> Int64 { pal(c).foreground }, max_lines=1)
+              c.show(fn() -> Bool { a.get().model != "" }, fn(m : view::View) -> Unit {
+                let _ = words(m, fn() -> String { a.get().model }, xs, fn() -> Int64 { pal(m).text_muted }, max_lines=1)
+              })
+            })
+          })
+        })
+      })
+      let plot_box = body.by_room(fn(plot : view::View, room : view::Room) -> Unit {
+        let w = fn() -> Double { arc_parts::dmax(room.width(), 40.0) }
+        let x_of = fn(s : Double) -> Double { s / duration() * w() }
+        let rows = fn() -> Double { agents().length().to_double() * row_h + 6.0 }
+        let _ = plot.min_width(view::Live::Is(Some(0.0)))
+        let _ = plot.box(fn(area : view::View) -> Unit {
+          let _ = area.height(view::Live::By(fn() -> Option[Double] { Some(rows() + 1.0) })).width(view::Live::By(fn() -> Option[Double] { Some(w()) }))
+          // Grid lines every five seconds and the axis.
+          let _ = area.lines(view::Live::By(fn() -> Array[paint::Line] {
+            let p = pal(area)
+            let out : Array[paint::Line] = []
+            let mut s = 0.0
+            while s <= duration() + 0.001 {
+              let x = x_of(s)
+              out.push(paint::line([(x, 0.0), (x, rows())], width=1.0, color=if s == 0.0 { p.border } else { p.border_subtle }))
+              s = s + 5.0
+            }
+            out.push(paint::line([(0.0, rows() + 0.5), (w(), rows() + 0.5)], width=1.0, color=p.border))
+            out
+          }))
+          // Connectors: a dispatch drops from its source at `at` into the target's next span; a result rises from
+          // the end of the source's last span into the target.
+          let _ = area.box(fn(links : view::View) -> Unit {
+            let _ = links.over(view::Live::Is(true)).points(view::Live::Is(false)).lines(view::Live::By(fn() -> Array[paint::Line] {
+              let p = pal(links)
+              let ags = agents()
+              let row_of = fn(id : String) -> Int {
+                for i, a in ags {
+                  if a.id == id {
+                    return i
+                  }
+                }
+                -1
+              }
+              let out : Array[paint::Line] = []
+              for h in handoffs() {
+                let fi = row_of(h.from)
+                let ti = row_of(h.to)
+                if fi < 0 || ti < 0 || h.at > t() {
+                  continue
+                }
+                let dispatch = fi < ti || fi == 0
+                let c_row = if dispatch { ti } else { fi }
+                let ink = agent_ink(p, ags[c_row], c_row)
+                let fy = 6.0 + fi.to_double() * row_h + row_h * 0.5
+                let ty = 6.0 + ti.to_double() * row_h + row_h * 0.5
+                let x = x_of(h.at)
+                // where it enters: the target's first span starting at or after `at`
+                let mut enter = h.at
+                for s in spans() {
+                  if s.agent_id == h.to && s.start >= h.at - 0.001 && (enter == h.at || s.start < enter) {
+                    enter = s.start
+                  }
+                }
+                let ex = x_of(enter)
+                let from_y = fy + (if ty > fy { bar_h * 0.5 } else { -bar_h * 0.5 })
+                out.push(paint::line([(x, from_y), (x, ty - (if ty > fy { 4.0 } else { -4.0 })), (x + 4.0, ty), (ex, ty)], width=1.25, color=ink))
+                out.push(paint::line(paint::arc(x, from_y, 2.5, from=0.0, sweep=arc_parts::tau), width=5.0, color=ink))
+              }
+              out
+            }))
+          })
+          // The rows of spans.
+          let _ = area.box(fn(lanes : view::View) -> Unit {
+            let _ = lanes.over(view::Live::Is(true)).padding(view::Live::Is((0.0, 6.0, 0.0, 0.0)))
+            let _ = lanes.on_key(fn(k : view::Key) -> Bool {
+              if !signals::untracked(fn() -> Bool { arc_parts::focus_in(lanes) }) {
+                return false
+              }
+              if k.code == ui::key_escape && pinned.untracked() != "" {
+                pinned.set("")
+                on_span_select(None)
+                true
+              } else {
+                rove.step(k.code) is Some(_)
+              }
+            })
+            lanes.each(agents, fn(a : ArcTimelineAgent) -> String { a.id }, fn(lane : view::View, a : signals::Signal[ArcTimelineAgent]) -> Unit {
+              let aid = signals::untracked(fn() -> String { a.get().id })
+              let index = fn() -> Int {
+                for i, x in agents() {
+                  if x.id == aid {
+                    return i
+                  }
+                }
+                0
+              }
+              let _ = lane.height(view::Live::Is(Some(row_h))).says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Group, label=a.get().name)) }))
+              let mine = fn() -> Array[ArcTimelineSpan] {
+                let out : Array[ArcTimelineSpan] = []
+                for s in spans() {
+                  if s.agent_id == aid {
+                    out.push(s)
+                  }
+                }
+                out
+              }
+              lane.each(mine, fn(s : ArcTimelineSpan) -> String { s.id }, fn(cell : view::View, s : signals::Signal[ArcTimelineSpan]) -> Unit {
+                let sid = signals::untracked(fn() -> String { s.get().id })
+                let end_of = fn() -> Double {
+                  let sp = s.get()
+                  let e = if sp.end < 0.0 { t() } else { sp.end }
+                  arc_parts::dmin(e, t())
+                }
+                let active = fn() -> Bool {
+                  let sp = s.get()
+                  t() > sp.start && (sp.end < 0.0 || t() < sp.end)
+                }
+                let visible = fn() -> Bool { t() > s.get().start }
+                let _ = cell.over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
+                  (Some(x_of(s.get().start) + 0.75), Some((row_h - arc_parts::hit_least) * 0.5), None, None)
+                }))
+                let _ = headless::toggle(cell, headless::ToggleKind::Button, fn() -> String {
+                  let sp = s.get()
+                  a.get().name + ", " + kind_word(sp.kind) + (if sp.tool == "" { "" } else { ", " + sp.tool }) + (if sp.failed { ", failed" } else { "" }) + ": " + sp.label + ", " + fixed(sp.start, 1) + "s to " + fixed(
+                    if sp.end < 0.0 { t() } else { sp.end },
+                    1,
+                  ) + "s" + (if sp.tokens > 0.0 { ", " + grouped(sp.tokens.round().to_int64()) + " tokens" } else { "" })
+                }, fn() -> Bool { pinned.get() == sid }, fn(on : Bool) -> Unit {
+                  pinned.set(if on { sid } else { "" })
+                  on_span_select(if on { Some(signals::untracked(fn() -> ArcTimelineSpan { s.get() })) } else { None })
+                }, fn(b : view::View, tg : headless::Toggle) -> Unit {
+                  span_nodes.push((sid, b))
+                  let wide = fn() -> Double { arc_parts::dmax(x_of(end_of()) - x_of(s.get().start) - 1.5, 0.0) }
+                  let _ = b
+                  .height(view::Live::Is(Some(arc_parts::hit_least)))
+                  .width(view::Live::By(fn() -> Option[Double] { Some(arc_parts::dmax(wide(), 2.0)) }))
+                  .lines_up(view::Live::Is(Some(view::Along::Start)))
+                  .lies_along(view::Live::Is(view::Lies::Middle))
+                  .points(view::Live::Is(true))
+                  .hides(view::Live::By(fn() -> Bool { !visible() }))
+                  let _ = b.box(fn(bar : view::View) -> Unit {
+                    let ink = fn() -> Int64 { agent_ink(pal(bar), a.get(), index()) }
+                    let _ = bar
+                    .height(view::Live::Is(Some(bar_h)))
+                    .width(view::Live::By(fn() -> Option[Double] { Some(wide()) }))
+                    .radius(view::Live::By(fn() -> Double { if active() { 1.5 } else { 5.0 } }))
+                    .clips(view::Live::Is(true))
+                    .alpha(view::Live::By(fn() -> Double { if pinned.get() != "" && pinned.get() != sid { 0.28 } else { 1.0 } }))
+                    .ground(view::Live::By(fn() -> Int64 {
+                      let p = pal(bar)
+                      let sp = s.get()
+                      if sp.failed {
+                        arc_tokens::mix(p.danger, 0.14, p.surface)
+                      } else {
+                        match sp.kind {
+                          Tool => if b.pointed() { arc_tokens::mix(ink(), 0.86, p.foreground) } else { ink() }
+                          Thinking => arc_tokens::mix(ink(), if b.pointed() { 0.38 } else { 0.28 }, p.surface)
+                          Waiting => arc_tokens::mix(ink(), 0.05, p.surface)
+                        }
+                      }
+                    }))
+                    .edge(view::Live::By(fn() -> (Double, Int64) {
+                      let sp = s.get()
+                      if sp.failed {
+                        (1.0, fade(pal(bar).danger, 0.55))
+                      } else if sp.kind == Waiting {
+                        (1.0, fade(ink(), 0.24))
+                      } else {
+                        (0.0, 0L)
+                      }
+                    }))
+                    // Waiting is hatched; an active span's leading edge is square and solid.
+                    .lines(view::Live::By(fn() -> Array[paint::Line] {
+                      let sp = s.get()
+                      let out : Array[paint::Line] = []
+                      if sp.kind == Waiting && !sp.failed {
+                        let c = fade(ink(), 0.3)
+                        let mut x = -bar_h
+                        while x < wide() {
+                          out.push(paint::line([(x, bar_h), (x + bar_h, 0.0)], width=1.0, color=c))
+                          x = x + 5.0
+                        }
+                      }
+                      if active() {
+                        let c = if sp.kind == Tool { arc_tokens::mix(ink(), 0.7, pal(bar).foreground) } else { ink() }
+                        out.push(paint::line([(wide() - 1.0, 0.0), (wide() - 1.0, bar_h)], width=2.0, color=c))
+                      }
+                      if sp.failed && wide() > 14.0 {
+                        let c = pal(bar).danger
+                        let cx = 8.0
+                        out.push(paint::line([(cx - 2.5, 5.5), (cx + 2.5, 10.5)], width=1.4, color=c))
+                        out.push(paint::line([(cx + 2.5, 5.5), (cx - 2.5, 10.5)], width=1.4, color=c))
+                      }
+                      out
+                    }))
+                  })
+                  arc_parts::focus_outline(b, fn() -> Bool { tg.focus_shown() }, fn() -> Double { 6.0 })
+                  rove.add(b)
+                })
+              })
+            })
+          })
+          // The playhead, while it plays.
+          area.show(fn() -> Bool { !finished() }, fn(ph : view::View) -> Unit {
+            let _ = ph
+            .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) { (Some(x_of(t()) - 0.5), Some(0.0), None, None) }))
+            .size(1.0, 1.0)
+            .height(view::Live::By(fn() -> Option[Double] { Some(rows()) }))
+            .ground(view::Live::By(fn() -> Int64 { fade(pal(ph).foreground, 0.5) }))
+            .points(view::Live::Is(false))
+          })
+        })
+        // The time axis: a scrubber over the second marks.
+        let _ = plot.box(fn(axis : view::View) -> Unit {
+          let _ = axis.height(view::Live::Is(Some(28.0))).width(view::Live::By(fn() -> Option[Double] { Some(w()) })).margin(view::Live::Is((0.0, -14.0, 0.0, 0.0)))
+          let _ = axis.box(fn(marks : view::View) -> Unit {
+            let _ = marks.over(view::Live::Is(true)).points(view::Live::Is(false))
+            marks.each(fn() -> Array[Int] {
+              let out : Array[Int] = []
+              let mut s = 0
+              while s.to_double() <= duration() + 0.001 {
+                out.push(s)
+                s = s + 5
+              }
+              out
+            }, fn(s : Int) -> Int { s }, fn(m : view::View, s : signals::Signal[Int]) -> Unit {
+              let label = fn() -> String { s.get().to_string() + "s" }
+              let _ = m.over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
+                let lw = arc_parts::text_w(label(), xs, weight=400)
+                (Some(arc_parts::clampd(x_of(s.get().to_double()) - lw * 0.5, -lw * 0.5, w() - lw)), Some(22.0), None, None)
+              }))
+              let _ = words(m, label, xs, fn() -> Int64 { pal(m).text_muted }, tabular=true)
+            })
+          })
+          let _ = headless::slider(axis, fn() -> String { "Time" }, t, min=0.0, max=signals::untracked(duration), step=0.5, seek, fn(sv : view::View, sl : headless::Slider) -> Unit {
+            let _ = sv.fill().height(view::Live::Is(Some(28.0)))
+            sv.show(fn() -> Bool { true }, fn(thumb : view::View) -> Unit {
+              let _ = thumb
+              .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) { (Some(x_of(t()) - 4.5), Some(9.5), None, None) }))
+              .size(9.0, 9.0)
+              .radius(view::Live::Is(4.5))
+              .ground(view::Live::By(fn() -> Int64 { pal(thumb).foreground }))
+              .points(view::Live::Is(false))
+              arc_parts::focus_outline(thumb, fn() -> Bool { sl.focus_shown() }, fn() -> Double { 4.5 })
+            })
+          }, value_text=fn(v : Double) -> String { fixed(v, 1) + "s of " + fixed(signals::untracked(duration), 1) + "s" })
+        })
+      })
+      let _ = plot_box.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+    })
+    // The pinned span's card, floating beside it.
+    arc_parts::float_layer(root, fn(layer : view::View) -> Unit {
+      layer.show(fn() -> Bool { pinned.get() != "" }, fn(card : view::View) -> Unit {
+        let id = pinned.untracked()
+        let mut anchor : Option[view::View] = None
+        for kv in span_nodes {
+          if kv.0 == id && kv.1.alive() {
+            anchor = Some(kv.1)
+          }
+        }
+        let sp = fn() -> Option[ArcTimelineSpan] {
+          for s in spans() {
+            if s.id == pinned.get() {
+              return Some(s)
+            }
+          }
+          None
+        }
+        let shown = arc_parts::fades_in(card, ms=150.0)
+        let a = arc_parts::float_surface(card, shown, fn() -> Double { arc_tokens::tokens(card).scale.radius_control })
+        let _ = card.float_beside(anchor, side=view::Side::Bottom, along=view::Along::Start, offset=6.0, padding=8.0)
+        let _ = card.width(view::Live::Is(Some(280.0))).padding(view::Live::Is((14.0, 12.0, 14.0, 12.0))).gap(view::Live::Is(3.0)).alpha(view::Live::By(a)).points(view::Live::Is(false))
+        let _ = words(card, fn() -> String {
+          match sp() {
+            Some(s) => {
+              let mut who = ""
+              for ag in agents() {
+                if ag.id == s.agent_id {
+                  who = ag.name
+                }
+              }
+              who + " · " + kind_word(s.kind) + (if s.tool == "" { "" } else { " · " + s.tool })
+            }
+            None => ""
+          }
+        }, xs, fn() -> Int64 { pal(card).foreground }, weight=500)
+        let _ = words(card, fn() -> String {
+          match sp() {
+            Some(s) => s.label
+            None => ""
+          }
+        }, sm, fn() -> Int64 { pal(card).foreground }, wrap=true)
+        let _ = words(card, fn() -> String {
+          match sp() {
+            Some(s) =>
+            (if s.failed { "Failed · " } else if s.retry { "Retry · " } else { "" }) + fixed(s.start, 1) + "s – " + fixed(if s.end < 0.0 { t() } else { s.end }, 1) + "s" + (if s.tokens > 0.0 { " · " + grouped(s.tokens.round().to_int64()) + " tokens" } else { "" })
+            None => ""
+          }
+        }, xs, fn() -> Int64 { pal(card).text_secondary }, wrap=true)
+      })
+    })
+    // Footer: play / pause, restart, the speed; the legend.
+    let _ = root.box(fn(foot : view::View) -> Unit {
+      let _ = foot.gap(view::Live::Is(12.0)).margin(view::Live::Is((0.0, 10.0, 0.0, 0.0)))
+      let _ = mid_row(foot, 6.0, fn(ctl : view::View) -> Unit {
+        let _ = chip_button(ctl, fn() -> String { if playing.get() { "Pause" } else { "Play" } }, fn() -> Unit {
+          if signals::untracked(fn() -> Bool { playing.get() }) { pause() } else { play() }
+        }, kind=Outline, icon_only=true, corner=12.0, icon_by=fn() -> String { if playing.get() { "pause" } else { "play" } })
+        let _ = icon_button(ctl, fn() -> String { "rotate-ccw" }, fn() -> String { "Restart" }, fn() -> Unit {
+          seek(0.0)
+          play()
+        })
+        if speeds.length() > 1 {
+          let _ = ctl.box(fn(seg : view::View) -> Unit {
+            let _ = seg
+            .row(view::Live::Is(true))
+            .padding(view::Live::Is((3.0, 3.0, 3.0, 3.0)))
+            .gap(view::Live::Is(2.0))
+            .radius(view::Live::Is(14.0))
+            .ground(view::Live::By(fn() -> Int64 { pal(seg).surface_muted }))
+            .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(seg).border) }))
+            .says(view::Live::Is(Some(view::said(view::Role::RadioGroup, label="Speed"))))
+            for sp in speeds {
+              let label = fixed(sp, if sp == sp.floor() { 0 } else { 1 }) + "x"
+              let _ = headless::toggle(seg, headless::ToggleKind::Button, fn() -> String { label }, fn() -> Bool { speed.get() == sp }, fn(_on : Bool) -> Unit { speed.set(sp) }, fn(
+                v : view::View,
+                tg : headless::Toggle,
+              ) -> Unit {
+                let on = fn() -> Bool { speed.get() == sp }
+                let _ = v
+                .min_width(view::Live::Is(Some(arc_parts::hit_least)))
+                .height(view::Live::Is(Some(30.0)))
+                .padding(view::Live::Is((12.0, 0.0, 12.0, 0.0)))
+                .center()
+                .radius(view::Live::Is(11.0))
+                .ground(view::Live::By(fn() -> Int64 { if on() { pal(v).surface } else { 0L } }))
+                .edge(view::Live::By(fn() -> (Double, Int64) { if on() { (1.0, pal(v).border) } else { (0.0, 0L) } }))
+                let _ = words(v, fn() -> String { label }, sm, fn() -> Int64 { if on() { pal(v).foreground } else { pal(v).text_muted } }, tabular=true)
+                arc_parts::focus_outline(v, fn() -> Bool { tg.focus_shown() }, fn() -> Double { 11.0 }, inset=true)
+              })
+            }
+          })
+        }
+      })
+      let _ = foot.box(fn(legend : view::View) -> Unit {
+        let _ = legend.row(view::Live::Is(true)).wraps(view::Live::Is(Some(4.0))).gap(view::Live::Is(14.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        let item = fn(label : String, sw : (view::View) -> Unit) -> Unit {
+          let _ = mid_row(legend, 6.0, fn(r : view::View) -> Unit {
+            sw(r)
+            let _ = words(r, fn() -> String { label }, xs, fn() -> Int64 { pal(r).text_secondary })
+          })
+        }
+        let swatch = fn(r : view::View, kind : ArcSpanKind) -> Unit {
+          let _ = r.box(fn(s : view::View) -> Unit {
+            let c = fn() -> Int64 { pal(s).text_secondary }
+            let _ = s
+            .size(14.0, 8.0)
+            .radius(view::Live::Is(3.0))
+            .clips(view::Live::Is(true))
+            .ground(view::Live::By(fn() -> Int64 {
+              match kind {
+                Thinking => arc_tokens::mix(c(), 0.28, pal(s).surface)
+                Tool => c()
+                Waiting => 0L
+              }
+            }))
+            .edge(view::Live::By(fn() -> (Double, Int64) { if kind == Waiting { (1.0, fade(c(), 0.3)) } else { (0.0, 0L) } }))
+            .lines(view::Live::By(fn() -> Array[paint::Line] {
+              if kind != Waiting {
+                return []
+              }
+              let out : Array[paint::Line] = []
+              let mut x = -8.0
+              while x < 14.0 {
+                out.push(paint::line([(x, 8.0), (x + 8.0, 0.0)], width=1.0, color=fade(c(), 0.4)))
+                x = x + 4.0
+              }
+              out
+            }))
+          })
+        }
+        item("Thinking", fn(r : view::View) -> Unit { swatch(r, Thinking) })
+        item("Tool call", fn(r : view::View) -> Unit { swatch(r, Tool) })
+        item("Waiting", fn(r : view::View) -> Unit { swatch(r, Waiting) })
+        item("Handoff", fn(r : view::View) -> Unit { let _ = glyph(r, "corner-down-right", 13.0, fn() -> Int64 { pal(r).text_muted }) })
+        item("Failed", fn(r : view::View) -> Unit { let _ = glyph(r, "x-circle", 13.0, fn() -> Int64 { pal(r).danger }) })
+      })
+    })
+  })
+}
+
+/// `<AgentTimeline title="Checkout conversion drop" agents={[...]} spans={[...]} handoffs={[...]} />`
+pub fn AgentTimeline(
+  parent : view::View,
+  agents~ : Array[ArcTimelineAgent] = [],
+  agents_by? : () -> Array[ArcTimelineAgent],
+  spans~ : Array[ArcTimelineSpan] = [],
+  spans_by? : () -> Array[ArcTimelineSpan],
+  handoffs~ : Array[ArcHandoff] = [],
+  handoffs_by? : () -> Array[ArcHandoff],
+  into title~ : view::Live[String] = .Is("Agent run"),
+  title_by? : () -> String,
+  auto_play~ : Bool = false,
+  speeds~ : Array[Double] = [1.0, 2.0],
+  on_span_select~ : (Option[ArcTimelineSpan]) -> Unit = fn(_s : Option[ArcTimelineSpan]) -> Unit { () },
+  on_complete~ : () -> Unit = fn() -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  agent_timeline_node(
+    parent,
+    match agents_by {
+      Some(f) => f
+      None => fn() -> Array[ArcTimelineAgent] { agents }
+    },
+    match spans_by {
+      Some(f) => f
+      None => fn() -> Array[ArcTimelineSpan] { spans }
+    },
+    handoffs=match handoffs_by {
+      Some(f) => f
+      None => fn() -> Array[ArcHandoff] { handoffs }
+    },
+    title=arc_parts::live_getter(title, title_by),
+    auto_play=auto_play,
+    speeds=speeds,
+    on_span_select=on_span_select,
+    on_complete=on_complete,
+    loc=loc,
+  )
+}

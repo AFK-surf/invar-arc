@@ -1,0 +1,509 @@
+// ImageGeneration: an image studio card. One large canvas shows the chosen image (its size on a chip), a filmstrip of
+// four variations sits under it beside Upscale, Vary and Download, and a prompt bar with model and aspect chips and
+// Generate (Stop while it works, with how many are done) closes the card. Each image forms on a dot matrix: dots
+// swell from specks to touching as its progress climbs, then the finished picture shows (its `src`, or the matrix
+// itself when there is none). `generate` makes each variation, reporting progress; the built-in stand-in counts up on
+// timeouts. Nothing reads the frame clock at rest.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// An image made: where it is (`src`, empty: none to show, the matrix stands in), its size in pixels and the seed its
+/// colours come from.
+#derive(Eq)
+pub struct ArcImage {
+  pub src : String
+  pub width : Int
+  pub height : Int
+  pub seed : Int
+}
+
+/// An image of `width` × `height`.
+pub fn ArcImage::new(width : Int, height : Int, src~ : String = "", seed~ : Int = 0) -> ArcImage {
+  ArcImage::{ src, width, height, seed }
+}
+
+/// An output shape: its label and the pixels a generation returns.
+#derive(Eq)
+pub struct ArcAspect {
+  pub id : String
+  pub label : String
+  pub width : Int
+  pub height : Int
+}
+
+/// An aspect `id` labelled `label`, `width` × `height` pixels.
+pub fn ArcAspect::new(id : String, label : String, width : Int, height : Int) -> ArcAspect {
+  ArcAspect::{ id, label, width, height }
+}
+
+/// What a generator answers for one variation: its progress (0..1), the image, or a failure.
+pub struct ArcImageReply {
+  on_progress : (Double) -> Unit
+  on_done : (ArcImage) -> Unit
+  on_fail : () -> Unit
+}
+
+/// Progress, 0..1.
+pub fn ArcImageReply::progress(self : ArcImageReply, p : Double) -> Unit {
+  (self.on_progress)(p)
+}
+
+/// The image is made.
+pub fn ArcImageReply::done(self : ArcImageReply, image : ArcImage) -> Unit {
+  (self.on_done)(image)
+}
+
+/// The variation failed.
+pub fn ArcImageReply::fail(self : ArcImageReply) -> Unit {
+  (self.on_fail)()
+}
+
+/// A colour of the stand-in scene at (u, v) in 0..1 for `seed`: a sky over hazy ridges over water.
+pub fn scene_ink(u : Double, v : Double, seed : Int) -> Int64 {
+  let k = (seed % 7).to_double() / 7.0
+  let ridge = 0.42 + 0.08 * (u * 9.0 + k * 6.0).sin() + 0.05 * (u * 23.0 + k).cos()
+  let shore = 0.72 + 0.03 * (u * 5.0 + k * 3.0).sin()
+  let mix = fn(a : Int64, b : Int64, t : Double) -> Int64 { arc_tokens::mix(b, arc_parts::clamp01(t), a) }
+  if v < ridge {
+    mix(0x8FA7C4FFL, 0xF1C9A0FFL, v / ridge + 0.2 * k)
+  } else if v < shore {
+    mix(0x5B6E5AFFL, 0x2E3A33FFL, (v - ridge) / (shore - ridge))
+  } else {
+    mix(0x6F8CA8FFL, 0x3D5166FFL, (v - shore) / (1.0 - shore))
+  }
+}
+
+/// An image studio in `parent`.
+pub fn image_generation_node(
+  parent : view::View,
+  prompt_by? : () -> String,
+  default_prompt~ : String = "",
+  on_prompt_change~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  models~ : Array[(String, String, String)] = [("image", "Image model", "sparkles")],
+  default_model~ : String = "",
+  on_model_change~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  aspects~ : Array[ArcAspect] = [ArcAspect::new("1:1", "1:1", 1024, 1024), ArcAspect::new("4:5", "4:5", 896, 1120), ArcAspect::new("16:9", "16:9", 1344, 768)],
+  default_aspect~ : String = "",
+  on_aspect_change~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  generate? : (String, ArcAspect, Int, ArcImageReply) -> Unit,
+  on_select~ : (Option[ArcImage]) -> Unit = fn(_i : Option[ArcImage]) -> Unit { () },
+  on_download~ : (ArcImage) -> Unit = fn(_i : ArcImage) -> Unit { () },
+  suggestions~ : Array[String] = [],
+  auto_generate~ : Bool = false,
+  placeholder~ : String = "Describe the image you want",
+  loc~ : String = "",
+) -> view::View {
+  let field = ui::Field::new(text=match prompt_by {
+    Some(f) => signals::untracked(f)
+    None => default_prompt
+  })
+  let model = signals::signal(if default_model != "" { default_model } else if models.length() > 0 { models[0].0 } else { "" })
+  let aspect = signals::signal(if default_aspect != "" { default_aspect } else if aspects.length() > 0 { aspects[0].id } else { "" })
+  // Each variation: its progress (-1 failed) and its image once made.
+  let progress : signals::Signal[Array[Double]] = signals::signal([])
+  let images : signals::Signal[Array[Option[ArcImage]]] = signals::signal([])
+  let shown = signals::signal(0)
+  let batch_aspect = signals::signal(if aspects.length() > 0 { aspects[0] } else { ArcAspect::new("1:1", "1:1", 1024, 1024) })
+  let epoch = ui::ref_new(0)
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let sm = arc_parts::tokens_now(root).scale.text_sm
+    let xs = arc_parts::tokens_now(root).scale.text_xs
+    let dues : signals::Ref[Array[() -> Unit]] = ui::ref_new([])
+    let _ = root.owns(fn() -> Unit {
+      for d in dues.v {
+        d()
+      }
+    })
+    let the_aspect = fn() -> ArcAspect {
+      for a in aspects {
+        if a.id == aspect.get() {
+          return a
+        }
+      }
+      batch_aspect.get()
+    }
+    let working = fn() -> Bool {
+      for p in progress.get() {
+        if p >= 0.0 && p < 1.0 {
+          return true
+        }
+      }
+      false
+    }
+    let set_at = fn(i : Int, p : Double) -> Unit {
+      let cur = progress.untracked()
+      let out : Array[Double] = []
+      for k, x in cur {
+        out.push(if k == i { p } else { x })
+      }
+      progress.set(out)
+    }
+    let stop = fn() -> Unit {
+      epoch.v = epoch.v + 1
+      for d in dues.v {
+        d()
+      }
+      dues.v = []
+      let out : Array[Double] = []
+      for p in progress.untracked() {
+        out.push(if p >= 0.0 && p < 1.0 { -1.0 } else { p })
+      }
+      progress.set(out)
+    }
+    let run = fn() -> Unit {
+      stop()
+      epoch.v = epoch.v + 1
+      let mine = epoch.v
+      let a = signals::untracked(the_aspect)
+      batch_aspect.set(a)
+      progress.set([0.0, 0.0, 0.0, 0.0])
+      images.set([None, None, None, None])
+      shown.set(0)
+      for i in 0..<4 {
+        let reply = ArcImageReply::{
+          on_progress: fn(p : Double) -> Unit { if epoch.v == mine { set_at(i, arc_parts::dmin(p, 0.999)) } },
+          on_done: fn(img : ArcImage) -> Unit {
+            if epoch.v == mine {
+              let cur = images.untracked()
+              let out : Array[Option[ArcImage]] = []
+              for k, x in cur {
+                out.push(if k == i { Some(img) } else { x })
+              }
+              images.set(out)
+              set_at(i, 1.0)
+              if shown.untracked() == i {
+                on_select(Some(img))
+              }
+            }
+          },
+          on_fail: fn() -> Unit { if epoch.v == mine { set_at(i, -1.0) } },
+        }
+        match generate {
+          Some(g) => g(field.text(), a, i, reply)
+          None => {
+            // The stand-in: progress in twelfths, a variation a little behind the one before.
+            let step : signals::Ref[(Int) -> Unit] = ui::ref_new(fn(_k : Int) -> Unit { () })
+            step.v = fn(k : Int) -> Unit {
+              if k >= 12 {
+                reply.done(ArcImage::new(a.width, a.height, seed=i + 1))
+              } else {
+                reply.progress(k.to_double() / 12.0)
+                dues.v.push(after(root, 380.0 + i.to_double() * 40.0, fn() -> Unit { (step.v)(k + 1) }))
+              }
+            }
+            (step.v)(0)
+          }
+        }
+      }
+    }
+    if auto_generate {
+      signals::untracked(run)
+    }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .gap(view::Live::Is(10.0))
+    .padding(view::Live::Is((8.0, 8.0, 8.0, 8.0)))
+    .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(root).scale.radius_surface }))
+    .ground(view::Live::By(fn() -> Int64 { pal(root).surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(root).border) }))
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Region, label="Image generation", value=if working() { "busy" } else { "" })) }))
+    // The canvas: the shown variation, its shape the batch's.
+    let _ = root.by_room(fn(cv : view::View, room : view::Room) -> Unit {
+      let a = fn() -> ArcAspect { if progress.get().length() == 0 { the_aspect() } else { batch_aspect.get() } }
+      let w = fn() -> Double { arc_parts::dmin(room.width() - 72.0, 440.0) }
+      let h = fn() -> Double { w() * a().height.to_double() / a().width.to_double() }
+      let _ = cv.lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let _ = cv.box(fn(canvas : view::View) -> Unit {
+        let _ = canvas
+        .width(view::Live::By(fn() -> Option[Double] { Some(w()) }))
+        .height(view::Live::By(fn() -> Option[Double] { Some(h()) }))
+        .radius(view::Live::Is(16.0))
+        .clips(view::Live::Is(true))
+        .ground(view::Live::By(fn() -> Int64 { pal(canvas).surface_muted }))
+        .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Image, label=field.text())) }))
+        // The dot matrix (or the finished picture's stand-in).
+        let _ = canvas.rects(view::Live::By(fn() -> Array[paint::Rect] {
+          let ps = progress.get()
+          let i = shown.get()
+          if ps.length() == 0 {
+            return []
+          }
+          let p = if ps[i] < 0.0 { 0.0 } else { ps[i] }
+          let cols = 44
+          let cell = w() / cols.to_double()
+          let rows = (h() / cell).ceil().to_int()
+          let grow = arc_parts::clamp01(p * 1.15)
+          let out : Array[paint::Rect] = []
+          for r in 0..<rows {
+            for c in 0..<cols {
+              let u = (c.to_double() + 0.5) / cols.to_double()
+              let v = (r.to_double() + 0.5) / rows.to_double()
+              let ink = scene_ink(u, v, i + 1)
+              // Each dot swells as the progress passes it (a soft sweep down the canvas).
+              let local = arc_parts::clamp01(grow * 1.6 - v * 0.6)
+              let d = if p >= 1.0 { cell } else { cell * (0.4 + 0.45 * local) }
+              let x = c.to_double() * cell + (cell - d) * 0.5
+              let y = r.to_double() * cell + (cell - d) * 0.5
+              out.push(paint::Rect::{ x, y, w: d, h: d, color: if p >= 1.0 { ink } else { arc_tokens::faded(ink, 0.6 + 0.4 * local) }, corners: if p >= 1.0 { (0.0, 0.0, 0.0, 0.0) } else { (d * 0.5, d * 0.5, d * 0.5, d * 0.5) } })
+            }
+          }
+          out
+        }))
+        let _ = canvas.image(view::Live::By(fn() -> Option[(String, String, Int)] {
+          let ims = images.get()
+          let i = shown.get()
+          if i < ims.length() {
+            match ims[i] {
+              Some(img) => if img.src != "" { Some((img.src, "", 0)) } else { None }
+              None => None
+            }
+          } else {
+            None
+          }
+        }))
+        // The empty canvas: suggestions.
+        canvas.show(fn() -> Bool { progress.get().length() == 0 }, fn(e : view::View) -> Unit {
+          let _ = e.over(view::Live::Is(true)).center().gap(view::Live::Is(8.0)).padding(view::Live::Is((24.0, 24.0, 24.0, 24.0)))
+          let _ = glyph(e, "image", 22.0, fn() -> Int64 { pal(e).text_muted })
+          for s in suggestions {
+            let _ = chip_button(e, fn() -> String { s }, fn() -> Unit {
+              field.set(s)
+              on_prompt_change(s)
+              run()
+            }, kind=Outline, height=32.0, pill=true)
+          }
+        })
+        // The size chip and the status chip.
+        canvas.show(fn() -> Bool { progress.get().length() > 0 }, fn(chips : view::View) -> Unit {
+          let _ = chips.over(view::Live::Is(true)).padding(view::Live::Is((8.0, 8.0, 8.0, 8.0))).lies_along(view::Live::Is(view::Lies::Between)).points(view::Live::Is(false))
+          let chip = fn(at_end : Bool, make : (view::View) -> Unit) -> Unit {
+            let _ = chips.box(fn(row : view::View) -> Unit {
+              let _ = row.lines_up(view::Live::Is(Some(if at_end { view::Along::End } else { view::Along::Start })))
+              let _ = mid_row(row, 6.0, fn(c : view::View) -> Unit {
+                let _ = c.height(view::Live::Is(Some(24.0))).padding(view::Live::Is((10.0, 0.0, 10.0, 0.0))).radius(view::Live::Is(12.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(pal(c).surface, 0.88) }))
+                make(c)
+              })
+            })
+          }
+          chip(true, fn(c : view::View) -> Unit {
+            let _ = words(c, fn() -> String { batch_aspect.get().width.to_string() + " × " + batch_aspect.get().height.to_string() }, xs, fn() -> Int64 { pal(c).text_secondary }, mono=true)
+          })
+          chip(false, fn(c : view::View) -> Unit {
+            let _ = c.says(view::Live::By(fn() -> Option[view::Said] {
+              let ps = progress.get()
+              let i = shown.get()
+              let p = if i < ps.length() { ps[i] } else { 0.0 }
+              Some(view::said(view::Role::Status, label=if p < 0.0 { "Failed" } else if p >= 1.0 { "Ready" } else { "Generating" }))
+            }))
+            let _ = words(c, fn() -> String {
+              let ps = progress.get()
+              let i = shown.get()
+              let p = if i < ps.length() { ps[i] } else { 0.0 }
+              if p < 0.0 { "Failed" } else if p >= 1.0 { "Ready" } else { "Generating" }
+            }, xs, fn() -> Int64 { pal(c).foreground })
+            let _ = words(c, fn() -> String {
+              let ps = progress.get()
+              let i = shown.get()
+              let p = if i < ps.length() { ps[i] } else { 0.0 }
+              if p >= 0.0 && p < 1.0 { fixed(p * 100.0, 0) + "%" } else { "" }
+            }, xs, fn() -> Int64 { pal(c).text_muted }, mono=true)
+          })
+        })
+      })
+    })
+    // The filmstrip and the image actions.
+    let _ = mid_row(root, 6.0, fn(strip : view::View) -> Unit {
+      let _ = strip.padding(view::Live::Is((4.0, 0.0, 4.0, 0.0)))
+      for i in 0..<4 {
+        let _ = headless::toggle(strip, headless::ToggleKind::Button, fn() -> String { "Variation " + (i + 1).to_string() }, fn() -> Bool { shown.get() == i }, fn(_o : Bool) -> Unit {
+          shown.set(i)
+          let ims = images.untracked()
+          on_select(if i < ims.length() { ims[i] } else { None })
+        }, fn(v : view::View, t : headless::Toggle) -> Unit {
+          let _ = v
+          .size(48.0, 48.0)
+          .radius(view::Live::Is(12.0))
+          .clips(view::Live::Is(true))
+          .ground(view::Live::By(fn() -> Int64 { pal(v).surface_muted }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { if shown.get() == i { (2.0, pal(v).foreground) } else { (1.0, pal(v).border_subtle) } }))
+          let _ = v.rects(view::Live::By(fn() -> Array[paint::Rect] {
+            let ps = progress.get()
+            if i >= ps.length() {
+              return []
+            }
+            let p = arc_parts::clamp01(ps[i])
+            let out : Array[paint::Rect] = []
+            for r in 0..<8 {
+              for c in 0..<8 {
+                let d = 6.0 * (if p >= 1.0 { 1.0 } else { 0.25 + 0.5 * p })
+                out.push(paint::Rect::{ x: c.to_double() * 6.0 + (6.0 - d) * 0.5, y: r.to_double() * 6.0 + (6.0 - d) * 0.5, w: d, h: d, color: scene_ink((c.to_double() + 0.5) / 8.0, (r.to_double() + 0.5) / 8.0, i + 1), corners: (d * 0.5, d * 0.5, d * 0.5, d * 0.5) })
+              }
+            }
+            out
+          }))
+          arc_parts::focus_outline(v, fn() -> Bool { t.focus_shown() }, fn() -> Double { 12.0 })
+        })
+      }
+      spring(strip)
+      let ready = fn() -> Bool {
+        let ims = images.get()
+        let i = shown.get()
+        i < ims.length() && ims[i] is Some(_)
+      }
+      let _ = chip_button(strip, fn() -> String { "Upscale" }, fn() -> Unit {
+        let ims = images.untracked()
+        let i = shown.untracked()
+        match ims[i] {
+          Some(img) => {
+            let up = { ..img, width: img.width * 2, height: img.height * 2 }
+            let out : Array[Option[ArcImage]] = []
+            for k, x in ims {
+              out.push(if k == i { Some(up) } else { x })
+            }
+            images.set(out)
+            batch_aspect.set({ ..batch_aspect.untracked(), width: up.width, height: up.height })
+            on_select(Some(up))
+          }
+          None => ()
+        }
+      }, kind=Quiet, icon="maximize", height=32.0, off=fn() -> Bool { !ready() })
+      let _ = chip_button(strip, fn() -> String { "Vary" }, run, kind=Quiet, icon="swap", height=32.0, off=fn() -> Bool { !ready() })
+      let _ = chip_button(strip, fn() -> String { "Download" }, fn() -> Unit {
+        match images.untracked()[shown.untracked()] {
+          Some(img) => on_download(img)
+          None => ()
+        }
+      }, kind=Quiet, icon="download", height=32.0, off=fn() -> Bool { !ready() })
+    })
+    // The prompt bar.
+    let _ = root.box(fn(bar : view::View) -> Unit {
+      // (its chips stand 16 pt over its foot, clear of its corners)
+      let _ = bar.gap(view::Live::Is(6.0)).padding(view::Live::Is((8.0, 10.0, 8.0, 16.0))).radius(view::Live::Is(16.0)).ground(view::Live::By(fn() -> Int64 { pal(bar).surface_muted }))
+      let _ = bar.box(fn(fb : view::View) -> Unit {
+        let _ = fb.padding(view::Live::Is((6.0, 0.0, 6.0, 0.0)))
+        let _ = ui::field(fb, field, placeholder=placeholder, font_size=sm, line=sm * 1.5, min_lines=2, max_lines=4, label="Prompt", edited=on_prompt_change, enter_sends=true, submitted=fn(_s : String) -> Unit { run() }, colors_by=fn() -> (Int64, Int64, Int64) {
+          let p = pal(fb)
+          (p.foreground, p.text_muted, p.accent)
+        })
+      })
+      let _ = mid_row(bar, 2.0, fn(row : view::View) -> Unit {
+        let _ = row.wraps(view::Live::Is(Some(4.0)))
+        for m in models {
+          let on = fn() -> Bool { model.get() == m.0 }
+          let _ = headless::toggle(row, headless::ToggleKind::Button, fn() -> String { m.1 }, on, fn(_o : Bool) -> Unit {
+            model.set(m.0)
+            on_model_change(m.0)
+          }, fn(v : view::View, t : headless::Toggle) -> Unit {
+            let _ = v
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(6.0))
+            .height(view::Live::Is(Some(36.0)))
+            .min_width(view::Live::Is(Some(36.0)))
+            .padding(view::Live::By(fn() -> (Double, Double, Double, Double) { if on() { (8.0, 0.0, 12.0, 0.0) } else { (10.0, 0.0, 10.0, 0.0) } }))
+            .radius(view::Live::Is(18.0))
+            .ground(view::Live::By(fn() -> Int64 { if on() { pal(v).surface } else { 0L } }))
+            .edge(view::Live::By(fn() -> (Double, Int64) { if on() { (1.0, pal(v).border) } else { (0.0, 0L) } }))
+            let _ = glyph(v, m.2, 16.0, fn() -> Int64 { pal(v).foreground })
+            v.show(on, fn(n : view::View) -> Unit {
+              let _ = words(n, fn() -> String { m.1 }, sm, fn() -> Int64 { pal(n).foreground }, weight=500)
+            })
+            arc_parts::focus_outline(v, fn() -> Bool { t.focus_shown() }, fn() -> Double { 18.0 })
+          })
+        }
+        let _ = row.box(fn(sep : view::View) -> Unit { let _ = sep.size(1.0, 18.0).margin(view::Live::Is((4.0, 0.0, 4.0, 0.0))).ground(view::Live::By(fn() -> Int64 { pal(sep).border })) })
+        for a in aspects {
+          let on = fn() -> Bool { aspect.get() == a.id }
+          let _ = headless::toggle(row, headless::ToggleKind::Button, fn() -> String { "Aspect " + a.label }, on, fn(_o : Bool) -> Unit {
+            aspect.set(a.id)
+            on_aspect_change(a.id)
+          }, fn(v : view::View, t : headless::Toggle) -> Unit {
+            let _ = v
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(6.0))
+            .height(view::Live::Is(Some(36.0)))
+            .padding(view::Live::Is((8.0, 0.0, 8.0, 0.0)))
+            .radius(view::Live::Is(18.0))
+            .ground(view::Live::By(fn() -> Int64 { if on() { pal(v).surface } else { 0L } }))
+            .edge(view::Live::By(fn() -> (Double, Int64) { if on() { (1.0, pal(v).border) } else { (0.0, 0L) } }))
+            let _ = v.box(fn(sh : view::View) -> Unit {
+              let k = 12.0 / arc_parts::dmax(a.width.to_double(), a.height.to_double())
+              let sw = a.width.to_double() * k
+              let shh = a.height.to_double() * k
+              // (the shape drawn as a stroke, not a box of its own)
+              let _ = sh.size(12.0, 12.0).lines(view::Live::By(fn() -> Array[paint::Line] {
+                let x0 = (12.0 - sw) * 0.5
+                let y0 = (12.0 - shh) * 0.5
+                [paint::line([(x0, y0), (x0 + sw, y0), (x0 + sw, y0 + shh), (x0, y0 + shh), (x0, y0)], width=1.5, color=pal(sh).text_secondary)]
+              }))
+            })
+            let _ = words(v, fn() -> String { a.label }, sm, fn() -> Int64 { if on() { pal(v).foreground } else { pal(v).text_secondary } })
+            arc_parts::focus_outline(v, fn() -> Bool { t.focus_shown() }, fn() -> Double { 18.0 })
+          })
+        }
+        spring(row)
+        let _ = chip_button(row, fn() -> String {
+          if working() {
+            let mut n = 0
+            for p in progress.get() {
+              if p >= 1.0 {
+                n = n + 1
+              }
+            }
+            "Stop  " + n.to_string() + "/4"
+          } else {
+            "Generate"
+          }
+        }, fn() -> Unit { if signals::untracked(working) { stop() } else { run() } }, kind=Outline, height=36.0, pill=true, icon_by=fn() -> String { if working() { "stop-square" } else { "sparkles" } })
+      })
+    })
+  })
+}
+
+/// `<ImageGeneration default_prompt="An alpine lake at golden hour" auto_generate />`
+pub fn ImageGeneration(
+  parent : view::View,
+  prompt_by? : () -> String,
+  default_prompt~ : String = "",
+  on_prompt_change~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  models~ : Array[(String, String, String)] = [("image", "Image model", "sparkles")],
+  default_model~ : String = "",
+  on_model_change~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  aspects~ : Array[ArcAspect] = [ArcAspect::new("1:1", "1:1", 1024, 1024), ArcAspect::new("4:5", "4:5", 896, 1120), ArcAspect::new("16:9", "16:9", 1344, 768)],
+  default_aspect~ : String = "",
+  on_aspect_change~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  generate? : (String, ArcAspect, Int, ArcImageReply) -> Unit,
+  on_select~ : (Option[ArcImage]) -> Unit = fn(_i : Option[ArcImage]) -> Unit { () },
+  on_download~ : (ArcImage) -> Unit = fn(_i : ArcImage) -> Unit { () },
+  suggestions~ : Array[String] = [],
+  auto_generate~ : Bool = false,
+  placeholder~ : String = "Describe the image you want",
+  loc~ : String = "",
+) -> view::View {
+  image_generation_node(
+    parent,
+    prompt_by?=prompt_by,
+    default_prompt=default_prompt,
+    on_prompt_change=on_prompt_change,
+    models=models,
+    default_model=default_model,
+    on_model_change=on_model_change,
+    aspects=aspects,
+    default_aspect=default_aspect,
+    on_aspect_change=on_aspect_change,
+    generate?=generate,
+    on_select=on_select,
+    on_download=on_download,
+    suggestions=suggestions,
+    auto_generate=auto_generate,
+    placeholder=placeholder,
+    loc=loc,
+  )
+}

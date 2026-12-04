@@ -1,0 +1,647 @@
+// EnrichColumn: a table card with an AI column. One prompt runs down every row, a few cells at a time (workers start
+// 140 ms apart so the column fills top to bottom); each cell shows Queued, a shimmering activity while it works, then
+// its value with a source link, or Failed with the reason and Retry. The column's name and prompt are edited from its
+// header (saving re-runs it); each row runs or re-runs on its own. `enrich` answers through its job; the stand-in walks
+// sample values on timeouts.
+
+import "arc_parts"
+import "arc_text"
+import "arc_tokens"
+import "headless"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+/// A row to enrich: its id, name, domain and the glyph drawn as its logo.
+#derive(Eq)
+pub struct ArcEnrichRow {
+  pub id : String
+  pub name : String
+  pub domain : String
+  pub logo : String
+  pub logo_ink : Int64
+}
+
+/// A row `id` called `name`.
+pub fn ArcEnrichRow::new(id : String, name : String, domain~ : String = "", logo~ : String = "building", logo_ink~ : Int64 = 0L) -> ArcEnrichRow {
+  ArcEnrichRow::{ id, name, domain, logo, logo_ink }
+}
+
+/// Where a cell is.
+#derive(Eq)
+pub enum ArcCellState {
+  /// Nothing run yet.
+  Unrun
+  InQueue
+  /// At work; the cell shows its activity.
+  AtWork
+  Enriched
+  CellFailed
+}
+
+/// One cell of the AI column: its state, the activity while it works, the value and its source, or the reason it failed.
+#derive(Eq)
+pub struct ArcEnrichCell {
+  pub state : ArcCellState
+  pub activity : String
+  pub value : String
+  pub source_label : String
+  pub source_href : String
+  pub error : String
+}
+
+/// A cell in `state`.
+pub fn ArcEnrichCell::new(
+  state~ : ArcCellState = Unrun,
+  activity~ : String = "",
+  value~ : String = "",
+  source_label~ : String = "",
+  source_href~ : String = "",
+  error~ : String = "",
+) -> ArcEnrichCell {
+  ArcEnrichCell::{ state, activity, value, source_label, source_href, error }
+}
+
+/// One cell's run: the prompt and attempt, and how it answers (its activity, the value, a failure).
+pub struct ArcEnrichJob {
+  pub prompt : String
+  pub column : String
+  pub attempt : Int
+  on_activity : (String) -> Unit
+  on_done : (String, String, String) -> Unit
+  on_fail : (String) -> Unit
+}
+
+/// What the cell shows while it works.
+pub fn ArcEnrichJob::activity(self : ArcEnrichJob, text : String) -> Unit {
+  (self.on_activity)(text)
+}
+
+/// The value, with its source.
+pub fn ArcEnrichJob::done(self : ArcEnrichJob, value : String, source_label~ : String = "", source_href~ : String = "") -> Unit {
+  (self.on_done)(value, source_label, source_href)
+}
+
+/// It failed: `why` in a few words.
+pub fn ArcEnrichJob::fail(self : ArcEnrichJob, why : String) -> Unit {
+  (self.on_fail)(why)
+}
+
+/// Seven sample companies.
+pub fn enrich_sample_rows() -> Array[ArcEnrichRow] {
+  [
+    ArcEnrichRow::new("linear", "Linear", domain="linear.app", logo="target"),
+    ArcEnrichRow::new("vercel", "Vercel", domain="vercel.com", logo="zap"),
+    ArcEnrichRow::new("notion", "Notion", domain="notion.so", logo="file-text"),
+    ArcEnrichRow::new("figma", "Figma", domain="figma.com", logo="layers"),
+    ArcEnrichRow::new("stripe", "Stripe", domain="stripe.com", logo="credit-card"),
+    ArcEnrichRow::new("ramp", "Ramp", domain="ramp.com", logo="chart"),
+    ArcEnrichRow::new("retool", "Retool", domain="retool.com", logo="wrench"),
+  ]
+}
+
+/// The stand-in's answer for a sample row: the value and source, or the failure of a first attempt.
+fn enrich_sample(id : String, attempt : Int) -> (String, String, String, String) {
+  match id {
+    "linear" => ("180 people · Series C, $82M (Jun 2025)", "linear.app/now", "https://linear.app/now", "")
+    "vercel" => ("820 people · Series F, $300M (Sep 2025)", "vercel.com/blog", "https://vercel.com/blog", "")
+    "notion" => ("1,100 people · Series C, $275M (Oct 2021)", "notion.so/blog", "https://www.notion.so/blog", "")
+    "figma" => ("1,700 people · IPO on the NYSE (Jul 2025)", "figma.com/blog", "https://www.figma.com/blog", "")
+    "stripe" => ("8,500 people · Series I, $6.5B (Mar 2023)", "stripe.com/newsroom", "https://stripe.com/newsroom", "")
+    "ramp" => ("1,200 people · Series E, $500M (Jul 2025)", "ramp.com/blog", "https://ramp.com/blog", "")
+    "retool" =>
+    if attempt <= 1 {
+      ("", "", "", "No dated source found")
+    } else {
+      ("450 people · Series C, $45M (Jul 2022)", "retool.com/blog", "https://retool.com/blog", "")
+    }
+    _ => ("", "", "", "No source found")
+  }
+}
+
+/// An enrich column table in `parent`.
+pub fn enrich_column_node(
+  parent : view::View,
+  title~ : String = "Target accounts",
+  rows~ : Array[ArcEnrichRow] = enrich_sample_rows(),
+  default_column~ : (String, String) = ("Headcount and funding", "Find the headcount and latest funding round"),
+  on_column_change~ : (String, String) -> Unit = fn(_n : String, _p : String) -> Unit { () },
+  enrich? : (ArcEnrichRow, ArcEnrichJob) -> Unit,
+  initial_cells~ : Array[(String, ArcEnrichCell)] = [],
+  concurrency~ : Int = 2,
+  auto_run? : Bool,
+  model_name~ : String = "Model",
+  model_detail~ : String = "web search",
+  model_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  show_model~ : Bool = true,
+  editable~ : Bool = true,
+  note? : String,
+  on_cell_change~ : (ArcEnrichRow, ArcEnrichCell) -> Unit = fn(_r : ArcEnrichRow, _c : ArcEnrichCell) -> Unit { () },
+  on_run_complete~ : (Array[(String, ArcEnrichCell)]) -> Unit = fn(_c : Array[(String, ArcEnrichCell)]) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let simulated = enrich is None
+  let run_first = match auto_run {
+    Some(a) => a
+    None => simulated
+  }
+  let note_text = match note {
+    Some(n) => n
+    None => if simulated { "sample data" } else { "" }
+  }
+  let column = signals::signal(default_column)
+  // One signal per row, so a cell's change wakes only its own row.
+  let cells : Array[(String, signals::Signal[ArcEnrichCell])] = []
+  for r in rows {
+    let mut first = ArcEnrichCell::new()
+    for c in initial_cells {
+      if c.0 == r.id {
+        first = c.1
+      }
+    }
+    cells.push((r.id, signals::signal(first)))
+  }
+  let all_cells = fn() -> Array[(String, ArcEnrichCell)] {
+    let out : Array[(String, ArcEnrichCell)] = []
+    for c in cells {
+      out.push((c.0, c.1.untracked()))
+    }
+    out
+  }
+  let running = signals::signal(false)
+  let editing = signals::signal(false)
+  let announce = signals::signal("")
+  let epochs : signals::Ref[Array[(String, Int)]] = ui::ref_new([])
+  let attempts : signals::Ref[Array[(String, Int)]] = ui::ref_new([])
+  let queue : signals::Ref[Array[String]] = ui::ref_new([])
+  let busy = ui::ref_new(0)
+  let name_field = ui::Field::new(text=default_column.0)
+  let prompt_field = ui::Field::new(text=default_column.1)
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let sm = arc_parts::tokens_now(root).scale.text_sm
+    let xs = arc_parts::tokens_now(root).scale.text_xs
+    let dues : signals::Ref[Array[() -> Unit]] = ui::ref_new([])
+    let _ = root.owns(fn() -> Unit {
+      for d in dues.v {
+        d()
+      }
+    })
+    let cell_of = fn(id : String) -> ArcEnrichCell {
+      for c in cells {
+        if c.0 == id {
+          return c.1.get()
+        }
+      }
+      ArcEnrichCell::new()
+    }
+    let row_of = fn(id : String) -> ArcEnrichRow {
+      for r in rows {
+        if r.id == id {
+          return r
+        }
+      }
+      ArcEnrichRow::new(id, id)
+    }
+    let count_of = fn(st : ArcCellState) -> Int {
+      let mut n = 0
+      for r in rows {
+        if cell_of(r.id).state == st {
+          n = n + 1
+        }
+      }
+      n
+    }
+    let set_cell = fn(id : String, c : ArcEnrichCell) -> Unit {
+      for x in cells {
+        if x.0 == id {
+          x.1.set(c)
+        }
+      }
+      on_cell_change(row_of(id), c)
+    }
+    let ref_get = fn(r : signals::Ref[Array[(String, Int)]], id : String) -> Int {
+      for e in r.v {
+        if e.0 == id {
+          return e.1
+        }
+      }
+      0
+    }
+    let ref_bump = fn(r : signals::Ref[Array[(String, Int)]], id : String) -> Int {
+      let next = ref_get(r, id) + 1
+      let out : Array[(String, Int)] = []
+      for e in r.v {
+        if e.0 != id {
+          out.push(e)
+        }
+      }
+      out.push((id, next))
+      r.v = out
+      next
+    }
+    let settle = fn() -> Unit {
+      if busy.v == 0 && queue.v.length() == 0 && running.untracked() {
+        running.set(false)
+        let done = signals::untracked(fn() -> Int { count_of(Enriched) })
+        let failed = signals::untracked(fn() -> Int { count_of(CellFailed) })
+        announce.set(done.to_string() + " of " + rows.length().to_string() + " rows enriched" + (if failed > 0 { ", " + failed.to_string() + " failed." } else { "." }))
+        on_run_complete(all_cells())
+      }
+    }
+    // A worker: take the next queued row, run it, then take another.
+    let work : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    work.v = fn() -> Unit {
+      if queue.v.length() == 0 {
+        settle()
+        return
+      }
+      let id = queue.v[0]
+      let rest : Array[String] = []
+      for i in 1..<queue.v.length() {
+        rest.push(queue.v[i])
+      }
+      queue.v = rest
+      busy.v = busy.v + 1
+      let mine = ref_bump(epochs, id)
+      let attempt = ref_bump(attempts, id)
+      let col = column.untracked()
+      set_cell(id, ArcEnrichCell::new(state=AtWork, activity="Searching the web"))
+      let finish = fn() -> Unit {
+        busy.v = busy.v - 1
+        (work.v)()
+      }
+      let job = ArcEnrichJob::{
+        prompt: col.1,
+        column: col.0,
+        attempt,
+        on_activity: fn(a : String) -> Unit { if ref_get(epochs, id) == mine { set_cell(id, ArcEnrichCell::new(state=AtWork, activity=a)) } },
+        on_done: fn(v : String, sl : String, sh : String) -> Unit {
+          if ref_get(epochs, id) == mine {
+            let _ = ref_bump(epochs, id)
+            set_cell(id, ArcEnrichCell::new(state=Enriched, value=v, source_label=sl, source_href=sh))
+            finish()
+          }
+        },
+        on_fail: fn(why : String) -> Unit {
+          if ref_get(epochs, id) == mine {
+            let _ = ref_bump(epochs, id)
+            set_cell(id, ArcEnrichCell::new(state=CellFailed, error=why))
+            finish()
+          }
+        },
+      }
+      match enrich {
+        Some(f) => f(row_of(id), job)
+        None => {
+          let r = row_of(id)
+          let (v, sl, sh, err) = enrich_sample(id, attempt)
+          let base = 500.0 + (r.name.length() % 4).to_double() * 120.0
+          dues.v.push(after(root, base, fn() -> Unit { job.activity("Reading " + (if r.domain == "" { "sources" } else { "crunchbase.com" })) }))
+          dues.v.push(after(root, base * 2.0, fn() -> Unit { if err == "" { job.done(v, source_label=sl, source_href=sh) } else { job.fail(err) } }))
+        }
+      }
+    }
+    let start = fn(ids : Array[String]) -> Unit {
+      for id in ids {
+        if !queue.v.contains(id) && cell_of(id).state != AtWork {
+          queue.v.push(id)
+          set_cell(id, ArcEnrichCell::new(state=InQueue))
+        }
+      }
+      if !running.untracked() {
+        running.set(true)
+      }
+      let col = column.untracked()
+      announce.set("Running " + col.0 + " on " + ids.length().to_string() + " row" + (if ids.length() == 1 { "" } else { "s" }) + "." + (if simulated { " Simulated with sample values, nothing was sent." } else { "" }))
+      let free = concurrency - busy.v
+      for k in 0..<free {
+        dues.v.push(after(root, k.to_double() * 140.0, fn() -> Unit {
+          if busy.v < concurrency {
+            (work.v)()
+          }
+        }))
+      }
+    }
+    let run_all = fn() -> Unit {
+      let ids : Array[String] = []
+      for r in rows {
+        ids.push(r.id)
+      }
+      start(ids)
+    }
+    let stop = fn() -> Unit {
+      queue.v = []
+      for r in rows {
+        let st = cell_of(r.id).state
+        if st == AtWork || st == InQueue {
+          let _ = ref_bump(epochs, r.id)
+          set_cell(r.id, ArcEnrichCell::new())
+        }
+      }
+      busy.v = 0
+      running.set(false)
+      announce.set("Stopped the run.")
+    }
+    let save_column = fn() -> Unit {
+      let n = name_field.text().trim(" ").to_string()
+      let p = prompt_field.text().trim(" ").to_string()
+      if n == "" || p == "" {
+        return
+      }
+      column.set((n, p))
+      on_column_change(n, p)
+      editing.set(false)
+      if running.untracked() {
+        stop()
+      }
+      run_all()
+    }
+    // Escape closes the column editor without saving, wherever focus is in the card.
+    let _ = root.on_key_first(fn(k : view::Key) -> Bool {
+      // (keys stay with their control)
+      if !signals::untracked(fn() -> Bool { arc_parts::focus_in(root) }) {
+        return false
+      }
+      if k.code == ui::key_escape && editing.untracked() {
+        editing.set(false)
+        true
+      } else {
+        false
+      }
+    })
+    if run_first && initial_cells.length() == 0 {
+      dues.v.push(after(root, 300.0, run_all))
+    }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(root).scale.radius_surface }))
+    .ground(view::Live::By(fn() -> Int64 { pal(root).surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(root).border) }))
+    .clips(view::Live::Is(false))
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Status, label=title + (if announce.get() == "" { "" } else { ": " + announce.get() }))) }))
+    let _ = root.by_room(fn(body : view::View, room : view::Room) -> Unit {
+      let _ = body.fills_across(view::Live::Is(true))
+      let roomy = fn() -> Bool { room.width() >= 560.0 }
+      let tight = fn() -> Bool { room.width() < 440.0 }
+      let gutter = fn() -> Double { if tight() { 16.0 } else { 20.0 } }
+      // The top bar: the title, the row count and Run / Stop / Re-run.
+      let _ = mid_row(body, 8.0, fn(top : view::View) -> Unit {
+        let _ = top.padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (gutter(), 0.0, 15.0, 0.0) })).min_height(view::Live::Is(Some(62.0)))
+        let _ = words(top, fn() -> String { title }, arc_parts::tokens_now(top).scale.text_lg - 1.0, fn() -> Int64 { pal(top).foreground }, weight=500)
+        let _ = words(top, fn() -> String { rows.length().to_string() + " rows" + (if note_text == "" { "" } else { " · " + note_text }) }, xs + 0.5, fn() -> Int64 { pal(top).text_muted }, grow=true, max_lines=1)
+        // (one width for every face, the widest's, so the bar never shifts)
+        let _ = top.box(fn(slot : view::View) -> Unit {
+          let _ = slot.row(view::Live::Is(true)).min_width(view::Live::Is(Some(arc_parts::text_w("Re-run column", sm, weight=500) + 58.0)))
+          slot.switch_by(fn() -> Int {
+            if running.get() {
+              1
+            } else if count_of(Enriched) + count_of(CellFailed) > 0 {
+              2
+            } else {
+              0
+            }
+          }, fn(a : view::View, k : Int) -> Unit {
+            let _ = a.row(view::Live::Is(true)).grow(view::Live::Is(1.0))
+            if k == 1 {
+              let _ = chip_button(a, fn() -> String { "Stop" }, said=fn() -> String { "Stop the run" }, stop, kind=Outline, height=32.0, corner=9.0, icon="stop-square", grow=true)
+            } else if k == 2 {
+              let _ = chip_button(a, fn() -> String { "Re-run column" }, run_all, kind=Solid, height=32.0, corner=9.0, icon="rotate-ccw", grow=true)
+            } else {
+              let _ = chip_button(a, fn() -> String { "Run column" }, run_all, kind=Solid, height=32.0, corner=9.0, icon="sparkles", grow=true)
+            }
+          })
+        })
+      })
+      // The table.
+      let first_w = fn() -> Double { if tight() { 128.0 } else { arc_parts::dmin(156.0, room.width() * 0.32) } }
+      let _ = body.box(fn(tbl : view::View) -> Unit {
+        let _ = tbl.fills_across(view::Live::Is(true)).says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Table, label=title)) }))
+        hairline(tbl)
+        // The header row.
+        let _ = tbl.box(fn(hr : view::View) -> Unit {
+          let _ = hr.row(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Row, label="Columns"))))
+          let _ = hr.box(fn(h1 : view::View) -> Unit {
+            let _ = h1.width(view::Live::By(fn() -> Option[Double] { Some(first_w()) })).shrink(view::Live::Is(0.0)).padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (gutter(), 0.0, 8.0, 0.0) })).lies_along(view::Live::Is(view::Lies::Middle)).min_height(view::Live::Is(Some(60.0)))
+            .says(view::Live::Is(Some(view::said(view::Role::ColumnHeader, label="Company"))))
+            let _ = words(h1, fn() -> String { "Company" }, sm, fn() -> Int64 { pal(h1).text_muted })
+          })
+          vrule(hr)
+          let _ = mid_row(hr, 10.0, fn(h2 : view::View) -> Unit {
+            let _ = h2.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).padding(view::Live::Is((12.0, 10.0, 8.0, 10.0))).min_height(view::Live::Is(Some(60.0)))
+            .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::ColumnHeader, label=column.get().0 + ". " + column.get().1)) }))
+            // (the mark on the name's line)
+            let _ = grow_col(h2, 1.0, fn(t : view::View) -> Unit {
+              let _ = mid_row(t, 10.0, fn(nl : view::View) -> Unit {
+                let _ = glyph(nl, "sparkles", 16.0, fn() -> Int64 { pal(nl).text_secondary })
+                let _ = words(nl, fn() -> String { column.get().0 }, sm, fn() -> Int64 { pal(nl).foreground }, weight=500, max_lines=1)
+              })
+              let pr = words(t, fn() -> String { column.get().1 }, xs + 0.5, fn() -> Int64 { pal(t).text_secondary }, max_lines=1)
+              let _ = pr.margin(view::Live::Is((26.0, 0.0, 0.0, 0.0)))
+            })
+            if editable {
+              let _ = icon_button(h2, fn() -> String { "pen" }, fn() -> String { "Edit column: " + column.get().0 }, fn() -> Unit {
+                if !editing.untracked() {
+                  let c = column.untracked()
+                  name_field.set(c.0)
+                  prompt_field.set(c.1)
+                }
+                editing.set(!editing.untracked())
+              }, disk=32.0, glyph_size=16.0, on=fn() -> Bool { editing.get() })
+            }
+          })
+        })
+        // The column editor.
+        folding(tbl, fn() -> Bool { editing.get() }, fn(ed : view::View) -> Unit {
+          let _ = ed.gap(view::Live::Is(10.0)).padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (gutter(), 12.0, 12.0, 14.0) })).ground(view::Live::By(fn() -> Int64 { pal(ed).surface_muted }))
+          let _ = ed.on_key(fn(k : view::Key) -> Bool {
+            // (keys stay with their control)
+            if !signals::untracked(fn() -> Bool { arc_parts::focus_in(ed) }) {
+              return false
+            }
+            if k.code == ui::key_enter && (k.mods & (ui::mod_cmd | ui::mod_ctrl)) != 0 {
+              save_column()
+              true
+            } else {
+              false
+            }
+          })
+          for fk in [(name_field, "Column name", 1), (prompt_field, "Prompt", 3)] {
+            let (fl, lab, lines) = fk
+            let _ = col(ed, 4.0, fn(c : view::View) -> Unit {
+              let _ = words(c, fn() -> String { lab }, xs + 0.5, fn() -> Int64 { pal(c).text_secondary })
+              let _ = c.box(fn(bx : view::View) -> Unit {
+                let _ = bx.padding(view::Live::Is((12.0, 8.0, 12.0, 8.0))).radius(view::Live::Is(10.0)).ground(view::Live::By(fn() -> Int64 { pal(bx).surface })).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, if arc_parts::focus_in(bx) { pal(bx).border_strong } else { pal(bx).border }) }))
+                let _ = ui::field(bx, fl, font_size=sm, min_lines=1, max_lines=lines, label=lab, colors_by=fn() -> (Int64, Int64, Int64) {
+                  let p = pal(bx)
+                  (p.foreground, p.text_muted, p.accent)
+                })
+              })
+            })
+          }
+          let _ = mid_row(ed, 6.0, fn(ac : view::View) -> Unit {
+            let _ = ac.lies_along(view::Live::Is(view::Lies::End))
+            let _ = chip_button(ac, fn() -> String { "Cancel" }, fn() -> Unit { editing.set(false) }, kind=Quiet, height=32.0, pill=true)
+            let _ = chip_button(ac, fn() -> String { "Save and run" }, save_column, kind=Solid, height=32.0, pill=true)
+          })
+        })
+        // The rows.
+        for r in rows {
+          hairline(tbl, subtle=true)
+          let _ = tbl.box(fn(tr : view::View) -> Unit {
+            let st = fn() -> ArcEnrichCell { cell_of(r.id) }
+            let _ = tr.row(view::Live::Is(true)).points(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Row, label=r.name))))
+            let row_h = fn() -> Double { if tight() { 59.0 } else { 44.0 } }
+            let _ = mid_row(tr, 12.0, fn(h : view::View) -> Unit {
+              let _ = h.width(view::Live::By(fn() -> Option[Double] { Some(first_w()) })).shrink(view::Live::Is(0.0)).padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (gutter(), 0.0, 8.0, 0.0) })).min_height(view::Live::By(fn() -> Option[Double] { Some(row_h()) }))
+              let _ = glyph(h, r.logo, 16.0, fn() -> Int64 { if r.logo_ink != 0L { r.logo_ink } else { pal(h).foreground } })
+              let _ = grow_col(h, 0.0, fn(t : view::View) -> Unit {
+                let _ = words(t, fn() -> String { r.name }, sm, fn() -> Int64 { pal(t).foreground }, weight=500, max_lines=1)
+              })
+            })
+            vrule(tr)
+            let _ = tr.box(fn(cv : view::View) -> Unit {
+              let _ = cv
+              .grow(view::Live::Is(1.0))
+              .basis(view::Live::Is(Some(0.0)))
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .gap(view::Live::Is(0.0))
+              .padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (12.0, 0.0, if st().state == Unrun || st().state == Enriched { 0.0 } else { 12.0 }, 0.0) }))
+              .min_height(view::Live::By(fn() -> Option[Double] { Some(row_h()) }))
+              .says(view::Live::Is(Some(view::said(view::Role::Cell, label=column.untracked().0))))
+              .ground(view::Live::By(fn() -> Int64 {
+                let p = pal(cv)
+                match st().state {
+                  AtWork => p.surface_muted
+                  CellFailed => arc_tokens::mix(p.danger, 0.05, p.surface)
+                  _ => 0L
+                }
+              }))
+              // The cell: one crossfade in a shared slot.
+              cv.switch_by(fn() -> ArcCellState { st().state }, fn(s : view::View, state : ArcCellState) -> Unit {
+                let came = arc_parts::fades_in(s, ms=160.0)
+                let _ = s.row(view::Live::Is(true)).gap(view::Live::Is(10.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).alpha(view::Live::By(came))
+                match state {
+                  Unrun => {
+                    let _ = words(s, fn() -> String { "—" }, sm, fn() -> Int64 { pal(s).text_muted })
+                  }
+                  InQueue => {
+                    let _ = glyph(s, "circle-dashed", 16.0, fn() -> Int64 { pal(s).text_muted })
+                    let _ = words(s, fn() -> String { "Queued" }, sm, fn() -> Int64 { pal(s).text_muted })
+                  }
+                  AtWork => {
+                    let _ = arc_parts::spinner(s, 16.0, fn() -> Int64 { pal(s).text_secondary })
+                    let _ = arc_text::text_shimmer_node(s, fn() -> String { st().activity }, size=sm, weight=400)
+                  }
+                  Enriched => {
+                    let _ = arc_parts::check_mark(s, 16.0, fn() -> Int64 { pal(s).success }, arc_parts::fades_in(s, ms=240.0))
+                    let _ = words(s, fn() -> String { st().value }, sm, fn() -> Int64 { pal(s).foreground }, grow=true, max_lines=1, wrap=false)
+                    s.show(fn() -> Bool { roomy() && st().source_label != "" }, fn(sl : view::View) -> Unit {
+                      let _ = words(sl, fn() -> String { st().source_label }, xs, fn() -> Int64 { pal(sl).text_muted }, max_lines=1)
+                    })
+                  }
+                  CellFailed => {
+                    let _ = glyph(s, "alert-circle", 16.0, fn() -> Int64 { pal(s).danger })
+                    let _ = words(s, fn() -> String { "Failed" }, sm, fn() -> Int64 { pal(s).foreground })
+                    s.show(fn() -> Bool { !tight() }, fn(rs : view::View) -> Unit {
+                      let _ = rs.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0)))
+                      let _ = words(rs, fn() -> String { st().error }, xs + 0.5, fn() -> Int64 { pal(rs).text_muted }, max_lines=1)
+                    })
+                    s.show(tight, fn(sp : view::View) -> Unit {
+                      let _ = sp.grow(view::Live::Is(1.0))
+                    })
+                    let _ = chip_button(s, fn() -> String { "Retry" }, said=fn() -> String { "Retry " + r.name }, fn() -> Unit { start([r.id]) }, kind=Quiet, height=30.0, pill=true, icon="rotate-ccw", small=true)
+                  }
+                }
+              })
+              // The source link, and the row's own run on hover or focus.
+              cv.show(fn() -> Bool { st().state == Enriched && st().source_href != "" }, fn(lk : view::View) -> Unit {
+                let _ = icon_button(lk, fn() -> String { "arrow-up-right" }, fn() -> String { "Source for " + r.name + ": " + st().source_label + " (opens in a new tab)" }, fn() -> Unit {
+                  let _ = hostapi::open_url(signals::untracked(st).source_href)
+                }, disk=30.0, glyph_size=14.0, ink=fn(v : view::View) -> Int64 { pal(v).text_muted })
+              })
+              // (always laid out so the value and link hold still; drawn on hover or focus)
+              cv.show(fn() -> Bool {
+                let s = st().state
+                s == Unrun || s == Enriched
+              }, fn(rn : view::View) -> Unit {
+                let _ = rn.alpha(view::Live::By(fn() -> Double { if tr.pointed_in() || arc_parts::focus_in(tr) { 1.0 } else { 0.0 } }))
+                let _ = icon_button(rn, fn() -> String { "rotate-ccw" }, fn() -> String { (if st().state == Unrun { "Run " } else { "Re-run " }) + r.name }, fn() -> Unit { start([r.id]) }, disk=30.0, glyph_size=14.0, ink=fn(v : view::View) -> Int64 { pal(v).text_secondary })
+              })
+            })
+          })
+        }
+      })
+      hairline(body)
+      // The footer: the model, and the count.
+      let _ = mid_row(body, 8.0, fn(ft : view::View) -> Unit {
+        let _ = ft.padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (gutter(), 0.0, gutter(), 0.0) })).min_height(view::Live::Is(Some(44.0)))
+        if show_model {
+          let _ = glyph(ft, model_mark, 14.0, fn() -> Int64 { if mark_ink != 0L { mark_ink } else { pal(ft).foreground } })
+          let _ = words(ft, fn() -> String { model_name + (if roomy() && model_detail != "" { " · " + model_detail } else { "" }) }, xs + 0.5, fn() -> Int64 { pal(ft).text_secondary }, max_lines=1)
+        }
+        let _ = ft.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+        let _ = words(ft, fn() -> String { count_of(Enriched).to_string() + " of " + rows.length().to_string() + " done" }, xs + 0.5, fn() -> Int64 { pal(ft).text_muted }, tabular=true)
+        ft.show(fn() -> Bool { count_of(CellFailed) > 0 }, fn(fl : view::View) -> Unit {
+          let _ = fl.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).margin(view::Live::Is((4.0, 0.0, 0.0, 0.0)))
+          let _ = glyph(fl, "alert-circle", 14.0, fn() -> Int64 { pal(fl).danger })
+          let _ = words(fl, fn() -> String { count_of(CellFailed).to_string() + " failed" }, xs + 0.5, fn() -> Int64 { pal(fl).danger }, tabular=true)
+        })
+      })
+    })
+  })
+}
+
+/// A hairline down the side of a table row.
+fn vrule(parent : view::View) -> Unit {
+  let _ = parent.box(fn(l : view::View) -> Unit {
+    let _ = l.width(view::Live::Is(Some(1.0))).shrink(view::Live::Is(0.0)).stretches(view::Live::Is(1.0)).points(view::Live::Is(false)).ground(view::Live::By(fn() -> Int64 { pal(l).border_subtle }))
+  })
+}
+
+/// `<EnrichColumn rows={[ArcEnrichRow::new("linear", "Linear", domain="linear.app")]} enrich={...} />`
+pub fn EnrichColumn(
+  parent : view::View,
+  title~ : String = "Target accounts",
+  rows~ : Array[ArcEnrichRow] = enrich_sample_rows(),
+  default_column~ : (String, String) = ("Headcount and funding", "Find the headcount and latest funding round"),
+  on_column_change~ : (String, String) -> Unit = fn(_n : String, _p : String) -> Unit { () },
+  enrich? : (ArcEnrichRow, ArcEnrichJob) -> Unit,
+  initial_cells~ : Array[(String, ArcEnrichCell)] = [],
+  concurrency~ : Int = 2,
+  auto_run? : Bool,
+  model_name~ : String = "Model",
+  model_detail~ : String = "web search",
+  model_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  show_model~ : Bool = true,
+  editable~ : Bool = true,
+  note? : String,
+  on_cell_change~ : (ArcEnrichRow, ArcEnrichCell) -> Unit = fn(_r : ArcEnrichRow, _c : ArcEnrichCell) -> Unit { () },
+  on_run_complete~ : (Array[(String, ArcEnrichCell)]) -> Unit = fn(_c : Array[(String, ArcEnrichCell)]) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  enrich_column_node(
+    parent,
+    title=title,
+    rows=rows,
+    default_column=default_column,
+    on_column_change=on_column_change,
+    enrich?=enrich,
+    initial_cells=initial_cells,
+    concurrency=concurrency,
+    auto_run?=auto_run,
+    model_name=model_name,
+    model_detail=model_detail,
+    model_mark=model_mark,
+    mark_ink=mark_ink,
+    show_model=show_model,
+    editable=editable,
+    note?=note,
+    on_cell_change=on_cell_change,
+    on_run_complete=on_run_complete,
+    loc=loc,
+  )
+}

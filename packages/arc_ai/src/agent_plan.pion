@@ -1,0 +1,746 @@
+// AgentPlan: the plan an agent writes before it acts, then works through as a live checklist. A header shows the
+// model's mark, "Plan · 6 steps" and the goal. While it is a draft every step can be renamed in place (Enter saves,
+// Escape undoes, Backspace in an empty title removes it), moved with its grip (dragged, or Arrow up / down on it, or
+// Alt + Arrow up / down in its title), removed, or added to; Keep planning asks for one more. Approve plan locks it:
+// the grips become state rings, the header counts "3 of 6" over a thin progress line, the current step shimmers
+// beside its spinning arc with its activity lines under it, a finished step draws its check and settles to the
+// secondary ink, a failed one offers Retry and Skip, and the footer pauses and resumes. Done, it says how long it took
+// and the summary.
+
+import "arc_parts"
+import "arc_text"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// Where a plan stands.
+#derive(Eq)
+pub enum ArcPlanStatus {
+  Draft
+  Running
+  Paused
+  Finished
+}
+
+/// One step of a plan: its title and state, short activity lines (the first word picks the icon), a note, the reason
+/// it failed and how long it took (seconds).
+#derive(Eq)
+pub struct ArcPlanStep {
+  pub id : String
+  pub title : String
+  pub state : ArcRunState
+  pub substeps : Array[String]
+  pub note : String
+  pub error : String
+  pub duration_s : Double
+}
+
+/// A step `id` called `title`.
+pub fn ArcPlanStep::new(
+  id : String,
+  title : String,
+  state~ : ArcRunState = .Pending,
+  substeps~ : Array[String] = [],
+  note~ : String = "",
+  error~ : String = "",
+  duration_s~ : Double = 0.0,
+) -> ArcPlanStep {
+  ArcPlanStep::{ id, title, state, substeps, note, error, duration_s }
+}
+
+/// What someone did to a failed step.
+#derive(Eq)
+pub enum ArcPlanAction {
+  Retry
+  Skip
+}
+
+/// The icon of an activity line, by its first word.
+pub fn substep_icon(line : String) -> String {
+  let parts = line.split(" ")
+  let first = if parts.length() > 0 { parts[0] } else { "" }
+  match first {
+    "Read" | "Reading" => "file-text"
+    "Edited" | "Editing" => "edit"
+    "Created" | "Creating" => "file"
+    "Searched" | "Searching" => "search"
+    "Ran" | "Running" => "terminal"
+    _ => "circle"
+  }
+}
+
+/// The steps in their final order, titles trimmed and empty steps removed.
+pub fn plan_cleaned(steps : Array[ArcPlanStep]) -> Array[ArcPlanStep] {
+  let out : Array[ArcPlanStep] = []
+  for s in steps {
+    let t = s.title.trim(" ").to_string()
+    if t != "" {
+      out.push({ ..s, title: t })
+    }
+  }
+  out
+}
+
+/// `xs` with the item at `from` moved to `to`.
+pub fn moved[T](xs : Array[T], from : Int, to : Int) -> Array[T] {
+  let n = xs.length()
+  if from < 0 || from >= n || to < 0 || to >= n || from == to {
+    return xs
+  }
+  let out : Array[T] = []
+  for i, x in xs {
+    if i != from {
+      out.push(x)
+    }
+  }
+  let rest : Array[T] = []
+  for i in 0..<to {
+    rest.push(out[i])
+  }
+  rest.push(xs[from])
+  for i in to..<out.length() {
+    rest.push(out[i])
+  }
+  rest
+}
+
+/// How the plan's steps stand: finished (done, failed or skipped) of all.
+pub fn plan_progress(steps : Array[ArcPlanStep]) -> (Int, Int) {
+  let mut n = 0
+  for s in steps {
+    if s.state.settled() {
+      n = n + 1
+    }
+  }
+  (n, steps.length())
+}
+
+/// The total time of the done steps, in seconds.
+fn plan_total_s(steps : Array[ArcPlanStep]) -> Double {
+  let mut t = 0.0
+  for s in steps {
+    if s.state == ArcRunState::Done {
+      t = t + s.duration_s
+    }
+  }
+  t
+}
+
+/// An agent plan in `parent`.
+pub fn agent_plan_node(
+  parent : view::View,
+  steps~ : Array[ArcPlanStep] = [],
+  steps_by? : () -> Array[ArcPlanStep],
+  status_by? : () -> ArcPlanStatus,
+  goal~ : () -> String = fn() -> String { "" },
+  model_name~ : () -> String = fn() -> String { "Agent" },
+  model_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  summary~ : () -> String = fn() -> String { "" },
+  on_approve~ : (Array[ArcPlanStep]) -> Unit = fn(_s : Array[ArcPlanStep]) -> Unit { () },
+  on_change~ : (Array[ArcPlanStep]) -> Unit = fn(_s : Array[ArcPlanStep]) -> Unit { () },
+  on_step_action~ : (ArcPlanAction, ArcPlanStep) -> Unit = fn(_a : ArcPlanAction, _s : ArcPlanStep) -> Unit { () },
+  on_keep_planning~ : () -> Unit = fn() -> Unit { () },
+  on_pause_change~ : (Bool) -> Unit = fn(_p : Bool) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  // Controlled (`status_by`): the owner moves status and steps; every action is reported. Else kept here.
+  let controlled = status_by is Some(_)
+  let own_steps = signals::signal(match steps_by {
+    Some(f) => signals::untracked(f)
+    None => steps
+  })
+  let own_status = signals::signal(ArcPlanStatus::Draft)
+  let status = match status_by {
+    Some(f) => f
+    None => fn() -> ArcPlanStatus { own_status.get() }
+  }
+  let all = match steps_by {
+    Some(f) =>
+    if controlled {
+      f
+    } else {
+      fn() -> Array[ArcPlanStep] {
+        let _ = f()
+        own_steps.get()
+      }
+    }
+    None => fn() -> Array[ArcPlanStep] { own_steps.get() }
+  }
+  let edit = fn(next : Array[ArcPlanStep]) -> Unit {
+    if !controlled {
+      own_steps.set(next)
+    }
+    on_change(next)
+  }
+  let next_id = ui::ref_new(0)
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let sm = arc_parts::tokens_now(root).scale.text_sm
+    let xs = arc_parts::tokens_now(root).scale.text_xs
+    let draft = fn() -> Bool { status() == Draft }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .min_width(view::Live::Is(Some(0.0)))
+    .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(root).scale.radius_panel }))
+    .ground(view::Live::By(fn() -> Int64 { pal(root).surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(root).border) }))
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Region, label=model_name() + " plan: " + goal())) }))
+    let narrow = fn() -> Bool {
+      let w = root.window_w()
+      w > 0.0 && w < 440.0
+    }
+    let pad = fn() -> Double { if narrow() { 16.0 } else { 20.0 } }
+    // The header.
+    let _ = root.box(fn(head : view::View) -> Unit {
+      let _ = head.gap(view::Live::Is(2.0)).padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (pad(), 16.0, pad(), 15.0) }))
+      let _ = mid_row(head, 12.0, fn(r : view::View) -> Unit {
+        let _ = r.box(fn(m : view::View) -> Unit {
+          let _ = m.size(20.0, 20.0).center().shrink(view::Live::Is(0.0))
+          let _ = glyph(m, model_mark, 16.0, fn() -> Int64 { if mark_ink != 0L { mark_ink } else { pal(m).foreground } })
+        })
+        let _ = r.box(fn(h : view::View) -> Unit {
+          let _ = h.row(view::Live::Is(true)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+          let _ = h.says(view::Live::Is(Some(view::said(view::Role::Heading, label="Plan"))))
+          let _ = words(h, fn() -> String { "Plan" }, sm, fn() -> Int64 { pal(h).foreground }, weight=500, line=20.0)
+          let _ = words(h, fn() -> String {
+            let (done, n) = plan_progress(all())
+            if draft() { " · " + n.to_string() + (if n == 1 { " step" } else { " steps" }) } else { " · " + done.to_string() + " of " + n.to_string() }
+          }, sm, fn() -> Int64 { pal(h).text_secondary }, tabular=true, grow=true, max_lines=1, line=20.0)
+        })
+        let _ = words(r, fn() -> String {
+          match status() {
+            Draft => model_name()
+            Paused => "Paused"
+            Finished => "Done"
+            Running => ""
+          }
+        }, xs, fn() -> Int64 { pal(r).text_muted }, line=20.0)
+      })
+      head.show(fn() -> Bool { goal() != "" }, fn(g : view::View) -> Unit {
+        let _ = g.padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (if narrow() { 0.0 } else { 32.0 }, 0.0, 0.0, 0.0) }))
+        let _ = words(g, goal, sm, fn() -> Int64 { pal(g).text_secondary }, wrap=true, line=20.0)
+      })
+    })
+    // The rule under the header, and the progress along it while it runs.
+    let _ = root.box(fn(rule : view::View) -> Unit {
+      let _ = rule.height(view::Live::Is(Some(1.0))).fills_across(view::Live::Is(true)).ground(view::Live::By(fn() -> Int64 { pal(rule).border })).shrink(view::Live::Is(0.0))
+      let share = fn() -> Double {
+        let (d, n) = plan_progress(all())
+        if n == 0 { 0.0 } else { d.to_double() / n.to_double() }
+      }
+      let shown = arc_parts::springs_to(rule, share)
+      rule.show(fn() -> Bool { !draft() }, fn(bar : view::View) -> Unit {
+        let _ = bar
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(-0.5), None, None))
+        .height(view::Live::Is(Some(2.0)))
+        .width_share(view::Live::By(fn() -> Double { arc_parts::clamp01(shown()) }))
+        .ground(view::Live::By(fn() -> Int64 { pal(bar).accent }))
+        .says(view::Live::By(fn() -> Option[view::Said] {
+          let (d, n) = plan_progress(all())
+          Some(view::said(view::Role::ProgressBar, label="Plan progress", value=d.to_string() + " of " + n.to_string() + " steps finished"))
+        }))
+      })
+    })
+    // The steps.
+    let _ = root.box(fn(wrap : view::View) -> Unit {
+      let _ = wrap.padding(view::Live::By(fn() -> (Double, Double, Double, Double) {
+        let x = if narrow() { 4.0 } else { 8.0 }
+        (x, 6.0, x, 6.0)
+      }))
+      let _ = wrap.says(view::Live::Is(Some(view::said(view::Role::Group, label="Steps"))))
+      let index_of = fn(id : String) -> Int {
+        for i, s in all() {
+          if s.id == id {
+            return i
+          }
+        }
+        -1
+      }
+      let move_step = fn(id : String, by : Int) -> Unit {
+        let xs0 = signals::untracked(all)
+        let i = signals::untracked(fn() -> Int { index_of(id) })
+        if i >= 0 && i + by >= 0 && i + by < xs0.length() {
+          edit(moved(xs0, i, i + by))
+        }
+      }
+      wrap.each(all, fn(s : ArcPlanStep) -> String { s.id }, fn(row : view::View, s : signals::Signal[ArcPlanStep]) -> Unit {
+        let id = signals::untracked(fn() -> String { s.get().id })
+        plan_row(row, s, id, draft, status, index_of, move_step, fn(t : String) -> Unit {
+          let xs0 = signals::untracked(all)
+          let next : Array[ArcPlanStep] = []
+          for x in xs0 {
+            next.push(if x.id == id { { ..x, title: t } } else { x })
+          }
+          edit(next)
+        }, fn() -> Unit {
+          let xs0 = signals::untracked(all)
+          let next : Array[ArcPlanStep] = []
+          for x in xs0 {
+            if x.id != id {
+              next.push(x)
+            }
+          }
+          edit(next)
+        }, fn(a : ArcPlanAction) -> Unit {
+          let st = signals::untracked(fn() -> ArcPlanStep { s.get() })
+          on_step_action(a, st)
+          if !controlled {
+            let xs0 = signals::untracked(all)
+            let next : Array[ArcPlanStep] = []
+            for x in xs0 {
+              next.push(if x.id == id { { ..x, state: if a == Skip { ArcRunState::Skipped } else { Active }, error: "" } } else { x })
+            }
+            own_steps.set(next)
+          }
+        }, sm, xs)
+      })
+      // Add step.
+      wrap.show(draft, fn(add : view::View) -> Unit {
+        let _ = headless::button(add, fn() -> String { "Add step" }, fn(_v : view::View) -> Unit {
+          next_id.v = next_id.v + 1
+          let xs0 = signals::untracked(all)
+          let next : Array[ArcPlanStep] = []
+          for x in xs0 {
+            next.push(x)
+          }
+          next.push(ArcPlanStep::new("new-" + next_id.v.to_string(), ""))
+          edit(next)
+        }, fn(v : view::View, b : headless::Button) -> Unit {
+          let _ = v
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(12.0))
+          .padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
+          .min_height(view::Live::Is(Some(36.0)))
+          .radius(view::Live::Is(14.0))
+          .ground(view::Live::By(fn() -> Int64 { if b.hovered() || b.pressed() { pal(v).surface_muted } else { 0L } }))
+          let _ = v.box(fn(l : view::View) -> Unit {
+            let _ = l.size(20.0, 20.0).center().shrink(view::Live::Is(0.0))
+            let _ = glyph(l, "plus", 16.0, fn() -> Int64 { if b.hovered() { pal(l).foreground } else { pal(l).text_secondary } })
+          })
+          let _ = words(v, fn() -> String { "Add step" }, sm, fn() -> Int64 { if b.hovered() { pal(v).foreground } else { pal(v).text_secondary } }, line=20.0)
+          arc_parts::focus_outline(v, fn() -> Bool { b.focus_shown() }, fn() -> Double { 14.0 }, inset=true)
+        })
+      })
+    })
+    // The footer.
+    hairline(root)
+    let _ = root.box(fn(foot : view::View) -> Unit {
+      let _ = foot
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(8.0))
+      .min_height(view::Live::Is(Some(32.0)))
+      .padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (pad(), 10.0, 20.0, 10.0) }))
+      foot.switch_by(status, fn(f : view::View, st : ArcPlanStatus) -> Unit {
+        let _ = f.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).grow(view::Live::Is(1.0))
+        match st {
+          Draft => {
+            spring(f)
+            let _ = chip_button(f, fn() -> String { "Keep planning" }, on_keep_planning, kind=Outline, corner=12.0)
+            let _ = chip_button(f, fn() -> String { "Approve plan" }, fn() -> Unit {
+              let final_ = plan_cleaned(signals::untracked(all))
+              on_approve(final_)
+              if !controlled {
+                let started : Array[ArcPlanStep] = []
+                for i, x in final_ {
+                  started.push(if i == 0 { { ..x, state: ArcRunState::Active } } else { x })
+                }
+                own_steps.set(started)
+                own_status.set(ArcPlanStatus::Running)
+              }
+            }, kind=Accent, corner=12.0)
+          }
+          Running | Paused => {
+            let _ = words(f, fn() -> String {
+              if status() == ArcPlanStatus::Paused {
+                "Paused"
+              } else {
+                let mut cur = ""
+                for x in all() {
+                  if x.state == ArcRunState::Active && cur == "" {
+                    cur = x.title
+                  }
+                }
+                if cur == "" { "Working" } else { "Working on " + cur }
+              }
+            }, sm, fn() -> Int64 { pal(f).text_secondary }, grow=true, max_lines=1)
+            let _ = chip_button(f, fn() -> String { if status() == ArcPlanStatus::Paused { "Resume" } else { "Pause" } }, fn() -> Unit {
+              let paused = signals::untracked(status) == ArcPlanStatus::Paused
+              on_pause_change(!paused)
+              if !controlled {
+                own_status.set(if paused { ArcPlanStatus::Running } else { ArcPlanStatus::Paused })
+              }
+            }, kind=Outline, corner=12.0, icon="")
+          }
+          Finished => {
+            let _ = f.box(fn(sum : view::View) -> Unit {
+              let _ = sum.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((0.0, 8.0, 0.0, 8.0)))
+              let _ = sum.row(view::Live::Is(true)).wraps(view::Live::Is(Some(0.0)))
+              let _ = words(sum, fn() -> String { "Done in " + duration_text(plan_total_s(all()) * 1000.0) + "." }, sm, fn() -> Int64 { pal(sum).foreground }, weight=500)
+              let _ = words(sum, fn() -> String { if summary() == "" { "" } else { " " + summary() } }, sm, fn() -> Int64 { pal(sum).text_secondary }, wrap=true, grow=true)
+            })
+          }
+        }
+      })
+    })
+  })
+}
+
+/// One row of the plan: the grip or the state glyph, the title (a field while it is a draft), the activity lines,
+/// the failure and its actions, and the trail (remove, or the duration).
+fn plan_row(
+  row : view::View,
+  s : signals::Signal[ArcPlanStep],
+  id : String,
+  draft : () -> Bool,
+  status : () -> ArcPlanStatus,
+  index_of : (String) -> Int,
+  move_step : (String, Int) -> Unit,
+  rename : (String) -> Unit,
+  remove : () -> Unit,
+  act : (ArcPlanAction) -> Unit,
+  sm : Double,
+  xs : Double,
+) -> Unit {
+  let came = arc_parts::fades_in(row, ms=200.0)
+  let _ = row
+  .radius(view::Live::Is(14.0))
+  .points(view::Live::Is(true))
+  .alpha(view::Live::By(came))
+  .says(view::Live::By(fn() -> Option[view::Said] {
+    let st = s.get()
+    let word = match st.state {
+      Pending => "Pending"
+      Active => "In progress"
+      Done => "Done"
+      Failed => "Failed"
+      Skipped => "Skipped"
+      Waiting => "Waiting"
+    }
+    Some(view::said(view::Role::Group, label=(index_of(id) + 1).to_string() + ". " + word + ": " + st.title))
+  }))
+  let _ = row.box(fn(inner : view::View) -> Unit {
+    let _ = inner.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(12.0)).padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
+    // Lead: the grip while it is a draft, the state glyph after.
+    let _ = inner.box(fn(lead : view::View) -> Unit {
+      let _ = lead.size(20.0, 20.0).center().shrink(view::Live::Is(0.0))
+      lead.switch_by(draft, fn(l : view::View, d : Bool) -> Unit {
+        let _ = l.size(20.0, 20.0).center()
+        if d {
+          let drag_from = ui::ref_new(0.0)
+          let _ = headless::button(l, fn() -> String { "Move step " + (index_of(id) + 1).to_string() + ": " + s.get().title }, fn(_v : view::View) -> Unit { () }, fn(
+            v : view::View,
+            b : headless::Button,
+          ) -> Unit {
+            let _ = v
+            .size(arc_parts::hit_least, arc_parts::hit_least)
+            .margin(view::Live::Is((-8.0, -8.0, -8.0, -8.0)))
+            .center()
+            .shrink(view::Live::Is(0.0))
+            let _ = v.box(fn(face : view::View) -> Unit {
+              let _ = face
+              .size(24.0, 28.0)
+              .center()
+              .radius(view::Live::Is(8.0))
+              .ground(view::Live::By(fn() -> Int64 { if b.hovered() { pal(face).surface_muted } else { 0L } }))
+              .points(view::Live::Is(false))
+              let _ = glyph(face, "grip", 16.0, fn() -> Int64 { if b.hovered() || b.pressed() { pal(face).foreground } else { pal(face).text_muted } }, stroke=3.0)
+              arc_parts::focus_outline(face, fn() -> Bool { b.focus_shown() }, fn() -> Double { 8.0 }, inset=true)
+            })
+            let _ = v.on_key(fn(k : view::Key) -> Bool {
+              if !v.focused() {
+                false
+              } else if k.code == ui::key_code_up {
+                move_step(id, -1)
+                true
+              } else if k.code == ui::key_code_down {
+                move_step(id, 1)
+                true
+              } else {
+                false
+              }
+            })
+            let _ = v.on_drag(fn(d : view::Drag) -> Unit {
+              match d.kind {
+                Down => drag_from.v = d.wy
+                Moved => {
+                  // A row's height of travel moves it one place.
+                  let dy = d.wy - drag_from.v
+                  if dy > 30.0 {
+                    move_step(id, 1)
+                    drag_from.v = drag_from.v + 36.0
+                  } else if dy < -30.0 {
+                    move_step(id, -1)
+                    drag_from.v = drag_from.v - 36.0
+                  }
+                }
+                _ => ()
+              }
+            }, captures=true)
+          })
+        } else {
+          let _ = plan_glyph(l, fn() -> ArcRunState { s.get().state }, fn() -> Bool { status() != ArcPlanStatus::Running })
+        }
+      })
+    })
+    // Body.
+    let _ = grow_col(inner, 0.0, fn(body : view::View) -> Unit {
+      body.switch_by(draft, fn(t : view::View, d : Bool) -> Unit {
+        let _ = t.min_width(view::Live::Is(Some(0.0)))
+        if d {
+          plan_title_field(t, s, id, rename, remove, move_step, sm)
+        } else {
+          t.switch_by(fn() -> Bool { s.get().state == ArcRunState::Active && status() == ArcPlanStatus::Running }, fn(w : view::View, live : Bool) -> Unit {
+            if live {
+              let _ = arc_text::text_shimmer_node(w, fn() -> String { s.get().title }, size=sm, weight=400)
+            } else {
+              let _ = words(w, fn() -> String { s.get().title + (if s.get().state == ArcRunState::Skipped { "  Skipped" } else { "" }) }, sm, fn() -> Int64 {
+                match s.get().state {
+                  Done => pal(w).text_secondary
+                  Skipped => pal(w).text_muted
+                  _ => pal(w).foreground
+                }
+              }, wrap=true, line=20.0)
+            }
+          })
+        }
+      })
+      body.show(fn() -> Bool { s.get().note != "" }, fn(n : view::View) -> Unit {
+        let _ = mid_row(n, 6.0, fn(r : view::View) -> Unit {
+          let _ = r.margin(view::Live::Is((0.0, 2.0, 0.0, 0.0)))
+          let _ = glyph(r, "mark", 12.0, fn() -> Int64 { pal(r).text_muted })
+          let _ = words(r, fn() -> String { s.get().note }, xs, fn() -> Int64 { pal(r).text_muted }, line=16.0)
+        })
+      })
+      // Activity lines of the current step.
+      folding(body, fn() -> Bool { !draft() && s.get().state == ArcRunState::Active && s.get().substeps.length() > 0 }, fn(subs : view::View) -> Unit {
+        subs.each(fn() -> Array[String] { s.get().substeps }, fn(l : String) -> String { l }, fn(line : view::View, l : signals::Signal[String]) -> Unit {
+          let came2 = arc_parts::fades_in(line, ms=200.0)
+          let _ = mid_row(line, 6.0, fn(r : view::View) -> Unit {
+            let _ = r.padding(view::Live::Is((0.0, 4.0, 0.0, 0.0))).alpha(view::Live::By(came2))
+            let _ = glyph(r, substep_icon(l.untracked()), 12.0, fn() -> Int64 { pal(r).text_muted })
+            let _ = words(r, fn() -> String { l.get() }, xs, fn() -> Int64 { pal(r).text_secondary }, grow=true, max_lines=1, line=16.0)
+          })
+        })
+      })
+      // A failed step: its reason, Retry and Skip.
+      body.show(fn() -> Bool { !draft() && s.get().state == ArcRunState::Failed }, fn(f : view::View) -> Unit {
+        let _ = f.gap(view::Live::Is(8.0)).padding(view::Live::Is((0.0, 6.0, 0.0, 2.0)))
+        let _ = f.box(fn(t : view::View) -> Unit {
+          let _ = t.row(view::Live::Is(true)).wraps(view::Live::Is(Some(0.0)))
+          let _ = words(t, fn() -> String { "Failed: " }, xs, fn() -> Int64 { pal(t).danger }, weight=500, line=16.0)
+          let _ = words(t, fn() -> String { s.get().error }, xs, fn() -> Int64 { pal(t).text_secondary }, wrap=true, grow=true, line=16.0)
+        })
+        let _ = mid_row(f, 6.0, fn(a : view::View) -> Unit {
+          let _ = chip_button(a, fn() -> String { "Retry" }, fn() -> Unit { act(Retry) }, kind=Accent, height=28.0, icon="refresh", corner=10.0)
+          let _ = chip_button(a, fn() -> String { "Skip" }, fn() -> Unit { act(Skip) }, kind=Outline, height=28.0, corner=10.0)
+        })
+      })
+    })
+    // Trail: remove (a draft), or the duration.
+    let _ = inner.box(fn(trail : view::View) -> Unit {
+      let _ = trail.width(view::Live::Is(Some(48.0))).height(view::Live::Is(Some(20.0))).lines_up(view::Live::Is(Some(view::Along::End))).lies_along(view::Live::Is(view::Lies::Middle)).shrink(view::Live::Is(0.0))
+      trail.switch_by(draft, fn(t : view::View, d : Bool) -> Unit {
+        let _ = t.lines_up(view::Live::Is(Some(view::Along::End)))
+        if d {
+          let _ = t.margin(view::Live::Is((0.0, -8.0, -10.0, -8.0)))
+          // Shown while the row is pointed at or holds the focus.
+          let _ = t.alpha(view::Live::By(fn() -> Double { if row.pointed_in() || arc_parts::focus_in(row) { 1.0 } else { 0.0 } }))
+          let _ = icon_button(t, fn() -> String { "x" }, fn() -> String { "Remove step " + (index_of(id) + 1).to_string() + ": " + s.get().title }, remove, disk=24.0, ink=fn(v : view::View) -> Int64 {
+            pal(v).text_muted
+          })
+        } else {
+          let _ = words(t, fn() -> String {
+            let st = s.get()
+            if st.state == ArcRunState::Done && st.duration_s > 0.0 { duration_text(st.duration_s * 1000.0) } else { "" }
+          }, xs, fn() -> Int64 { pal(t).text_muted }, tabular=true, line=20.0)
+        }
+      })
+    })
+  })
+}
+
+/// The editable title of a draft step: Enter saves, Escape undoes since it took the focus, Backspace in an empty
+/// title removes the step, Alt + Arrow up / down moves it.
+fn plan_title_field(
+  t : view::View,
+  s : signals::Signal[ArcPlanStep],
+  id : String,
+  rename : (String) -> Unit,
+  remove : () -> Unit,
+  move_step : (String, Int) -> Unit,
+  sm : Double,
+) -> Unit {
+  let field = ui::Field::new(text=signals::untracked(fn() -> String { s.get().title }))
+  let held = ui::ref_new(field.text())
+  t.reacts(fn() -> String { s.get().title }, fn(now : String) -> Unit {
+    if field.text() != now {
+      field.follow(now)
+    }
+  }, at_start=false)
+  let _ = t.box(fn(b : view::View) -> Unit {
+    let focused = fn() -> Bool { arc_parts::focus_in(b) }
+    let _ = b
+    .margin(view::Live::Is((-8.0, -4.0, -8.0, -4.0)))
+    .padding(view::Live::Is((8.0, 4.0, 8.0, 4.0)))
+    .radius(view::Live::Is(8.0))
+    .ground(view::Live::By(fn() -> Int64 { if focused() { pal(b).surface } else if b.pointed() { pal(b).surface_muted } else { 0L } }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { if focused() { (1.0, pal(b).border_strong) } else { (0.0, 0L) } }))
+    let f = ui::field(
+      b,
+      field,
+      placeholder="Describe the step",
+      font_size=sm,
+      line=20.0,
+      max_lines=4,
+      enter_sends=true,
+      label="Step title",
+      leaves=[ui::key_escape, ui::key_code_up, ui::key_code_down],
+      submitted=fn(txt : String) -> Unit {
+        held.v = txt
+        rename(txt)
+      },
+      colors_by=fn() -> (Int64, Int64, Int64) {
+        let p = pal(b)
+        (p.foreground, p.text_muted, p.accent)
+      },
+    )
+    ui::field_focus_told(f, fn(on : Bool) -> Unit {
+      if on {
+        held.v = field.text()
+      } else if field.text() != signals::untracked(fn() -> String { s.get().title }) {
+        rename(field.text())
+      }
+    })
+    let _ = b.on_key(fn(k : view::Key) -> Bool {
+      if !field.focused() {
+        return false
+      }
+      let alt = (k.mods & ui::mod_alt) != 0
+      if k.code == ui::key_escape {
+        field.set(held.v)
+        true
+      } else if alt && k.code == ui::key_code_up {
+        move_step(id, -1)
+        true
+      } else if alt && k.code == ui::key_code_down {
+        move_step(id, 1)
+        true
+      } else if k.code == ui::key_code_backspace && field.text() == "" {
+        remove()
+        true
+      } else {
+        false
+      }
+    })
+  })
+}
+
+/// A plan step's state glyph, 16 pt: a ring (pending), a turning accent arc on its track (active; two bars when
+/// paused), a disc with a check drawn in (done), a disc with an exclamation (failed), a dashed ring (skipped).
+fn plan_glyph(parent : view::View, state : () -> ArcRunState, paused : () -> Bool) -> view::View {
+  parent.box(fn(g : view::View) -> Unit {
+    let _ = g.size(16.0, 16.0).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+    g.switch_by(fn() -> (ArcRunState, Bool) { (state(), paused()) }, fn(s : view::View, k : (ArcRunState, Bool)) -> Unit {
+      let (st, hold) = k
+      let _ = s.size(16.0, 16.0)
+      let ring = fn(ink : Int64) -> paint::Line { paint::line(paint::arc(8.0, 8.0, 6.75, from=0.0, sweep=arc_parts::tau), width=1.5, color=ink) }
+      match st {
+        Active | Waiting =>
+        if hold {
+          let _ = s.lines(view::Live::By(fn() -> Array[paint::Line] {
+            let p = pal(s)
+            [ring(p.text_muted), paint::line([(6.5, 5.5), (6.5, 10.5)], width=1.5, color=p.text_secondary), paint::line([(9.5, 5.5), (9.5, 10.5)], width=1.5, color=p.text_secondary)]
+          }))
+        } else {
+          let _ = s.lines(view::Live::By(fn() -> Array[paint::Line] { [ring(pal(s).border)] }))
+          let _ = s.box(fn(a : view::View) -> Unit {
+            let _ = a
+            .size(16.0, 16.0)
+            .over(view::Live::Is(true))
+            .lines(view::Live::By(fn() -> Array[paint::Line] {
+              [paint::line(paint::arc(8.0, 8.0, 6.75, from=-arc_parts::tau * 0.25, sweep=arc_parts::tau * 0.3), width=1.5, color=pal(a).accent)]
+            }))
+            .turn(view::Live::By(fn() -> Double { if reduced_of(a) { 0.0 } else { a.cycle(800.0) * arc_parts::tau } }))
+          })
+        }
+        Done => {
+          let drawn = arc_parts::draws_in(s, fn() -> Bool { true }, ms=220.0)
+          let _ = s.lines(view::Live::By(fn() -> Array[paint::Line] { disk_lines(16.0, fade(pal(s).success, arc_parts::clamp01(drawn() * 2.0))) }))
+          let _ = s.box(fn(c : view::View) -> Unit {
+            let _ = c.over(view::Live::Is(true)).center()
+            let _ = arc_parts::check_mark(c, 12.0, fn() -> Int64 { pal(c).surface }, arc_parts::stroke_drawn(c, drawn), width=3.2)
+          })
+        }
+        Failed => {
+          let _ = s.lines(view::Live::By(fn() -> Array[paint::Line] {
+            let p = pal(s)
+            let out = disk_lines(16.0, p.danger)
+            out.push(paint::line([(8.0, 4.5), (8.0, 8.8)], width=1.6, color=p.surface))
+            out.push(paint::line(paint::arc(8.0, 11.2, 0.45, from=0.0, sweep=arc_parts::tau), width=1.0, color=p.surface))
+            out
+          }))
+        }
+        Skipped => {
+          let _ = s.lines(view::Live::By(fn() -> Array[paint::Line] {
+            let p = pal(s)
+            let out : Array[paint::Line] = []
+            // A dashed ring: 12 dashes round it.
+            for i in 0..<12 {
+              let from = i.to_double() * arc_parts::tau / 12.0
+              out.push(paint::line(paint::arc(8.0, 8.0, 6.75, from=from, sweep=arc_parts::tau / 24.0), width=1.5, color=p.text_muted))
+            }
+            out.push(paint::line([(5.5, 8.0), (10.5, 8.0)], width=1.5, color=p.text_muted))
+            out
+          }))
+        }
+        Pending => { let _ = s.lines(view::Live::By(fn() -> Array[paint::Line] { [ring(pal(s).border_strong)] })) }
+      }
+    })
+  })
+}
+
+/// `<AgentPlan goal="Add rate limiting to the public API" steps={[...]} on_approve=>{ ... } />`
+pub fn AgentPlan(
+  parent : view::View,
+  steps~ : Array[ArcPlanStep] = [],
+  steps_by? : () -> Array[ArcPlanStep],
+  status_by? : () -> ArcPlanStatus,
+  into goal~ : view::Live[String] = .Is(""),
+  goal_by? : () -> String,
+  into model_name~ : view::Live[String] = .Is("Agent"),
+  model_name_by? : () -> String,
+  model_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  into summary~ : view::Live[String] = .Is(""),
+  summary_by? : () -> String,
+  on_approve~ : (Array[ArcPlanStep]) -> Unit = fn(_s : Array[ArcPlanStep]) -> Unit { () },
+  on_change~ : (Array[ArcPlanStep]) -> Unit = fn(_s : Array[ArcPlanStep]) -> Unit { () },
+  on_step_action~ : (ArcPlanAction, ArcPlanStep) -> Unit = fn(_a : ArcPlanAction, _s : ArcPlanStep) -> Unit { () },
+  on_keep_planning~ : () -> Unit = fn() -> Unit { () },
+  on_pause_change~ : (Bool) -> Unit = fn(_p : Bool) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  agent_plan_node(
+    parent,
+    steps=steps,
+    steps_by?=steps_by,
+    status_by?=status_by,
+    goal=arc_parts::live_getter(goal, goal_by),
+    model_name=arc_parts::live_getter(model_name, model_name_by),
+    model_mark=model_mark,
+    mark_ink=mark_ink,
+    summary=arc_parts::live_getter(summary, summary_by),
+    on_approve=on_approve,
+    on_change=on_change,
+    on_step_action=on_step_action,
+    on_keep_planning=on_keep_planning,
+    on_pause_change=on_pause_change,
+    loc=loc,
+  )
+}

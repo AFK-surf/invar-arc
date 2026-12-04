@@ -1,0 +1,376 @@
+// ReasoningBlock: the collapsible thinking block of an AI reply. While the model thinks, a shimmering "Thinking"
+// label counts the seconds (a timeout a second, never the frame clock) and the latest reasoning streams under it in
+// muted text, two lines tall, anchored to its newest line. Finished, it collapses to "Thought for 7s" with a chevron;
+// opening it shows the whole reasoning as steps with headings on a quiet rail, a copy button and a footer saying how
+// it ended. Stop shows while thinking, Retry after an error ("Thinking interrupted" and the reason).
+
+import "arc_actions"
+import "arc_parts"
+import "arc_text"
+import "arc_tokens"
+import "headless"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// Where a model's thinking stands.
+#derive(Eq)
+pub enum ArcThinking {
+  /// Still thinking.
+  Reasoning
+  /// Done thinking.
+  Thought
+  /// Stopped by the person.
+  Halted
+  /// Cut off by an error.
+  Interrupted
+}
+
+/// One step of reasoning: an optional heading and its text.
+#derive(Eq)
+pub struct ArcReasoningStep {
+  pub title : String
+  pub text : String
+}
+
+/// A step with `text` under an optional `title`.
+pub fn ArcReasoningStep::new(text : String, title~ : String = "") -> ArcReasoningStep {
+  ArcReasoningStep::{ title, text }
+}
+
+/// The steps of streamed reasoning: blank lines split paragraphs, a line written `**Heading**` or `## Heading` starts
+/// a new step (a heading half streamed never shows its asterisks).
+pub fn parse_reasoning(s : String) -> Array[ArcReasoningStep] {
+  let out : Array[ArcReasoningStep] = []
+  let mut title = ""
+  let mut body : Array[String] = []
+  let flush = fn(t : String, b : Array[String]) -> Unit {
+    let text = b.join("\n\n")
+    if t != "" || text != "" {
+      out.push(ArcReasoningStep::{ title: t, text })
+    }
+  }
+  let mut para = ""
+  for raw in s.split("\n") {
+    let line = raw.trim(" ").to_string()
+    let n = line.length()
+    let heading = if n > 3 && line.slice(0, 3) == "## " {
+      Some(line.slice(3, n))
+    } else if n >= 2 && line.slice(0, 2) == "**" {
+      // `**Heading**`, or a heading still streaming (`**Head`).
+      let inner = line.slice(2, n)
+      let m = inner.length()
+      Some(if m >= 2 && inner.slice(m - 2, m) == "**" { inner.slice(0, m - 2) } else if m >= 1 && inner.slice(m - 1, m) == "*" { inner.slice(0, m - 1) } else { inner })
+    } else {
+      None
+    }
+    match heading {
+      Some(h) => {
+        if para != "" {
+          body.push(para)
+          para = ""
+        }
+        flush(title, body)
+        title = h
+        body = []
+      }
+      None =>
+      if line == "" {
+        if para != "" {
+          body.push(para)
+          para = ""
+        }
+      } else {
+        para = if para == "" { line } else { para + " " + line }
+      }
+    }
+  }
+  if para != "" {
+    body.push(para)
+  }
+  flush(title, body)
+  out
+}
+
+/// The header's words for `status` after `seconds` (< 0: not measured).
+pub fn thinking_label(status : ArcThinking, seconds : Double) -> String {
+  match status {
+    Reasoning => "Thinking"
+    Thought => if seconds < 0.0 { "Thought process" } else { "Thought for " + whole_seconds(seconds) }
+    Halted => "Stopped after " + whole_seconds(seconds)
+    Interrupted => "Thinking interrupted"
+  }
+}
+
+/// Seconds as the block prints them: `7s`, `1m 12s`.
+pub fn whole_seconds(s : Double) -> String {
+  let n = arc_parts::dmax(s, 0.0).round().to_int()
+  if n < 60 { n.to_string() + "s" } else { (n / 60).to_string() + "m " + (n % 60).to_string() + "s" }
+}
+
+/// A reasoning block in `parent`.
+pub fn reasoning_block_node(
+  parent : view::View,
+  reasoning : () -> Array[ArcReasoningStep],
+  status : () -> ArcThinking,
+  seconds? : () -> Double,
+  model_name~ : () -> String = fn() -> String { "Model" },
+  model_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  open_by? : () -> Bool,
+  default_open~ : Bool = false,
+  on_open_change~ : (Bool) -> Unit = fn(_o : Bool) -> Unit { () },
+  on_stop? : () -> Unit,
+  on_retry? : () -> Unit,
+  error~ : () -> String = fn() -> String { "" },
+  plain~ : Bool = false,
+  clock~ : () -> Double = ui::wall_ms,
+  loc~ : String = "",
+) -> view::View {
+  let (is_open, set_open) = owned_state(open_by, default_open, on_open_change)
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let sm = arc_parts::tokens_now(root).scale.text_sm
+    let xs = arc_parts::tokens_now(root).scale.text_xs
+    let pad = if plain { 0.0 } else { 16.0 }
+    // The seconds: given, or measured from the moment it starts thinking.
+    let began = ui::ref_new(if signals::untracked(status) == Reasoning { signals::untracked(clock) } else { -1.0 })
+    let ended = signals::signal(-1.0)
+    root.reacts(status, fn(st : ArcThinking) -> Unit {
+      if st == Reasoning {
+        began.v = signals::untracked(clock)
+        ended.set(-1.0)
+      } else if began.v >= 0.0 && ended.untracked() < 0.0 {
+        ended.set((signals::untracked(clock) - began.v) / 1000.0)
+      }
+    }, at_start=false)
+    let now = ticking(root, fn() -> Bool { status() == Reasoning }, clock, step=1000.0)
+    let secs = fn() -> Double {
+      match seconds {
+        Some(f) => f()
+        None => if status() == Reasoning { if began.v >= 0.0 { (now() - began.v) / 1000.0 } else { 0.0 } } else { ended.get() }
+      }
+    }
+    let label = fn() -> String { thinking_label(status(), secs()) }
+    let all_text = fn() -> String {
+      let parts : Array[String] = []
+      for s in reasoning() {
+        if s.title != "" {
+          parts.push(s.title)
+        }
+        if s.text != "" {
+          parts.push(s.text)
+        }
+      }
+      parts.join("\n\n")
+    }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .min_width(view::Live::Is(Some(0.0)))
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Status, label=model_name() + " " + label())) }))
+    if !plain {
+      let _ = root
+      .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(root).scale.radius_control }))
+      .ground(view::Live::By(fn() -> Int64 { pal(root).surface }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(root).border) }))
+    }
+    // The top: a toggle under it all, the header and the live preview over it.
+    let _ = root.box(fn(top : view::View) -> Unit {
+      let _ = top.padding(view::Live::Is((0.0, 0.0, 0.0, if plain { 8.0 } else { 12.0 })))
+      let _ = headless::disclosure(top, label, is_open, fn(_v : view::View) -> Unit { set_open(!signals::untracked(is_open)) }, fn(v : view::View, d : headless::Disclosure) -> Unit {
+        let r = fn() -> Double { if plain { 8.0 } else { arc_tokens::tokens(v).scale.radius_control } }
+        let _ = v
+        .over(view::Live::Is(true))
+        .radius(view::Live::By(r))
+        .ground(view::Live::By(fn() -> Int64 {
+          if plain { 0L } else if d.pressed() { pal(v).surface_muted } else if d.hovered() { fade(pal(v).surface_muted, 0.7) } else { 0L }
+        }))
+        arc_parts::focus_outline(v, fn() -> Bool { d.focus_shown() }, r, inset=true)
+      })
+      let _ = top.box(fn(head : view::View) -> Unit {
+        let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0)).height(view::Live::Is(Some(if plain { 28.0 } else { 32.0 }))).padding(view::Live::Is((pad, if plain { 8.0 } else { 12.0 }, pad, 0.0)))
+        let _ = head.box(fn(m : view::View) -> Unit {
+          let _ = m.size(20.0, 20.0).center().shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+          let _ = glyph(m, model_mark, 18.0, fn() -> Int64 { if mark_ink != 0L { mark_ink } else { pal(m).foreground } }, stroke=2.2)
+        })
+        let _ = head.box(fn(l : view::View) -> Unit {
+          let _ = l.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).points(view::Live::Is(false))
+          l.switch_by(status, fn(w : view::View, st : ArcThinking) -> Unit {
+            let _ = w.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).min_width(view::Live::Is(Some(0.0)))
+            let came = arc_parts::fades_in(w, ms=160.0)
+            let _ = w.alpha(view::Live::By(came)).offset(view::Live::By(fn() -> (Double, Double) { if reduced_of(w) { (0.0, 0.0) } else { (0.0, 2.0 * (1.0 - came())) } }))
+            match st {
+              Reasoning => {
+                let _ = arc_text::text_shimmer_node(w, fn() -> String { "Thinking" }, size=sm, weight=400)
+                reserved_muted(w, fn() -> String { "00s" }, fn() -> String { whole_seconds(arc_parts::dmax(secs(), 0.0).floor()) }, sm)
+              }
+              Interrupted => {
+                let _ = glyph(w, "alert-circle", 16.0, fn() -> Int64 { pal(w).danger })
+                let _ = words(w, label, sm, fn() -> Int64 { pal(w).foreground }, max_lines=1)
+              }
+              _ => { let _ = words(w, label, sm, fn() -> Int64 { pal(w).text_secondary }, max_lines=1) }
+            }
+          })
+        })
+        // Stop or Retry, overflowing a 20 pt slot so the header never moves.
+        let _ = head.box(fn(a : view::View) -> Unit {
+          let _ = a.height(view::Live::Is(Some(20.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0))
+          a.switch_by(status, fn(x : view::View, st : ArcThinking) -> Unit {
+            let _ = x.height(view::Live::Is(Some(20.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+            if st == Reasoning {
+              match on_stop {
+                Some(f) => { let _ = chip_button(x, fn() -> String { "Stop" }, f, kind=Quiet, height=28.0, icon="stop-square", corner=10.0, small=true) }
+                None => ()
+              }
+            } else if st == Interrupted {
+              match on_retry {
+                Some(f) => { let _ = chip_button(x, fn() -> String { "Retry" }, f, kind=Outline, height=28.0, icon="refresh", corner=10.0, small=true) }
+                None => ()
+              }
+            }
+          })
+        })
+        let ch = glyph(head, "chevron-down", 16.0, fn() -> Int64 { pal(head).text_muted })
+        let _ = ch.points(view::Live::Is(false)).turn(view::Live::By(fn() -> Double { if is_open() { 3.141592653589793 } else { 0.0 } }))
+      })
+      // The live preview: the newest two lines while it thinks and is closed.
+      folding(top, fn() -> Bool { status() == Reasoning && !is_open() }, fn(live : view::View) -> Unit {
+        let _ = live.box(fn(clip : view::View) -> Unit {
+          let _ = clip
+          .height(view::Live::Is(Some(40.0)))
+          .margin(view::Live::Is((pad + 30.0, 4.0, pad, 0.0)))
+          .clips(view::Live::Is(true))
+          .lies_along(view::Live::Is(view::Lies::End))
+          .points(view::Live::Is(false))
+          // (short, it reads from the top; past two lines, its newest line stays in sight)
+          let _ = clip.box(fn(tail : view::View) -> Unit {
+            let _ = tail.min_height(view::Live::Is(Some(40.0))).shrink(view::Live::Is(0.0))
+            let _ = words(tail, fn() -> String {
+              let st = reasoning()
+              if st.length() == 0 { "" } else { st[st.length() - 1].text }
+            }, sm, fn() -> Int64 { pal(tail).text_muted }, wrap=true, line=20.0)
+          })
+        })
+      })
+    })
+    // The whole reasoning.
+    folding(root, is_open, fn(panel : view::View) -> Unit {
+      let _ = panel.padding(view::Live::Is((pad, 4.0, pad, if plain { 8.0 } else { 16.0 }))).gap(view::Live::Is(16.0))
+      let _ = panel.box(fn(steps : view::View) -> Unit {
+        let _ = steps.gap(view::Live::Is(16.0)).says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Group, label="Reasoning", value=if status() == Reasoning { "busy" } else { "" })) }))
+        steps.each(fn() -> Array[(Int, ArcReasoningStep)] {
+          let out : Array[(Int, ArcReasoningStep)] = []
+          for i, s in reasoning() {
+            out.push((i, s))
+          }
+          out
+        }, fn(k : (Int, ArcReasoningStep)) -> Int { k.0 }, fn(row : view::View, k : signals::Signal[(Int, ArcReasoningStep)]) -> Unit {
+          let came = arc_parts::fades_in(row, ms=140.0)
+          let last = fn() -> Bool { k.get().0 == reasoning().length() - 1 }
+          let _ = row.padding(view::Live::Is((30.0, 0.0, 0.0, 0.0))).gap(view::Live::Is(4.0)).alpha(view::Live::By(came))
+          // The rail: a dot by the heading and a line down to the next step.
+          let _ = row.box(fn(rail : view::View) -> Unit {
+            let _ = rail.over(view::Live::Is(true)).points(view::Live::Is(false)).lines(view::Live::By(fn() -> Array[paint::Line] {
+              let p = pal(rail)
+              let out = [paint::line(paint::arc(10.0, 10.0, 1.5, from=0.0, sweep=arc_parts::tau), width=3.0, color=p.text_muted)]
+              if !last() {
+                out.push(paint::line([(10.0, 18.0), (10.0, rail.laid_size().1 + 12.0)], width=1.0, color=p.border))
+              }
+              out
+            }))
+          })
+          row.show(fn() -> Bool { k.get().1.title != "" }, fn(h : view::View) -> Unit {
+            let _ = words(h, fn() -> String { k.get().1.title }, sm, fn() -> Int64 { pal(h).foreground }, weight=500, wrap=true, line=20.0)
+          })
+          let _ = words(row, fn() -> String { k.get().1.text }, sm, fn() -> Int64 { pal(row).text_secondary }, wrap=true, line=20.0)
+        })
+      })
+      panel.show(fn() -> Bool { status() == Interrupted && error() != "" }, fn(e : view::View) -> Unit {
+        let _ = e.padding(view::Live::Is((30.0, 0.0, 0.0, 0.0)))
+        let _ = words(e, error, sm, fn() -> Int64 { pal(e).danger }, wrap=true, line=20.0)
+      })
+      // The footer: how it ended, and the copy button.
+      let _ = mid_row(panel, 8.0, fn(foot : view::View) -> Unit {
+        let _ = foot.padding(view::Live::Is((30.0, 0.0, 0.0, 0.0)))
+        foot.switch_by(status, fn(ic : view::View, st : ArcThinking) -> Unit {
+          match st {
+            Reasoning => { let _ = arc_parts::spinner(ic, 14.0, fn() -> Int64 { pal(ic).text_muted }) }
+            Thought => { let _ = arc_parts::check_mark(ic, 14.0, fn() -> Int64 { pal(ic).success }, fn() -> Double { 1.0 }) }
+            Halted => { let _ = glyph(ic, "stop-square", 14.0, fn() -> Int64 { pal(ic).text_muted }) }
+            Interrupted => { let _ = glyph(ic, "alert-circle", 14.0, fn() -> Int64 { pal(ic).danger }) }
+          }
+        })
+        let _ = words(foot, fn() -> String {
+          match status() {
+            Reasoning => "Thinking"
+            Thought => "Done"
+            Halted => "Stopped"
+            Interrupted => if error() == "" { "Interrupted" } else { error() }
+          }
+        }, xs, fn() -> Int64 { pal(foot).text_secondary }, grow=true, max_lines=1)
+        let _ = arc_actions::copy_button_node(foot, all_text, label=fn() -> String { "Copy reasoning" }, icon_only=true, variant=arc_actions::ArcCopyVariant::Plain)
+      })
+    })
+  })
+}
+
+/// A muted count in a reserved width (the seconds beside "Thinking").
+fn reserved_muted(parent : view::View, widest : () -> String, text : () -> String, size : Double) -> Unit {
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let _ = b.width(view::Live::By(fn() -> Option[Double] { Some(arc_parts::text_w(widest(), size, weight=400) + 1.0) })).shrink(view::Live::Is(0.0))
+    let _ = words(b, text, size, fn() -> Int64 { pal(b).text_muted }, tabular=true)
+  })
+}
+
+/// `<ReasoningBlock reasoning="**Plan**\n..." status={.Thought} seconds={7.0} />`
+pub fn ReasoningBlock(
+  parent : view::View,
+  into reasoning~ : view::Live[String] = .Is(""),
+  reasoning_by? : () -> String,
+  steps? : Array[ArcReasoningStep],
+  into status~ : view::Live[ArcThinking] = .Is(.Thought),
+  status_by? : () -> ArcThinking,
+  seconds? : Double,
+  seconds_by? : () -> Double,
+  into model_name~ : view::Live[String] = .Is("Model"),
+  model_name_by? : () -> String,
+  model_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  open_by? : () -> Bool,
+  default_open~ : Bool = false,
+  on_open_change~ : (Bool) -> Unit = fn(_o : Bool) -> Unit { () },
+  on_stop? : () -> Unit,
+  on_retry? : () -> Unit,
+  into error~ : view::Live[String] = .Is(""),
+  error_by? : () -> String,
+  plain~ : Bool = false,
+  clock~ : () -> Double = ui::wall_ms,
+  loc~ : String = "",
+) -> view::View {
+  let text = arc_parts::live_getter(reasoning, reasoning_by)
+  reasoning_block_node(
+    parent,
+    match steps {
+      Some(xs) => fn() -> Array[ArcReasoningStep] { xs }
+      None => fn() -> Array[ArcReasoningStep] { parse_reasoning(text()) }
+    },
+    arc_parts::live_getter(status, status_by),
+    seconds?=match (seconds_by, seconds) {
+      (Some(f), _) => Some(f)
+      (None, Some(x)) => Some(fn() -> Double { x })
+      (None, None) => None
+    },
+    model_name=arc_parts::live_getter(model_name, model_name_by),
+    model_mark=model_mark,
+    mark_ink=mark_ink,
+    open_by?=open_by,
+    default_open=default_open,
+    on_open_change=on_open_change,
+    on_stop?=on_stop,
+    on_retry?=on_retry,
+    error=arc_parts::live_getter(error, error_by),
+    plain=plain,
+    clock=clock,
+    loc=loc,
+  )
+}

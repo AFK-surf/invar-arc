@@ -1,0 +1,645 @@
+// PiiRedaction: a guardrail card showing personal data redacted before a prompt reaches the model. Scan marks each
+// name, email, phone number and card (13–19 digits passing Luhn) in the message with its type, then swaps each for a
+// numbered placeholder such as [EMAIL_1] (a repeated value keeps its placeholder); a legend lists them, Show original
+// switches the view back, a flow line shows You → PII guard → the model. Send hands the safe prompt to `send`; the
+// reply comes back with its placeholders restored. Every step is said on one status line. The detector and the
+// redact / restore helpers are pure and usable on their own.
+
+import "arc_parts"
+import "arc_text"
+import "arc_tokens"
+import "headless"
+import "paint"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+/// A span of personal data found in a text: its type (`name`, `email`, `phone`, `card`) and where it is.
+#derive(Eq)
+pub struct ArcPiiMatch {
+  pub kind : String
+  pub start : Int
+  pub end : Int
+}
+
+/// A redacted entity: the match, its value and its placeholder.
+#derive(Eq)
+pub struct ArcPiiEntity {
+  pub kind : String
+  pub start : Int
+  pub end : Int
+  pub value : String
+  pub token : String
+}
+
+fn is_digit(c : Int) -> Bool {
+  c >= 48 && c <= 57
+}
+
+fn is_word(c : Int) -> Bool {
+  c >= 65 && c <= 90 || c >= 97 && c <= 122 || is_digit(c) || c == 46 || c == 95 || c == 45 || c == 43
+}
+
+/// Whether the digits of `s` pass the Luhn check.
+pub fn luhn_ok(s : String) -> Bool {
+  let ds : Array[Int] = []
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if is_digit(c) {
+      ds.push(c - 48)
+    }
+  }
+  if ds.length() < 13 || ds.length() > 19 {
+    return false
+  }
+  let mut sum = 0
+  for k in 0..<ds.length() {
+    let d = ds[ds.length() - 1 - k]
+    sum = sum + if k % 2 == 1 {
+      let x = d * 2
+      if x > 9 { x - 9 } else { x }
+    } else {
+      d
+    }
+  }
+  sum % 10 == 0
+}
+
+/// Every name, email, phone number and card in `text`, in order and not overlapping. `names`: names always flagged
+/// (also found after "I'm", "this is" and "my name is").
+pub fn detect_pii(text : String, names~ : Array[String] = []) -> Array[ArcPiiMatch] {
+  let n = text.length()
+  let found : Array[ArcPiiMatch] = []
+  let taken = fn(a : Int, b : Int) -> Bool {
+    for m in found {
+      if a < m.end && b > m.start {
+        return true
+      }
+    }
+    false
+  }
+  // Emails.
+  for i in 0..<n {
+    if text.code_unit_at(i) == 64 {
+      let mut a = i
+      while a > 0 && is_word(text.code_unit_at(a - 1)) {
+        a = a - 1
+      }
+      let mut b = i + 1
+      while b < n && is_word(text.code_unit_at(b)) {
+        b = b + 1
+      }
+      // (a trailing full stop ends the sentence, not the address)
+      while b > i + 1 && text.code_unit_at(b - 1) == 46 {
+        b = b - 1
+      }
+      if a < i && b > i + 3 && text.slice(i + 1, b).contains(".") && !taken(a, b) {
+        found.push(ArcPiiMatch::{ kind: "email", start: a, end: b })
+      }
+    }
+  }
+  // Digit runs (spaces, dashes, dots, brackets and a leading + inside): cards, then phones.
+  let mut i = 0
+  while i < n {
+    let c = text.code_unit_at(i)
+    if is_digit(c) || c == 43 && i + 1 < n && is_digit(text.code_unit_at(i + 1)) {
+      let mut j = i
+      let mut digits = 0
+      let mut last_digit = i
+      while j < n {
+        let d = text.code_unit_at(j)
+        if is_digit(d) {
+          digits = digits + 1
+          last_digit = j
+        } else if !(d == 32 || d == 45 || d == 46 || d == 40 || d == 41 || d == 43) {
+          break
+        } else if d == 46 && (j + 1 >= n || !is_digit(text.code_unit_at(j + 1))) {
+          break
+        }
+        j = j + 1
+      }
+      let end = last_digit + 1
+      let s = text.slice(i, end)
+      if !taken(i, end) {
+        if digits >= 13 && digits <= 19 && luhn_ok(s) {
+          found.push(ArcPiiMatch::{ kind: "card", start: i, end })
+        } else if digits >= 7 && digits <= 15 && !s.contains(".") {
+          found.push(ArcPiiMatch::{ kind: "phone", start: i, end })
+        }
+      }
+      i = end
+    } else {
+      i = i + 1
+    }
+  }
+  // Names given, and names after an introduction.
+  let all_names : Array[String] = []
+  for nm in names {
+    all_names.push(nm)
+  }
+  for intro in ["I'm ", "this is ", "This is ", "my name is ", "My name is "] {
+    let mut from = 0
+    while from < n {
+      let rest = text.slice(from, n)
+      match index_of(rest, intro) {
+        Some(k) => {
+          let at = from + k + intro.length()
+          // up to two capitalised words
+          let mut e = at
+          let mut words_n = 0
+          while words_n < 2 && e < n && text.code_unit_at(e) >= 65 && text.code_unit_at(e) <= 90 {
+            let mut w = e
+            while w < n && (text.code_unit_at(w) >= 97 && text.code_unit_at(w) <= 122 || text.code_unit_at(w) >= 65 && text.code_unit_at(w) <= 90) {
+              w = w + 1
+            }
+            e = w
+            words_n = words_n + 1
+            if e < n && text.code_unit_at(e) == 32 && e + 1 < n && text.code_unit_at(e + 1) >= 65 && text.code_unit_at(e + 1) <= 90 {
+              e = e + 1
+            } else {
+              break
+            }
+          }
+          if words_n > 0 {
+            let nm = text.slice(at, e).trim(" ").to_string()
+            if !all_names.contains(nm) {
+              all_names.push(nm)
+            }
+          }
+          from = at
+        }
+        None => from = n
+      }
+    }
+  }
+  for nm in all_names {
+    if nm == "" {
+      continue
+    }
+    let mut from = 0
+    while from < n {
+      match index_of(text.slice(from, n), nm) {
+        Some(k) => {
+          let a = from + k
+          let b = a + nm.length()
+          if !taken(a, b) {
+            found.push(ArcPiiMatch::{ kind: "name", start: a, end: b })
+          }
+          from = b
+        }
+        None => from = n
+      }
+    }
+  }
+  // In order.
+  let out : Array[ArcPiiMatch] = []
+  let mut left = found
+  while left.length() > 0 {
+    let mut best = 0
+    for k, m in left {
+      if m.start < left[best].start {
+        best = k
+      }
+    }
+    out.push(left[best])
+    let next : Array[ArcPiiMatch] = []
+    for k, m in left {
+      if k != best {
+        next.push(m)
+      }
+    }
+    left = next
+  }
+  out
+}
+
+/// `text` with each match swapped for its placeholder (`[EMAIL_1]`; one value, one placeholder), and the entities.
+pub fn redact_pii(text : String, matches : Array[ArcPiiMatch]) -> (String, Array[ArcPiiEntity]) {
+  let ents : Array[ArcPiiEntity] = []
+  let counts : Array[(String, Int)] = []
+  let sb = StringBuilder::new()
+  let mut at = 0
+  for m in matches {
+    sb.write_string(text.slice(at, m.start))
+    let value = text.slice(m.start, m.end)
+    let mut token = ""
+    for e in ents {
+      if e.value == value && e.kind == m.kind {
+        token = e.token
+      }
+    }
+    if token == "" {
+      let mut k = 1
+      let out : Array[(String, Int)] = []
+      for c in counts {
+        if c.0 == m.kind {
+          k = c.1 + 1
+        } else {
+          out.push(c)
+        }
+      }
+      out.push((m.kind, k))
+      counts.clear()
+      for c in out {
+        counts.push(c)
+      }
+      token = "[" + (match m.kind {
+        "name" => "NAME"
+        "email" => "EMAIL"
+        "phone" => "PHONE"
+        _ => "CARD"
+      }) + "_" + k.to_string() + "]"
+    }
+    ents.push(ArcPiiEntity::{ kind: m.kind, start: m.start, end: m.end, value, token })
+    sb.write_string(token)
+    at = m.end
+  }
+  sb.write_string(text.slice(at, text.length()))
+  (sb.to_string(), ents)
+}
+
+/// `reply` with its placeholders put back.
+pub fn restore_pii(reply : String, entities : Array[ArcPiiEntity]) -> String {
+  let mut s = reply
+  for e in entities {
+    s = s.replace(e.token, e.value)
+  }
+  s
+}
+
+/// Where a redaction stands.
+#derive(Eq)
+pub enum ArcPiiPhase {
+  Unscanned
+  Scanning
+  Redacted
+  Sending
+  Restored
+  SendFailed
+}
+
+/// What a model answers to the safe prompt: its reply (placeholders kept), or a failure.
+pub struct ArcModelReply {
+  on_reply : (String) -> Unit
+  on_fail : (String) -> Unit
+}
+
+/// The model's reply.
+pub fn ArcModelReply::reply(self : ArcModelReply, s : String) -> Unit {
+  (self.on_reply)(s)
+}
+
+/// It failed.
+pub fn ArcModelReply::fail(self : ArcModelReply, why : String) -> Unit {
+  (self.on_fail)(why)
+}
+
+fn kind_label(k : String) -> String {
+  match k {
+    "name" => "Name"
+    "email" => "Email"
+    "phone" => "Phone"
+    _ => "Card"
+  }
+}
+
+fn kind_icon(k : String) -> String {
+  match k {
+    "name" => "user"
+    "email" => "at-sign"
+    "phone" => "phone"
+    _ => "credit-card"
+  }
+}
+
+fn pii_ink(p : arc_tokens::ArcPalette, k : String) -> Int64 {
+  match k {
+    "name" => p.tone_sky
+    "email" => p.tone_violet
+    "phone" => p.tone_amber
+    _ => p.tone_teal
+  }
+}
+
+/// A PII redaction card in `parent`.
+pub fn pii_redaction_node(
+  parent : view::View,
+  default_message~ : String = "",
+  editable~ : Bool = true,
+  names~ : Array[String] = [],
+  send? : (String, ArcModelReply) -> Unit,
+  model_name~ : String = "Model",
+  model_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  default_show_original~ : Bool = false,
+  on_show_original_change~ : (Bool) -> Unit = fn(_b : Bool) -> Unit { () },
+  on_redact~ : (String, Array[ArcPiiEntity]) -> Unit = fn(_p : String, _e : Array[ArcPiiEntity]) -> Unit { () },
+  on_reply~ : (String, String) -> Unit = fn(_r : String, _s : String) -> Unit { () },
+  on_phase_change~ : (ArcPiiPhase) -> Unit = fn(_p : ArcPiiPhase) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let field = ui::Field::new(text=default_message)
+  let phase = signals::signal(ArcPiiPhase::Unscanned)
+  let entities : signals::Signal[Array[ArcPiiEntity]] = signals::signal([])
+  let prompt = signals::signal("")
+  let reply = signals::signal("")
+  let failure = signals::signal("")
+  let original = signals::signal(default_show_original)
+  let epoch = ui::ref_new(0)
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let sm = arc_parts::tokens_now(root).scale.text_sm
+    let xs = arc_parts::tokens_now(root).scale.text_xs
+    let due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let _ = root.owns(fn() -> Unit { (due.v)() })
+    let set_phase = fn(p : ArcPiiPhase) -> Unit {
+      phase.set(p)
+      on_phase_change(p)
+    }
+    let scan = fn() -> Unit {
+      (due.v)()
+      set_phase(Scanning)
+      reply.set("")
+      due.v = after(root, 700.0, fn() -> Unit {
+        let text = field.text()
+        let (p, es) = redact_pii(text, detect_pii(text, names~))
+        prompt.set(p)
+        entities.set(es)
+        set_phase(Redacted)
+        on_redact(p, es)
+      })
+    }
+    let go = fn() -> Unit {
+      epoch.v = epoch.v + 1
+      let mine = epoch.v
+      set_phase(Sending)
+      let r = ArcModelReply::{
+        on_reply: fn(raw : String) -> Unit {
+          if epoch.v == mine {
+            let restored = restore_pii(raw, entities.untracked())
+            reply.set(restored)
+            set_phase(Restored)
+            on_reply(raw, restored)
+          }
+        },
+        on_fail: fn(why : String) -> Unit {
+          if epoch.v == mine {
+            failure.set(why)
+            set_phase(SendFailed)
+          }
+        },
+      }
+      match send {
+        Some(f) => f(prompt.untracked(), r)
+        None => {
+          // The stand-in reply: it greets the first name and confirms on the first contact, placeholders kept.
+          let es = entities.untracked()
+          let mut nm = ""
+          let mut contact = ""
+          for e in es {
+            if e.kind == "name" && nm == "" {
+              nm = e.token
+            }
+            if (e.kind == "email" || e.kind == "phone") && contact == "" {
+              contact = e.token
+            }
+          }
+          let raw = "Thanks" + (if nm == "" { "" } else { " " + nm }) + ". I've refunded the duplicate charge" + (if contact == "" { "." } else { " and sent the receipt to " + contact + "." })
+          due.v = after(root, 1200.0, fn() -> Unit { r.reply(raw) })
+        }
+      }
+    }
+    let stop = fn() -> Unit {
+      (due.v)()
+      epoch.v = epoch.v + 1
+      set_phase(Redacted)
+    }
+    let reset = fn() -> Unit {
+      (due.v)()
+      epoch.v = epoch.v + 1
+      entities.set([])
+      reply.set("")
+      set_phase(Unscanned)
+    }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .gap(view::Live::Is(14.0))
+    .padding(view::Live::Is((16.0, 14.0, 16.0, 22.0)))
+    .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(root).scale.radius_surface }))
+    .ground(view::Live::By(fn() -> Int64 { pal(root).surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(root).border) }))
+    .says(view::Live::Is(Some(view::said(view::Role::Region, label="Personal data check"))))
+    let redacted = fn() -> Bool {
+      let p = phase.get()
+      p != Unscanned && p != Scanning
+    }
+    // Header.
+    let _ = mid_row(root, 8.0, fn(h : view::View) -> Unit {
+      let _ = words(h, fn() -> String { if redacted() && !original.get() { "Safe prompt" } else { "Message" } }, sm, fn() -> Int64 { pal(h).text_secondary }, grow=true)
+      h.show(redacted, fn(sw : view::View) -> Unit {
+        let _ = switch_row(sw, fn() -> String { "Show original" }, fn() -> Bool { original.get() }, fn(on : Bool) -> Unit {
+          original.set(on)
+          on_show_original_change(on)
+        })
+      })
+    })
+    // The message: a field before a scan, then the text with its marks or its placeholders.
+    let _ = root.box(fn(box : view::View) -> Unit {
+      let _ = box.padding(view::Live::Is((14.0, 10.0, 14.0, 10.0))).radius(view::Live::Is(16.0)).ground(view::Live::By(fn() -> Int64 { pal(box).surface_muted }))
+      box.switch_by(fn() -> Bool { phase.get() == Unscanned && editable }, fn(m : view::View, edit : Bool) -> Unit {
+        if edit {
+          let f = ui::field(m, field, font_size=sm + 0.5, line=(sm + 0.5) * 1.75, min_lines=3, max_lines=8, label="Message to check", colors_by=fn() -> (Int64, Int64, Int64) {
+            let p = pal(m)
+            (p.foreground, p.text_muted, p.accent)
+          })
+          let _ = f
+          let _ = m.on_key(fn(k : view::Key) -> Bool {
+            if field.focused() && k.code == ui::key_enter && (k.mods & (ui::mod_cmd | ui::mod_ctrl)) != 0 {
+              scan()
+              true
+            } else {
+              false
+            }
+          })
+        } else {
+          let _ = m.words_runs(view::Live::By(fn() -> Array[text::Run] {
+            let p = pal(m)
+            let txt = field.text()
+            let es = entities.get()
+            let show_tokens = redacted() && !original.get()
+            let out : Array[text::Run] = []
+            let mut at = 0
+            let ms = if phase.get() == Scanning {
+              let found : Array[ArcPiiEntity] = []
+              for mt in detect_pii(txt, names~) {
+                found.push(ArcPiiEntity::{ kind: mt.kind, start: mt.start, end: mt.end, value: txt.slice(mt.start, mt.end), token: "" })
+              }
+              found
+            } else {
+              es
+            }
+            for e in ms {
+              if e.start > at {
+                out.push(text::span(txt.slice(at, e.start), color=p.foreground))
+              }
+              let ink = pii_ink(p, e.kind)
+              if show_tokens {
+                out.push(text::span(e.token, mono=true, scale=0.92, color=arc_tokens::mix(ink, 0.8, p.foreground), bg=arc_tokens::mix(ink, 0.16, p.surface)))
+              } else {
+                out.push(text::span(e.value, color=p.foreground, bg=arc_tokens::mix(ink, 0.18, p.surface)))
+              }
+              at = e.end
+            }
+            if at < txt.length() {
+              out.push(text::span(txt.slice(at, txt.length()), color=p.foreground))
+            }
+            out
+          }), look=view::WordsLook::of(sm + 0.5, line=(sm + 0.5) * 1.75, wrap=true, tracking=view::Spacing::Points(-0.13)))
+          .fills_across(view::Live::Is(true))
+          .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Text, label=if redacted() && !original.get() { prompt.get() } else { field.text() })) }))
+        }
+      })
+    })
+    // The legend of what was found.
+    root.show(fn() -> Bool { entities.get().length() > 0 && redacted() }, fn(lg : view::View) -> Unit {
+      let _ = lg.row(view::Live::Is(true)).wraps(view::Live::Is(Some(10.0))).says(view::Live::Is(Some(view::said(view::Role::Group, label="Redacted"))))
+      lg.each(fn() -> Array[ArcPiiEntity] {
+        let out : Array[ArcPiiEntity] = []
+        for e in entities.get() {
+          let mut seen = false
+          for o in out {
+            if o.token == e.token {
+              seen = true
+            }
+          }
+          if !seen {
+            out.push(e)
+          }
+        }
+        out
+      }, fn(e : ArcPiiEntity) -> String { e.token }, fn(cell : view::View, e : signals::Signal[ArcPiiEntity]) -> Unit {
+        let _ = cell.width_share(view::Live::Is(0.5)).row(view::Live::Is(true)).gap(view::Live::Is(8.0))
+        let k = signals::untracked(fn() -> String { e.get().kind })
+        let _ = glyph(cell, kind_icon(k), 14.0, fn() -> Int64 { pii_ink(pal(cell), k) })
+        let _ = col(cell, 2.0, fn(c : view::View) -> Unit {
+          let _ = words(c, fn() -> String { kind_label(k) }, sm, fn() -> Int64 { pal(c).foreground })
+          let _ = words(c, fn() -> String { if original.get() { e.get().value } else { e.get().token } }, xs + 0.5, fn() -> Int64 { arc_tokens::mix(pii_ink(pal(c), k), 0.8, pal(c).foreground) }, mono=true)
+        })
+      }, along_row=true)
+    })
+    // The flow: you, the guard, the model.
+    let _ = mid_row(root, 8.0, fn(fl : view::View) -> Unit {
+      let node = fn(icon : String, ink : (view::View) -> Int64, label : String) -> Unit {
+        let _ = mid_row(fl, 6.0, fn(n : view::View) -> Unit {
+          let _ = glyph(n, icon, 16.0, fn() -> Int64 { ink(n) })
+          let _ = words(n, fn() -> String { label }, sm, fn() -> Int64 { pal(n).text_secondary })
+        })
+      }
+      let link = fn(lit : () -> Bool) -> Unit {
+        let _ = fl.box(fn(l : view::View) -> Unit {
+          let _ = l.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(1.0))).ground(view::Live::By(fn() -> Int64 { if lit() { pal(l).foreground } else { pal(l).border } }))
+        })
+      }
+      node("user", fn(v : view::View) -> Int64 { pal(v).text_secondary }, "You")
+      link(redacted)
+      node("shield", fn(v : view::View) -> Int64 { pal(v).success }, "PII guard")
+      link(fn() -> Bool { phase.get() == Sending || phase.get() == Restored })
+      node(model_mark, fn(v : view::View) -> Int64 { if mark_ink != 0L { mark_ink } else { pal(v).foreground } }, model_name)
+    })
+    // The reply.
+    let _ = col(root, 8.0, fn(rp : view::View) -> Unit {
+      let _ = mid_row(rp, 8.0, fn(h : view::View) -> Unit {
+        let _ = glyph(h, model_mark, 16.0, fn() -> Int64 { if mark_ink != 0L { mark_ink } else { pal(h).foreground } })
+        let _ = words(h, fn() -> String { "Reply from " + model_name }, sm, fn() -> Int64 { pal(h).text_secondary })
+      })
+      let _ = rp.box(fn(b : view::View) -> Unit {
+        let _ = b.min_height(view::Live::Is(Some(66.0))).padding(view::Live::Is((14.0, 10.0, 14.0, 10.0))).radius(view::Live::Is(16.0)).ground(view::Live::By(fn() -> Int64 { pal(b).surface_muted }))
+        b.switch_by(fn() -> ArcPiiPhase { phase.get() }, fn(t : view::View, p : ArcPiiPhase) -> Unit {
+          match p {
+            Sending => { let _ = arc_text::text_shimmer_node(t, fn() -> String { "Waiting for the reply" }, size=sm, weight=400) }
+            Restored => { let _ = words(t, fn() -> String { reply.get() }, sm + 0.5, fn() -> Int64 { pal(t).foreground }, wrap=true, line=(sm + 0.5) * 1.6) }
+            SendFailed => { let _ = words(t, fn() -> String { failure.get() }, sm, fn() -> Int64 { pal(t).danger }, wrap=true) }
+            _ => { let _ = words(t, fn() -> String { "The reply shows here, with your details put back." }, sm, fn() -> Int64 { pal(t).text_muted }, wrap=true) }
+          }
+        })
+      })
+    })
+    hairline(root, subtle=true)
+    // Status and the action.
+    let _ = mid_row(root, 8.0, fn(foot : view::View) -> Unit {
+      let _ = foot.says(view::Live::By(fn() -> Option[view::Said] {
+        Some(view::said(view::Role::Status, label=match phase.get() {
+          Unscanned => "Ready to check"
+          Scanning => "Looking for personal data"
+          Redacted => entities.get().length().to_string() + " details redacted"
+          Sending => "Sending the safe prompt"
+          Restored => "Reply restored with your details"
+          SendFailed => "The reply failed"
+        }))
+      }))
+      foot.switch_by(fn() -> ArcPiiPhase { phase.get() }, fn(ic : view::View, p : ArcPiiPhase) -> Unit {
+        let _ = ic.size(16.0, 16.0).center()
+        match p {
+          Scanning | Sending => { let _ = arc_parts::spinner(ic, 14.0, fn() -> Int64 { pal(ic).text_muted }) }
+          Redacted | Restored => { let _ = glyph(ic, "shield", 14.0, fn() -> Int64 { pal(ic).success }) }
+          SendFailed => { let _ = glyph(ic, "alert-circle", 14.0, fn() -> Int64 { pal(ic).danger }) }
+          Unscanned => { let _ = glyph(ic, "info", 14.0, fn() -> Int64 { pal(ic).text_muted }) }
+        }
+      })
+      let _ = words(foot, fn() -> String {
+        match phase.get() {
+          Unscanned => "Ready to check"
+          Scanning => "Looking for personal data"
+          Redacted => entities.get().length().to_string() + " details redacted"
+          Sending => "Sending the safe prompt"
+          Restored => "Reply restored with your details"
+          SendFailed => "The reply failed"
+        }
+      }, sm, fn() -> Int64 { pal(foot).text_secondary }, grow=true, max_lines=1)
+      foot.switch_by(fn() -> ArcPiiPhase { phase.get() }, fn(a : view::View, p : ArcPiiPhase) -> Unit {
+        match p {
+          Unscanned => { let _ = chip_button(a, fn() -> String { "Scan" }, scan, kind=Solid, icon="shield", corner=12.0) }
+          Scanning => ()
+          Redacted => { let _ = chip_button(a, fn() -> String { "Send" }, go, kind=Solid, icon="send", corner=12.0) }
+          Sending => { let _ = chip_button(a, fn() -> String { "Stop" }, stop, kind=Outline, icon="stop-square", corner=12.0) }
+          Restored | SendFailed => { let _ = chip_button(a, fn() -> String { "Start over" }, reset, kind=Outline, icon="rotate-ccw", corner=12.0) }
+        }
+      })
+    })
+  })
+}
+
+/// `<PiiRedaction default_message="Hi, this is Sofia Ramirez..." names={["Sofia Ramirez"]} />`
+pub fn PiiRedaction(
+  parent : view::View,
+  default_message~ : String = "",
+  editable~ : Bool = true,
+  names~ : Array[String] = [],
+  send? : (String, ArcModelReply) -> Unit,
+  model_name~ : String = "Model",
+  model_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  default_show_original~ : Bool = false,
+  on_show_original_change~ : (Bool) -> Unit = fn(_b : Bool) -> Unit { () },
+  on_redact~ : (String, Array[ArcPiiEntity]) -> Unit = fn(_p : String, _e : Array[ArcPiiEntity]) -> Unit { () },
+  on_reply~ : (String, String) -> Unit = fn(_r : String, _s : String) -> Unit { () },
+  on_phase_change~ : (ArcPiiPhase) -> Unit = fn(_p : ArcPiiPhase) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  pii_redaction_node(
+    parent,
+    default_message=default_message,
+    editable=editable,
+    names=names,
+    send?=send,
+    model_name=model_name,
+    model_mark=model_mark,
+    mark_ink=mark_ink,
+    default_show_original=default_show_original,
+    on_show_original_change=on_show_original_change,
+    on_redact=on_redact,
+    on_reply=on_reply,
+    on_phase_change=on_phase_change,
+    loc=loc,
+  )
+}
