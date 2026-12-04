@@ -24,8 +24,10 @@ changing a component.
   node without tracking it fails Invar's `STRICT_READ_UNTRACKED` gate: read it inside a binding or untracked.
 - **Room and focus.** Pointer targets are at least 36 pt (draw a smaller visual inside a transparent hit area).
   Keyboard focus draws the outline (`focus_outline`, keyboard focus only, never on a pointer press); controls inside a
-  clipping container use `inset=true`. Hosts report key presses and auto-repeats, not releases: holds follow the
-  repeat gap (`01_hold.pion`).
+  clipping container use `inset=true`. Hosts report key presses, their auto-repeats and their releases: a hold or a
+  pressed look follows its key from down to up with `ui::on_key_up` (paired by the host to the node that took the
+  press; `Tester::key_release` in tests), ignores the repeats in between, and lets go when the focus leaves
+  (`01_hold.pion`); never guess a release from gaps between repeats.
 - **Keys stay with their control.** A key is asked of every node that takes keys, topmost first, whatever holds the
   focus: every `View::on_key` / `on_key_first` handler first returns `false` unless `arc_parts::focus_in(node)` (read
   untracked) or an explicit active state of its own (an open menu, a pending question) says the key is its. Add a
@@ -34,7 +36,9 @@ changing a component.
   `mod_cmd` (8); the `key_in_*` bits belong to a key catcher's `ui::KeyIn` only (there `key_in_shift` is 8).
 - **Motion.** Presses scale to the tokens' `press_scale` on the snappy spring; widths that follow new content spring
   (morph growing, smooth shrinking); labels fade in. Reduced motion (`tokens.motion.reduced`) turns springs into
-  snaps; fades and progress still show.
+  snaps; fades and progress still show. Depth is real 3D: `ui::perspective_3d` for a subtree that leans or turns (flat
+  at rest, drawn in place), `ui::perspective_strips` for a mesh cut from a texture (a `ui::capture_frame_snapshot` of
+  the frame as it was); a transition that keeps the old page on screen uses that snapshot, never a painted stand-in.
 
 ## 2. Gates (all must pass before a PR)
 

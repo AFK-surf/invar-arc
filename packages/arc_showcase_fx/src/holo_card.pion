@@ -1,0 +1,472 @@
+// HoloCard: a collectible card that leans toward the pointer in real 3D (`ui::perspective_3d`: the whole card, its face
+// and the light on it drawn into one GPU layer and laid on the screen as one perspective-correct quad) with a
+// holographic foil, a glitter layer and a glare that follow the angle; with a back, a click or Enter / Space spins it
+// half a turn toward the side pressed to show the other face.
+//
+// The card keeps a 5:7 ratio inside at most `width` points (300 by default) and clips its faces to 22 pt corners with a
+// faint light rim. The lean follows the pointer (or a finger dragged over it) on a lightly underdamped spring, at most
+// `max_tilt` degrees, and the light (where the glare is brightest and the glitter sparkles) trails on a softer one; the
+// foil shifts its hue and slides with the angle; the glitter drifts against the lean; a floating shadow under the card
+// moves opposite it; the card lifts 12 pt toward the viewer while the pointer is over it. Each flip adds half a turn on
+// a spring with a little bounce and the foil sweeps across mid spin. At rest the card is flat and is drawn in place with
+// no layer at all. Reduced motion removes the tilt, the spin and the glitter: one face fades out and the other in (words
+// never fade over words). With no back it is
+// a tilt-only card, not a button. `intensity` (0 … 1) scales the foil, glitter and glare. `gyroscope` is kept for the
+// specification's surface: no host reports device tilt to a view, so touch screens tilt by the finger instead.
+
+import "arc_fx"
+import "arc_parts"
+import "arc_tokens"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// The corner radius of a holo card's faces.
+pub let holo_radius : Double = 22.0
+
+/// The camera distance a holo card is seen from (pt).
+pub let holo_perspective : Double = 900.0
+
+/// How far a hovered card comes toward the viewer (pt).
+pub let holo_lift : Double = 12.0
+
+/// The glitter tile: (x, y, r) of each speck in a 120 pt square.
+let glitter_tile : Array[(Double, Double, Double)] = [
+  (7.0, 12.0, 0.8), (31.0, 5.0, 0.6), (52.0, 22.0, 1.0), (88.0, 9.0, 0.7), (109.0, 31.0, 0.9), (18.0, 44.0, 0.6),
+  (44.0, 58.0, 0.8), (71.0, 41.0, 0.6), (96.0, 63.0, 1.0), (9.0, 79.0, 0.9), (36.0, 92.0, 0.6), (62.0, 81.0, 0.8),
+  (82.0, 101.0, 0.6), (113.0, 88.0, 0.8), (24.0, 113.0, 0.7), (57.0, 111.0, 0.9), (100.0, 116.0, 0.6), (76.0, 70.0, 0.5),
+]
+
+/// The rotation a card spun `spin` radians and leaning `ry` radians is drawn at, and whether its back shows: the face
+/// toward the viewer is drawn unmirrored at the angle left once the half turns are taken out.
+pub fn holo_face_angle(spin : Double, ry : Double) -> (Double, Bool) {
+  let a = wrap_pi(spin + ry)
+  let half = arc_parts::tau * 0.25
+  if a.abs() > half {
+    (a - sign_of(a) * arc_parts::tau * 0.5, true)
+  } else {
+    (a, false)
+  }
+}
+
+/// The card's shine (0.35 at rest, up to 1 at full lean) for a lean of `tx`, `ty` (shares of the most, -1 … 1).
+pub fn holo_shine(tx : Double, ty : Double) -> Double {
+  let m = arc_parts::dmin((tx * tx + ty * ty).sqrt(), 1.0)
+  0.35 + 0.65 * m
+}
+
+/// A holo card in `parent`: `front` draws the face (filling the card), `back` (if any) the other side.
+pub fn holo_card_node(
+  parent : view::View,
+  front : (view::View) -> Unit,
+  back? : (view::View) -> Unit,
+  flipped? : () -> Bool,
+  default_flipped~ : Bool = false,
+  on_flipped_change~ : (Bool) -> Unit = fn(_f : Bool) -> Unit { () },
+  max_tilt~ : () -> Double = fn() -> Double { 14.0 },
+  intensity~ : () -> Double = fn() -> Double { 1.0 },
+  gyroscope~ : Bool = true,
+  label~ : () -> String = fn() -> String { "" },
+  width~ : Double = 300.0,
+  loc~ : String = "",
+) -> view::View {
+  let _ = gyroscope
+  let has_back = back is Some(_)
+  let (is_flipped, set_flipped) = arc_parts::owned_state(flipped, default_flipped, on_flipped_change)
+  // The lean (shares of `max_tilt`, -1 … 1), the light (shares of the card, 0 … 1), the spin (radians: whole half
+  // turns at rest), the hover lift (0 … 1) and the reduced-motion cross fade (0 front … 1 back).
+  let tilt_x = motion::NodeWay::new(0.0)
+  let tilt_y = motion::NodeWay::new(0.0)
+  let light_x = motion::NodeWay::new(0.5)
+  let light_y = motion::NodeWay::new(0.5)
+  let spin = motion::NodeWay::new(if signals::untracked(is_flipped) { arc_parts::tau * 0.5 } else { 0.0 })
+  let lift = motion::NodeWay::new(0.0)
+  let fade = motion::NodeWay::new(if signals::untracked(is_flipped) { 1.0 } else { 0.0 })
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let m_now = fn() -> arc_tokens::ArcMotion { arc_parts::tokens_now(root).motion }
+    let tilt_spring = motion::motion_spring(0.45, bounce=0.18)
+    let light_spring = motion::motion_spring(0.7, bounce=0.0)
+    let size = fn() -> (Double, Double) { arc_fx::laid(root) }
+    let _ = root
+    .width(view::Live::Is(Some(width)))
+    .max_width(view::Live::Is(Some(width)))
+    .shrink(view::Live::Is(1.0))
+    .height(view::Live::By(fn() -> Option[Double] {
+      let (w, _) = size()
+      Some((if w > 0.0 { w } else { width }) * 1.4)
+    }))
+    .says(
+      view::Live::By(fn() -> Option[view::Said] {
+        if has_back {
+          Some(view::said(view::Role::Button, label=label(), description="Flip card", pressed=is_flipped()))
+        } else {
+          Some(view::said(view::Role::Group, label=label()))
+        }
+      }),
+    )
+    if has_back {
+      let _ = root.focusable(view::Live::Is(true), keys=0).presses(view::Live::Is(true))
+    }
+    // Lean toward a point (x, y) in the card; let go of it.
+    let lean_to = fn(x : Double, y : Double) -> Unit {
+      let m = m_now()
+      if m.reduced {
+        return
+      }
+      let (w, h) = signals::untracked(size)
+      if w <= 0.0 || h <= 0.0 {
+        return
+      }
+      let nx = arc_parts::clampd(x / w, 0.0, 1.0)
+      let ny = arc_parts::clampd(y / h, 0.0, 1.0)
+      tilt_y.go(root, (nx - 0.5) * 2.0, tilt_spring)
+      tilt_x.go(root, (0.5 - ny) * 2.0, tilt_spring)
+      light_x.go(root, nx, light_spring)
+      light_y.go(root, ny, light_spring)
+      lift.go(root, 1.0, m.smooth)
+    }
+    let rest = fn() -> Unit {
+      let m = m_now()
+      tilt_x.go(root, 0.0, tilt_spring)
+      tilt_y.go(root, 0.0, tilt_spring)
+      light_x.go(root, 0.5, light_spring)
+      light_y.go(root, 0.5, light_spring)
+      lift.go(root, 0.0, m.smooth)
+    }
+    let _ = root.on_pointer_moved(fn() -> Unit {
+      match root.pointer_here() {
+        Some((x, y)) => lean_to(x, y)
+        None => ()
+      }
+    })
+    root.reacts(fn() -> Bool { root.pointed() }, fn(p : Bool) -> Unit {
+      if !p {
+        rest()
+      }
+    }, at_start=false)
+    // Flip half a turn toward the side pressed (`dir` 1: the right edge goes away).
+    let flip = fn(dir : Double) -> Unit {
+      if !has_back {
+        return
+      }
+      let next = !signals::untracked(is_flipped)
+      let m = m_now()
+      let spin_was = spin.target()
+      let fade_was = fade.target()
+      if m.reduced {
+        fade.go(root, if next { 1.0 } else { 0.0 }, motion::tween(m.fast_ms * 1.5, ease=ui::Ease::InOut))
+        spin.put(if next { arc_parts::tau * 0.5 } else { 0.0 })
+      } else {
+        let half = arc_parts::tau * 0.5
+        let to = (spin.target() / half).round() * half + dir * half
+        spin.go(root, to, motion::motion_spring(0.8, bounce=0.22))
+        fade.put(if next { 1.0 } else { 0.0 })
+      }
+      set_flipped(next)
+      // Controlled and not taken up: the card turns back to the face the owner keeps.
+      if signals::untracked(is_flipped) != next {
+        if m.reduced {
+          fade.go(root, fade_was, motion::tween(m.fast_ms * 1.5, ease=ui::Ease::InOut))
+          spin.put(spin_was)
+        } else {
+          spin.go(root, spin_was, motion::motion_spring(0.8, bounce=0.22))
+          fade.put(fade_was)
+        }
+      }
+    }
+    // A controlled `flipped` turned from outside spins the card there.
+    root.reacts(is_flipped, fn(f : Bool) -> Unit {
+      let half = arc_parts::tau * 0.5
+      let shows_back = (((spin.target() / half).round().to_int() % 2) + 2) % 2 == 1
+      if f != shows_back {
+        let m = m_now()
+        if m.reduced {
+          spin.put(if f { half } else { 0.0 })
+          fade.go(root, if f { 1.0 } else { 0.0 }, motion::tween(m.fast_ms * 1.5, ease=ui::Ease::InOut))
+        } else {
+          spin.go(root, (spin.target() / half).round() * half + half, motion::motion_spring(0.8, bounce=0.22))
+          fade.put(if f { 1.0 } else { 0.0 })
+        }
+      }
+    }, at_start=false)
+    // A finger dragged over it tilts it too (touch screens have no hover); a drag that stays put is a tap and flips it.
+    let down_at = ui::ref_new((0.0, 0.0))
+    let _ = root.on_drag(fn(d : view::Drag) -> Unit {
+      match d.kind {
+        .Down => {
+          down_at.v = (d.x, d.y)
+          lean_to(d.x, d.y)
+        }
+        .Moved => lean_to(d.x, d.y)
+        .Up => {
+          let (x0, y0) = down_at.v
+          if (d.x - x0).abs() < 8.0 && (d.y - y0).abs() < 8.0 {
+            let (w, _) = signals::untracked(size)
+            flip(if d.x < w * 0.5 { -1.0 } else { 1.0 })
+          }
+          if !signals::untracked(fn() -> Bool { root.pointed() }) {
+            rest()
+          }
+        }
+        _ => rest()
+      }
+    })
+    if has_back {
+      // (a press with no drag behind it: a screen reader's)
+      let _ = root.on_press(fn() -> Unit {
+        let dir = match root.pointer_here() {
+          Some((x, _)) => {
+            let (w, _) = signals::untracked(size)
+            if x < w * 0.5 { -1.0 } else { 1.0 }
+          }
+          None => 1.0
+        }
+        flip(dir)
+      })
+      let _ = root.on_key(fn(k : view::Key) -> Bool {
+        if !keys_here(root) || !arc_fx::key_activates(k) {
+          return false
+        }
+        flip(1.0)
+        true
+      })
+    }
+    // The lean, the spin and which face shows, as drawn now.
+    let lean = fn() -> (Double, Double) { (tilt_x.shown(root), tilt_y.shown(root)) }
+    let face = fn() -> (Double, Bool) {
+      let (_, ty) = lean()
+      holo_face_angle(spin.shown(root), rad(ty * max_tilt()))
+    }
+    let back_shows = fn() -> Bool {
+      if arc_tokens::tokens(root).motion.reduced { fade.shown(root) >= 0.5 } else { face().1 }
+    }
+    // The floating shadow, under the card, moving opposite the lean.
+    let _ = root.box(fn(sh : view::View) -> Unit {
+      let _ = sh
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      .points(view::Live::Is(false))
+      .margin(view::Live::By(fn() -> (Double, Double, Double, Double) {
+        let (w, h) = size()
+        (w * 0.05, h * 0.03, w * 0.05, h * 0.03)
+      }))
+      .radius(view::Live::Is(holo_radius))
+      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(sh).palette.surface_raised }))
+      .shadow_outside(view::Live::Is(true))
+      .shadow(view::Live::By(fn() -> (Double, Double, Int64) {
+        let dark = arc_tokens::tokens(sh).dark()
+        (24.0, 18.0, arc_tokens::faded(0x000000FFL, if dark { 0.45 } else { 0.18 }))
+      }))
+      .offset(view::Live::By(fn() -> (Double, Double) {
+        let (tx, ty) = lean()
+        (-ty * 10.0, tx * 10.0)
+      }))
+    })
+    // The card: one subtree drawn as one 3D quad while it leans, spins or lifts; in place when flat.
+    let _ = root.box(fn(card : view::View) -> Unit {
+      let _ = card.over(view::Live::Is(true)).points(view::Live::Is(false)).radius(view::Live::Is(holo_radius))
+      ui::perspective_3d(card, fn() -> ui::Perspective3D {
+        let (tx, _) = lean()
+        let mt = max_tilt()
+        let (ry, _) = face()
+        let reduced = arc_tokens::tokens(card).motion.reduced
+        let rx = if reduced { 0.0 } else { rad(tx * mt) }
+        let ry = if reduced { 0.0 } else { ry }
+        let tz = if reduced { 0.0 } else { holo_lift * lift.shown(root) }
+        let flat = rx == 0.0 && ry == 0.0 && tz == 0.0
+        // (flat: the identity, drawn in place with no layer; else the quad's own corners cut at the faces' radius)
+        ui::Perspective3D::of(rotate_x=rx, rotate_y=ry, translate_z=tz, perspective=holo_perspective, radius=if flat { -1.0 } else { holo_radius })
+      })
+      let draw_face = fn(is_back : Bool, content : (view::View) -> Unit) -> Unit {
+        let _ = card.box(fn(f : view::View) -> Unit {
+          let _ = f
+          .over(view::Live::Is(true))
+          .clips(view::Live::Is(true))
+          .radius(view::Live::Is(holo_radius))
+          .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(f).palette.surface_raised }))
+          .alpha(view::Live::By(fn() -> Double {
+            if arc_tokens::tokens(f).motion.reduced {
+              // one face out, then the other in: words never fade over words
+              let k = arc_parts::clamp01(fade.shown(root))
+              if is_back { arc_parts::clamp01(k * 2.0 - 1.0) } else { arc_parts::clamp01(1.0 - k * 2.0) }
+            } else if back_shows() == is_back {
+              1.0
+            } else {
+              0.0
+            }
+          }))
+          // The hidden face is neither drawn nor read out.
+          .laid_nowhere(view::Live::By(fn() -> Bool {
+            if arc_tokens::tokens(f).motion.reduced {
+              let k = fade.shown(root)
+              if is_back { k <= 0.5 } else { k > 0.5 }
+            } else {
+              back_shows() != is_back
+            }
+          }))
+          let _ = f.box(fn(c : view::View) -> Unit {
+            let _ = c.over(view::Live::Is(true))
+            content(c)
+          })
+          holo_light(f, root, lean, fn() -> (Double, Double) { (light_x.shown(root), light_y.shown(root)) }, fn() -> Double {
+            arc_parts::clamp01(intensity())
+          }, spin, is_back)
+        })
+      }
+      draw_face(false, front)
+      match back {
+        Some(b) => draw_face(true, b)
+        None => ()
+      }
+    })
+    if has_back {
+      arc_parts::focus_outline(root, fn() -> Bool { root.focus_shown() }, fn() -> Double { holo_radius })
+    }
+  })
+}
+
+/// The foil, the glitter and the glare over a face `f` of the card held by `root`, and its light rim.
+fn holo_light(
+  f : view::View,
+  root : view::View,
+  lean : () -> (Double, Double),
+  light : () -> (Double, Double),
+  intensity : () -> Double,
+  spin : motion::NodeWay,
+  is_back : Bool,
+) -> Unit {
+  let size = fn() -> (Double, Double) { arc_fx::laid(f) }
+  let shine = fn() -> Double {
+    let (tx, ty) = lean()
+    holo_shine(tx, ty) * intensity()
+  }
+  // The foil: a pastel band sweeping across with the angle (and once more as the card spins), hue shifting.
+  let _ = f.box(fn(foil : view::View) -> Unit {
+    let _ = foil
+    .over(view::Live::Is(true))
+    .points(view::Live::Is(false))
+    // (a colour dodge lights the light parts and leaves the dark ones: drawn over, it is kept faint)
+    .alpha(view::Live::By(fn() -> Double { shine() * 0.07 }))
+    .gradient(
+      view::Live::By(fn() -> Option[paint::LinearGradient] {
+        let (tx, ty) = lean()
+        let sweep = spin.shown(root) / arc_parts::tau * 360.0
+        let hue = (tx - ty) * 0.5 + 0.5
+        let a = arc_fx::tint(0xF0BCD9FFL, hue, 0xB9E9C9FFL)
+        let b = arc_fx::tint(0xBFD3F2FFL, hue, 0xF2DDB7FFL)
+        Some(paint::linear_gradient(from=a, to=b, angle=118.0 + ty * 24.0 + sweep * 0.25))
+      }),
+    )
+  })
+  // The glitter: specks that sparkle round the light and drift against the lean (none where motion is reduced).
+  let _ = f.box(fn(g : view::View) -> Unit {
+    let _ = g
+    .over(view::Live::Is(true))
+    .points(view::Live::Is(false))
+    .shapes(
+      view::Live::By(fn() -> Array[paint::Shape] {
+        if arc_tokens::tokens(g).motion.reduced || is_back {
+          return []
+        }
+        let (w, h) = size()
+        if w <= 0.0 {
+          return []
+        }
+        let (tx, ty) = lean()
+        let (lx, ly) = light()
+        let gx = -ty * 12.0
+        let gy = tx * 12.0
+        // (gone by 55 % of the way to the corner farthest from the light)
+        let fx = arc_parts::dmax(lx, 1.0 - lx) * w
+        let fy = arc_parts::dmax(ly, 1.0 - ly) * h
+        let reach = arc_parts::dmax((fx * fx + fy * fy).sqrt() * 0.55, 1.0)
+        let k = shine() * 0.55
+        let out : Array[paint::Shape] = []
+        let mut oy = -24.0
+        while oy < h + 24.0 {
+          let mut ox = -24.0
+          while ox < w + 24.0 {
+            for s in glitter_tile {
+              let x = ox + s.0 + gx
+              let y = oy + s.1 + gy
+              if x >= 0.0 && y >= 0.0 && x <= w && y <= h {
+                let dx = x - lx * w
+                let dy = y - ly * h
+                let near = 1.0 - arc_parts::dmin((dx * dx + dy * dy).sqrt() / reach, 1.0)
+                let a = k * near
+                if a > 0.01 {
+                  out.push(dot_shape(x, y, s.2, arc_tokens::faded(0xFFFFFFFFL, a)))
+                }
+              }
+            }
+            ox = ox + 120.0
+          }
+          oy = oy + 120.0
+        }
+        out
+      }),
+    )
+  })
+  // The glare: a soft light where the light is.
+  let _ = f.box(fn(gl : view::View) -> Unit {
+    let _ = gl
+    .over(view::Live::Is(true), edges=(None, None, None, None))
+    .points(view::Live::Is(false))
+    .radius(view::Live::By(fn() -> Double { let (w, _) = size(); w * 0.45 }))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(0xFFFFFFFFL, shine() * 0.08) }))
+    .blur(view::Live::Is(40.0))
+    .over_at(
+      view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
+        let (w, h) = size()
+        let (lx, ly) = light()
+        (Some(lx * w - w * 0.45), Some(ly * h - w * 0.45), None, None)
+      }),
+    )
+    .width(view::Live::By(fn() -> Option[Double] { let (w, _) = size(); Some(w * 0.9) }))
+    .height(view::Live::By(fn() -> Option[Double] { let (w, _) = size(); Some(w * 0.9) }))
+  })
+  // The light rim inside the edge.
+  let _ = f.box(fn(rim : view::View) -> Unit {
+    let _ = rim
+    .over(view::Live::Is(true))
+    .points(view::Live::Is(false))
+    .radius(view::Live::Is(holo_radius))
+    .edge(view::Live::Is((1.0, arc_tokens::faded(0xFFFFFFFFL, 0.14))))
+  })
+}
+
+/// `<HoloCard label="Jasmine Brooks, member card" front={fn(f) { ... }} back={fn(b) { ... }} />`
+pub fn HoloCard(
+  parent : view::View,
+  front~ : (view::View) -> Unit = fn(_v : view::View) -> Unit { () },
+  back? : (view::View) -> Unit,
+  flipped? : Bool,
+  flipped_by? : () -> Bool,
+  default_flipped~ : Bool = false,
+  on_flipped_change~ : (Bool) -> Unit = fn(_f : Bool) -> Unit { () },
+  into max_tilt~ : view::Live[Double] = .Is(14.0),
+  max_tilt_by? : () -> Double,
+  into intensity~ : view::Live[Double] = .Is(1.0),
+  intensity_by? : () -> Double,
+  gyroscope~ : Bool = true,
+  into label~ : view::Live[String] = .Is(""),
+  label_by? : () -> String,
+  width~ : Double = 300.0,
+  loc~ : String = "",
+) -> view::View {
+  holo_card_node(
+    parent,
+    front,
+    back?=back,
+    flipped?=arc_parts::opt_getter(flipped, flipped_by),
+    default_flipped~,
+    on_flipped_change~,
+    max_tilt=arc_parts::live_getter(max_tilt, max_tilt_by),
+    intensity=arc_parts::live_getter(intensity, intensity_by),
+    gyroscope~,
+    label=arc_parts::live_getter(label, label_by),
+    width~,
+    loc~,
+  )
+}

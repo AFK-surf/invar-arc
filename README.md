@@ -6,11 +6,11 @@ A multi-style component library for [Invar](https://github.com/AFK-surf/invar), 
 renderer. Nothing is ported from web sources: each component is rebuilt from its published interaction, keyboard,
 accessibility and motion specification.
 
-**Status: 249 / 259 components (96.1 %).** The six regular categories are complete: Actions 20 / 20, Text 5 / 5,
+**Status: 252 / 259 components (97.3 %).** The six regular categories are complete: Actions 20 / 20, Text 5 / 5,
 Feedback 12 / 12, Disclosure 17 / 17, Inputs 43 / 43 (inputs, pickers and the rich text editor) and Data 44 / 44
-(data display and charts); of the Special category, 108 / 118 (`SlotText`, 30 AI components, 30 AI, growth and diagram components, 15 effects and 32 navigation, glass, gallery and motion surfaces). Every component is tracked in
+(data display and charts); of the Special category, 111 / 118 (`SlotText`, 30 AI components, 30 AI, growth and diagram components, 15 effects, 32 navigation, glass, gallery and motion surfaces, and 3 components in real 3D perspective). Every component is tracked in
 [`catalog/components.json`](catalog/components.json) (summary in [`catalog.json`](catalog.json) and
-[`llms.txt`](llms.txt)). The workspace is sixteen micro-packages with 778 `ui::Tester` unit tests (keyboard, pointer,
+[`llms.txt`](llms.txt)). The workspace is seventeen micro-packages with 806 `ui::Tester` unit tests (keyboard, pointer,
 state, disabled paths and Invar's craft audit, light and dark), plus the offscreen evidence package `arc_shots`.
 
 | Category | Done | Packages |
@@ -21,8 +21,8 @@ state, disabled paths and Invar's craft audit, light and dark), plus the offscre
 | Disclosure | 17 / 17 | `arc_disclosure` |
 | Inputs | 43 / 43 | `arc_inputs` (21), `arc_pickers` (21), `arc_richtext` (1) |
 | Data | 44 / 44 | `arc_data` (24), `arc_charts` (20) |
-| Special | 108 / 118 | `arc_text` (`SlotText`), `arc_ai` (30), `arc_ai_extras` (30), `arc_fx` (15), `arc_surfaces` (32) |
-| **All** | **249 / 259 (96.1 %)** | |
+| Special | 111 / 118 | `arc_text` (`SlotText`), `arc_ai` (30), `arc_ai_extras` (30), `arc_fx` (15), `arc_surfaces` (32), `arc_showcase_fx` (3) |
+| **All** | **252 / 259 (97.3 %)** | |
 
 | Light | Dark |
 | --- | --- |
@@ -41,6 +41,7 @@ state, disabled paths and Invar's craft audit, light and dark), plus the offscre
 | ![AI, growth and diagrams, light](shots/w6b-light.png) | ![AI, growth and diagrams, dark](shots/w6b-dark.png) |
 | ![Effects, light](shots/w7b-light.png) | ![Effects, dark](shots/w7b-dark.png) |
 | ![Surfaces, light](shots/w7a-light.png) | ![Surfaces, dark](shots/w7a-dark.png) |
+| ![3D perspective, light](shots/w7c1-light.png) | ![3D perspective, dark](shots/w7c1-dark.png) |
 
 ## Packages
 
@@ -61,6 +62,7 @@ state, disabled paths and Invar's craft audit, light and dark), plus the offscre
 | [`arc_ai_extras`](packages/arc_ai_extras) | `ProviderStatus`, `TrainingRun`, `AiCommand`, `StarterPrompts`, `AiMascot`, `ImageReveal`, `AiSpark`, `PixelMascot`, `GhostMascot`, `CubeMascot`, `ToneTuner`, `UpgradePrompt`, `ReferralCard`, `TrialBanner`, `TeamSwitcher`, `LiveVisitors`, `SocialProofToast`, `InstallSnippet`, and the diagrams `DataFlow`, `PaymentFlow`, `DnsResolution`, `ModelTraining`, `MultiRegionFailover`, `VectorSearch`, `BranchGraph`, `AgentLoop`, `MixtureOfExperts`, `SpeculativeDecoding`, `PromptCache`, `ReasoningTree` |
 | [`arc_fx`](packages/arc_fx) | `CelebrateButton`, `SlideToConfirm`, `ChargeSession`, `ArmingSwitch`, `PadlockToggle`, `DotMatrixLoader`, `StickerPeel`, `TicketTear`, `OrbitLogos`, `PrizeWheel`, `DotGrid`, `ImageTrail`, `GravityWell`, `GestureOnboarding`, `CursorTrailDraw` |
 | [`arc_surfaces`](packages/arc_surfaces) | `ShareSheet`, `ActionMorph`, `MorphNav`, `Dock`, `LiquidTabBar`, `OrbitMenu`, `GooeyMenu`, `GlassMenu`, `GlassSegmented`, `GlassCard`, `GlassTabBar`, `SheetStack` (+ `Sheet`, `SheetTrigger`), `WalletStack`, `ControlCenter`, `CardToArticle`, `LinkUnfurl`, `ProductGallery`, `LightboxGallery`, `PhotoGrid`, `InfiniteMoodboard`, `NowPlaying`, `BookingPill`, `ActivityRings`, `TimeDial`, `DateReel`, `KeycapKeyboard`, `CodeMagicMove`, `TypewriterTerminal`, `StretchRefresh`, `FeedbackMorph`, `MorphLoader`, `SkeletonMorph` (+ `MorphBlock`) |
+| [`arc_showcase_fx`](packages/arc_showcase_fx) | Components in real 3D perspective (`ui::perspective_3d`, `ui::perspective_strips`): `HoloCard`, `CoverFlow` (+ `cover_item`), `PageCurl` |
 | [`arc`](packages/arc) | The facade: every tag behind one import |
 | [`arc_shots`](packages/arc_shots) | Offscreen evidence pictures drawn by Invar's native renderer (outside the workspace: it links the native host) |
 

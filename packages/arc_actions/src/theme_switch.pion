@@ -3,11 +3,13 @@
 // transition its `variant` names (Eclipse: 2 pt left, Split: 1 pt right, Rise: 2 pt up; Reveal none). It is pressed
 // while the theme is dark, and named "Switch to dark mode" / "Switch to light mode" unless `label` says otherwise.
 // `on_theme_change` is told the next theme, the variant and the button (where a transition starts from); the page
-// transition is the app's to run. `ThemeTransition` is one: a veil over the page that sweeps the next theme's ground in
-// the variant's shape (a disc from the button, an eclipse crossing the page, a seam opening from the middle, a rise
-// from the bottom edge), tells the app to apply the theme once it covers, then fades away. It draws the next ground,
-// not an image of the page as it was: the old frame is drawn by a hook (`old_frame`) once the framework can hand one.
-// Reduced motion swaps at once.
+// transition is the app's to run. `ThemeTransition` is one: it keeps the frame on screen as it was
+// (`ui::capture_frame_snapshot`, a GPU texture of the last presented frame: nothing read back), applies the next theme at
+// once, and lays the old frame over the page with a hole cut in the variant's shape (a disc from the button, an eclipse
+// crossing the page, a seam opening from the middle, a rise from the bottom edge) that grows until the new page shows
+// whole, then lets the snapshot go. Where a host keeps no GPU layers, `old_frame` (when given) draws the old page in its
+// place; without either, the next theme's ground sweeps in over the page in that shape, the theme is applied once it
+// covers and the veil fades. Reduced motion swaps at once.
 //
 // `ThemeSwitchEclipse`, `ThemeSwitchSplit` and `ThemeSwitchRise` are the same switch with that variant.
 
@@ -286,9 +288,32 @@ pub let theme_sweep_ms : Double = 420.0
 
 pub let theme_fade_ms : Double = 220.0
 
-/// A theme transition laid over `parent` (all of it): each new `request` sweeps the next theme's background in over
-/// the page in its variant's shape, tells `apply` the theme once it covers, then fades. `old_frame`, once given, draws
-/// what the page looked like (the hook the framework's old-frame picture will fill) instead of a plain ground.
+/// The hole a sweep `s` (0 … 1) of `variant` from `(ox, oy)` cuts in a `vw` × `vh` page, as `(x, y, w, h, radius)`:
+/// what of the next page shows (what the fallback veil covers).
+pub fn theme_sweep_shape(variant : ArcThemeVariant, s : Double, ox : Double, oy : Double, vw : Double, vh : Double) -> (Double, Double, Double, Double, Double) {
+  let k = arc_parts::clamp01(s)
+  match variant {
+    Reveal => {
+      let dx = arc_parts::dmax(ox, vw - ox)
+      let dy = arc_parts::dmax(oy, vh - oy)
+      let r = (dx * dx + dy * dy).sqrt() * k
+      (ox - r, oy - r, r * 2.0, r * 2.0, r)
+    }
+    Eclipse => {
+      // A disc as big as the page's diagonal crossing it from the right edge.
+      let d = (vw * vw + vh * vh).sqrt()
+      let cx = vw + d * 0.5 - (vw * 0.5 + d * 0.5) * k
+      (cx - d * 0.5, vh * 0.5 - d * 0.5, d, d, d * 0.5)
+    }
+    Split => (vw * 0.5 * (1.0 - k), 0.0, vw * k, vh, 0.0)
+    Rise => (0.0, vh * (1.0 - k), vw, vh * k, 0.0)
+  }
+}
+
+/// A theme transition laid over `parent` (all of it): each new `request` keeps the old frame as a GPU snapshot,
+/// applies the next theme at once and cuts the variant's shape out of the old frame until the new page shows whole.
+/// Without GPU layers `old_frame` (when given) draws the old page instead; without either, the next theme's ground sweeps
+/// in over the page, the theme is applied once it covers, then the veil fades.
 pub fn theme_transition_node(
   parent : view::View,
   request : () -> Option[ArcThemeRequest],
@@ -297,13 +322,26 @@ pub fn theme_transition_node(
   loc~ : String = "",
 ) -> view::View {
   parent.box(loc=loc, fn(veil : view::View) -> Unit {
-    let _ = old_frame
     let _ = veil.over(view::Live::Is(true)).points(view::Live::Is(false)).clips(view::Live::Is(true))
     let running : signals::Signal[Option[ArcThemeRequest]] = signals::signal(None)
+    // The old frame while a snapshot transition runs, and whether the old page is drawn at all (the snapshot or
+    // `old_frame`; else the fallback veil).
+    let old : signals::Ref[Option[ui::FrameSnapshot]] = ui::ref_new(None)
+    let keeps_old = ui::ref_new(false)
     let sweep = motion::NodeWay::new(0.0)
     let fade = motion::NodeWay::new(0.0)
     let timer : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
-    let _ = veil.owns(fn() -> Unit { (timer.v)() })
+    let let_go = fn() -> Unit {
+      match old.v {
+        Some(snap) => snap.release()
+        None => ()
+      }
+      old.v = None
+    }
+    let _ = veil.owns(fn() -> Unit {
+      (timer.v)()
+      let_go()
+    })
     veil.reacts(
       request,
       fn(r : Option[ArcThemeRequest]) -> Unit {
@@ -311,20 +349,37 @@ pub fn theme_transition_node(
           None => ()
           Some(req) => {
             (timer.v)()
+            running.set(None)
+            let_go()
             if arc_parts::tokens_now(veil).motion.reduced {
-              running.set(None)
               apply(req.next)
               return
             }
-            running.set(Some(req))
             sweep.put(0.0)
             fade.put(0.0)
-            sweep.go(veil, 1.0, motion::tween(theme_sweep_ms, ease=ui::Ease::InOut))
-            timer.v = veil.at_moment(veil.cause_at() + theme_sweep_ms, fn() -> Unit {
-              apply(req.next)
-              fade.go(veil, 1.0, motion::tween(theme_fade_ms, ease=ui::Ease::Out))
-              timer.v = veil.at_moment(veil.cause_at() + theme_fade_ms, fn() -> Unit { running.set(None) })
-            })
+            old.v = ui::capture_frame_snapshot()
+            keeps_old.v = old.v is Some(_) || old_frame is Some(_)
+            match keeps_old.v {
+              true => {
+                // The old page stays on screen; the new theme is drawn under it at once and shows through the hole.
+                apply(req.next)
+                running.set(Some(req))
+                sweep.go(veil, 1.0, motion::tween(theme_sweep_ms, ease=ui::Ease::InOut))
+                timer.v = veil.at_moment(veil.cause_at() + theme_sweep_ms, fn() -> Unit {
+                  running.set(None)
+                  let_go()
+                })
+              }
+              false => {
+                running.set(Some(req))
+                sweep.go(veil, 1.0, motion::tween(theme_sweep_ms, ease=ui::Ease::InOut))
+                timer.v = veil.at_moment(veil.cause_at() + theme_sweep_ms, fn() -> Unit {
+                  apply(req.next)
+                  fade.go(veil, 1.0, motion::tween(theme_fade_ms, ease=ui::Ease::Out))
+                  timer.v = veil.at_moment(veil.cause_at() + theme_fade_ms, fn() -> Unit { running.set(None) })
+                })
+              }
+            }
           }
         }
       },
@@ -335,57 +390,46 @@ pub fn theme_transition_node(
         Some(r) => r
         None => ArcThemeRequest::{ next: arc_tokens::ArcThemeMode::Dark, variant: Reveal, origin: (0.0, 0.0), serial: 0 }
       }
-      let next_ground = fn() -> Int64 { arc_tokens::tokens(layer).with_mode(req.next).palette.background }
-      let _ = layer.over(view::Live::Is(true)).alpha(view::Live::By(fn() -> Double { 1.0 - arc_parts::clamp01(fade.shown(veil)) }))
       let (vx, vy, vw, vh) = signals::untracked(fn() -> (Double, Double, Double, Double) { veil.placed_window_now() })
       let ox = req.origin.0 - vx
       let oy = req.origin.1 - vy
-      let far = {
-        let dx = arc_parts::dmax(ox, vw - ox)
-        let dy = arc_parts::dmax(oy, vh - oy)
-        (dx * dx + dy * dy).sqrt()
-      }
       let s = fn() -> Double { arc_parts::clamp01(sweep.shown(veil)) }
-      let _ = layer.box(fn(shape : view::View) -> Unit {
-        let _ = shape.points(view::Live::Is(false)).ground(view::Live::By(next_ground))
-        match req.variant {
-          Reveal => {
-            let _ = shape
-            .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
-              let r = far * s()
-              (Some(ox - r), Some(oy - r), None, None)
-            }))
-            .width(view::Live::By(fn() -> Option[Double] { Some(far * 2.0 * s()) }))
-            .height(view::Live::By(fn() -> Option[Double] { Some(far * 2.0 * s()) }))
-            .radius(view::Live::By(fn() -> Double { far * s() }))
+      if keeps_old.v {
+        // The old page, where it was on screen, with the growing hole cut out of it.
+        let _ = layer.over(view::Live::Is(true)).clip_out(view::Live::By(fn() -> Option[(Double, Double, Double, Double, Double)] {
+          Some(theme_sweep_shape(req.variant, s(), ox, oy, vw, vh))
+        }))
+        match (old.v, old_frame) {
+          (Some(snap), _) => {
+            let src = snap.src()
+            let _ = layer.box(fn(pic : view::View) -> Unit {
+              let _ = pic.points(view::Live::Is(false)).over_xy(-vx, -vy).size(snap.width(), snap.height())
+              .image(view::Live::Is(Some((src, "", 0))))
+            })
           }
-          Eclipse => {
-            // A disc as big as the page's diagonal crossing it from the right edge.
-            let d = (vw * vw + vh * vh).sqrt()
-            let _ = shape
-            .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
-              let cx = vw + d * 0.5 - (vw * 0.5 + d * 0.5) * s()
-              (Some(cx - d * 0.5), Some(vh * 0.5 - d * 0.5), None, None)
-            }))
-            .size(d, d)
-            .radius(view::Live::Is(d * 0.5))
+          (None, Some(draw)) => {
+            let _ = layer.box(fn(pic : view::View) -> Unit {
+              let _ = pic.points(view::Live::Is(false)).over(view::Live::Is(true))
+              draw(pic)
+            })
           }
-          Split => {
-            let _ = shape
-            .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
-              (Some(vw * 0.5 * (1.0 - s())), Some(0.0), None, Some(0.0))
-            }))
-            .width(view::Live::By(fn() -> Option[Double] { Some(vw * s()) }))
-          }
-          Rise => {
-            let _ = shape
-            .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
-              (Some(0.0), None, Some(0.0), Some(0.0))
-            }))
-            .height(view::Live::By(fn() -> Option[Double] { Some(vh * s()) }))
-          }
+          (None, None) => ()
         }
-      })
+      } else {
+        let next_ground = fn() -> Int64 { arc_tokens::tokens(layer).with_mode(req.next).palette.background }
+        let _ = layer.over(view::Live::Is(true)).alpha(view::Live::By(fn() -> Double { 1.0 - arc_parts::clamp01(fade.shown(veil)) }))
+        let _ = layer.box(fn(shape : view::View) -> Unit {
+          let _ = shape.points(view::Live::Is(false)).clips(view::Live::Is(true))
+          .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
+            let (x, y, _, _, _) = theme_sweep_shape(req.variant, s(), ox, oy, vw, vh)
+            (Some(x), Some(y), None, None)
+          }))
+          .width(view::Live::By(fn() -> Option[Double] { Some(theme_sweep_shape(req.variant, s(), ox, oy, vw, vh).2) }))
+          .height(view::Live::By(fn() -> Option[Double] { Some(theme_sweep_shape(req.variant, s(), ox, oy, vw, vh).3) }))
+          .radius(view::Live::By(fn() -> Double { theme_sweep_shape(req.variant, s(), ox, oy, vw, vh).4 }))
+          .ground(view::Live::By(next_ground))
+        })
+      }
     })
   })
 }

@@ -78,6 +78,7 @@ WAVES = {
         "dns-resolution", "model-training", "multi-region-failover", "vector-search", "branch-graph", "agent-loop",
         "mixture-of-experts", "speculative-decoding", "prompt-cache", "reasoning-tree",
     ]),
+    "w7c1": ("content", ["holo-card", "cover-flow", "page-curl"]),
     "w7a": ("content", [
         "share-sheet", "action-morph", "morph-nav", "dock", "liquid-tab-bar", "orbit-menu", "gooey-menu",
         "glass-menu", "glass-segmented", "glass-card", "glass-tabbar", "sheet-stack", "wallet-stack",
