@@ -1,0 +1,428 @@
+// Countdown: a countdown to a fixed moment with rolling digit wheels, in a large display form or a compact pill.
+// Each unit's digits roll in from above as they change (motion::rolling_slots_node, tabular figures); the shell
+// springs its width as a leading unit drops to zero and goes. At zero the digits fade and scale out into the complete
+// label with a pulsing live dot, and `on_complete` fires once.
+//
+// One timeout wakes just after each whole second left; nothing reads the clock while counting. Only the live dot of
+// the complete state pulses, and not where motion is reduced (where the wheels jump and the swap is a fade).
+
+import "arc_actions"
+import "arc_tokens"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+/// A unit a countdown can show.
+#derive(Eq)
+pub enum ArcCountdownUnit {
+  Days
+  Hours
+  Minutes
+  Seconds
+}
+
+/// Large digits with unit labels, or one compact line.
+#derive(Eq)
+pub enum ArcCountdownVariant {
+  Large
+  Compact
+}
+
+fn unit_ms(u : ArcCountdownUnit) -> Int64 {
+  match u {
+    Days => 86400000L
+    Hours => 3600000L
+    Minutes => 60000L
+    Seconds => 1000L
+  }
+}
+
+fn unit_rank(u : ArcCountdownUnit) -> Int {
+  match u {
+    Days => 0
+    Hours => 1
+    Minutes => 2
+    Seconds => 3
+  }
+}
+
+/// The unit's label in the large form.
+pub fn countdown_unit_label(u : ArcCountdownUnit) -> String {
+  match u {
+    Days => "Days"
+    Hours => "Hours"
+    Minutes => "Minutes"
+    Seconds => "Seconds"
+  }
+}
+
+fn unit_short(u : ArcCountdownUnit) -> String {
+  match u {
+    Days => "d"
+    Hours => "h"
+    Minutes => "m"
+    Seconds => "s"
+  }
+}
+
+fn unit_words(u : ArcCountdownUnit, n : Int64) -> String {
+  let base = match u {
+    Days => "day"
+    Hours => "hour"
+    Minutes => "minute"
+    Seconds => "second"
+  }
+  n.to_string() + " " + base + (if n == 1L { "" } else { "s" })
+}
+
+/// `units` sorted largest first, without repeats (all four when empty).
+pub fn countdown_units(units : Array[ArcCountdownUnit]) -> Array[ArcCountdownUnit] {
+  let out : Array[ArcCountdownUnit] = []
+  for u in [ArcCountdownUnit::Days, Hours, Minutes, Seconds] {
+    if units.contains(u) {
+      out.push(u)
+    }
+  }
+  if out.length() == 0 { [Days, Hours, Minutes, Seconds] } else { out }
+}
+
+/// `left_ms` split over `units` (largest first): the largest absorbs the rest, so hours pass 24 when days are left
+/// out; the smallest is rounded up so a countdown reads 1 until it is 0.
+pub fn countdown_parts(left_ms : Double, units : Array[ArcCountdownUnit]) -> Array[(ArcCountdownUnit, Int64)] {
+  let us = countdown_units(units)
+  let smallest = unit_ms(us[us.length() - 1])
+  let total = if left_ms <= 0.0 { 0L } else { (left_ms / smallest.to_double()).ceil().to_int64() * smallest }
+  let mut rest = total
+  let out : Array[(ArcCountdownUnit, Int64)] = []
+  for u in us {
+    let n = rest / unit_ms(u)
+    rest = rest - n * unit_ms(u)
+    out.push((u, n))
+  }
+  out
+}
+
+/// The parts shown: leading zero units drop (the smallest always stays).
+fn shown_parts(parts : Array[(ArcCountdownUnit, Int64)]) -> Array[(ArcCountdownUnit, Int64)] {
+  let mut i = 0
+  while i < parts.length() - 1 && parts[i].1 == 0L {
+    i = i + 1
+  }
+  let out : Array[(ArcCountdownUnit, Int64)] = []
+  for j in i..<parts.length() {
+    out.push(parts[j])
+  }
+  out
+}
+
+/// The time left in words: seconds only under a minute, so it does not chatter.
+pub fn countdown_spoken(left_ms : Double, units : Array[ArcCountdownUnit]) -> String {
+  let parts = countdown_parts(left_ms, units)
+  let under_minute = left_ms < 60000.0
+  let said : Array[String] = []
+  for p in parts {
+    if p.1 > 0L && (p.0 != Seconds || under_minute || parts.length() == 1) {
+      said.push(unit_words(p.0, p.1))
+    }
+  }
+  if said.length() == 0 {
+    if left_ms > 0.0 { "less than a minute" } else { "0 seconds" }
+  } else {
+    said.join(" ")
+  }
+}
+
+fn digits_of(n : Int64) -> String {
+  if n < 10L { "0" + n.to_string() } else { n.to_string() }
+}
+
+fn digit_at(s : String, i : Int) -> Int {
+  let c = s.code_unit_at(i)
+  if c >= 48 && c <= 57 { c - 48 } else { -1 }
+}
+
+fn read_int(s : String, from : Int, n : Int) -> Int {
+  let mut v = 0
+  for i in from..<(from + n) {
+    let d = digit_at(s, i)
+    if d < 0 {
+      return -1
+    }
+    v = v * 10 + d
+  }
+  v
+}
+
+fn days_from_civil(y0 : Int, m : Int, d : Int) -> Int64 {
+  let y = if m <= 2 { y0 - 1 } else { y0 }
+  let era = (if y >= 0 { y } else { y - 399 }) / 400
+  let yoe = y - era * 400
+  let mp = (m + 9) % 12
+  let doy = (153 * mp + 2) / 5 + d - 1
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  era.to_int64() * 146097L + doe.to_int64() - 719468L
+}
+
+/// An ISO 8601 moment (`2026-10-06T10:00:00Z`, `…+02:00`, `2026-10-06T10:00`, `2026-10-06`) in ms since 1970. One
+/// without an offset is wall time `offset_min` minutes ahead of UTC (UTC by default). NaN for what does not parse.
+pub fn countdown_epoch(s : String, offset_min~ : Int = 0) -> Double {
+  let nan = 0.0 / 0.0
+  let n = s.length()
+  if n < 10 || s.code_unit_at(4) != 45 || s.code_unit_at(7) != 45 {
+    return nan
+  }
+  let y = read_int(s, 0, 4)
+  let mo = read_int(s, 5, 2)
+  let d = read_int(s, 8, 2)
+  if y < 0 || mo < 1 || mo > 12 || d < 1 || d > 31 {
+    return nan
+  }
+  let mut h = 0
+  let mut mi = 0
+  let mut sec = 0
+  let mut ms = 0
+  let mut i = 10
+  if i < n && (s.code_unit_at(i) == 84 || s.code_unit_at(i) == 32) {
+    if n < i + 6 || s.code_unit_at(i + 3) != 58 {
+      return nan
+    }
+    h = read_int(s, i + 1, 2)
+    mi = read_int(s, i + 4, 2)
+    i = i + 6
+    if i < n && s.code_unit_at(i) == 58 {
+      sec = read_int(s, i + 1, 2)
+      i = i + 3
+      if i < n && s.code_unit_at(i) == 46 {
+        i = i + 1
+        let mut k = 0
+        let mut scale = 100
+        while i < n && digit_at(s, i) >= 0 {
+          if k < 3 {
+            ms = ms + digit_at(s, i) * scale
+            scale = scale / 10
+          }
+          k = k + 1
+          i = i + 1
+        }
+      }
+    }
+    if h < 0 || h > 24 || mi < 0 || mi > 59 || sec < 0 || sec > 60 {
+      return nan
+    }
+  }
+  let mut off = offset_min
+  if i < n {
+    let c = s.code_unit_at(i)
+    if c == 90 && i == n - 1 {
+      off = 0
+    } else if (c == 43 || c == 45) && (n - i == 6 || n - i == 5) {
+      let oh = read_int(s, i + 1, 2)
+      let om = if n - i == 6 { read_int(s, i + 4, 2) } else { read_int(s, i + 3, 2) }
+      if oh < 0 || om < 0 {
+        return nan
+      }
+      off = (oh * 60 + om) * (if c == 45 { -1 } else { 1 })
+    } else {
+      return nan
+    }
+  }
+  let days = days_from_civil(y, mo, d)
+  let local = days * 86400000L + (h * 3600000 + mi * 60000 + sec * 1000 + ms).to_int64()
+  (local - off.to_int64() * 60000L).to_double()
+}
+
+/// A countdown in `parent` to `target` (ms since 1970, read by `clock`), showing `units`. `on_complete` fires once
+/// when it reaches zero while shown.
+pub fn countdown_node(
+  parent : view::View,
+  target : () -> Double,
+  units~ : Array[ArcCountdownUnit] = [Days, Hours, Minutes, Seconds],
+  variant~ : ArcCountdownVariant = Large,
+  complete_label~ : () -> String = fn() -> String { "Live now" },
+  on_complete~ : () -> Unit = fn() -> Unit { () },
+  label~ : () -> String = fn() -> String { "Time remaining" },
+  clock~ : () -> Double = ui::wall_ms,
+  loc~ : String = "",
+) -> view::View {
+  let us = countdown_units(units)
+  let read_left = fn() -> Double { signals::untracked(fn() -> Double { target() - clock() }) }
+  let left = signals::signal(read_left())
+  let was_counting = ui::ref_new(left.untracked() > 0.0)
+  let wake : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+  parent.box(loc=loc, fn(shell : view::View) -> Unit {
+    // One timeout, just after the next whole second left (the next whole unit of the smallest shown).
+    let tick : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    tick.v = fn() -> Unit {
+      (wake.v)()
+      let l = read_left()
+      left.set(l)
+      // (Not more than zero: past, or a target that does not parse (NaN): nothing is left to count, no timeout.)
+      if !(l > 0.0) {
+        wake.v = fn() -> Unit { () }
+        if was_counting.v {
+          was_counting.v = false
+          on_complete()
+        }
+        return
+      }
+      was_counting.v = true
+      let step = 1000.0
+      let into = l - (l / step).floor() * step
+      let next = if into <= 0.0 { step } else { into }
+      wake.v = after(shell, next + 1.0, fn() -> Unit { (tick.v)() })
+    }
+    (tick.v)()
+    shell.reacts(target, fn(_t : Double) -> Unit { (tick.v)() }, at_start=false)
+    let _ = shell.owns(fn() -> Unit { (wake.v)() })
+    let done = fn() -> Bool { !(left.get() > 0.0) }
+    let _ = shell
+    .says(
+      view::Live::By(fn() -> Option[view::Said] {
+        let v = if done() { complete_label() } else { countdown_spoken(left.get(), us) }
+        Some(view::said(view::Role::Status, label=label(), value=v))
+      }),
+    )
+    .lines_up(view::Live::Is(Some(view::Along::Start)))
+    let large = variant == Large
+    let digit_size = fn() -> Double {
+      let s = arc_tokens::tokens(shell).scale
+      let _ = s
+      if large { 40.0 } else { 13.0 }
+    }
+    let ink = fn() -> Int64 { pal(shell).foreground }
+    let muted = fn() -> Int64 { pal(shell).text_muted }
+    let _ = shell.box(fn(pill : view::View) -> Unit {
+      if !large {
+        let _ = pill
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .min_height(view::Live::Is(Some(32.0)))
+        .padding(view::Live::Is((12.0, 0.0, 12.0, 0.0)))
+        .radius(view::Live::Is(16.0))
+        .ground(view::Live::By(fn() -> Int64 { pal(pill).surface_raised }))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(pill).border) }))
+      }
+      pill.switch_by(done, fn(face : view::View, is_done : Bool) -> Unit {
+        let fade = arc_actions::fades_in(face, ms=if is_done { 240.0 } else { 160.0 })
+        let grow = motion::NodeWay::new(if is_done && !tnow(face).motion.reduced { 0.92 } else { 1.0 })
+        grow.go(face, 1.0, tnow(face).motion.morph)
+        let _ = face
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(if large { view::Along::Start } else { view::Along::Middle })))
+        .gap(view::Live::Is(if large { 2.0 } else { 7.0 }))
+        .alpha(view::Live::By(fade))
+        .scale(view::Live::By(fn() -> Double { grow.shown(face) }))
+        if is_done {
+          let _ = face.lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+          // The live dot: a pulse while shown, still where motion is reduced.
+          let dot = if large { 10.0 } else { 8.0 }
+          let _ = face.box(fn(d : view::View) -> Unit {
+            let _ = d
+            .size(dot, dot)
+            .shrink(view::Live::Is(0.0))
+            .radius(view::Live::Is(dot * 0.5))
+            .ground(view::Live::By(fn() -> Int64 { pal(d).danger }))
+            .points(view::Live::Is(false))
+            .alpha(
+              view::Live::By(fn() -> Double {
+                if reduced_of(d) { 1.0 } else { 0.55 + 0.45 * (0.5 + 0.5 * (d.cycle(1400.0) * tau).cos()) }
+              }),
+            )
+          })
+          let _ = words(face, complete_label, if large { 22.0 } else { 13.0 }, ink, weight=600)
+        } else {
+          let parts = fn() -> Array[(ArcCountdownUnit, Int64)] { shown_parts(countdown_parts(left.get(), us)) }
+          face.each(
+            fn() -> Array[ArcCountdownUnit] {
+              let out : Array[ArcCountdownUnit] = []
+              for p in parts() {
+                out.push(p.0)
+              }
+              out
+            },
+            fn(u : ArcCountdownUnit) -> Int { unit_rank(u) },
+            fn(cell : view::View, u : signals::Signal[ArcCountdownUnit]) -> Unit {
+              let unit = signals::untracked(fn() -> ArcCountdownUnit { u.get() })
+              let first = fn() -> Bool {
+                let ps = parts()
+                ps.length() > 0 && ps[0].0 == unit
+              }
+              let text = fn() -> String {
+                for p in parts() {
+                  if p.0 == unit {
+                    return digits_of(p.1)
+                  }
+                }
+                ""
+              }
+              let shown = arc_actions::fades_in(cell, ms=200.0)
+              let _ = cell
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Start)))
+              .alpha(view::Live::By(shown))
+              .shrink(view::Live::Is(0.0))
+              // Large: a muted colon between the groups.
+              if large {
+                cell.show(fn() -> Bool { !first() }, fn(c : view::View) -> Unit {
+                  let _ = c.width(view::Live::Is(Some(20.5))).lines_up(view::Live::Is(Some(view::Along::Middle))).alpha(view::Live::Is(0.6))
+                  let _ = words(c, fn() -> String { ":" }, 40.0, muted, weight=500)
+                })
+              }
+              let _ = cell.box(fn(col : view::View) -> Unit {
+                let _ = col
+                .gap(view::Live::Is(0.0))
+                .row(view::Live::Is(!large))
+                .lines_up(view::Live::Is(Some(if large { view::Along::Middle } else { view::Along::End })))
+                .shrink(view::Live::Is(0.0))
+                let _ = motion::rolling_slots_node(
+                  col,
+                  text,
+                  fn() -> Double { -1.0 },
+                  fn() -> ui::TextStyle {
+                    let z = digit_size()
+                    ui::text_style(size=ui::TextSize::Exact(z, if large { 52.0 } else { 17.0 }), weight=ui::Weight::Medium, tabular=true)
+                  },
+                  ink,
+                  rolls=fn() -> Bool { !reduced_of(col) },
+                )
+                if large {
+                  let _ = words(col, fn() -> String { countdown_unit_label(unit) }, 12.0, muted, weight=500)
+                } else {
+                  let _ = words(col, fn() -> String { unit_short(unit) }, 13.0, muted)
+                }
+              })
+            },
+            along_row=true,
+          )
+        }
+      })
+    })
+  })
+}
+
+/// `<Countdown target={launch_ms} label="Keynote starts in" on_complete=>{ refresh() } />`
+pub fn Countdown(
+  parent : view::View,
+  into target~ : view::Live[Double] = .Is(0.0),
+  target_by? : () -> Double,
+  units~ : Array[ArcCountdownUnit] = [.Days, .Hours, .Minutes, .Seconds],
+  variant~ : ArcCountdownVariant = .Large,
+  into complete_label~ : view::Live[String] = .Is("Live now"),
+  on_complete~ : () -> Unit = fn() -> Unit { () },
+  into label~ : view::Live[String] = .Is("Time remaining"),
+  clock~ : () -> Double = ui::wall_ms,
+  loc~ : String = "",
+) -> view::View {
+  countdown_node(
+    parent,
+    getter(target, target_by),
+    units=units,
+    variant=variant,
+    complete_label=complete_label.to_getter(),
+    on_complete=on_complete,
+    label=label.to_getter(),
+    clock=clock,
+    loc=loc,
+  )
+}

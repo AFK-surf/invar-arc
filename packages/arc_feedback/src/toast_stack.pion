@@ -1,0 +1,698 @@
+// ToastStack: app-wide notifications stacked at an edge until you reach for them, on `headless::toaster` (its timers,
+// hold while pointed at or focused, swipe right to dismiss, actions taken once, what is read out). An `ArcToaster`
+// is the queue: `toast` shows one and answers its id, `update` morphs one in place and restarts its timer (a loading
+// toast turning into success or error), `dismiss` closes one or all, `count` says how many are queued. Provide one to
+// a subtree with `<ToastStackProvider>` and reach it anywhere below with `toast_stack_of(v)`; render `<ToastStack>`
+// once where the toasts should show.
+//
+// New toasts rise from their own height below the edge; older ones tuck behind at 14 pt peeks and 0.05 scale steps and
+// fan out on a morph spring while the stack is pointed at or holds the focus. Only `visible_toasts` show; at most
+// `limit` are kept. Warnings and errors stay 1.6 times longer; a loading toast waits for its update. Alt+T moves the
+// focus to the front toast; Escape dismisses the focused one. Reduced motion jumps positions and fades.
+
+import "arc_actions"
+import "arc_tokens"
+import "headless"
+import "icons"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+/// What a toast says it is.
+#derive(Eq)
+pub enum ArcToastKind {
+  Success
+  Info
+  Warning
+  Error
+  Loading
+}
+
+/// A toast's action button: `on_press` is handed the toast's id.
+pub struct ArcToastAction {
+  label : String
+  on_press : (String) -> Unit
+}
+
+/// An action called `label`.
+pub fn ArcToastAction::new(label : String, on_press : (String) -> Unit) -> ArcToastAction {
+  ArcToastAction::{ label, on_press }
+}
+
+/// One toast as the stack holds it.
+#derive(Eq)
+pub struct ArcToastData {
+  pub id : String
+  pub kind : ArcToastKind
+  pub title : String
+  pub description : String
+  pub action_label : String
+  /// Its own lifetime (ms), or 0 for the stack's.
+  pub duration : Double
+  /// When it was made and last updated (the stack's clock): an update restarts its timer.
+  made_at : Double
+  updated_at : Double
+}
+
+/// Where the stack sits.
+#derive(Eq)
+pub enum ArcToastPosition {
+  BottomRight
+  BottomCenter
+  BottomLeft
+}
+
+/// A toast queue.
+pub struct ArcToaster {
+  items : signals::Signal[Array[ArcToastData]]
+  actions : signals::Ref[Array[(String, (String) -> Unit)]]
+  next : signals::Ref[Int]
+  base_ms : Double
+  limit : Int
+  clock : signals::Ref[() -> Double]
+  key : String
+}
+
+let toaster_serial : signals::Ref[Int] = ui::ref_new(0)
+
+/// A queue whose toasts live `duration` ms by default, keeping at most `limit`.
+pub fn ArcToaster::new(duration~ : Double = 5000.0, limit~ : Int = 12) -> ArcToaster {
+  toaster_serial.v = toaster_serial.v + 1
+  ArcToaster::{
+    items: signals::signal([]),
+    actions: ui::ref_new([]),
+    next: ui::ref_new(0),
+    base_ms: duration,
+    limit: imax(1, limit),
+    clock: ui::ref_new(fn() -> Double { 0.0 }),
+    key: "arc-toasts-\{toaster_serial.v}",
+  }
+}
+
+/// The toasts queued now, oldest first (followed).
+pub fn ArcToaster::toasts(self : ArcToaster) -> Array[ArcToastData] {
+  self.items.get()
+}
+
+/// How many toasts are queued (followed).
+pub fn ArcToaster::count(self : ArcToaster) -> Int {
+  self.items.get().length()
+}
+
+/// The key its toaster's times are asked by (`headless::toaster_due`, `toaster_rest`).
+pub fn ArcToaster::key(self : ArcToaster) -> String {
+  self.key
+}
+
+fn ArcToaster::set_action(self : ArcToaster, id : String, action : Option[ArcToastAction]) -> Unit {
+  let kept : Array[(String, (String) -> Unit)] = []
+  for a in self.actions.v {
+    if a.0 != id {
+      kept.push(a)
+    }
+  }
+  match action {
+    Some(a) => kept.push((id, a.on_press))
+    None => ()
+  }
+  self.actions.v = kept
+}
+
+fn ArcToaster::run_action(self : ArcToaster, id : String) -> Unit {
+  for a in self.actions.v {
+    if a.0 == id {
+      (a.1)(id)
+      return
+    }
+  }
+}
+
+/// Show a toast and answer its id. Given the id of one queued, it updates that one instead.
+pub fn ArcToaster::toast(
+  self : ArcToaster,
+  title : String,
+  kind~ : ArcToastKind = Info,
+  description~ : String = "",
+  action? : ArcToastAction,
+  id? : String,
+  duration~ : Double = 0.0,
+) -> String {
+  let now = (self.clock.v)()
+  let the_id = match id {
+    Some(i) => i
+    None => {
+      self.next.v = self.next.v + 1
+      "toast-\{self.next.v}"
+    }
+  }
+  let label = match action {
+    Some(a) => a.label
+    None => ""
+  }
+  let all = signals::untracked(fn() -> Array[ArcToastData] { self.items.get() })
+  let out : Array[ArcToastData] = []
+  let mut found = false
+  for t in all {
+    if t.id == the_id {
+      found = true
+      out.push({ ..t, kind, title, description, action_label: label, duration, updated_at: now })
+    } else {
+      out.push(t)
+    }
+  }
+  if !found {
+    out.push(ArcToastData::{ id: the_id, kind, title, description, action_label: label, duration, made_at: now, updated_at: now })
+  }
+  self.set_action(the_id, action)
+  // Oldest beyond the limit are dropped.
+  let start = imax(0, out.length() - self.limit)
+  let kept : Array[ArcToastData] = []
+  for i in start..<out.length() {
+    kept.push(out[i])
+  }
+  self.items.set(kept)
+  self.keep_actions_of(kept)
+  the_id
+}
+
+/// Let go of the actions of toasts no longer queued (dismissed, or dropped past the limit).
+fn ArcToaster::keep_actions_of(self : ArcToaster, kept : Array[ArcToastData]) -> Unit {
+  let out : Array[(String, (String) -> Unit)] = []
+  for a in self.actions.v {
+    let mut still = false
+    for t in kept {
+      if t.id == a.0 {
+        still = true
+      }
+    }
+    if still {
+      out.push(a)
+    }
+  }
+  self.actions.v = out
+}
+
+/// How many toasts have an action kept (for tests: what is let go with them).
+pub fn ArcToaster::actions_kept(self : ArcToaster) -> Int {
+  self.actions.v.length()
+}
+
+/// Morph toast `id` in place and restart its timer; what is not said stays. `clear_action` removes its action.
+pub fn ArcToaster::update(
+  self : ArcToaster,
+  id : String,
+  kind? : ArcToastKind,
+  title? : String,
+  description? : String,
+  action? : ArcToastAction,
+  clear_action~ : Bool = false,
+  duration? : Double,
+) -> Unit {
+  let now = (self.clock.v)()
+  let all = signals::untracked(fn() -> Array[ArcToastData] { self.items.get() })
+  let out : Array[ArcToastData] = []
+  for t in all {
+    if t.id == id {
+      let label = match action {
+        Some(a) => a.label
+        None => if clear_action { "" } else { t.action_label }
+      }
+      out.push({
+        ..t,
+        kind: kind.unwrap_or(t.kind),
+        title: title.unwrap_or(t.title),
+        description: description.unwrap_or(t.description),
+        action_label: label,
+        duration: duration.unwrap_or(t.duration),
+        updated_at: now,
+      })
+    } else {
+      out.push(t)
+    }
+  }
+  match action {
+    Some(_) => self.set_action(id, action)
+    None => if clear_action { self.set_action(id, None) }
+  }
+  self.items.set(out)
+}
+
+/// Dismiss toast `id`, or all of them.
+pub fn ArcToaster::dismiss(self : ArcToaster, id? : String) -> Unit {
+  let all = signals::untracked(fn() -> Array[ArcToastData] { self.items.get() })
+  let out : Array[ArcToastData] = []
+  for t in all {
+    match id {
+      Some(i) => if t.id != i { out.push(t) }
+      None => ()
+    }
+  }
+  self.items.set(out)
+  self.keep_actions_of(out)
+}
+
+/// How long toast `t` stays from when it was made: its own or the stack's lifetime from its last update (warnings
+/// and errors 1.6 times longer, loading till it is updated).
+pub fn ArcToaster::lifetime(self : ArcToaster, t : ArcToastData) -> Double {
+  let base = if t.duration > 0.0 { t.duration } else { self.base_ms }
+  let life = match t.kind {
+    Loading => 1000000000000.0
+    Warning | Error => base * 1.6
+    _ => base
+  }
+  t.updated_at - t.made_at + life
+}
+
+let shared_toaster : ArcToaster = ArcToaster::new()
+
+fn shared() -> ArcToaster {
+  shared_toaster
+}
+
+/// The toaster a subtree raises toasts on (`<ToastStackProvider>`'s; one shared queue where none is provided).
+pub let toast_stack_ctx : ui::Context[ArcToaster] = ui::Context::new(shared, same=fn(a : ArcToaster, b : ArcToaster) -> Bool {
+  physical_equal(a, b)
+})
+
+/// The toaster `v` raises toasts on.
+pub fn toast_stack_of(v : view::View) -> ArcToaster {
+  signals::untracked(fn() -> ArcToaster { toast_stack_ctx.get(v) })
+}
+
+/// `<ToastStackProvider duration={5000.0} limit={12}>…</ToastStackProvider>`: a box whose subtree raises toasts on one
+/// queue of its own (or `toaster`).
+pub fn ToastStackProvider(
+  parent : view::View,
+  toaster? : ArcToaster,
+  duration~ : Double = 5000.0,
+  limit~ : Int = 12,
+  children? : (view::View) -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  let q = match toaster {
+    Some(t) => t
+    None => ArcToaster::new(duration~, limit~)
+  }
+  parent.box(loc=loc, fn(b : view::View) -> Unit {
+    toast_stack_ctx.provide_by(b, fn() -> ArcToaster { q })
+    let _ = b.fill()
+    match children {
+      Some(c) => c(b)
+      None => ()
+    }
+  })
+}
+
+let stack_card_w : Double = 360.0
+
+let stack_peek : Double = 14.0
+
+let stack_gap : Double = 8.0
+
+let stack_gutter : Double = 16.0
+
+fn kind_name(k : ArcToastKind) -> String {
+  match k {
+    Success => "Success"
+    Info => "Info"
+    Warning => "Warning"
+    Error => "Error"
+    Loading => "Loading"
+  }
+}
+
+/// How many lines `s` wraps to at `size` within `w` (greedy, by words).
+fn wrapped_lines(s : String, size : Double, w : Double) -> Int {
+  if s == "" {
+    return 0
+  }
+  let mut lines = 1
+  let mut line = ""
+  for word in s.split(" ") {
+    let wd = word.to_string()
+    let next = if line == "" { wd } else { line + " " + wd }
+    if line != "" && ui::measure_text_width(next, size, weight=400) > w {
+      lines = lines + 1
+      line = wd
+    } else {
+      line = next
+    }
+  }
+  lines
+}
+
+fn action_w(label : String) -> Double {
+  if label == "" { 0.0 } else { 24.0 + arc_actions::text_w(label, 13.0) + 12.0 }
+}
+
+/// How tall a card is for `t` at width `w` (title line, wrapped description, 13 pt padding, room for its buttons).
+/// How wide a card's words are at card width `w`: what its icon, action and close leave (16 pt in, 18 pt icon, 12 pt
+/// gaps, the 28 pt close, 11 pt out).
+fn text_col_w(t : ArcToastData, w : Double) -> Double {
+  dmax(w - 16.0 - 18.0 - 12.0 - action_w(t.action_label) - 12.0 - 28.0 - 11.0, 40.0)
+}
+
+/// How tall a card is for `t` at width `w`: a 20 pt title line and the wrapped description's 20 pt lines, 13 pt above
+/// and below (the layout and the stack's peeks both go by it).
+fn card_h(t : ArcToastData, w : Double) -> Double {
+  let n = wrapped_lines(t.description, 13.0, text_col_w(t, w))
+  26.0 + 20.0 + (if n > 0 { 2.0 + n.to_double() * 20.0 } else { 0.0 })
+}
+
+fn without(xs : Array[(String, view::View)], id : String) -> Array[(String, view::View)] {
+  let out : Array[(String, view::View)] = []
+  for x in xs {
+    if x.0 != id {
+      out.push(x)
+    }
+  }
+  out
+}
+
+/// The stack in `parent` (over what `parent` holds, at its `position` edge) for `toaster`.
+pub fn toast_stack_node(
+  parent : view::View,
+  toaster : ArcToaster,
+  label~ : String = "Notifications",
+  position~ : ArcToastPosition = BottomRight,
+  visible_toasts~ : Int = 3,
+  hotkey~ : Bool = true,
+  loc~ : String = "",
+) -> view::View {
+  let shown_n = imax(1, visible_toasts)
+  parent.box(loc=loc, fn(layer : view::View) -> Unit {
+    toaster.clock.v = fn() -> Double { layer.cause_at() }
+    let _ = layer
+    .over(view::Live::Is(true))
+    .points(view::Live::Is(false))
+    .padding(view::Live::Is((stack_gutter, stack_gutter, stack_gutter, stack_gutter)))
+    .lies_along(view::Live::Is(view::Lies::End))
+    .lines_up(
+      view::Live::Is(
+        Some(
+          match position {
+            BottomRight => view::Along::End
+            BottomCenter => view::Along::Middle
+            BottomLeft => view::Along::Start
+          },
+        ),
+      ),
+    )
+    // Newest first: index 0 is the front.
+    let order = fn() -> Array[ArcToastData] {
+      let all = toaster.items.get()
+      let out : Array[ArcToastData] = []
+      let mut i = all.length() - 1
+      while i >= 0 {
+        out.push(all[i])
+        i = i - 1
+      }
+      out
+    }
+    // As wide as a card is (22.5rem), or the room the layer leaves inside its gutters where that is less.
+    let avail = signals::signal(stack_card_w)
+    let _ = layer.box(fn(probe : view::View) -> Unit {
+      let _ = probe.width_share(view::Live::Is(1.0)).height(view::Live::Is(Some(0.0))).points(view::Live::Is(false))
+      let _ = probe.by_room(fn(_x : view::View, room : view::Room) -> Unit {
+        probe.reacts(fn() -> Double { room.width() }, fn(w : Double) -> Unit { if w > 0.0 { avail.set(w) } })
+      })
+    })
+    let width = fn() -> Double { dmin(stack_card_w, avail.get()) }
+    let fanned = signals::signal(false)
+    let fronts : signals::Ref[Array[(String, view::View)]] = ui::ref_new([])
+    // How far up from the stack's foot toast `id` sits, and its scale, fanned out or tucked.
+    let place = fn(id : String) -> (Double, Double, Int) {
+      let all = order()
+      let mut idx = -1
+      for i, t in all {
+        if t.id == id {
+          idx = i
+        }
+      }
+      if idx < 0 {
+        return (0.0, 1.0, 0)
+      }
+      if fanned.get() {
+        let mut y = 0.0
+        for i in 0..<idx {
+          y = y + card_h(all[i], width()) + stack_gap
+        }
+        (y, 1.0, idx)
+      } else {
+        let front_h = card_h(all[0], width())
+        let own_h = card_h(all[idx], width())
+        let k = imin(idx, shown_n - 1).to_double()
+        let s = 1.0 - 0.05 * k
+        // Its top a peek above the one before it (scaled about its top-middle).
+        (front_h + stack_peek * k - own_h * s, s, idx)
+      }
+    }
+    let region_h = fn() -> Double {
+      let all = order()
+      if all.length() == 0 {
+        return 0.0
+      }
+      let n = imin(all.length(), shown_n)
+      if fanned.get() {
+        let mut y = 0.0
+        for i in 0..<n {
+          y = y + card_h(all[i], width()) + (if i > 0 { stack_gap } else { 0.0 })
+        }
+        y
+      } else {
+        card_h(all[0], width()) + stack_peek * (n - 1).to_double()
+      }
+    }
+    let _ = headless::toaster(
+      layer,
+      fn() -> Array[ArcToastData] { toaster.items.get() },
+      fn(t : ArcToastData) -> String { t.id },
+      fn(t : ArcToastData) -> (String, String) { (kind_name(t.kind) + ": " + t.title, t.description) },
+      fn(t : ArcToastData) -> Double { toaster.lifetime(t) },
+      fn(region : view::View) -> Unit {
+        let tall = arc_actions::springs_to(region, region_h)
+        let _ = region
+        .points(view::Live::Is(true))
+        .width(view::Live::By(fn() -> Option[Double] { Some(width()) }))
+        .max_width(view::Live::Is(Some(stack_card_w)))
+        .height(view::Live::By(fn() -> Option[Double] { Some(tall()) }))
+        .shrink(view::Live::Is(1.0))
+        region.reacts(fn() -> Bool { region.pointed_in() || focus_within(region) }, fn(on : Bool) -> Unit { fanned.set(on) }, at_start=false)
+        let _ = region.on_key(fn(k : view::Key) -> Bool {
+          if hotkey && k.code == ui::key_of_char('t') && k.mods == ui::mod_alt {
+            for f in fronts.v {
+              let all = signals::untracked(order)
+              if all.length() > 0 && f.0 == all[0].id {
+                let _ = f.1.ask_focus(visible=true)
+                return true
+              }
+            }
+          }
+          false
+        })
+      },
+      fn(b : view::View, item : headless::ToastItem[ArcToastData]) -> Unit {
+        let id = signals::untracked(fn() -> String { item.toast().id })
+        let row = item.row()
+        let p = fn() -> arc_tokens::ArcPalette { pal(b) }
+        let m = tnow(b).motion
+        // Where it is: up from the foot and its scale, on the morph spring (at once where motion is reduced).
+        let y = motion::NodeWay::new(-signals::untracked(fn() -> Double { card_h(item.toast(), width()) }) - stack_gutter)
+        let sc = motion::NodeWay::new(1.0)
+        let go = fn(to : (Double, Double, Int)) -> Unit {
+          let mm = tnow(b).motion
+          if mm.reduced {
+            y.put(to.0)
+            sc.put(to.1)
+          } else {
+            y.go(b, to.0, mm.morph)
+            sc.go(b, to.1, mm.morph)
+          }
+        }
+        go(signals::untracked(fn() -> (Double, Double, Int) { place(id) }))
+        b.reacts(fn() -> (Double, Double, Int) { place(id) }, go, at_start=false)
+        let depth = fn() -> Int { place(id).2 }
+        let visible = fn() -> Bool { depth() < shown_n && item.live() }
+        let out = motion::NodeWay::new(0.0)
+        b.reacts(fn() -> Bool { item.live() }, fn(l : Bool) -> Unit {
+          if !l {
+            out.go(b, 1.0, motion::tween(tnow(b).motion.exit_ms, ease=ui::Ease::Leave))
+          }
+        }, at_start=false)
+        item.moves(fn(_now : Double) -> Double {
+          if out.goes_at(_now) { out.end() } else { -1.0 }
+        })
+        let _ = row
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+        .lies_along(view::Live::Is(view::Lies::End))
+        .points(view::Live::Is(false))
+        let _ = b
+        .width(view::Live::By(fn() -> Option[Double] { Some(width()) }))
+        .scale(view::Live::By(fn() -> Double { sc.shown(b) }), about=view::Pivot::At(0.5, 0.0))
+        .offset(view::Live::By(fn() -> (Double, Double) { (0.0, -y.shown(b)) }))
+        .alpha(view::Live::By(fn() -> Double { if visible() || !item.live() { 1.0 - clamp01(out.shown(b)) } else { 0.0 } }))
+        .points(view::Live::By(visible))
+        // Escape dismisses the focused toast.
+        let _ = b.on_key(fn(k : view::Key) -> Bool {
+          if k.code == ui::key_escape && signals::untracked(fn() -> Bool { focus_within(b) }) {
+            item.close()
+            true
+          } else {
+            false
+          }
+        })
+        // The card moves aside with a finger (the node taking the drag stays where it is).
+        let swipe = motion::NodeWay::new(0.0)
+        let _ = b.box(fn(card : view::View) -> Unit {
+          let _ = card
+          .row(view::Live::Is(true))
+          .gap(view::Live::Is(12.0))
+          .padding(view::Live::Is((16.0, 13.0, 11.0, 13.0)))
+          .min_height(view::Live::By(fn() -> Option[Double] { Some(card_h(item.toast(), width())) }))
+          .radius(view::Live::Is(20.0))
+          .ground(view::Live::By(fn() -> Int64 { if depth() == 0 || fanned.get() { p().surface_raised } else { p().surface_muted } }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) }))
+          .shadow(view::Live::By(fn() -> (Double, Double, Int64) { float_shadow(card) }))
+          .offset(
+            view::Live::By(fn() -> (Double, Double) {
+              (item.dx() + swipe.shown(card) + (if !item.live() { 40.0 * out.shown(card) } else { 0.0 }), 0.0)
+            }),
+          )
+          // A swipe right follows the finger and throws it off past a third of its width or quick; a swipe left
+          // rubber-bands back (none where motion is reduced).
+          let x0 = ui::ref_new(0.0)
+          let last = ui::ref_new((0.0, 0.0))
+          let speed = ui::ref_new(0.0)
+          let _ = card.on_drag(fn(d : view::Drag) -> Unit {
+            if tnow(card).motion.reduced || !signals::untracked(fn() -> Bool { item.live() }) {
+              return
+            }
+            match d.kind {
+              view::DragIs::Down => {
+                x0.v = d.wx
+                last.v = (d.wx, d.at)
+                speed.v = 0.0
+              }
+              view::DragIs::Moved => {
+                let dx = d.wx - x0.v
+                swipe.put(if dx >= 0.0 { dx } else { -(1.0 - 1.0 / (1.0 - dx / 120.0)) * 40.0 })
+                let (lx, lt) = last.v
+                if d.at > lt {
+                  speed.v = (d.wx - lx) / (d.at - lt)
+                }
+                last.v = (d.wx, d.at)
+              }
+              view::DragIs::Up => {
+                let dx = d.wx - x0.v
+                if dx > width() / 3.0 || speed.v > toast_swipe_speed {
+                  swipe.go(card, width() + 40.0, motion::tween(200.0, ease=ui::Ease::Out))
+                  item.close()
+                } else {
+                  swipe.go(card, 0.0, tnow(card).motion.snappy)
+                }
+              }
+              view::DragIs::Off => swipe.go(card, 0.0, tnow(card).motion.snappy)
+            }
+          })
+          // A tucked card shows only its edge; its content fades in as the stack fans out or it comes to the front.
+          let content_a = arc_actions::eases_to(card, fn() -> Bool { depth() == 0 || fanned.get() }, ms=160.0)
+          // The icon, morphing as the kind changes.
+          let kind = fn() -> ArcToastKind { item.toast().kind }
+          let _ = card.box(fn(slot : view::View) -> Unit {
+            let _ = slot.size(18.0, 20.0).shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 2.0, 0.0, 0.0))).points(view::Live::Is(false)).alpha(view::Live::By(content_a))
+            slot.switch_by(kind, fn(ic : view::View, k : ArcToastKind) -> Unit {
+              let shown = arc_actions::fades_in(ic, ms=180.0)
+              let grow = motion::NodeWay::new(if tnow(ic).motion.reduced { 1.0 } else { 0.7 })
+              grow.go(ic, 1.0, tnow(ic).motion.morph)
+              let _ = ic.alpha(view::Live::By(shown)).scale(view::Live::By(fn() -> Double { grow.shown(ic) }))
+              match k {
+                Loading => {
+                  let _ = arc_actions::spinner(ic, 16.0, fn() -> Int64 { p().text_muted })
+                }
+                _ => {
+                  let (name, ink) = match k {
+                    Success => ("check-circle", fn() -> Int64 { p().success })
+                    Warning => ("alert-triangle", fn() -> Int64 { p().warning })
+                    Error => ("alert-circle", fn() -> Int64 { p().danger })
+                    _ => ("info", fn() -> Int64 { p().info })
+                  }
+                  let _ = icons::icon_node(ic, name, size=18.0, ink=ink)
+                }
+              }
+            })
+          })
+          let _ = grow_col(card, 2.0, fn(col : view::View) -> Unit {
+            let _ = col.alpha(view::Live::By(content_a)).grow(view::Live::Is(0.0)).basis(view::Live::Is(None)).width(view::Live::By(fn() -> Option[Double] { Some(text_col_w(item.toast(), width())) }))
+            let title = fn() -> String { item.toast().title }
+            let desc = fn() -> String { item.toast().description }
+            let fade = arc_actions::arrives(col, title)
+            let _ = words(col, title, 13.0, fn() -> Int64 { p().foreground }, weight=500, max_lines=1, alpha=fade, line=20.0)
+            let _ = col.show(fn() -> Bool { desc() != "" }, fn(d : view::View) -> Unit {
+              let f2 = arc_actions::arrives(d, desc)
+              let _ = words(d, desc, 13.0, fn() -> Int64 { p().text_secondary }, wrap=true, alpha=f2, line=20.0)
+            })
+          })
+          // The action: a 28 pt capsule inside a 36 pt target, taken once (the toast goes).
+          let _ = card.show(fn() -> Bool { item.toast().action_label != "" }, fn(slot : view::View) -> Unit {
+            let _ = slot.shrink(view::Live::Is(0.0)).alpha(view::Live::By(content_a))
+            let _ = slot.box(fn(a : view::View) -> Unit {
+              let alabel = fn() -> String { item.toast().action_label }
+              let _ = item.action(a, alabel)
+              let _ = a
+              .height(view::Live::Is(Some(arc_actions::hit_least)))
+              .margin(view::Live::Is((0.0, -8.0, 0.0, 0.0)))
+              .center()
+              .shrink(view::Live::Is(0.0))
+              arc_actions::press_scale(a, fn() -> Bool { true })
+              let _ = a.box(fn(cap : view::View) -> Unit {
+                let _ = cap
+                .height(view::Live::Is(Some(28.0)))
+                .padding(view::Live::Is((12.0, 0.0, 12.0, 0.0)))
+                .center()
+                .radius(view::Live::Is(14.0))
+                .points(view::Live::Is(false))
+                .ground(view::Live::By(fn() -> Int64 { if a.pointed() { p().surface_muted } else { p().surface_raised } }))
+                .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) }))
+                let _ = words(cap, alabel, 13.0, fn() -> Int64 { p().foreground }, weight=500)
+                arc_actions::focus_outline(cap, fn() -> Bool { a.focus_shown() }, fn() -> Double { 14.0 })
+              })
+            })
+          })
+          let close = round_icon_button(card, "close", fn() -> String { "Dismiss" }, fn() -> Unit { item.close() })
+          let _ = close.margin(view::Live::Is((-4.0, -8.0, -4.0, 0.0))).alpha(view::Live::By(content_a))
+          item.holds_focus(close)
+          fronts.v = without(fronts.v, id)
+          fronts.v.push((id, close))
+          let _ = b.owns(fn() -> Unit { fronts.v = without(fronts.v, id) })
+        })
+      },
+      fn(id : String) -> Unit {
+        toaster.run_action(id)
+        toaster.dismiss(id~)
+      },
+      fn(id : String) -> Unit { toaster.dismiss(id~) },
+      key=toaster.key,
+      label=label,
+      leave=200.0,
+    )
+  })
+}
+
+/// `<ToastStack position={.BottomRight} visible_toasts={3} />`: the stack of the nearest `<ToastStackProvider>`'s
+/// toaster (or `toaster`).
+pub fn ToastStack(
+  parent : view::View,
+  toaster? : ArcToaster,
+  label~ : String = "Notifications",
+  position~ : ArcToastPosition = .BottomRight,
+  visible_toasts~ : Int = 3,
+  hotkey~ : Bool = true,
+  loc~ : String = "",
+) -> view::View {
+  let q = match toaster {
+    Some(t) => t
+    None => toast_stack_of(parent)
+  }
+  toast_stack_node(parent, q, label=label, position=position, visible_toasts=visible_toasts, hotkey=hotkey, loc=loc)
+}

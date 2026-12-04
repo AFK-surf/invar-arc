@@ -1,0 +1,802 @@
+// UndoToast: a list whose rows can be archived or deleted with a second chance. A removed row fades and slips 28 pt
+// aside while its gap closes on the smooth spring, and a toast rises from the bottom with a countdown ring draining
+// round the seconds left. Removing more rows merges them into the same toast: the count rolls, the ring refills and
+// the toast gives a small nudge. Undo (or Cmd/Ctrl+Z) opens every row again in its exact place, top to bottom, with a
+// faint accent glow, and the toast turns into a check with the restored count. Pointing at or focusing the toast pauses
+// the countdown; Escape in it commits now. When it runs out the batch is committed (`on_commit`); a failed commit
+// opens the rows again and says so. Reduced motion opens and closes rows at once and only fades the toast; the
+// countdown still drains so the time limit stays visible.
+
+import "arc_actions"
+import "arc_tokens"
+import "icons"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// A kind of removal: its key, its label ("Archive", for failures), its past tense ("archived", for the toast) and
+/// its icon.
+pub struct ArcUndoAction {
+  pub kind : String
+  pub label : String
+  pub done : String
+  pub icon : String
+}
+
+/// Archive and delete.
+pub fn default_undo_actions() -> Array[ArcUndoAction] {
+  [
+    ArcUndoAction::{ kind: "archive", label: "Archive", done: "archived", icon: "archive" },
+    ArcUndoAction::{ kind: "delete", label: "Delete", done: "deleted", icon: "trash" },
+  ]
+}
+
+/// A removed item: its key, the item, where it was and how it was removed.
+pub struct ArcUndoEntry[T] {
+  pub key : String
+  pub item : T
+  pub index : Int
+  pub kind : String
+}
+
+/// What a row is handed: `remove` it (by an action kind, "" for the first), whether it is `removed` now, and a
+/// count that changes each time it is put back (`restored`).
+pub struct ArcUndoRow {
+  pub remove : (String) -> Unit
+  pub removed : () -> Bool
+  pub restored : () -> Int
+}
+
+/// What removes, undoes or commits from outside (toolbars, bulk actions, tests).
+pub struct ArcUndoHandle {
+  mut remove_it : (String, String) -> Unit
+  mut undo_it : () -> Unit
+  mut commit_it : () -> Unit
+}
+
+/// A handle to give an undo list (`handle=`).
+pub fn ArcUndoHandle::new() -> ArcUndoHandle {
+  ArcUndoHandle::{ remove_it: fn(_k : String, _d : String) -> Unit { () }, undo_it: fn() -> Unit { () }, commit_it: fn() -> Unit { () } }
+}
+
+/// Remove item `key` as `kind` ("" for the first kind).
+pub fn ArcUndoHandle::remove(self : ArcUndoHandle, key : String, kind~ : String = "") -> Unit {
+  (self.remove_it)(key, kind)
+}
+
+/// Undo the pending batch.
+pub fn ArcUndoHandle::undo(self : ArcUndoHandle) -> Unit {
+  (self.undo_it)()
+}
+
+/// Commit the pending batch now.
+pub fn ArcUndoHandle::commit(self : ArcUndoHandle) -> Unit {
+  (self.commit_it)()
+}
+
+/// What the toast shows.
+#derive(Eq)
+enum UndoFace {
+  UndoOff
+  UndoCounting
+  UndoRestoring
+  UndoRestored
+  UndoFailed
+}
+
+/// The toast's sentence for a batch of `kinds` (each removal's kind, in order): "Conversation archived",
+/// "3 conversations archived", "2 archived, 1 deleted". The leading count is answered apart (-1: none) so it can roll.
+pub fn undo_message(kinds : Array[String], actions : Array[ArcUndoAction], noun : (String, String)) -> (Int, String) {
+  let done = fn(k : String) -> String {
+    for a in actions {
+      if a.kind == k {
+        return a.done
+      }
+    }
+    k
+  }
+  let order : Array[(String, Int)] = []
+  for k in kinds {
+    let mut found = false
+    for i, o in order {
+      if o.0 == k {
+        order[i] = (k, o.1 + 1)
+        found = true
+      }
+    }
+    if !found {
+      order.push((k, 1))
+    }
+  }
+  if order.length() == 1 {
+    let (k, n) = order[0]
+    if n == 1 {
+      let s = noun.0
+      let cap = recase(s, 0, true)
+      (-1, cap + " " + done(k))
+    } else {
+      (n, noun.1 + " " + done(k))
+    }
+  } else {
+    let parts : Array[String] = []
+    for o in order {
+      parts.push("\{o.1} " + done(o.0))
+    }
+    (-1, parts.join(", "))
+  }
+}
+
+let undo_toast_w : Double = 372.0
+
+/// `s` with its character at `i` (an ASCII letter) in upper or lower case.
+fn recase(s : String, i : Int, upper : Bool) -> String {
+  if i >= s.length() {
+    return s
+  }
+  let c = s.code_unit_at(i)
+  let lo = "abcdefghijklmnopqrstuvwxyz"
+  let up = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+  let letter = if upper && c >= 97 && c <= 122 {
+    up.slice(c - 97, c - 96)
+  } else if !upper && c >= 65 && c <= 90 {
+    lo.slice(c - 65, c - 64)
+  } else {
+    s.slice(i, i + 1)
+  }
+  s.slice(0, i) + letter + s.slice(i + 1, s.length())
+}
+
+/// An undo list in `parent`: each item made by `render_item` (handed its row's `ArcUndoRow`), keyed by `get_key`.
+pub fn undo_toast_node[T : Eq](
+  parent : view::View,
+  get_key : (T) -> String,
+  render_item : (view::View, T, ArcUndoRow) -> Unit,
+  label : String,
+  items? : () -> Array[T],
+  default_items~ : Array[T] = [],
+  on_items_change~ : (Array[T]) -> Unit = fn(_x : Array[T]) -> Unit { () },
+  actions~ : Array[ArcUndoAction] = default_undo_actions(),
+  noun~ : (String, String) = ("item", "items"),
+  duration~ : Double = 6000.0,
+  on_remove~ : (Array[ArcUndoEntry[T]]) -> Unit = fn(_e : Array[ArcUndoEntry[T]]) -> Unit { () },
+  on_undo? : (Array[ArcUndoEntry[T]], arc_actions::ArcTask) -> Unit,
+  on_commit? : (Array[ArcUndoEntry[T]], arc_actions::ArcTask) -> Unit,
+  undo_shortcut~ : Bool = true,
+  pause_on_hover~ : Bool = true,
+  empty? : (view::View) -> Unit,
+  handle? : ArcUndoHandle,
+  reserve~ : Double = 76.0,
+  loc~ : String = "",
+) -> view::View {
+  let own : signals::Signal[Array[T]] = signals::signal(default_items)
+  let list = fn() -> Array[T] {
+    match items {
+      Some(f) => f()
+      None => own.get()
+    }
+  }
+  // The pending batch: each removed key with its kind, in the order removed.
+  let batch : signals::Signal[Array[(String, String)]] = signals::signal([])
+  let face = signals::signal(UndoFace::UndoOff)
+  let restored_n = signals::signal(0)
+  let failure = signals::signal("")
+  let restores : signals::Signal[Array[(String, Int)]] = signals::signal([])
+  let epoch = ui::ref_new(0)
+  let kind_of = fn(k : String) -> String { if k == "" && actions.length() > 0 { actions[0].kind } else { k } }
+  let is_removed = fn(key : String) -> Bool {
+    for b in batch.get() {
+      if b.0 == key {
+        return true
+      }
+    }
+    false
+  }
+  let entries = fn() -> Array[ArcUndoEntry[T]] {
+    let all = signals::untracked(list)
+    let out : Array[ArcUndoEntry[T]] = []
+    for i, it in all {
+      let k = get_key(it)
+      for b in batch.untracked() {
+        if b.0 == k {
+          out.push(ArcUndoEntry::{ key: k, item: it, index: i, kind: b.1 })
+        }
+      }
+    }
+    out
+  }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { pal(root) }
+    // The countdown: 1 -> 0 linearly over `duration`, stopping where it is while held and going on after.
+    let drain = motion::NodeWay::new(1.0)
+    let due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let later : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let held = signals::signal(false)
+    let nudge = motion::NodeWay::new(0.0)
+    let commit : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let run = fn() -> Unit {
+      (due.v)()
+      due.v = fn() -> Unit { () }
+      if face.untracked() != UndoCounting || held.untracked() {
+        return
+      }
+      let from = clamp01(drain.value_at(root.cause_at()))
+      let rest = dmax(from * duration, 1.0)
+      drain.put(from)
+      drain.go(root, 0.0, motion::tween(rest, ease=ui::Ease::Linear))
+      due.v = after(root, rest, fn() -> Unit { (commit.v)() })
+    }
+    let pause = fn() -> Unit {
+      (due.v)()
+      due.v = fn() -> Unit { () }
+      drain.put(clamp01(drain.value_at(root.cause_at())))
+    }
+    root.reacts(fn() -> Bool { held.get() }, fn(h : Bool) -> Unit { if h { pause() } else { run() } }, at_start=false)
+    let hide_after = fn(ms : Double) -> Unit {
+      (later.v)()
+      later.v = after(root, ms, fn() -> Unit {
+        if face.untracked() == UndoRestored || face.untracked() == UndoFailed {
+          face.set(UndoOff)
+        }
+      })
+    }
+    let refill = fn() -> Unit {
+      if tnow(root).motion.reduced {
+        drain.put(1.0)
+      } else {
+        drain.put(clamp01(drain.value_at(root.cause_at())))
+        drain.go(root, 1.0, tnow(root).motion.snappy)
+        nudge.go(root, 0.0, tnow(root).motion.responsive, velocity=6.0)
+      }
+      (due.v)()
+      due.v = after(root, if tnow(root).motion.reduced { 0.0 } else { 220.0 }, fn() -> Unit { run() })
+    }
+    let restore_all = fn(keys : Array[String]) -> Unit {
+      let stamp = root.cause_at()
+      let rs = restores.untracked()
+      let out : Array[(String, Int)] = []
+      for r in rs {
+        out.push(r)
+      }
+      for k in keys {
+        out.push((k, stamp.to_int()))
+      }
+      restores.set(out)
+    }
+    let remove = fn(key : String, kind : String) -> Unit {
+      if signals::untracked(fn() -> Bool { is_removed(key) }) {
+        return
+      }
+      let was = face.untracked()
+      let k = kind_of(kind)
+      let next : Array[(String, String)] = []
+      for b in batch.untracked() {
+        next.push(b)
+      }
+      next.push((key, k))
+      batch.set(next)
+      (later.v)()
+      face.set(UndoCounting)
+      if was == UndoCounting {
+        refill()
+      } else {
+        drain.put(1.0)
+        run()
+      }
+      let one : Array[ArcUndoEntry[T]] = []
+      for e in entries() {
+        if e.key == key {
+          one.push(e)
+        }
+      }
+      on_remove(one)
+    }
+    let undo = fn() -> Unit {
+      if face.untracked() != UndoCounting || batch.untracked().length() == 0 {
+        return
+      }
+      (due.v)()
+      epoch.v = epoch.v + 1
+      let es = entries()
+      let keys : Array[String] = []
+      for b in batch.untracked() {
+        keys.push(b.0)
+      }
+      let finish = fn(ok : Bool) -> Unit {
+        if ok {
+          restored_n.set(keys.length())
+          batch.set([])
+          restore_all(keys)
+          face.set(UndoRestored)
+          hide_after(1800.0)
+        } else {
+          failure.set("Couldn’t undo, try again")
+          face.set(UndoCounting)
+          drain.put(1.0)
+          run()
+        }
+      }
+      match on_undo {
+        Some(f) => {
+          face.set(UndoRestoring)
+          f(es, arc_actions::task_for(epoch, finish))
+        }
+        None => finish(true)
+      }
+    }
+    commit.v = fn() -> Unit {
+      if face.untracked() != UndoCounting {
+        return
+      }
+      (due.v)()
+      epoch.v = epoch.v + 1
+      let es = entries()
+      let keys : Array[String] = []
+      for b in batch.untracked() {
+        keys.push(b.0)
+      }
+      let first_kind = if batch.untracked().length() > 0 { batch.untracked()[0].1 } else { "" }
+      let finish = fn(ok : Bool) -> Unit {
+        if ok {
+          let kept : Array[T] = []
+          for it in signals::untracked(list) {
+            if !keys.contains(get_key(it)) {
+              kept.push(it)
+            }
+          }
+          batch.set([])
+          if items is None {
+            own.set(kept)
+          }
+          on_items_change(kept)
+          face.set(UndoOff)
+        } else {
+          let mut lbl = first_kind
+          for a in actions {
+            if a.kind == first_kind {
+              lbl = a.label
+            }
+          }
+          batch.set([])
+          failure.set("Couldn’t " + recase(lbl, 0, false) + " " + (if keys.length() == 1 { noun.0 } else { noun.1 }))
+          restore_all(keys)
+          face.set(UndoFailed)
+          hide_after(4000.0)
+        }
+      }
+      match on_commit {
+        Some(f) => f(es, arc_actions::task_for(epoch, finish))
+        None => finish(true)
+      }
+    }
+    match handle {
+      Some(h) => {
+        h.remove_it = fn(k : String, d : String) -> Unit { remove(k, d) }
+        h.undo_it = undo
+        h.commit_it = fn() -> Unit { (commit.v)() }
+      }
+      None => ()
+    }
+    let _ = root.owns(fn() -> Unit {
+      (due.v)()
+      (later.v)()
+      epoch.v = epoch.v + 1
+    })
+    // Cmd+Z / Ctrl+Z undoes the pending batch.
+    if undo_shortcut {
+      let _ = root.on_key(fn(k : view::Key) -> Bool {
+        if k.code == ui::key_of_char('z') && (k.mods == ui::mod_cmd || k.mods == ui::mod_ctrl) &&
+        signals::untracked(fn() -> Bool { face.get() == UndoCounting }) {
+          undo()
+          true
+        } else {
+          false
+        }
+      })
+    }
+    // Room kept under the list for the toast floating over the component's foot.
+    let _ = root.padding(view::Live::Is((0.0, 0.0, 0.0, reserve))).grow(view::Live::Is(1.0))
+    let _ = root.says(view::Live::Is(Some(view::said(view::Role::Group, label=label))))
+    // The list.
+    let _ = root.box(fn(ul : view::View) -> Unit {
+      ul.each(
+        list,
+        get_key,
+        fn(slot : view::View, it : signals::Signal[T]) -> Unit {
+          let key = signals::untracked(fn() -> String { get_key(it.get()) })
+          let removed = fn() -> Bool { is_removed(key) }
+          let restored = fn() -> Int {
+            let mut n = 0
+            for r in restores.get() {
+              if r.0 == key {
+                n = n + 1
+              }
+            }
+            n
+          }
+          // Its order among those put back together: they open top to bottom, 35 ms apart.
+          let f = fold(slot, fn() -> Bool { !removed() })
+          f.apply(slot)
+          let _ = slot.hides(view::Live::By(removed))
+          let slide = motion::NodeWay::new(0.0)
+          slot.reacts(removed, fn(r : Bool) -> Unit {
+            let m = tnow(slot).motion
+            if m.reduced {
+              slide.put(if r { 1.0 } else { 0.0 })
+            } else if r {
+              slide.go(slot, 1.0, motion::tween(180.0, ease=ui::Ease::Out))
+            } else {
+              slide.go(slot, 0.0, m.snappy)
+            }
+          }, at_start=false)
+          let glow = motion::NodeWay::new(0.0)
+          slot.reacts(restored, fn(_n : Int) -> Unit {
+            glow.put(1.0)
+            glow.go(slot, 0.0, motion::tween(900.0, ease=ui::Ease::Out))
+          }, at_start=false)
+          let ctx = ArcUndoRow::{ remove: fn(kind : String) -> Unit { remove(key, kind) }, removed, restored }
+          let _ = slot.box(fn(row : view::View) -> Unit {
+            let _ = row
+            .shrink(view::Live::Is(0.0))
+            .radius(view::Live::Is(14.0))
+            .ground(view::Live::By(fn() -> Int64 {
+              let g = clamp01(glow.shown(row))
+              if g > 0.0 { ui::blend(0L, p().accent_subtle, g) } else { 0L }
+            }))
+            .alpha(view::Live::By(fn() -> Double { 1.0 - clamp01(slide.shown(row)) }))
+            .offset(view::Live::By(fn() -> (Double, Double) { (28.0 * slide.shown(row), 0.0) }))
+            render_item(row, signals::untracked(fn() -> T { it.get() }), ctx)
+          })
+        },
+      )
+      match empty {
+        Some(e) => {
+          let _ = ul.show(fn() -> Bool {
+            let all = list()
+            let mut live = 0
+            for it in all {
+              if !is_removed(get_key(it)) {
+                live = live + 1
+              }
+            }
+            live == 0
+          }, fn(b : view::View) -> Unit {
+            let rise = arc_actions::fades_in(b, ms=240.0)
+            let _ = b.alpha(view::Live::By(rise))
+            e(b)
+          })
+        }
+        None => ()
+      }
+    })
+    // The toast, floating over the bottom of the list.
+    let _ = root.box(fn(layer : view::View) -> Unit {
+      let _ = layer
+      .over(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .padding(view::Live::Is((12.0, 12.0, 12.0, 12.0)))
+      .lies_along(view::Live::Is(view::Lies::End))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      layer.show(fn() -> Bool { face.get() != UndoOff }, fn(card : view::View) -> Unit {
+        let m = tnow(card).motion
+        let come = motion::NodeWay::new(0.0)
+        come.go(card, 1.0, if m.reduced { motion::tween(160.0, ease=ui::Ease::Out) } else { m.morph })
+        let going = motion::NodeWay::new(0.0)
+        card.reacts(fn() -> Bool { card.leaving() }, fn(l : Bool) -> Unit {
+          if l { going.go(card, 1.0, motion::tween(140.0, ease=ui::Ease::Leave)) }
+        }, at_start=false)
+        if pause_on_hover {
+          card.reacts(fn() -> Bool { card.pointed_in() || focus_within(card) }, fn(h : Bool) -> Unit { held.set(h) })
+        }
+        let _ = card.owns(fn() -> Unit { held.set(false) })
+        let _ = card.on_key(fn(k : view::Key) -> Bool {
+          if k.code == ui::key_escape && signals::untracked(fn() -> Bool { focus_within(card) }) {
+            (commit.v)()
+            true
+          } else {
+            false
+          }
+        })
+        let reduced = m.reduced
+        let _ = card
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(12.0))
+        .width_share(view::Live::Is(1.0))
+        .max_width(view::Live::Is(Some(undo_toast_w)))
+        .min_height(view::Live::Is(Some(54.0)))
+        .padding(view::Live::Is((12.0, 8.0, 9.0, 8.0)))
+        .radius(view::Live::Is(20.0))
+        .points(view::Live::Is(true))
+        .ground(view::Live::By(fn() -> Int64 { p().surface_raised }))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) }))
+        .shadow(view::Live::By(fn() -> (Double, Double, Int64) { float_shadow(card) }))
+        .alpha(view::Live::By(fn() -> Double { clamp01(come.shown(card)) * (1.0 - clamp01(going.shown(card))) }))
+        .offset(view::Live::By(fn() -> (Double, Double) {
+          if reduced { (0.0, 0.0) } else { (0.0, 18.0 * (1.0 - come.shown(card)) + 10.0 * going.shown(card)) }
+        }))
+        .scale(view::Live::By(fn() -> Double {
+          if reduced { 1.0 } else { 0.97 + 0.03 * come.shown(card) + 0.02 * nudge.motion(card).1 / 60.0 }
+        }))
+        .says(
+          view::Live::By(fn() -> Option[view::Said] {
+            let kinds : Array[String] = []
+            for b in batch.get() {
+              kinds.push(b.1)
+            }
+            let (n, msg) = undo_message(kinds, actions, noun)
+            let text = match face.get() {
+              UndoCounting => (if n >= 0 { "\{n} " } else { "" }) + msg + ". Press Command Z or the Undo button to undo"
+              UndoRestoring => "Restoring"
+              UndoRestored => "\{restored_n.get()} " + (if restored_n.get() == 1 { noun.0 } else { noun.1 }) + " restored"
+              UndoFailed => failure.get()
+              UndoOff => ""
+            }
+            Some(view::said(view::Role::Group, label=text))
+          }),
+        )
+        // The ring, a spinner, a check or an alert.
+        let _ = card.box(fn(lead : view::View) -> Unit {
+          let _ = lead.size(24.0, 24.0).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+          lead.switch_by(fn() -> UndoFace { face.get() }, fn(g : view::View, fc : UndoFace) -> Unit {
+            let shown = arc_actions::fades_in(g, ms=160.0)
+            let _ = g.size(24.0, 24.0).center().alpha(view::Live::By(shown))
+            match fc {
+              UndoCounting => {
+                let _ = g.lines(view::Live::By(fn() -> Array[paint::Line] {
+                  ring_lines(24.0, 2.0, drain.shown(g), p().foreground, p().border)
+                }))
+                let secs = fn() -> String { (drain.shown(g) * duration / 1000.0).ceil().to_int().to_string() }
+                let _ = motion::rolling_slots_node(g, secs, fn() -> Double { -1.0 }, fn() -> ui::TextStyle {
+                  ui::text_style(size=ui::TextSize::Exact(12.0, 12.0), weight=ui::Weight::Medium, tabular=true)
+                }, fn() -> Int64 { p().foreground }, rolls=fn() -> Bool { !reduced_of(g) })
+              }
+              UndoRestoring => {
+                let _ = arc_actions::spinner(g, 18.0, fn() -> Int64 { p().text_muted })
+              }
+              UndoRestored => {
+                let turn = motion::NodeWay::new(if reduced_of(g) { 0.0 } else { -0.3 })
+                turn.go(g, 0.0, tnow(g).motion.snappy)
+                let _ = g.turn(view::Live::By(fn() -> Double { turn.shown(g) }))
+                let _ = arc_actions::check_mark(g, 18.0, fn() -> Int64 { p().success }, arc_actions::stroke_drawn(g, arc_actions::fades_in(g, ms=260.0)))
+              }
+              UndoFailed => {
+                let _ = icons::icon_node(g, "alert-circle", size=18.0, ink=fn() -> Int64 { p().danger })
+              }
+              UndoOff => ()
+            }
+          })
+        })
+        // The sentence, its leading count rolling as rows join.
+        let _ = card.box(fn(msg : view::View) -> Unit {
+          let _ = msg
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .grow(view::Live::Is(1.0))
+          .shrink(view::Live::Is(1.0))
+          .basis(view::Live::Is(Some(0.0)))
+          .min_width(view::Live::Is(Some(0.0)))
+          .clips(view::Live::Is(true))
+          let parts = fn() -> (Int, String) {
+            let kinds : Array[String] = []
+            for b in batch.get() {
+              kinds.push(b.1)
+            }
+            undo_message(kinds, actions, noun)
+          }
+          let _ = msg.show(fn() -> Bool { face.get() == UndoCounting && parts().0 >= 0 }, fn(c : view::View) -> Unit {
+            let _ = c.padding(view::Live::Is((0.0, 0.0, 4.0, 0.0))).shrink(view::Live::Is(0.0))
+            let _ = motion::rolling_slots_node(c, fn() -> String { parts().0.to_string() }, fn() -> Double { 1.0 }, fn() -> ui::TextStyle {
+              ui::text_style(size=ui::TextSize::Exact(13.0, 18.0), weight=ui::Weight::Medium, tabular=true)
+            }, fn() -> Int64 { p().foreground }, rolls=fn() -> Bool { !reduced_of(c) })
+          }, along_row=true)
+          let text = fn() -> String {
+            match face.get() {
+              UndoCounting => if failure.get() != "" { failure.get() } else { parts().1 }
+              UndoRestoring => "Restoring"
+              UndoRestored => "\{restored_n.get()} " + (if restored_n.get() == 1 { noun.0 } else { noun.1 }) + " restored"
+              UndoFailed => failure.get()
+              UndoOff => ""
+            }
+          }
+          let fade = arc_actions::arrives(msg, text)
+          let _ = words(msg, text, 13.0, fn() -> Int64 { p().foreground }, weight=500, max_lines=1, grow=true, alpha=fade)
+        })
+        // Undo: a 36 pt quiet button with its shortcut.
+        let _ = card.show(fn() -> Bool { face.get() == UndoCounting || face.get() == UndoRestoring }, fn(slot : view::View) -> Unit {
+          let _ = slot.shrink(view::Live::Is(0.0))
+          let _ = undo_button(slot, undo_shortcut, fn() -> Unit { undo() }, fn() -> Bool { face.get() == UndoRestoring })
+        }, along_row=true)
+      }, leave=160.0)
+    })
+    // A new batch starts with no failure line; a restore clears what was put back.
+    root.reacts(fn() -> Int { batch.get().length() }, fn(n : Int) -> Unit { if n == 0 { failure.set("") } }, at_start=false)
+  })
+}
+
+fn undo_button(parent : view::View, shortcut : Bool, on_press : () -> Unit, busy : () -> Bool) -> view::View {
+  parent.box(fn(b : view::View) -> Unit {
+    let _ = b
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(8.0))
+    .height(view::Live::Is(Some(arc_actions::hit_least)))
+    .padding(view::Live::Is((14.0, 0.0, 12.0, 0.0)))
+    .radius(view::Live::Is(11.0))
+    .shrink(view::Live::Is(0.0))
+    .presses(view::Live::By(fn() -> Bool { !busy() }))
+    .focusable(view::Live::Is(true))
+    .says(view::Live::Is(Some(view::said(view::Role::Button, label="Undo", description=if shortcut { "Command Z" } else { "" }))))
+    .on_press(on_press)
+    .ground(view::Live::By(fn() -> Int64 {
+      let p = pal(b)
+      if b.pointed() { ui::blend(p.surface_muted, p.foreground, 0.05) } else { p.surface_muted }
+    }))
+    arc_actions::press_scale(b, fn() -> Bool { !busy() })
+    let _ = words(b, fn() -> String { "Undo" }, 13.0, fn() -> Int64 { pal(b).foreground }, weight=500)
+    if shortcut {
+      let _ = words(b, fn() -> String { "⌘Z" }, 12.0, fn() -> Int64 { pal(b).text_muted })
+    }
+    arc_actions::focus_outline(b, fn() -> Bool { b.focus_shown() }, fn() -> Double { 11.0 })
+  })
+}
+
+/// A ready made row: leading media, a title and description, and metadata that gives way to the action buttons on
+/// hover and focus in the same cell. Focusable; `shortcuts` (a key's character and what it does) run while focused.
+pub fn undo_toast_row_node(
+  parent : view::View,
+  title : String,
+  description~ : String = "",
+  meta~ : String = "",
+  leading? : (view::View) -> Unit,
+  actions? : (view::View) -> Unit,
+  shortcuts~ : Array[(Char, () -> Unit)] = [],
+  label~ : String = "",
+  unread~ : Bool = false,
+) -> view::View {
+  parent.box(fn(row : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { pal(row) }
+    let _ = row
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(16.0))
+    .padding(view::Live::Is((10.0, 9.0, 10.0, 9.0)))
+    .min_height(view::Live::Is(Some(57.0)))
+    .radius(view::Live::Is(14.0))
+    .points(view::Live::Is(true))
+    .focusable(view::Live::Is(true))
+    .says(view::Live::Is(Some(view::said(view::Role::Row, label=if label == "" { title } else { label }))))
+    let _ = row.on_key(fn(k : view::Key) -> Bool {
+      if !signals::untracked(fn() -> Bool { row.focused() }) || k.mods != 0 {
+        return false
+      }
+      for s in shortcuts {
+        let code = if s.0 == '\u{08}' { ui::key_code_backspace } else { ui::key_of_char(s.0) }
+        if k.code == code {
+          (s.1)()
+          return true
+        }
+      }
+      false
+    })
+    match leading {
+      Some(l) => {
+        let _ = row.box(fn(b : view::View) -> Unit {
+          let _ = b.shrink(view::Live::Is(0.0))
+          l(b)
+        })
+      }
+      None => ()
+    }
+    let _ = grow_col(row, 1.0, fn(col : view::View) -> Unit {
+      let _ = words(col, fn() -> String { title }, 13.0, fn() -> Int64 { p().foreground }, weight=if unread { 500 } else { 400 }, max_lines=1)
+      if description != "" {
+        let _ = words(col, fn() -> String { description }, 13.0, fn() -> Int64 { p().text_secondary }, max_lines=1)
+      }
+    })
+    // Meta and actions share one cell: the actions take its place on hover or focus, nothing reflows.
+    let open = fn() -> Bool { row.pointed_in() || focus_within(row) }
+    let shown = eases(row, open)
+    let _ = row.box(fn(cell : view::View) -> Unit {
+      let _ = cell.shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::End))).lies_along(view::Live::Is(view::Lies::Middle))
+      if meta != "" {
+        let _ = words(cell, fn() -> String { meta }, 12.0, fn() -> Int64 { p().text_muted }, alpha=fn() -> Double { 1.0 - shown() })
+      }
+      match actions {
+        Some(a) => {
+          let _ = cell.box(fn(acts : view::View) -> Unit {
+            let _ = acts
+            .over(view::Live::Is(true), edges=(None, Some(-12.0), Some(0.0), Some(-12.0)))
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .alpha(view::Live::By(shown))
+            a(acts)
+          })
+        }
+        None => ()
+      }
+    })
+    arc_actions::focus_outline(row, fn() -> Bool { row.focus_shown() }, fn() -> Double { 14.0 }, inset=true)
+  })
+}
+
+/// A value easing 0 <-> 1 as `on` turns.
+fn eases(v : view::View, on : () -> Bool) -> () -> Double {
+  arc_actions::eases_to(v, on, ms=150.0)
+}
+
+/// A round icon button for a row action, named by its label.
+pub fn undo_toast_row_action_node(parent : view::View, label : String, icon : String, on_press : () -> Unit) -> view::View {
+  round_icon_button(parent, icon, fn() -> String { label }, on_press, disk=32.0, ink=fn(v : view::View) -> Int64 { pal(v).text_secondary })
+}
+
+/// `<UndoToast label="Conversations" default_items={threads} get_key={...} render_item={...} noun={("conversation", "conversations")} />`
+pub fn UndoToast[T : Eq](
+  parent : view::View,
+  get_key~ : (T) -> String,
+  render_item~ : (view::View, T, ArcUndoRow) -> Unit,
+  label~ : String = "",
+  items_by? : () -> Array[T],
+  default_items~ : Array[T] = [],
+  on_items_change~ : (Array[T]) -> Unit = fn(_x : Array[T]) -> Unit { () },
+  actions~ : Array[ArcUndoAction] = default_undo_actions(),
+  noun~ : (String, String) = ("item", "items"),
+  duration~ : Double = 6000.0,
+  on_remove~ : (Array[ArcUndoEntry[T]]) -> Unit = fn(_e : Array[ArcUndoEntry[T]]) -> Unit { () },
+  on_undo? : (Array[ArcUndoEntry[T]], arc_actions::ArcTask) -> Unit,
+  on_commit? : (Array[ArcUndoEntry[T]], arc_actions::ArcTask) -> Unit,
+  undo_shortcut~ : Bool = true,
+  pause_on_hover~ : Bool = true,
+  empty? : (view::View) -> Unit,
+  handle? : ArcUndoHandle,
+  reserve~ : Double = 76.0,
+  loc~ : String = "",
+) -> view::View {
+  undo_toast_node(
+    parent,
+    get_key,
+    render_item,
+    label,
+    items?=items_by,
+    default_items=default_items,
+    on_items_change=on_items_change,
+    actions=actions,
+    noun=noun,
+    duration=duration,
+    on_remove=on_remove,
+    on_undo?=on_undo,
+    on_commit?=on_commit,
+    undo_shortcut=undo_shortcut,
+    pause_on_hover=pause_on_hover,
+    empty?=empty,
+    handle?=handle,
+    reserve=reserve,
+    loc=loc,
+  )
+}
+
+/// `<UndoToastRow title="Emma Collins" description="Brand review moved" meta="9:41" />`
+pub fn UndoToastRow(
+  parent : view::View,
+  title~ : String = "",
+  description~ : String = "",
+  meta~ : String = "",
+  leading? : (view::View) -> Unit,
+  actions? : (view::View) -> Unit,
+  shortcuts~ : Array[(Char, () -> Unit)] = [],
+  label~ : String = "",
+  unread~ : Bool = false,
+) -> view::View {
+  undo_toast_row_node(parent, title, description~, meta~, leading?=leading, actions?=actions, shortcuts~, label~, unread~)
+}
+
+/// `<UndoToastRowAction label="Archive" icon="archive" on_press=>{ ctx.remove("archive") } />`
+pub fn UndoToastRowAction(
+  parent : view::View,
+  label~ : String = "",
+  icon~ : String = "archive",
+  on_press~ : () -> Unit = fn() -> Unit { () },
+) -> view::View {
+  undo_toast_row_action_node(parent, label, icon, on_press)
+}
