@@ -6,11 +6,11 @@ A multi-style component library for [Invar](https://github.com/AFK-surf/invar), 
 renderer. Nothing is ported from web sources: each component is rebuilt from its published interaction, keyboard,
 accessibility and motion specification.
 
-**Status: 142 / 259 components (54.8 %).** The six regular categories are complete: Actions 20 / 20, Text 5 / 5,
+**Status: 217 / 259 components (83.8 %).** The six regular categories are complete: Actions 20 / 20, Text 5 / 5,
 Feedback 12 / 12, Disclosure 17 / 17, Inputs 43 / 43 (inputs, pickers and the rich text editor) and Data 44 / 44
-(data display and charts); of the Special category, 1 / 118 (`SlotText`). Every component is tracked in
+(data display and charts); of the Special category, 76 / 118 (`SlotText`, 30 AI components, 30 AI, growth and diagram components and 15 effects). Every component is tracked in
 [`catalog/components.json`](catalog/components.json) (summary in [`catalog.json`](catalog.json) and
-[`llms.txt`](llms.txt)). The workspace is twelve micro-packages with 458 `ui::Tester` unit tests (keyboard, pointer,
+[`llms.txt`](llms.txt)). The workspace is fifteen micro-packages with 694 `ui::Tester` unit tests (keyboard, pointer,
 state, disabled paths and Invar's craft audit, light and dark), plus the offscreen evidence package `arc_shots`.
 
 | Category | Done | Packages |
@@ -21,8 +21,8 @@ state, disabled paths and Invar's craft audit, light and dark), plus the offscre
 | Disclosure | 17 / 17 | `arc_disclosure` |
 | Inputs | 43 / 43 | `arc_inputs` (21), `arc_pickers` (21), `arc_richtext` (1) |
 | Data | 44 / 44 | `arc_data` (24), `arc_charts` (20) |
-| Special | 1 / 118 | `arc_text` (`SlotText`) |
-| **All** | **142 / 259 (54.8 %)** | |
+| Special | 76 / 118 | `arc_text` (`SlotText`), `arc_ai` (30), `arc_ai_extras` (30), `arc_fx` (15) |
+| **All** | **217 / 259 (83.8 %)** | |
 
 | Light | Dark |
 | --- | --- |
@@ -37,6 +37,9 @@ state, disabled paths and Invar's craft audit, light and dark), plus the offscre
 | ![Data display, light](shots/w4a-light.png) | ![Data display, dark](shots/w4a-dark.png) |
 | ![Charts, light](shots/w4b-light.png) | ![Charts, dark](shots/w4b-dark.png) |
 | ![Rich text editor, light](shots/w5-light.png) | ![Rich text editor, dark](shots/w5-dark.png) |
+| ![AI, light](shots/w6a-light.png) | ![AI, dark](shots/w6a-dark.png) |
+| ![AI, growth and diagrams, light](shots/w6b-light.png) | ![AI, growth and diagrams, dark](shots/w6b-dark.png) |
+| ![Effects, light](shots/w7b-light.png) | ![Effects, dark](shots/w7b-dark.png) |
 
 ## Packages
 
@@ -53,6 +56,9 @@ state, disabled paths and Invar's craft audit, light and dark), plus the offscre
 | [`arc_richtext`](packages/arc_richtext) | `RichTextEditor` |
 | [`arc_data`](packages/arc_data) | `Pagination`, `Avatar`, `AvatarGroup`, `Badge`, `PresenceStack`, `Card`, `MetricCard`, `EmptyState`, `MetricTicker`, `AnimatedCounter`, `DataGrid`, `SortableDataTable`, `TreeTable`, `TreeView`, `ReorderableList`, `FilterToolbar`, `CodeBlock`, `JsonViewer`, `Timeline`, `CommentThread`, `ChatThread`, `ImageCompare`, `Carousel`, `CardStack` |
 | [`arc_charts`](packages/arc_charts) | `LineChart`, `BarChart`, `DonutChart`, `Streamgraph`, `BrushChart`, `WaffleChart`, `SlopeChart`, `Sparkline`, `Gauge`, `ActivityHeatmap`, `Ridgeline`, `Treemap`, `SplitBar`, `Beeswarm`, `Sunburst`, `SankeyFlow`, `FunnelChart`, `RadarChart`, `RealtimeStream`, `RaceBarChart` |
+| [`arc_ai`](packages/arc_ai) | `AgentStatus`, `ToolCall`, `AgentPlan`, `AgentTimeline`, `ContextWindow`, `ReasoningBlock`, `SourceCards`, `ModelCard`, `AiWorkflow`, `CodeSuggestion`, `GhostText`, `ImageGeneration`, `DictationButton`, `SpeechPlayer`, `MeetingSummary`, `ReplyDraft`, `AgentHandoff`, `PiiRedaction`, `ResponseFeedback`, `LlmCostCalculator`, `ProviderKeys`, `GenerationStats`, `AiTranslate`, `TldrToggle`, `ConnectorSetup`, `SmartFormFill`, `EnrichColumn`, `TicketRouter`, `AskYourData`, `AgentCursor` |
+| [`arc_ai_extras`](packages/arc_ai_extras) | `ProviderStatus`, `TrainingRun`, `AiCommand`, `StarterPrompts`, `AiMascot`, `ImageReveal`, `AiSpark`, `PixelMascot`, `GhostMascot`, `CubeMascot`, `ToneTuner`, `UpgradePrompt`, `ReferralCard`, `TrialBanner`, `TeamSwitcher`, `LiveVisitors`, `SocialProofToast`, `InstallSnippet`, and the diagrams `DataFlow`, `PaymentFlow`, `DnsResolution`, `ModelTraining`, `MultiRegionFailover`, `VectorSearch`, `BranchGraph`, `AgentLoop`, `MixtureOfExperts`, `SpeculativeDecoding`, `PromptCache`, `ReasoningTree` |
+| [`arc_fx`](packages/arc_fx) | `CelebrateButton`, `SlideToConfirm`, `ChargeSession`, `ArmingSwitch`, `PadlockToggle`, `DotMatrixLoader`, `StickerPeel`, `TicketTear`, `OrbitLogos`, `PrizeWheel`, `DotGrid`, `ImageTrail`, `GravityWell`, `GestureOnboarding`, `CursorTrailDraw` |
 | [`arc`](packages/arc) | The facade: every tag behind one import |
 | [`arc_shots`](packages/arc_shots) | Offscreen evidence pictures drawn by Invar's native renderer (outside the workspace: it links the native host) |
 

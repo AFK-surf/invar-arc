@@ -1,0 +1,1218 @@
+// The assistant characters: AiMascot (a soft pebble with pill eyes and a companion dot), AiSpark (a spark mark of
+// four tapered rays and four lighter diagonals round a core, as a mark, a pill with its status word or an avatar tile),
+// GhostMascot (a floating sheet with a rippling hem), CubeMascot (a cube turned and projected in 3D, its face painted
+// on the front) and PixelMascot (a robot on a 24 x 24 grid stepping on a 40 ms clock). Each status is a continuous
+// motion of a clock that only runs while the character plays (paused, reduced motion or settled: nothing reads the
+// clock); a status change blends the old pose into the new one, never a hard cut. Without a `status` each plays
+// through its states on a loop. Eyes follow the pointer over them. Each is one picture to assistive technology,
+// named "Name, status".
+
+import "arc_parts"
+import "arc_tokens"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// What an assistant character shows.
+#derive(Eq)
+pub enum ArcMascotStatus {
+  MascotIdle
+  MascotListening
+  MascotThinking
+  MascotWriting
+  MascotDone
+  MascotError
+}
+
+/// The status as a word.
+pub fn mascot_word(s : ArcMascotStatus) -> String {
+  match s {
+    MascotIdle => "idle"
+    MascotListening => "listening"
+    MascotThinking => "thinking"
+    MascotWriting => "writing"
+    MascotDone => "done"
+    MascotError => "error"
+  }
+}
+
+/// A character's colour: the accent (with its foreground for the eyes), the foreground ink (the background for the
+/// eyes), or a soft surface (with a hairline, foreground eyes).
+#derive(Eq)
+pub enum ArcMascotTone {
+  ToneAccent
+  ToneInk
+  ToneSoft
+}
+
+/// The status shown: the caller's, or the self-playing loop through `states` (one every `every` ms while it plays).
+fn status_of(
+  v : view::View,
+  given : Option[() -> ArcMascotStatus],
+  states : Array[ArcMascotStatus],
+  every : Double,
+  playing : () -> Bool,
+  on_change : (ArcMascotStatus) -> Unit,
+) -> () -> ArcMascotStatus {
+  match given {
+    Some(f) => f
+    None => {
+      let k = signals::signal(0)
+      let stop : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+      let next : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+      next.v = fn() -> Unit {
+        (stop.v)()
+        stop.v = v.at_moment(v.cause_at() + every, fn() -> Unit {
+          let n = (k.untracked() + 1) % states.length()
+          k.set(n)
+          on_change(states[n])
+          (next.v)()
+        })
+      }
+      let _ = v.owns(fn() -> Unit { (stop.v)() })
+      v.reacts(fn() -> Bool { playing() && !reduced_of(v) }, fn(on : Bool) -> Unit {
+        if on {
+          (next.v)()
+        } else {
+          (stop.v)()
+          stop.v = fn() -> Unit { () }
+        }
+      })
+      fn() -> ArcMascotStatus { states[k.get()] }
+    }
+  }
+}
+
+/// The blend from the status before to `status`: (that status, how far into the new one, 0..1), over `ms` eased in
+/// and out (at once where motion is reduced).
+fn blend_of(v : view::View, status : () -> ArcMascotStatus, ms~ : Double = 420.0) -> (() -> ArcMascotStatus, () -> Double) {
+  let prev = signals::signal(signals::untracked(status))
+  let way = motion::NodeWay::new(1.0)
+  let last = ui::ref_new(signals::untracked(status))
+  v.reacts(status, fn(s : ArcMascotStatus) -> Unit {
+    prev.set(last.v)
+    last.v = s
+    if reduced_of(v) {
+      way.put(1.0)
+    } else {
+      way.put(0.0)
+      way.go(v, 1.0, motion::tween(ms, ease=ui::Ease::InOut))
+    }
+  }, at_start=false)
+  (fn() -> ArcMascotStatus { prev.get() }, fn() -> Double { arc_parts::clamp01(way.shown(v)) })
+}
+
+/// Linear mix.
+fn mixd(a : Double, b : Double, k : Double) -> Double {
+  a + (b - a) * k
+}
+
+/// Smooth 0..1 pulse of period `p` at `t` (0 at phase 0).
+fn wave(t : Double, p : Double, phase~ : Double = 0.0) -> Double {
+  (t / p * arc_parts::tau + phase).sin()
+}
+
+/// Whether a blink is closing the eyes at `t`, and how far (0 open .. 1 shut): one every 2.4 to 5.2 s, 160 ms long.
+fn blink_at(t : Double, seed : Int) -> Double {
+  let gaps = [3100.0, 4600.0, 2400.0, 5200.0, 3600.0, 2800.0]
+  let total = 21700.0
+  let mut x = t - (t / total).floor() * total + seed.to_double() * 731.0
+  x = x - (x / total).floor() * total
+  for g in gaps {
+    if x < g {
+      let d = g - x
+      return if d < 160.0 { 1.0 - ((d - 80.0) / 80.0).abs() } else { 0.0 }
+    }
+    x = x - g
+  }
+  0.0
+}
+
+/// The body and eye colours of `tone` on `p`.
+fn tone_inks(p : arc_tokens::ArcPalette, tone : ArcMascotTone) -> (Int64, Int64) {
+  match tone {
+    ToneAccent => (p.accent, p.accent_foreground)
+    ToneInk => (p.foreground, p.background)
+    ToneSoft => (p.surface_raised, p.foreground)
+  }
+}
+
+/// A rounded pill (an eye) centred at (`x`, `y`), `w` wide and `h` tall.
+fn pill_pts(x : Double, y : Double, w : Double, h : Double) -> Array[(Double, Double)] {
+  round_rect_pts(x - w * 0.5, y - h * 0.5, w, arc_parts::dmax(h, 0.6), w * 0.5)
+}
+
+/// An ellipse's outline.
+fn ellipse_pts(cx : Double, cy : Double, rx : Double, ry : Double) -> Array[(Double, Double)] {
+  let out : Array[(Double, Double)] = []
+  for i in 0..<48 {
+    let a = i.to_double() / 48.0 * arc_parts::tau
+    out.push((cx + rx * a.cos(), cy + ry * a.sin()))
+  }
+  out
+}
+
+/// A four-point sparkle at (`x`, `y`) of radius `r`, turned `a`.
+fn sparkle_pts(x : Double, y : Double, r : Double, a : Double) -> Array[(Double, Double)] {
+  let out : Array[(Double, Double)] = []
+  for i in 0..<8 {
+    let ang = a + i.to_double() * arc_parts::tau / 8.0
+    let rr = if i % 2 == 0 { r } else { r * 0.28 }
+    out.push((x + rr * ang.cos(), y + rr * ang.sin()))
+  }
+  out
+}
+
+/// Points rotated by `a` about (`cx`, `cy`).
+fn turned(pts : Array[(Double, Double)], cx : Double, cy : Double, a : Double) -> Array[(Double, Double)] {
+  let c = a.cos()
+  let s = a.sin()
+  let out : Array[(Double, Double)] = []
+  for p in pts {
+    let dx = p.0 - cx
+    let dy = p.1 - cy
+    out.push((cx + dx * c - dy * s, cy + dx * s + dy * c))
+  }
+  out
+}
+
+/// The common frame of a character: a box `size` square saying "name, status", its clock (a playhead that runs while
+/// `playing`), the pointer over it, the status and its blend. `draw` makes what it shows.
+fn mascot_frame(
+  parent : view::View,
+  size : Double,
+  name : String,
+  label : String,
+  given : Option[() -> ArcMascotStatus],
+  states : Array[ArcMascotStatus],
+  paused : () -> Bool,
+  on_status_change : (ArcMascotStatus) -> Unit,
+  draw : (view::View, () -> Double, () -> ArcMascotStatus, () -> ArcMascotStatus, () -> Double, () -> Option[(Double, Double)]) -> Unit,
+  every~ : Double = 3200.0,
+  blend_ms~ : Double = 420.0,
+  loc~ : String = "",
+) -> view::View {
+  parent.box(loc=loc, fn(m : view::View) -> Unit {
+    let _ = m.size(size, size).shrink(view::Live::Is(0.0)).points(view::Live::Is(true))
+    let status = status_of(m, given, states, every, fn() -> Bool { !paused() }, on_status_change)
+    let ph = playhead(m, 3600000.0, fn() -> Bool { !paused() })
+    let (prev, k) = blend_of(m, status, ms=blend_ms)
+    let ptr = pointer_over(m)
+    let _ = m.says(view::Live::By(fn() -> Option[view::Said] {
+      Some(view::said(view::Role::Image, label=if label != "" { label } else { name + ", " + mascot_word(status()) }))
+    }))
+    draw(m, fn() -> Double { ph.at() }, status, prev, k, ptr)
+  })
+}
+
+// ---------------------------------------------------------------- AiMascot
+
+/// The pebble's pose: gaze, eye height, lift, tilt, squint, worry, the dot's place and size, the sparkle.
+struct PebblePose {
+  gx : Double
+  gy : Double
+  eye_h : Double
+  lift : Double
+  tilt : Double
+  lean : Double
+  squint : Double
+  worry : Double
+  dot_x : Double
+  dot_y : Double
+  dot_r : Double
+  dot_front : Double
+  sparkle : Double
+  line : Double
+}
+
+fn pebble_pose(s : ArcMascotStatus, t : Double, blink : Double) -> PebblePose {
+  let open = 1.0 - blink
+  match s {
+    MascotIdle => {
+      let glance = wave(t, 7300.0) * 0.6 + wave(t, 11900.0, phase=1.3) * 0.4
+      PebblePose::{ gx: glance * 0.06, gy: wave(t, 9100.0) * 0.02, eye_h: open, lift: wave(t, 3200.0) * 0.02, tilt: wave(t, 6400.0) * 0.03, lean: 0.0, squint: 0.0, worry: 0.0, dot_x: 0.37 + wave(t, 4100.0) * 0.015, dot_y: -0.38 + wave(t, 2900.0) * 0.02, dot_r: 0.045, dot_front: 1.0, sparkle: 0.0, line: 0.0 }
+    }
+    MascotListening => {
+      let lvl = 0.5 + 0.5 * wave(t, 380.0) * wave(t, 1130.0, phase=0.7)
+      PebblePose::{ gx: 0.0, gy: 0.0, eye_h: open * 1.25, lift: 0.01, tilt: 0.0, lean: 0.04, squint: 0.0, worry: 0.0, dot_x: 0.38, dot_y: -0.36, dot_r: 0.04 + 0.025 * lvl, dot_front: 1.0, sparkle: 0.0, line: 0.0 }
+    }
+    MascotThinking => {
+      let a = t / 2400.0 * arc_parts::tau
+      PebblePose::{ gx: 0.04, gy: -0.09, eye_h: open * 0.95, lift: wave(t, 3200.0) * 0.015, tilt: -0.12, lean: 0.0, squint: 0.0, worry: 0.0, dot_x: 0.52 * a.cos(), dot_y: -0.42 + 0.12 * a.sin(), dot_r: 0.04, dot_front: if a.sin() > 0.0 { 1.0 } else { 0.0 }, sparkle: 0.0, line: 0.0 }
+    }
+    MascotWriting => {
+      let c = t / 2600.0 - (t / 2600.0).floor()
+      let w = if c < 0.75 { c / 0.75 } else { 1.0 - (c - 0.75) / 0.25 }
+      PebblePose::{ gx: -0.1 + 0.2 * w, gy: 0.1, eye_h: open * 0.9, lift: 0.0, tilt: 0.04, lean: 0.0, squint: 0.0, worry: 0.0, dot_x: -0.3 + 0.6 * w, dot_y: 0.62, dot_r: 0.035, dot_front: 1.0, sparkle: 0.0, line: if c < 0.75 { w } else { 1.0 - (c - 0.75) / 0.25 } }
+    }
+    MascotDone =>
+    PebblePose::{ gx: 0.0, gy: -0.02, eye_h: 1.0, lift: 0.015 + wave(t, 2600.0) * 0.01, tilt: 0.0, lean: 0.0, squint: 1.0, worry: 0.0, dot_x: 0.38, dot_y: -0.4, dot_r: 0.0, dot_front: 1.0, sparkle: 1.0, line: 0.0 }
+    MascotError => {
+      PebblePose::{ gx: 0.0, gy: 0.04, eye_h: open * 0.85, lift: -0.01, tilt: 0.0, lean: 0.0, squint: 0.0, worry: 1.0, dot_x: 0.36, dot_y: -0.3, dot_r: 0.035, dot_front: 1.0, sparkle: 0.0, line: 0.0 }
+    }
+  }
+}
+
+fn pebble_mix(a : PebblePose, b : PebblePose, k : Double) -> PebblePose {
+  PebblePose::{
+    gx: mixd(a.gx, b.gx, k),
+    gy: mixd(a.gy, b.gy, k),
+    eye_h: mixd(a.eye_h, b.eye_h, k),
+    lift: mixd(a.lift, b.lift, k),
+    tilt: mixd(a.tilt, b.tilt, k),
+    lean: mixd(a.lean, b.lean, k),
+    squint: mixd(a.squint, b.squint, k),
+    worry: mixd(a.worry, b.worry, k),
+    dot_x: mixd(a.dot_x, b.dot_x, k),
+    dot_y: mixd(a.dot_y, b.dot_y, k),
+    dot_r: mixd(a.dot_r, b.dot_r, k),
+    dot_front: if k < 0.5 { a.dot_front } else { b.dot_front },
+    sparkle: mixd(a.sparkle, b.sparkle, k),
+    line: mixd(a.line, b.line, k),
+  }
+}
+
+/// An AI mascot in `parent` (see the file's head).
+pub fn ai_mascot_node(
+  parent : view::View,
+  status? : () -> ArcMascotStatus,
+  size~ : Double = 96.0,
+  tone~ : ArcMascotTone = ToneAccent,
+  companion~ : Bool = true,
+  ground~ : Bool = true,
+  follow_pointer~ : Bool = true,
+  paused~ : () -> Bool = fn() -> Bool { false },
+  name~ : String = "Assistant",
+  label~ : String = "",
+  on_status_change~ : (ArcMascotStatus) -> Unit = fn(_s : ArcMascotStatus) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let states = [MascotIdle, MascotListening, MascotThinking, MascotWriting, MascotDone, MascotIdle, MascotError]
+  mascot_frame(parent, size, name, label, status, states, paused, on_status_change, fn(m, t, st, prev, k, ptr) {
+    let compact = size < 56.0
+    let pose = fn() -> PebblePose {
+      let tt = t()
+      let b = if reduced_of(m) { 0.0 } else { blink_at(tt, 0) }
+      let p = pebble_mix(pebble_pose(prev(), tt, b), pebble_pose(st(), tt, b), k())
+      match ptr() {
+        Some((px, py)) if follow_pointer && !reduced_of(m) && (st() == MascotIdle || st() == MascotListening || st() == MascotDone) =>
+        { ..p, gx: arc_parts::clampd((px / size - 0.5) * 0.3, -0.1, 0.1), gy: arc_parts::clampd((py / size - 0.5) * 0.25, -0.08, 0.08) }
+        _ => p
+      }
+    }
+    let _ = m.shapes(view::Live::By(fn() -> Array[paint::Shape] {
+      let pp = pal(m)
+      let (body, eye) = tone_inks(pp, tone)
+      let p = pose()
+      let s = size
+      let frame = if compact { 0.86 } else { 0.66 }
+      let bw = s * frame
+      let cx = s * 0.5 + p.lean * s
+      let cy = s * (if compact { 0.52 } else { 0.47 }) - p.lift * s
+      let out : Array[paint::Shape] = []
+      // Contact shadow.
+      if ground && !compact {
+        out.push(poly(ellipse_pts(s * 0.5, s * 0.86, bw * 0.4 * (1.0 - p.lift * 2.0), s * 0.03), arc_tokens::faded(pp.foreground, 0.08)))
+        if p.line > 0.01 {
+          out.push(poly(round_rect_pts(s * 0.5 - bw * 0.3, s * 0.85, bw * 0.6 * p.line, 1.6, 0.8), arc_tokens::faded(pp.foreground, 0.35)))
+        }
+      }
+      // The dot behind the body.
+      let dot_at = (cx + p.dot_x * bw, cy + p.dot_y * bw)
+      if companion && p.dot_front < 0.5 && p.dot_r > 0.001 {
+        out.push(disc(dot_at.0, dot_at.1, p.dot_r * s, body))
+      }
+      // The pebble: a squircle-ish blob, its shade at the lower right.
+      let blob : Array[(Double, Double)] = []
+      for i in 0..<64 {
+        let a = i.to_double() / 64.0 * arc_parts::tau
+        let c = a.cos()
+        let sn = a.sin()
+        let r = 0.5 * bw * (1.0 + 0.035 * (3.0 * a).sin())
+        let ex = (c.abs()).pow(0.8) * (if c < 0.0 { -1.0 } else { 1.0 })
+        let ey = (sn.abs()).pow(0.8) * (if sn < 0.0 { -1.0 } else { 1.0 })
+        blob.push((cx + r * ex * 1.0, cy + r * ey * 0.92))
+      }
+      let blob_t = turned(blob, cx, cy, p.tilt)
+      out.push(poly(blob_t, if tone == ToneSoft { pp.border } else { arc_tokens::mix(body, 0.8, 0x000000FFL) }))
+      let inner : Array[(Double, Double)] = []
+      for q in blob_t {
+        inner.push((cx + (q.0 - cx) * 0.97 - bw * 0.02, cy + (q.1 - cy) * 0.94 - bw * 0.035))
+      }
+      out.push(poly(inner, body))
+      // Eyes, or the happy squint.
+      let ex0 = cx - bw * 0.18 + p.gx * bw
+      let ex1 = cx + bw * 0.18 + p.gx * bw
+      let ey = cy - bw * 0.04 + p.gy * bw
+      let ew = bw * (if compact { 0.12 } else { 0.105 })
+      let eh = bw * 0.22 * p.eye_h * (1.0 - p.squint)
+      if eh > 0.4 {
+        out.push(poly(turned(pill_pts(ex0, ey, ew, eh), cx, cy, p.tilt), eye))
+        out.push(poly(turned(pill_pts(ex1, ey, ew, eh), cx, cy, p.tilt), eye))
+      }
+      if p.worry > 0.01 {
+        let bh = bw * 0.035
+        out.push(poly(turned([(ex0 - ew, ey - bw * 0.2), (ex0 + ew * 0.6, ey - bw * 0.24), (ex0 + ew * 0.6, ey - bw * 0.24 + bh), (ex0 - ew, ey - bw * 0.2 + bh)], cx, cy, p.tilt), arc_tokens::faded(eye, p.worry)))
+        out.push(poly(turned([(ex1 - ew * 0.6, ey - bw * 0.24), (ex1 + ew, ey - bw * 0.2), (ex1 + ew, ey - bw * 0.2 + bh), (ex1 - ew * 0.6, ey - bw * 0.24 + bh)], cx, cy, p.tilt), arc_tokens::faded(eye, p.worry)))
+      }
+      // The dot in front, or the sparkle it becomes.
+      if companion && p.dot_front >= 0.5 && p.dot_r > 0.001 {
+        out.push(disc(dot_at.0, dot_at.1, p.dot_r * s, if tone == ToneSoft { pp.foreground } else { body }))
+      }
+      if companion && p.sparkle > 0.01 {
+        out.push(poly(sparkle_pts(cx + 0.38 * bw, cy - 0.42 * bw, bw * 0.12 * p.sparkle, t() / 4000.0), if tone == ToneSoft { pp.foreground } else { body }))
+      }
+      out
+    }))
+    let _ = m.lines(view::Live::By(fn() -> Array[paint::Line] {
+      let p = pose()
+      if p.squint < 0.05 {
+        return []
+      }
+      let pp = pal(m)
+      let (_, eye) = tone_inks(pp, tone)
+      let bw = size * (if compact { 0.86 } else { 0.66 })
+      let cx = size * 0.5 + p.lean * size
+      let cy = size * (if compact { 0.52 } else { 0.47 }) - p.lift * size
+      let ey = cy - bw * 0.02
+      let ink = arc_tokens::faded(eye, p.squint)
+      let w = bw * 0.07
+      [
+        paint::line([(cx - bw * 0.18 - w, ey + w * 0.4), (cx - bw * 0.18, ey - w * 0.5), (cx - bw * 0.18 + w, ey + w * 0.4)], width=bw * 0.05, color=ink),
+        paint::line([(cx + bw * 0.18 - w, ey + w * 0.4), (cx + bw * 0.18, ey - w * 0.5), (cx + bw * 0.18 + w, ey + w * 0.4)], width=bw * 0.05, color=ink),
+      ]
+    }))
+  }, loc=loc)
+}
+
+/// `<AiMascot status={.MascotThinking} size={96.0} name="Atlas" />` (no status: plays through every state)
+pub fn AiMascot(
+  parent : view::View,
+  status? : ArcMascotStatus,
+  status_by? : () -> ArcMascotStatus,
+  size~ : Double = 96.0,
+  tone~ : ArcMascotTone = .ToneAccent,
+  companion~ : Bool = true,
+  ground~ : Bool = true,
+  follow_pointer~ : Bool = true,
+  into paused~ : view::Live[Bool] = .Is(false),
+  paused_by? : () -> Bool,
+  name~ : String = "Assistant",
+  label~ : String = "",
+  on_status_change~ : (ArcMascotStatus) -> Unit = fn(_s : ArcMascotStatus) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  ai_mascot_node(
+    parent,
+    status?=arc_parts::opt_getter(status, status_by),
+    size=size,
+    tone=tone,
+    companion=companion,
+    ground=ground,
+    follow_pointer=follow_pointer,
+    paused=arc_parts::live_getter(paused, paused_by),
+    name=name,
+    label=label,
+    on_status_change=on_status_change,
+    loc=loc,
+  )
+}
+
+// ---------------------------------------------------------------- AiSpark
+
+/// What the spark shows.
+#derive(Eq)
+pub enum ArcSparkStatus {
+  SparkIdle
+  SparkThinking
+  SparkGenerating
+  SparkDone
+  SparkError
+}
+
+/// The spark's look.
+#derive(Eq)
+pub enum ArcSparkVariant {
+  SparkMark
+  SparkPill
+  SparkAvatar
+}
+
+fn spark_word(s : ArcSparkStatus) -> String {
+  match s {
+    SparkIdle => "Ready"
+    SparkThinking => "Thinking"
+    SparkGenerating => "Writing"
+    SparkDone => "Done"
+    SparkError => "Couldn't finish"
+  }
+}
+
+/// A tapered ray from radius `r0` to `r1` along `a`, `w` wide at its base (a rounded base, a fine tip).
+fn ray_pts(cx : Double, cy : Double, a : Double, r0 : Double, r1 : Double, w : Double) -> Array[(Double, Double)] {
+  let c = a.cos()
+  let s = a.sin()
+  let at = fn(r : Double, off : Double) -> (Double, Double) { (cx + c * r - s * off, cy + s * r + c * off) }
+  let out : Array[(Double, Double)] = []
+  let n = 10
+  for i in 0..=n {
+    let u = i.to_double() / n.to_double()
+    let r = r0 + w * 0.5 + (r1 - r0 - w * 0.5) * u
+    out.push(at(r, w * 0.5 * (1.0 - u.pow(1.6) * 0.78)))
+  }
+  for i in 0..=n {
+    let u = 1.0 - i.to_double() / n.to_double()
+    let r = r0 + w * 0.5 + (r1 - r0 - w * 0.5) * u
+    out.push(at(r, -w * 0.5 * (1.0 - u.pow(1.6) * 0.78)))
+  }
+  // The rounded base.
+  for i in 1..<8 {
+    let b = arc_parts::tau * 0.25 + i.to_double() / 8.0 * arc_parts::tau * 0.5
+    out.push(at(r0 + w * 0.5 + w * 0.5 * b.cos(), w * 0.5 * b.sin()))
+  }
+  out
+}
+
+/// An AI spark in `parent` (see the file's head).
+pub fn ai_spark_node(
+  parent : view::View,
+  status? : () -> ArcSparkStatus,
+  size~ : Double = 0.0,
+  variant~ : ArcSparkVariant = SparkMark,
+  label~ : String = "",
+  speed~ : Double = 1.0,
+  twinkle~ : Bool = true,
+  paused~ : () -> Bool = fn() -> Bool { false },
+  aria_label~ : String = "",
+  loc~ : String = "",
+) -> view::View {
+  let mark = if size > 0.0 { size } else {
+    match variant {
+      SparkMark => 24.0
+      SparkPill => 16.0
+      SparkAvatar => 18.0
+    }
+  }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let _ = root.shrink(view::Live::Is(0.0))
+    // The status: the caller's, or idle, thinking, generating, done on a loop.
+    let own = signals::signal(SparkIdle)
+    let st = match status {
+      Some(f) => f
+      None => {
+        let seq = [SparkIdle, SparkThinking, SparkGenerating, SparkDone]
+        let k = ui::ref_new(0)
+        let stop : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+        let next : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+        next.v = fn() -> Unit {
+          (stop.v)()
+          stop.v = root.at_moment(root.cause_at() + 2600.0, fn() -> Unit {
+            k.v = (k.v + 1) % seq.length()
+            own.set(seq[k.v])
+            (next.v)()
+          })
+        }
+        let _ = root.owns(fn() -> Unit { (stop.v)() })
+        root.reacts(fn() -> Bool { !paused() && !reduced_of(root) }, fn(on : Bool) -> Unit {
+          if on {
+            (next.v)()
+          } else {
+            (stop.v)()
+            stop.v = fn() -> Unit { () }
+          }
+        })
+        fn() -> ArcSparkStatus { own.get() }
+      }
+    }
+    // The clock runs while the spark moves: not for a settled done or error, nor while paused or reduced.
+    let settled = signals::signal(false)
+    let ph = playhead(root, 3600000.0, fn() -> Bool { !paused() && !settled.get() && !(st() == SparkIdle && !twinkle) }, speed=fn() -> Double { speed })
+    let prev = signals::signal(signals::untracked(st))
+    let since = motion::NodeWay::new(1.0)
+    let last = ui::ref_new(signals::untracked(st))
+    root.reacts(st, fn(s : ArcSparkStatus) -> Unit {
+      prev.set(last.v)
+      last.v = s
+      settled.set(false)
+      since.put(0.0)
+      since.go(root, 1.0, motion::tween(if reduced_of(root) { 200.0 } else { 700.0 }, ease=ui::Ease::Linear))
+      if s == SparkDone || s == SparkError {
+        let _ = root.at_moment(root.cause_at() + 760.0, fn() -> Unit {
+          if signals::untracked(st) == s {
+            settled.set(true)
+          }
+        })
+      }
+    }, at_start=false)
+    let draw = fn(v : view::View, sz : Double) -> Unit {
+      let _ = v.size(sz, sz).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+      let _ = v.shapes(view::Live::By(fn() -> Array[paint::Shape] {
+        let p = pal(v)
+        let t = ph.at()
+        let s = st()
+        let u = arc_parts::clamp01(since.shown(v))
+        let still = reduced_of(v)
+        let bk = arc_parts::clamp01(u / 0.6)
+        let main = if s == SparkError { arc_tokens::mix(p.danger, 0.55 + 0.45 * (1.0 - bk), p.text_muted) } else { p.accent }
+        let light = arc_tokens::mix(main, 0.55, p.surface)
+        let c = sz * 0.5
+        let small = sz < 18.0
+        // The pose of each status, blended from the one before.
+        let pose = fn(x : ArcSparkStatus) -> (Double, Double, Double, Double) {
+          // (rotation, primary length, diagonal length, breath)
+          match x {
+            SparkIdle => (0.0, 1.0, if twinkle && !still { 0.8 + 0.1 * wave(t, 6400.0) } else { 0.8 }, if still { 1.0 } else { 1.0 + 0.025 * wave(t, 6400.0) })
+            SparkThinking => (if still { 0.0 } else { t / 1000.0 * 26.0 / 360.0 * arc_parts::tau }, 1.0, 0.85, 1.0)
+            SparkGenerating => {
+              let beat = t / 1040.0 - (t / 1040.0).floor()
+              let pulse = if still { 0.0 } else { (if beat < 0.12 { beat / 0.12 } else if beat < 0.3 { 1.0 - (beat - 0.12) / 0.18 } else if beat < 0.42 { (beat - 0.3) / 0.12 * 0.6 } else if beat < 0.6 { 0.6 - (beat - 0.42) / 0.18 * 0.6 } else { 0.0 }) }
+              (if still { 0.0 } else { t / 1000.0 * 46.0 / 360.0 * arc_parts::tau }, 1.0 + 0.08 * pulse, 0.85 + 0.12 * pulse, 1.0)
+            }
+            SparkDone => {
+              let g = if still { 0.0 } else if u < 0.25 { u / 0.25 } else { 1.0 - (u - 0.25) / 0.75 }
+              (0.0, 1.0 - 0.3 * g, 0.8 - 0.3 * g, 1.0)
+            }
+            SparkError => (0.0, 0.8, 0.55, 1.0)
+          }
+        }
+        let (r0, l0, d0, b0) = pose(prev.get())
+        let (r1, l1, d1, b1) = pose(s)
+        let kb = (arc_tokens::ease_in_out)(arc_parts::clamp01(u / 0.65))
+        let rot = mixd(r0, r1, kb)
+        let len = mixd(l0, l1, kb)
+        let diag = mixd(d0, d1, kb)
+        let breath = mixd(b0, b1, kb)
+        let shake = if s == SparkError && !still && u < 0.66 { 0.06 * (u * 40.0).sin() * (1.0 - u / 0.66) } else { 0.0 }
+        let outer = c * 0.98 * breath
+        let out : Array[paint::Shape] = []
+        let w = sz * (if small { 0.16 } else { 0.12 })
+        let q = arc_parts::tau * 0.25
+        for i in 0..<4 {
+          let a = rot + shake + i.to_double() * q - q
+          // Thinking: one crest ripples round the ring.
+          let crest = if s == SparkThinking && !still { 0.08 * (0.5 + 0.5 * (t / 1900.0 * arc_parts::tau - i.to_double() * q).cos()) } else { 0.0 }
+          out.push(poly(ray_pts(c, c, a, c * 0.14, outer * (len + crest), w), main))
+        }
+        for i in 0..<4 {
+          let a = rot + shake + i.to_double() * q - q * 0.5
+          let reach = if s == SparkIdle && twinkle && !still { 0.06 * (0.5 + 0.5 * (t / 6400.0 * arc_parts::tau + i.to_double() * 1.7).sin()) } else { 0.0 }
+          if small {
+            out.push(disc(c + c * 0.46 * a.cos(), c + c * 0.46 * a.sin(), sz * 0.05, light))
+          } else {
+            out.push(poly(ray_pts(c, c, a, c * 0.36, outer * (0.42 + (diag - 0.8) * 0.5 + reach) + c * 0.2, w * 0.72), light))
+          }
+        }
+        out.push(disc(c, c, sz * 0.045, light))
+        out
+      }))
+    }
+    let label_now = fn() -> String { if label != "" { label } else { spark_word(st()) } }
+    let _ = root.says(view::Live::By(fn() -> Option[view::Said] {
+      Some(view::said(view::Role::Status, label=if aria_label != "" { aria_label } else if variant == SparkPill { label_now() } else { "AI is " + arc_parts::lower_ascii(spark_word(st())) }))
+    }))
+    match variant {
+      SparkMark => { let _ = root.box(fn(v : view::View) -> Unit { draw(v, mark) }) }
+      SparkAvatar => {
+        let tile = mark * 32.0 / 18.0
+        let _ = root.size(tile, tile).center().radius(view::Live::Is(tile * 0.5)).ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(pal(root).accent, 0.1) }))
+        let _ = root.box(fn(v : view::View) -> Unit { draw(v, mark) })
+      }
+      SparkPill => {
+        let s = arc_parts::tokens_now(root).scale
+        let w = arc_parts::springs_to(root, fn() -> Double { 8.0 + mark + 6.0 + arc_parts::text_w(label_now(), s.text_sm) + 12.0 + 2.0 })
+        let a = arc_parts::arrives(root, label_now)
+        let _ = root
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(6.0))
+        .height(view::Live::Is(Some(28.0)))
+        .width(view::Live::By(fn() -> Option[Double] { Some(w()) }))
+        .padding(view::Live::Is((8.0, 0.0, 12.0, 0.0)))
+        .radius(view::Live::Is(14.0))
+        .clips(view::Live::Is(true))
+        .ground(view::Live::By(fn() -> Int64 { pal(root).surface }))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(root).border_subtle) }))
+        let _ = root.box(fn(v : view::View) -> Unit { draw(v, mark) })
+        let _ = line_text(root, label_now, s.text_sm, fn() -> Int64 { pal(root).text_secondary }).alpha(view::Live::By(a))
+      }
+    }
+  })
+}
+
+/// `<AiSpark status={.SparkThinking} variant={.SparkPill} />` (no status: plays through the states)
+pub fn AiSpark(
+  parent : view::View,
+  status? : ArcSparkStatus,
+  status_by? : () -> ArcSparkStatus,
+  size~ : Double = 0.0,
+  variant~ : ArcSparkVariant = .SparkMark,
+  label~ : String = "",
+  speed~ : Double = 1.0,
+  twinkle~ : Bool = true,
+  into paused~ : view::Live[Bool] = .Is(false),
+  paused_by? : () -> Bool,
+  aria_label~ : String = "",
+  loc~ : String = "",
+) -> view::View {
+  ai_spark_node(
+    parent,
+    status?=arc_parts::opt_getter(status, status_by),
+    size=size,
+    variant=variant,
+    label=label,
+    speed=speed,
+    twinkle=twinkle,
+    paused=arc_parts::live_getter(paused, paused_by),
+    aria_label=aria_label,
+    loc=loc,
+  )
+}
+
+// ---------------------------------------------------------------- GhostMascot
+
+/// A ghost's colour: the accent, a pale sheet with a hairline, or the foreground ink.
+#derive(Eq)
+pub enum ArcGhostTone {
+  GhostAccent
+  GhostSheet
+  GhostInk
+}
+
+/// A ghost mascot in `parent` (see the file's head).
+pub fn ghost_mascot_node(
+  parent : view::View,
+  status? : () -> ArcMascotStatus,
+  size~ : Double = 96.0,
+  tone~ : ArcGhostTone = GhostAccent,
+  ground~ : Bool = true,
+  paused~ : () -> Bool = fn() -> Bool { false },
+  name~ : String = "Assistant",
+  label~ : String = "",
+  on_status_change~ : (ArcMascotStatus) -> Unit = fn(_s : ArcMascotStatus) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let states = [MascotIdle, MascotListening, MascotThinking, MascotWriting, MascotDone, MascotIdle, MascotError]
+  mascot_frame(parent, size, name, label, status, states, paused, on_status_change, fn(m, t, st, prev, k, ptr) {
+    let compact = size < 56.0
+    // (lift, gaze x, gaze y, eye height, alpha, tilt, droop)
+    let pose_of = fn(s : ArcMascotStatus, tt : Double) -> (Double, Double, Double, Double, Double, Double, Double) {
+      let still = reduced_of(m)
+      let fl = if still { 0.0 } else { wave(tt, 3400.0) * 0.025 }
+      let b = if still { 0.0 } else { blink_at(tt, 2) }
+      match s {
+        MascotIdle => (fl, wave(tt, 8300.0) * 0.05, 0.0, 1.0 - b, 1.0, 0.0, 0.0)
+        MascotListening => (fl + 0.01, 0.0, 0.0, 1.25 - b, 1.0, 0.08, 0.0)
+        MascotThinking => (fl + 0.045, 0.03, -0.07, 0.95 - b, 0.82, 0.0, 0.0)
+        MascotWriting => (fl * 0.5, 0.08, 0.06, 0.9 - b, 1.0, 0.06, 0.0)
+        MascotDone => (fl + 0.04, 0.0, -0.02, 0.0, 1.0, 0.0, 0.0)
+        MascotError => (-0.02, 0.0, 0.04, 0.7 - b * 0.7, 1.0, if still { 0.0 } else { 0.0 }, 1.0)
+      }
+    }
+    let pose = fn() -> (Double, Double, Double, Double, Double, Double, Double) {
+      let tt = t()
+      let a = pose_of(prev(), tt)
+      let b = pose_of(st(), tt)
+      let kk = k()
+      let base = (mixd(a.0, b.0, kk), mixd(a.1, b.1, kk), mixd(a.2, b.2, kk), mixd(a.3, b.3, kk), mixd(a.4, b.4, kk), mixd(a.5, b.5, kk), mixd(a.6, b.6, kk))
+      match ptr() {
+        Some((px, py)) if !reduced_of(m) && st() == MascotIdle => (base.0, arc_parts::clampd((px / size - 0.5) * 0.25, -0.08, 0.08), arc_parts::clampd((py / size - 0.5) * 0.2, -0.06, 0.06), base.3, base.4, base.5, base.6)
+        _ => base
+      }
+    }
+    let _ = m.shapes(view::Live::By(fn() -> Array[paint::Shape] {
+      let pp = pal(m)
+      let (body, eye) = match tone {
+        GhostAccent => (pp.accent, pp.accent_foreground)
+        GhostSheet => (pp.surface_raised, pp.foreground)
+        GhostInk => (pp.foreground, pp.background)
+      }
+      let (lift, gx, gy, eh, alpha, tilt, droop) = pose()
+      let tt = t()
+      let still = reduced_of(m)
+      let s = size
+      let w = s * (if compact { 0.74 } else { 0.56 })
+      let cx = s * 0.5
+      let top = s * (if compact { 0.12 } else { 0.14 }) - lift * s
+      let bottom = top + w * 1.18
+      let out : Array[paint::Shape] = []
+      if ground && !compact {
+        let sh = 1.0 - lift * 6.0
+        out.push(poly(ellipse_pts(cx, s * 0.9, w * 0.36 * sh, s * 0.025), arc_tokens::faded(pp.foreground, 0.08 * sh)))
+      }
+      // The sheet: a dome over straight sides, the hem two travelling waves.
+      let pts : Array[(Double, Double)] = []
+      let r = w * 0.5
+      for i in 0..=24 {
+        let a = arc_parts::tau * 0.5 + i.to_double() / 24.0 * arc_parts::tau * 0.5
+        pts.push((cx + r * a.cos(), top + r + r * a.sin()))
+      }
+      let hem_n = 28
+      for i in 0..=hem_n {
+        let u = i.to_double() / hem_n.to_double()
+        let x = cx + r - u * w
+        let wv = if still { 0.0 } else { tt / 900.0 * arc_parts::tau }
+        let y = bottom - w * 0.06 * (0.5 + 0.5 * (u * arc_parts::tau * 2.0 - wv).cos()) - w * 0.02 * (u * arc_parts::tau * 3.0 + wv * 0.6).sin()
+        pts.push((x, y))
+      }
+      let sheet = turned(pts, cx, top + r, tilt)
+      if tone == GhostSheet {
+        out.push(poly(sheet, pp.border))
+        let inner : Array[(Double, Double)] = []
+        for q in sheet {
+          inner.push((cx + (q.0 - cx) * 0.97, top + r + (q.1 - top - r) * 0.97))
+        }
+        out.push(poly(inner, arc_tokens::faded(body, alpha)))
+      } else {
+        out.push(poly(sheet, arc_tokens::faded(body, alpha)))
+      }
+      // Eyes (drooped in error), or happy arcs when done (drawn as lines below).
+      if eh > 0.05 {
+        let ex = w * 0.17
+        let ey = top + r * 0.95 + gy * w
+        let ew = w * 0.11
+        let hh = w * 0.15 * eh
+        out.push(poly(turned(pill_pts(cx - ex + gx * w, ey + droop * w * 0.03, ew, hh), cx, top + r, tilt), eye))
+        out.push(poly(turned(pill_pts(cx + ex + gx * w, ey + droop * w * 0.03, ew, hh), cx, top + r, tilt), eye))
+      }
+      // Done: a sparkle beside the head.
+      if st() == MascotDone {
+        let g = k()
+        out.push(poly(sparkle_pts(cx + w * 0.62, top + w * 0.1, w * 0.13 * g, g * arc_parts::tau * 0.25 + tt / 5000.0), pp.accent))
+      }
+      out
+    }))
+    let _ = m.lines(view::Live::By(fn() -> Array[paint::Line] {
+      let pp = pal(m)
+      let tt = t()
+      let still = reduced_of(m)
+      let (lift, _, _, _, _, _, _) = pose()
+      let s = size
+      let w = s * (if compact { 0.74 } else { 0.56 })
+      let cx = s * 0.5
+      let top = s * (if compact { 0.12 } else { 0.14 }) - lift * s
+      let out : Array[paint::Line] = []
+      let eye = match tone {
+        GhostAccent => pp.accent_foreground
+        GhostSheet => pp.foreground
+        GhostInk => pp.background
+      }
+      match st() {
+        MascotDone => {
+          let ey = top + w * 0.47
+          for sgn in [-1.0, 1.0] {
+            let x = cx + sgn * w * 0.17
+            out.push(paint::line([(x - w * 0.06, ey + w * 0.02), (x, ey - w * 0.04), (x + w * 0.06, ey + w * 0.02)], width=w * 0.045, color=arc_tokens::faded(eye, k())))
+          }
+        }
+        MascotThinking => {
+          // The swirl above the head, drawing in from its outer end.
+          let c = if still { 0.5 } else { tt / 2400.0 - (tt / 2400.0).floor() }
+          let pts : Array[(Double, Double)] = []
+          for i in 0..=30 {
+            let u = i.to_double() / 30.0
+            let a = u * arc_parts::tau * 1.6
+            let rr = w * 0.16 * (1.0 - u * 0.75)
+            pts.push((cx + w * 0.5 + rr * a.cos(), top - w * 0.05 + rr * a.sin()))
+          }
+          out.push(paint::subline(pts, from=if c < 0.5 { 0.0 } else { (c - 0.5) * 2.0 }, upto=if c < 0.5 { c * 2.0 } else { 1.0 }, width=w * 0.04, color=pp.accent))
+        }
+        MascotWriting => {
+          let c = if still { 0.5 } else { tt / 2600.0 - (tt / 2600.0).floor() }
+          let len = if c < 0.75 { c / 0.75 } else { 1.0 - (c - 0.75) / 0.25 }
+          let y = s * 0.88
+          out.push(paint::line([(cx - w * 0.35, y), (cx - w * 0.35 + w * 0.7 * len, y)], width=1.6, color=arc_tokens::faded(pp.foreground, 0.4)))
+          let px = cx - w * 0.35 + w * 0.7 * len
+          out.push(paint::line([(px, y - 1.0), (px + w * 0.1, y - w * 0.2)], width=w * 0.035, color=pp.accent))
+        }
+        _ => ()
+      }
+      out
+    }))
+  }, blend_ms=400.0, loc=loc)
+}
+
+/// `<GhostMascot status={.MascotThinking} tone={.GhostSheet} />` (no status: plays through every state)
+pub fn GhostMascot(
+  parent : view::View,
+  status? : ArcMascotStatus,
+  status_by? : () -> ArcMascotStatus,
+  size~ : Double = 96.0,
+  tone~ : ArcGhostTone = .GhostAccent,
+  ground~ : Bool = true,
+  into paused~ : view::Live[Bool] = .Is(false),
+  paused_by? : () -> Bool,
+  name~ : String = "Assistant",
+  label~ : String = "",
+  on_status_change~ : (ArcMascotStatus) -> Unit = fn(_s : ArcMascotStatus) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  ghost_mascot_node(
+    parent,
+    status?=arc_parts::opt_getter(status, status_by),
+    size=size,
+    tone=tone,
+    ground=ground,
+    paused=arc_parts::live_getter(paused, paused_by),
+    name=name,
+    label=label,
+    on_status_change=on_status_change,
+    loc=loc,
+  )
+}
+
+// ---------------------------------------------------------------- CubeMascot
+
+/// A cube mascot in `parent` (see the file's head).
+pub fn cube_mascot_node(
+  parent : view::View,
+  status? : () -> ArcMascotStatus,
+  size~ : Double = 96.0,
+  ground~ : Bool = true,
+  paused~ : () -> Bool = fn() -> Bool { false },
+  name~ : String = "Assistant",
+  label~ : String = "",
+  on_status_change~ : (ArcMascotStatus) -> Unit = fn(_s : ArcMascotStatus) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let states = [MascotIdle, MascotThinking, MascotWriting, MascotDone, MascotIdle, MascotError]
+  mascot_frame(parent, size, name, label, status, states, paused, on_status_change, fn(m, t, st, prev, k, ptr) {
+    let compact = size < 56.0
+    // (yaw, pitch, lift, gaze x, gaze y, eye h, squint, worry, shake)
+    let pose_of = fn(s : ArcMascotStatus, tt : Double) -> Array[Double] {
+      let still = reduced_of(m)
+      let b = if still { 0.0 } else { blink_at(tt, 5) }
+      let idle_yaw = if still { 0.0 } else { 0.06 * wave(tt, 7100.0) + 0.03 * wave(tt, 11300.0, phase=1.1) }
+      let fl = if still { 0.0 } else { 0.02 * wave(tt, 3300.0) }
+      match s {
+        MascotIdle => [idle_yaw, 0.0, fl, 0.04 * wave(tt, 9700.0), 0.0, 1.0 - b, 0.0, 0.0, 0.0]
+        MascotListening => [0.0, 0.05, fl + 0.01, 0.0, 0.0, 1.2 - b, 0.0, 0.0, 0.0]
+        MascotThinking => {
+          // A quarter turn every 1.3 s: 0.5 s held, 0.8 s eased.
+          let c = if still { 0.0 } else { tt / 1300.0 - (tt / 1300.0).floor() }
+          let turn = if c < 0.38 { 0.0 } else { ease_io((c - 0.38) / 0.62) }
+          [turn * arc_parts::tau * 0.25, 0.0, 0.03 * (turn * (1.0 - turn) * 4.0), 0.03, -0.06, 1.0 - b, 0.0, 0.0, 0.0]
+        }
+        MascotWriting => [0.0, -0.18, 0.0, if still { 0.0 } else { 0.05 * wave(tt, 1440.0) }, 0.07, 0.9 - b, 0.0, 0.0, 0.0]
+        MascotDone => [0.0, 0.04, 0.02, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]
+        MascotError => [0.0, 0.0, 0.0, 0.0, 0.03, 0.85 - b, 0.0, 1.0, 1.0]
+      }
+    }
+    let pose = fn() -> Array[Double] {
+      let tt = t()
+      let a = pose_of(prev(), tt)
+      let b = pose_of(st(), tt)
+      let kk = k()
+      let out : Array[Double] = []
+      for i in 0..<a.length() {
+        out.push(mixd(a[i], b[i], kk))
+      }
+      match ptr() {
+        Some((px, _)) if !reduced_of(m) && st() == MascotIdle => out[3] = arc_parts::clampd((px / size - 0.5) * 0.2, -0.06, 0.06)
+        _ => ()
+      }
+      out
+    }
+    let _ = m.shapes(view::Live::By(fn() -> Array[paint::Shape] {
+      let pp = pal(m)
+      let p = pose()
+      let s = size
+      let e = s * (if compact { 0.62 } else { 0.48 })
+      let shake = if p[8] > 0.01 && !reduced_of(m) { 0.05 * (t() / 1000.0 * 6.0 * arc_parts::tau).sin() * p[8] * (1.0 - k()) } else { 0.0 }
+      let yaw = arc_parts::tau / 8.0 + p[0] + shake
+      let pitch = p[1]
+      let cam = 32.0 / 360.0 * arc_parts::tau
+      let cx = s * 0.5
+      let cy = s * (if compact { 0.52 } else { 0.47 }) - p[2] * s
+      // The corners turned (yaw, pitch), seen from a camera 32 degrees above, projected straight on.
+      let proj = fn(x : Double, y : Double, z : Double) -> (Double, Double, Double) {
+        let x1 = x * yaw.cos() - z * yaw.sin()
+        let z1 = x * yaw.sin() + z * yaw.cos()
+        let y1 = y * pitch.cos() - z1 * pitch.sin()
+        let z2 = y * pitch.sin() + z1 * pitch.cos()
+        let y2 = y1 * cam.cos() - z2 * cam.sin()
+        let z3 = y1 * cam.sin() + z2 * cam.cos()
+        (cx + x1 * e * 0.5, cy + y2 * e * 0.5, z3)
+      }
+      let out : Array[paint::Shape] = []
+      if ground && !compact {
+        out.push(poly(ellipse_pts(cx, s * 0.86, e * 0.55 * (1.0 - p[2] * 3.0), s * 0.03), arc_tokens::faded(pp.foreground, 0.09)))
+      }
+      // The six faces: (normal, corners); those facing the camera drawn back to front.
+      let faces : Array[((Double, Double, Double), Array[(Double, Double, Double)])] = [
+        ((0.0, -1.0, 0.0), [(-1.0, -1.0, -1.0), (1.0, -1.0, -1.0), (1.0, -1.0, 1.0), (-1.0, -1.0, 1.0)]),
+        ((0.0, 0.0, -1.0), [(-1.0, -1.0, -1.0), (1.0, -1.0, -1.0), (1.0, 1.0, -1.0), (-1.0, 1.0, -1.0)]),
+        ((1.0, 0.0, 0.0), [(1.0, -1.0, -1.0), (1.0, -1.0, 1.0), (1.0, 1.0, 1.0), (1.0, 1.0, -1.0)]),
+        ((0.0, 0.0, 1.0), [(1.0, -1.0, 1.0), (-1.0, -1.0, 1.0), (-1.0, 1.0, 1.0), (1.0, 1.0, 1.0)]),
+        ((-1.0, 0.0, 0.0), [(-1.0, -1.0, 1.0), (-1.0, -1.0, -1.0), (-1.0, 1.0, -1.0), (-1.0, 1.0, 1.0)]),
+      ]
+      let body = pp.accent
+      let front_face : Array[Array[(Double, Double)]] = []
+      let mut best = -2.0
+      for f in faces {
+        let (n, cs) = f
+        let (_, _, nz) = proj(n.0, n.1, n.2)
+        let (ox, oy, oz) = proj(0.0, 0.0, 0.0)
+        let facing = oz - nz
+        let _ = ox
+        let _ = oy
+        if facing > 0.02 {
+          let pts : Array[(Double, Double)] = []
+          for c in cs {
+            let (x, y, _) = proj(c.0, c.1, c.2)
+            pts.push((x, y))
+          }
+          // Light from the upper left: the top lightest, the left front, the right darkest.
+          let (nx, ny, _) = proj(n.0, n.1, n.2)
+          let lit = arc_parts::clamp01(0.5 - (ny - cy) / e * 0.9 - (nx - cx) / e * 0.5)
+          let ink = if n.1 < -0.5 { arc_tokens::mix(body, 0.72, pp.surface) } else { arc_tokens::mix(body, 0.55 + 0.45 * lit, 0x000000FFL) }
+          out.push(poly(pts, ink))
+          if n.1 > -0.5 && facing > best {
+            best = facing
+            front_face.clear()
+            front_face.push(pts)
+          }
+        }
+      }
+      // The face on the side facing most toward the camera.
+      if front_face.length() > 0 {
+        let q = front_face[0]
+        let at = fn(u : Double, v : Double) -> (Double, Double) {
+          let top = (q[0].0 + (q[1].0 - q[0].0) * u, q[0].1 + (q[1].1 - q[0].1) * u)
+          let bot = (q[3].0 + (q[2].0 - q[3].0) * u, q[3].1 + (q[2].1 - q[3].1) * u)
+          (top.0 + (bot.0 - top.0) * v, top.1 + (bot.1 - top.1) * v)
+        }
+        let ink = pp.accent_foreground
+        let eh = 0.16 * p[5] * (1.0 - p[6])
+        for ex in [0.34, 0.66] {
+          let (x, y) = at(ex + p[3], 0.46 + p[4])
+          if eh > 0.01 {
+            out.push(poly(pill_pts(x, y, e * 0.075, e * eh), ink))
+          }
+        }
+        if p[7] > 0.01 {
+          let (x0, y0) = at(0.26, 0.28)
+          let (x1, y1) = at(0.42, 0.24)
+          out.push(poly([(x0, y0), (x1, y1), (x1, y1 + e * 0.03), (x0, y0 + e * 0.03)], arc_tokens::faded(ink, p[7])))
+          let (x2, y2) = at(0.58, 0.24)
+          let (x3, y3) = at(0.74, 0.28)
+          out.push(poly([(x2, y2), (x3, y3), (x3, y3 + e * 0.03), (x2, y2 + e * 0.03)], arc_tokens::faded(ink, p[7])))
+        }
+      }
+      if st() == MascotDone {
+        out.push(poly(sparkle_pts(cx + e * 0.7, cy - e * 0.6, e * 0.14 * k(), k() * arc_parts::tau * 0.25 + t() / 5000.0), pp.accent))
+      }
+      out
+    }))
+    let _ = m.lines(view::Live::By(fn() -> Array[paint::Line] {
+      let pp = pal(m)
+      let p = pose()
+      let s = size
+      let e = s * (if compact { 0.62 } else { 0.48 })
+      let cx = s * 0.5
+      let cy = s * (if compact { 0.52 } else { 0.47 }) - p[2] * s
+      let out : Array[paint::Line] = []
+      if !compact {
+        // The mouth: a small smile on the front.
+        let mx = cx - e * 0.04 + p[3] * e
+        let my = cy + e * 0.12
+        out.push(paint::line([(mx - e * 0.05, my), (mx, my + e * 0.035), (mx + e * 0.05, my)], width=e * 0.035, color=pp.accent_foreground))
+      }
+      if p[6] > 0.05 {
+        for sgn in [-1.0, 1.0] {
+          let x = cx - e * 0.04 + sgn * e * 0.14
+          let y = cy - e * 0.04
+          out.push(paint::line([(x - e * 0.05, y + e * 0.02), (x, y - e * 0.03), (x + e * 0.05, y + e * 0.02)], width=e * 0.04, color=arc_tokens::faded(pp.accent_foreground, p[6])))
+        }
+      }
+      if st() == MascotWriting && ground && !compact {
+        let c = if reduced_of(m) { 0.5 } else { t() / 360.0 - (t() / 360.0).floor() }
+        for i in 0..<3 {
+          let y = s * 0.84 + i.to_double() * 3.0
+          let len = e * (0.5 + 0.3 * ((i * 37) % 5).to_double() / 5.0)
+          out.push(paint::line([(cx - len * 0.5, y), (cx - len * 0.5 + len * (if i == 2 { c } else { 1.0 }), y)], width=1.4, color=arc_tokens::faded(pp.foreground, 0.3)))
+        }
+      }
+      out
+    }))
+  }, loc=loc)
+}
+
+/// `<CubeMascot status={.MascotThinking} size={96.0} />` (no status: plays through every state)
+pub fn CubeMascot(
+  parent : view::View,
+  status? : ArcMascotStatus,
+  status_by? : () -> ArcMascotStatus,
+  size~ : Double = 96.0,
+  ground~ : Bool = true,
+  into paused~ : view::Live[Bool] = .Is(false),
+  paused_by? : () -> Bool,
+  name~ : String = "Assistant",
+  label~ : String = "",
+  on_status_change~ : (ArcMascotStatus) -> Unit = fn(_s : ArcMascotStatus) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  cube_mascot_node(
+    parent,
+    status?=arc_parts::opt_getter(status, status_by),
+    size=size,
+    ground=ground,
+    paused=arc_parts::live_getter(paused, paused_by),
+    name=name,
+    label=label,
+    on_status_change=on_status_change,
+    loc=loc,
+  )
+}
+
+// ---------------------------------------------------------------- PixelMascot
+
+/// The robot's head on its 24 x 24 grid: rows of '#' (ink), 'o' (screen), '.' (nothing).
+let robot_rows : Array[String] = [
+  "...........##...........",
+  "...........##...........",
+  "...##################...",
+  "...##################...",
+  "...##oooooooooooooo##...",
+  "...##oooooooooooooo##...",
+  ".####oooooooooooooo####.",
+  ".####oooooooooooooo####.",
+  ".####oooooooooooooo####.",
+  ".####oooooooooooooo####.",
+  "...##oooooooooooooo##...",
+  "...##oooooooooooooo##...",
+  "...##################...",
+  "...##################...",
+  "........................",
+]
+
+/// A pixel mascot in `parent` (see the file's head).
+pub fn pixel_mascot_node(
+  parent : view::View,
+  status? : () -> ArcMascotStatus,
+  scale~ : Int = 4,
+  paused~ : () -> Bool = fn() -> Bool { false },
+  name~ : String = "Assistant",
+  label~ : String = "",
+  on_status_change~ : (ArcMascotStatus) -> Unit = fn(_s : ArcMascotStatus) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let px = arc_parts::clampd(scale.to_double(), 1.0, 8.0).round()
+  let size = 24.0 * px
+  let states = [MascotIdle, MascotThinking, MascotWriting, MascotDone, MascotIdle, MascotThinking, MascotError]
+  mascot_frame(parent, size, name, label, status, states, paused, on_status_change, fn(m, t, st, _prev, k, _ptr) {
+    let _ = m.rects(view::Live::By(fn() -> Array[paint::Rect] {
+      let pp = pal(m)
+      // The sprite steps on a 40 ms clock, in whole pixels.
+      let f = (t() / 40.0).floor()
+      let still = reduced_of(m)
+      let s = st()
+      let ink = pp.foreground
+      let screen = if s == MascotError { arc_tokens::mix(pp.danger, 0.14, pp.surface) } else { pp.surface }
+      let bob = if still || s != MascotIdle { 0 } else if (f.to_int() / 25) % 2 == 0 { 0 } else { 1 }
+      let jump = if s == MascotDone && !still {
+        let c = f.to_int() % 30
+        if c < 4 { c } else if c < 7 { 4 } else if c < 11 { 4 - (c - 7) } else { 0 }
+      } else {
+        0
+      }
+      let dy = (bob - jump + 4).to_double()
+      let out : Array[paint::Rect] = []
+      let cell = fn(x : Int, y : Int, c : Int64) -> Unit { out.push(paint::rect(x.to_double() * px, (y.to_double() + dy) * px, px, px, color=c)) }
+      for y in 0..<robot_rows.length() {
+        let r = robot_rows[y]
+        for x in 0..<r.length() {
+          let ch = r.code_unit_at(x)
+          if ch == 35 {
+            cell(x, y, ink)
+          } else if ch == 111 {
+            cell(x, y, screen)
+          }
+        }
+      }
+      // The eyes on the screen: open, blinking, glancing, happy, crossed.
+      let blink = if still { false } else { (f.to_int() % 120) < 4 && s == MascotIdle }
+      let glance = if still || s != MascotIdle { 0 } else if (f.to_int() / 50) % 4 == 3 { 1 } else { 0 }
+      let scan = if s == MascotWriting && !still { (f.to_int() / 5) % 3 - 1 } else { 0 }
+      let eye_c = if s == MascotError { pp.danger } else { ink }
+      for side in 0..<2 {
+        let ex = (if side == 0 { 8 } else { 14 }) + glance + scan
+        match s {
+          MascotDone => {
+            cell(ex, 8, eye_c)
+            cell(ex + 1, 7, eye_c)
+            cell(ex + 2, 8, eye_c)
+          }
+          MascotError => {
+            cell(ex, 6, eye_c)
+            cell(ex + 2, 6, eye_c)
+            cell(ex + 1, 7, eye_c)
+            cell(ex, 8, eye_c)
+            cell(ex + 2, 8, eye_c)
+          }
+          _ =>
+          if blink {
+            cell(ex, 8, eye_c)
+            cell(ex + 1, 8, eye_c)
+          } else {
+            for yy in 6..<10 {
+              cell(ex, yy, eye_c)
+              cell(ex + 1, yy, eye_c)
+            }
+          }
+        }
+      }
+      // Thinking: a bubble of three dots cycling; writing: a keyboard and a typing bar.
+      if s == MascotThinking {
+        let on = if still { 3 } else { (f.to_int() / 9) % 4 }
+        for i in 0..<3 {
+          if i < on {
+            cell(19 + i * 2, -3, pp.accent)
+          }
+        }
+      }
+      if s == MascotWriting {
+        for x in 4..<20 {
+          cell(x, 15, arc_tokens::faded(ink, 0.55))
+        }
+        let typed = if still { 4 } else { (f.to_int() / 5) % 9 }
+        for i in 0..<typed {
+          cell(5 + i * 2, 17, pp.accent)
+        }
+      }
+      // The shadow under it.
+      let sw = if jump > 0 { 10 } else { 12 }
+      for x in (12 - sw / 2)..<(12 + sw / 2) {
+        out.push(paint::rect(x.to_double() * px, 19.0 * px, px, px, color=arc_tokens::faded(pp.foreground, 0.12)))
+      }
+      let _ = k
+      out
+    }))
+  }, every=3000.0, blend_ms=200.0, loc=loc)
+}
+
+/// `<PixelMascot status={.MascotThinking} scale={4} />` (no status: plays through the states)
+pub fn PixelMascot(
+  parent : view::View,
+  status? : ArcMascotStatus,
+  status_by? : () -> ArcMascotStatus,
+  scale~ : Int = 4,
+  into paused~ : view::Live[Bool] = .Is(false),
+  paused_by? : () -> Bool,
+  name~ : String = "Assistant",
+  label~ : String = "",
+  on_status_change~ : (ArcMascotStatus) -> Unit = fn(_s : ArcMascotStatus) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  pixel_mascot_node(
+    parent,
+    status?=arc_parts::opt_getter(status, status_by),
+    scale=scale,
+    paused=arc_parts::live_getter(paused, paused_by),
+    name=name,
+    label=label,
+    on_status_change=on_status_change,
+    loc=loc,
+  )
+}

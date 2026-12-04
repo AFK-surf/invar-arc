@@ -1,0 +1,441 @@
+// UpgradePrompt: the nudge shown the moment someone hits a limit. What they used (title and line under it), a usage
+// meter (Limit reached or how many are left, "50 of 50"), the price with a Monthly / Yearly toggle (the yearly saving
+// beside it, what is billed today under it), what the next plan unlocks, then Maybe later and Upgrade. Upgrading spins
+// the button (the handler settles an `ArcTask`; without one a 1.1 s upgrade is simulated), then rolls into the success
+// state with the new limits and Continue; a failure shows its message under the price with Try again. Maybe later
+// shows a calm reminder with See Pro again. Every state shares one cell, so the card keeps its size and the buttons
+// their place; titles, counts and panels cross-fade.
+
+import "arc_actions"
+import "arc_parts"
+import "arc_pickers"
+import "arc_text"
+import "arc_tokens"
+import "signals"
+import "ui"
+import "view"
+
+/// How the plan is billed.
+#derive(Eq)
+pub enum ArcBillingInterval {
+  Monthly
+  Yearly
+}
+
+/// A plan to upgrade to: its name, the monthly price and the per-month price billed yearly, the currency sign, its
+/// limit, what it unlocks (one line each) and the limits it shows once active (label, value).
+pub struct ArcUpgradePlan {
+  pub name : String
+  pub monthly : Double
+  pub yearly : Double
+  pub currency : String
+  pub limit : Int
+  pub features : Array[String]
+  pub limits : Array[(String, String)]
+}
+
+/// A plan (see `ArcUpgradePlan`).
+pub fn ArcUpgradePlan::new(
+  name : String,
+  monthly~ : Double,
+  yearly~ : Double,
+  limit~ : Int,
+  currency~ : String = "$",
+  features~ : Array[String] = [],
+  limits~ : Array[(String, String)] = [],
+) -> ArcUpgradePlan {
+  ArcUpgradePlan::{ name, monthly, yearly, currency, limit, features, limits }
+}
+
+/// The sample plan: Pro at $20 a month or $16 a month yearly, 2,000 credits.
+pub fn sample_upgrade_plan() -> ArcUpgradePlan {
+  ArcUpgradePlan::new(
+    "Pro",
+    monthly=20.0,
+    yearly=16.0,
+    limit=2000,
+    features=["2,000 AI credits a month", "Claude Opus 5.5 and GPT-6.1 Sol", "Priority queue with no daily caps"],
+    limits=[("AI credits", "2,000 a month"), ("Models", "Claude Opus 5.5, GPT-6.1 Sol"), ("Queue", "Priority")],
+  )
+}
+
+/// What an upgrade is asked for: the plan, the interval, what is charged today and its currency.
+pub struct ArcUpgradeSelection {
+  pub plan : String
+  pub interval : ArcBillingInterval
+  pub amount : Double
+  pub currency : String
+}
+
+/// Where the prompt is.
+#derive(Eq)
+pub enum ArcUpgradeStage {
+  Offer
+  Upgrading
+  Failed
+  Upgraded
+  Later
+}
+
+fn money(currency : String, x : Double) -> String {
+  let whole = (x - x.floor()).abs() < 0.005
+  currency + (if whole { grouped(x.round().to_int()) } else { fixed(x, 2) })
+}
+
+/// An upgrade prompt in `parent` (see the file's head).
+pub fn upgrade_prompt_node(
+  parent : view::View,
+  used~ : () -> Int = fn() -> Int { 50 },
+  limit~ : () -> Int = fn() -> Int { 50 },
+  unit~ : String = "AI credits",
+  resets_on~ : String = "Nov 1",
+  plan~ : ArcUpgradePlan = sample_upgrade_plan(),
+  interval? : () -> ArcBillingInterval,
+  default_interval~ : ArcBillingInterval = Yearly,
+  on_interval_change~ : (ArcBillingInterval) -> Unit = fn(_i : ArcBillingInterval) -> Unit { () },
+  on_upgrade? : (ArcUpgradeSelection, arc_parts::ArcTask) -> Unit,
+  on_upgraded~ : (ArcUpgradeSelection) -> Unit = fn(_s : ArcUpgradeSelection) -> Unit { () },
+  on_dismiss~ : () -> Unit = fn() -> Unit { () },
+  on_continue? : () -> Unit,
+  title? : String,
+  description? : String,
+  default_stage~ : ArcUpgradeStage = Offer,
+  loc~ : String = "",
+) -> view::View {
+  let (every, set_every) = arc_parts::owned_state(interval, default_interval, on_interval_change)
+  let stage = signals::signal(default_stage)
+  let error = signals::signal("")
+  let epoch = ui::ref_new(0)
+  let selection = fn() -> ArcUpgradeSelection {
+    let i = signals::untracked(every)
+    ArcUpgradeSelection::{
+      plan: plan.name,
+      interval: i,
+      amount: if i == Yearly { plan.yearly * 12.0 } else { plan.monthly },
+      currency: plan.currency,
+    }
+  }
+  parent.box(loc=loc, fn(card : view::View) -> Unit {
+    let s = arc_parts::tokens_now(card).scale
+    let _ = panel(card)
+    .pad_all(24.0)
+    .gap(view::Live::Is(20.0))
+    .fills_across(view::Live::Is(true))
+    .max_width(view::Live::Is(Some(440.0)))
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Region, label="Upgrade to " + plan.name)) }))
+    let pending : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let _ = card.owns(fn() -> Unit { (pending.v)() })
+    let settle = fn(ok : Bool, msg : String) -> Unit {
+      if ok {
+        stage.set(Upgraded)
+        on_upgraded(selection())
+      } else {
+        error.set(if msg == "" { "The upgrade didn't go through. Nothing was charged." } else { msg })
+        stage.set(Failed)
+      }
+    }
+    let upgrade = fn() -> Unit {
+      epoch.v = epoch.v + 1
+      error.set("")
+      stage.set(Upgrading)
+      match on_upgrade {
+        Some(f) => f(selection(), arc_parts::task_for(epoch, fn(ok : Bool) -> Unit { settle(ok, "") }))
+        None => {
+          (pending.v)()
+          pending.v = card.at_moment(card.cause_at() + 1100.0, fn() -> Unit { settle(true, "") })
+        }
+      }
+    }
+    let upgraded = fn() -> Bool { stage.get() == Upgraded }
+    // Title and line under it.
+    let _ = card.box(fn(head : view::View) -> Unit {
+      let _ = head.gap(view::Live::Is(4.0))
+      let key = fn() -> String { if upgraded() { "done" } else { "limit" } }
+      let a = arc_parts::arrives(head, key)
+      let t = line_text(head, fn() -> String {
+        if upgraded() {
+          "You're on " + plan.name
+        } else {
+          match title {
+            Some(x) => x
+            None => if used() >= limit() { "You've used all \{limit()} " + unit } else { "You've used \{used()} of \{limit()} " + unit }
+          }
+        }
+      }, s.text_lg, fn() -> Int64 { pal(head).foreground }, weight=500, line=24.0)
+      let _ = t.alpha(view::Live::By(a)).says(view::Live::Is(Some(view::said(view::Role::Heading))))
+      let d = para(head, fn() -> String {
+        if upgraded() {
+          grouped(plan.limit) + " " + unit + " a month are yours. Pick up where you left off."
+        } else {
+          match description {
+            Some(x) => x
+            None => "Your free " + unit + " reset " + resets_on + ". Upgrade to keep going without the wait."
+          }
+        }
+      }, s.text_sm, fn() -> Int64 { pal(head).text_secondary }, line=20.0)
+      let _ = d.alpha(view::Live::By(a))
+    })
+    // The meter.
+    let _ = card.box(fn(meter : view::View) -> Unit {
+      let _ = meter.gap(view::Live::Is(8.0))
+      let cap = fn() -> Int { if upgraded() { plan.limit } else { limit() } }
+      let full = fn() -> Bool { !upgraded() && used() >= limit() }
+      let key = fn() -> String { if upgraded() { "done" } else if full() { "full" } else { "left" } }
+      let a = arc_parts::arrives(meter, key)
+      let _ = meter.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0)).min_height(view::Live::Is(Some(20.0)))
+        let _ = row.box(fn(st : view::View) -> Unit {
+          let _ = st
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(6.0))
+          .grow(view::Live::Is(1.0))
+          .alpha(view::Live::By(a))
+          let _ = st.pick(fn() -> Bool { full() }, fn(ic : view::View, f : Bool) -> Unit {
+            let _ = ic.shrink(view::Live::Is(0.0))
+            if f {
+              let _ = icon(ic, "alert-circle", 16.0, fn() -> Int64 { pal(ic).warning })
+            } else {
+              let _ = icon(ic, "check-circle", 16.0, fn() -> Int64 { pal(ic).success })
+            }
+          }, at_once=true)
+          let _ = line_text(st, fn() -> String {
+            if full() {
+              "Limit reached"
+            } else {
+              let left = cap() - (if upgraded() { used() } else { used() })
+              grouped(if left < 0 { 0 } else { left }) + " " + unit + " left"
+            }
+          }, s.text_sm, fn() -> Int64 { pal(st).foreground }, cut=true)
+        })
+        let n = line_text(row, fn() -> String { grouped(used()) + " of " + grouped(cap()) }, s.text_sm, fn() -> Int64 { pal(row).text_muted }, tabular=true)
+        let _ = n.alpha(view::Live::By(a))
+      })
+      let bar = meter_bar(meter, fn() -> Double {
+        let c = cap()
+        if c <= 0 { 1.0 } else { used().to_double() / c.to_double() }
+      }, fn() -> Int64 { if upgraded() { pal(meter).accent } else { pal(meter).warning } })
+      let _ = bar.says(
+        view::Live::By(fn() -> Option[view::Said] {
+          Some(view::said(view::Role::ProgressBar, label="Usage", value="\{used()} of \{cap()} " + unit + " used", range=(0.0, cap().to_double(), used().to_double())))
+        }),
+      )
+    })
+    // The stage: offer, success and reminder share one cell.
+    let _ = card.box(fn(stage_box : view::View) -> Unit {
+      let _ = stage_box
+      .padding(view::Live::Is((0.0, 20.0, 0.0, 0.0)))
+      rule(stage_box, fn() -> Int64 { pal(stage_box).border_subtle })
+      let face = fn() -> Int {
+        match stage.get() {
+          Upgraded => 1
+          Later => 2
+          _ => 0
+        }
+      }
+      let _ = stage_box.pick(face, fn(p : view::View, which : Int) -> Unit {
+        let shown = arc_parts::fades_in(p, ms=160.0)
+        let _ = p.alpha(view::Live::By(shown)).offset(view::Live::By(fn() -> (Double, Double) { (0.0, 4.0 * (1.0 - shown())) }))
+        if which == 0 {
+          offer_panel(p, plan, every, set_every, stage, error, upgrade, fn() -> Unit {
+            stage.set(Later)
+            on_dismiss()
+          })
+        } else if which == 1 {
+          success_panel(p, plan, fn() -> Unit {
+            match on_continue {
+              Some(f) => f()
+              None => stage.set(Offer)
+            }
+          })
+        } else {
+          later_panel(p, plan, unit, resets_on, fn() -> Unit { stage.set(Offer) })
+        }
+      }, at_once=true)
+    })
+  })
+}
+
+fn offer_panel(
+  p : view::View,
+  plan : ArcUpgradePlan,
+  every : () -> ArcBillingInterval,
+  set_every : (ArcBillingInterval) -> Unit,
+  stage : signals::Signal[ArcUpgradeStage],
+  error : signals::Signal[String],
+  upgrade : () -> Unit,
+  later : () -> Unit,
+) -> Unit {
+  let s = arc_parts::tokens_now(p).scale
+  let yearly = fn() -> Bool { every() == Yearly }
+  let save = if plan.monthly > 0.0 { ((1.0 - plan.yearly / plan.monthly) * 100.0).round().to_int() } else { 0 }
+  // Price and toggle.
+  let _ = p.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0))
+    let _ = row.box(fn(block : view::View) -> Unit {
+      let _ = block.gap(view::Live::Is(2.0)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = block.box(fn(price : view::View) -> Unit {
+        let _ = price.row(view::Live::Is(true)).lines_up_baseline(view::Live::Is(true)).gap(view::Live::Is(6.0))
+        let _ = arc_text::slot_text_node(
+          price,
+          fn() -> String { money(plan.currency, if yearly() { plan.yearly } else { plan.monthly }) },
+          numeric=true,
+          number=fn() -> Double { if yearly() { plan.yearly } else { plan.monthly } },
+          duration_ms=280.0,
+          stagger_ms=0.0,
+          size=s.text_lg,
+          weight=500,
+        )
+        let _ = line_text(price, fn() -> String { "/ month" }, s.text_sm, fn() -> Int64 { pal(price).text_muted })
+      })
+      let _ = block.pick(fn() -> Bool { stage.get() == Failed }, fn(meta : view::View, failed : Bool) -> Unit {
+        let _ = meta.min_height(view::Live::Is(Some(18.0)))
+        if failed {
+          let _ = meta.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+          let _ = icon(meta, "alert-circle", 14.0, fn() -> Int64 { pal(meta).danger })
+          let _ = line_text(meta, fn() -> String { error.get() }, s.text_xs, fn() -> Int64 { pal(meta).danger }, cut=true, line=18.0)
+        } else {
+          let a = arc_parts::arrives(meta, fn() -> String { if yearly() { "y" } else { "m" } })
+          let t = line_text(meta, fn() -> String {
+            if yearly() {
+              money(plan.currency, plan.yearly * 12.0) + " billed yearly. Cancel anytime."
+            } else {
+              "Billed monthly. Cancel anytime."
+            }
+          }, s.text_xs, fn() -> Int64 { pal(meta).text_muted }, cut=true, line=18.0)
+          let _ = t.alpha(view::Live::By(a))
+        }
+      }, at_once=true)
+    })
+    let save_w = arc_parts::text_w("−\{save}%", s.text_xs, weight=400)
+    let _ = arc_pickers::segmented_control_node(
+      row,
+      [
+        arc_pickers::ArcSegment::new("monthly", "Monthly"),
+        arc_pickers::ArcSegment::new("yearly", "Yearly", accessory=fn(acc : view::View) -> Unit {
+          let _ = line_text(acc, fn() -> String { "−\{save}%" }, s.text_xs, fn() -> Int64 { pal(acc).accent }, tabular=true)
+        }, accessory_w=save_w),
+      ],
+      value=fn() -> String { if yearly() { "yearly" } else { "monthly" } },
+      on_value_change=fn(v : String) -> Unit { set_every(if v == "yearly" { Yearly } else { Monthly }) },
+      label=fn() -> String { "Billing" },
+    )
+  })
+  // What the plan unlocks.
+  let _ = p.box(fn(list : view::View) -> Unit {
+    let _ = list.gap(view::Live::Is(8.0)).padding(view::Live::Is((0.0, 16.0, 0.0, 0.0)))
+    for f in plan.features {
+      let label = f
+      let _ = list.box(fn(item : view::View) -> Unit {
+        let _ = item.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::Start)))
+        let _ = item.box(fn(c : view::View) -> Unit {
+          let _ = c.padding(view::Live::Is((0.0, 2.0, 0.0, 0.0))).shrink(view::Live::Is(0.0))
+          let _ = arc_parts::check_mark(c, 16.0, fn() -> Int64 { pal(c).accent }, fn() -> Double { 1.0 }, width=1.75)
+        })
+        let _ = para(item, fn() -> String { label }, s.text_sm, fn() -> Int64 { pal(item).foreground }, line=20.0)
+      })
+    }
+  })
+  // Maybe later and Upgrade.
+  let _ = p.box(fn(acts : view::View) -> Unit {
+    let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).padding(view::Live::Is((0.0, 24.0, 0.0, 0.0)))
+    let _ = action(acts, fn() -> String { "Maybe later" }, later, variant=arc_actions::ArcButtonVariant::Secondary)
+    let _ = action(
+      acts,
+      fn() -> String { if stage.get() == Failed { "Try again" } else { "Upgrade to " + plan.name } },
+      upgrade,
+      fill=true,
+      busy=fn() -> Bool { stage.get() == Upgrading },
+    )
+  })
+}
+
+fn success_panel(p : view::View, plan : ArcUpgradePlan, cont : () -> Unit) -> Unit {
+  let s = arc_parts::tokens_now(p).scale
+  let _ = p.box(fn(list : view::View) -> Unit {
+    for l in plan.limits {
+      let (k, said) = l
+      let _ = list.box(fn(row : view::View) -> Unit {
+        let _ = row
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(12.0))
+        .min_height(view::Live::Is(Some(36.0)))
+        let _ = line_text(row, fn() -> String { k }, s.text_sm, fn() -> Int64 { pal(row).text_secondary })
+        let _ = row.box(fn(gap : view::View) -> Unit { let _ = gap.grow(view::Live::Is(1.0)) })
+        let _ = line_text(row, fn() -> String { said }, s.text_sm, fn() -> Int64 { pal(row).foreground }, cut=true)
+        rule(row, fn() -> Int64 { pal(row).border_subtle }, foot=true)
+      })
+    }
+  })
+  let _ = p.box(fn(acts : view::View) -> Unit {
+    let _ = acts.row(view::Live::Is(true)).padding(view::Live::Is((0.0, 24.0, 0.0, 0.0)))
+    let _ = action(acts, fn() -> String { "Continue" }, cont, fill=true)
+  })
+}
+
+fn later_panel(p : view::View, plan : ArcUpgradePlan, unit : String, resets_on : String, again : () -> Unit) -> Unit {
+  let s = arc_parts::tokens_now(p).scale
+  let _ = p.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(12.0)).lines_up(view::Live::Is(Some(view::Along::Start)))
+    let _ = row.box(fn(c : view::View) -> Unit {
+      let _ = c.padding(view::Live::Is((0.0, 2.0, 0.0, 0.0))).shrink(view::Live::Is(0.0))
+      let _ = icon(c, "clock", 16.0, fn() -> Int64 { pal(c).text_secondary })
+    })
+    let _ = row.box(fn(col : view::View) -> Unit {
+      let _ = col.gap(view::Live::Is(4.0)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = line_text(col, fn() -> String { "We'll hold off for now" }, s.text_sm, fn() -> Int64 { pal(col).foreground }, weight=500)
+      let _ = para(col, fn() -> String { "Your " + unit + " reset " + resets_on + ". You can upgrade any time from Billing." }, s.text_sm, fn() -> Int64 {
+        pal(col).text_secondary
+      }, line=20.0)
+    })
+  })
+  let _ = p.box(fn(acts : view::View) -> Unit {
+    let _ = acts.row(view::Live::Is(true)).padding(view::Live::Is((0.0, 24.0, 0.0, 0.0)))
+    let _ = action(acts, fn() -> String { "See " + plan.name + " again" }, again, variant=arc_actions::ArcButtonVariant::Secondary, fill=true)
+  })
+}
+
+/// `<UpgradePrompt used={50} limit={50} unit="AI credits" on_upgrade={fn(sel, task) { ... task.resolve() }} />`
+pub fn UpgradePrompt(
+  parent : view::View,
+  into used~ : view::Live[Int] = .Is(50),
+  used_by? : () -> Int,
+  into limit~ : view::Live[Int] = .Is(50),
+  limit_by? : () -> Int,
+  unit~ : String = "AI credits",
+  resets_on~ : String = "Nov 1",
+  plan~ : ArcUpgradePlan = sample_upgrade_plan(),
+  interval? : ArcBillingInterval,
+  interval_by? : () -> ArcBillingInterval,
+  default_interval~ : ArcBillingInterval = .Yearly,
+  on_interval_change~ : (ArcBillingInterval) -> Unit = fn(_i : ArcBillingInterval) -> Unit { () },
+  on_upgrade? : (ArcUpgradeSelection, arc_parts::ArcTask) -> Unit,
+  on_upgraded~ : (ArcUpgradeSelection) -> Unit = fn(_s : ArcUpgradeSelection) -> Unit { () },
+  on_dismiss~ : () -> Unit = fn() -> Unit { () },
+  on_continue? : () -> Unit,
+  title? : String,
+  description? : String,
+  default_stage~ : ArcUpgradeStage = .Offer,
+  loc~ : String = "",
+) -> view::View {
+  upgrade_prompt_node(
+    parent,
+    used=arc_parts::live_getter(used, used_by),
+    limit=arc_parts::live_getter(limit, limit_by),
+    unit=unit,
+    resets_on=resets_on,
+    plan=plan,
+    interval?=arc_parts::opt_getter(interval, interval_by),
+    default_interval=default_interval,
+    on_interval_change=on_interval_change,
+    on_upgrade?=on_upgrade,
+    on_upgraded=on_upgraded,
+    on_dismiss=on_dismiss,
+    on_continue?=on_continue,
+    title?=title,
+    description?=description,
+    default_stage=default_stage,
+    loc=loc,
+  )
+}

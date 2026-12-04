@@ -1,0 +1,847 @@
+// AiCommand: a fixed-size command palette with an AI mode. Search pages and actions (grouped rows 40 pt tall under one
+// highlight that glides between them; shortcuts as key caps), or press Tab to ask: the answer streams in place a few
+// words at a time with numbered citations, source chips and runnable next steps (each spins, then shows its done
+// label with a drawn check). The palette never changes size: views cross-fade inside a results area of fixed height.
+// Up / Down move, Enter opens, runs or asks, Tab toggles Ask AI, Escape goes back from Ask AI, then clears the
+// search, then tells `on_close`. The answer comes from `on_ask` (stream with `ArcAnswerTask::append`) or a simulated
+// engine.
+
+import "arc_actions"
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// A page or action to search: id, label, group, `invar/icons` icon ("" for none, "linear" for the striped mark),
+/// meta, shortcut keys, extra keywords, whether it shows while the query is empty.
+#derive(Eq)
+pub struct ArcCommandItem {
+  pub id : String
+  pub label : String
+  pub group : String
+  pub icon : String
+  pub meta : String
+  pub shortcut : Array[String]
+  pub keywords : String
+  pub suggested : Bool
+}
+
+/// An item (see `ArcCommandItem`).
+pub fn ArcCommandItem::new(
+  id : String,
+  label : String,
+  group~ : String = "",
+  icon~ : String = "",
+  meta~ : String = "",
+  shortcut~ : Array[String] = [],
+  keywords~ : String = "",
+  suggested~ : Bool = true,
+) -> ArcCommandItem {
+  ArcCommandItem::{ id, label, group, icon, meta, shortcut, keywords, suggested }
+}
+
+/// The sample workspace.
+pub fn sample_command_items() -> Array[ArcCommandItem] {
+  [
+    ArcCommandItem::new("dashboard", "Dashboard", group="Pages", icon="layout-grid", shortcut=["G", "D"]),
+    ArcCommandItem::new("invoices", "Invoices", group="Pages", icon="file-text", shortcut=["G", "I"], keywords="billing"),
+    ArcCommandItem::new("customers", "Customers", group="Pages", icon="users", shortcut=["G", "C"]),
+    ArcCommandItem::new("new-invoice", "Create invoice", group="Actions", icon="plus", shortcut=["C"]),
+    ArcCommandItem::new("invite", "Invite teammate", group="Actions", icon="user-plus", shortcut=["⌘", "⇧", "I"]),
+    ArcCommandItem::new("theme", "Switch theme", group="Actions", icon="moon", shortcut=["⌘", "⇧", "L"]),
+    ArcCommandItem::new("linear", "Search Linear issues", group="Connected apps", icon="linear", meta="Billing team"),
+  ]
+}
+
+/// A source an answer cites: id, chip title, description.
+#derive(Eq)
+pub struct ArcCommandSource {
+  pub id : String
+  pub title : String
+  pub description : String
+}
+
+/// A next step an answer offers: id, label, meta, what it says while running and once done.
+#derive(Eq)
+pub struct ArcCommandAction {
+  pub id : String
+  pub label : String
+  pub meta : String
+  pub running_label : String
+  pub done_label : String
+}
+
+/// What an `on_ask` handler is handed: stream words with `append`, show sources early, then settle once.
+pub struct ArcAnswerTask {
+  append_ : (String) -> Unit
+  sources_ : (Array[ArcCommandSource]) -> Unit
+  settle : (Bool, Array[ArcCommandAction]) -> Unit
+}
+
+/// Streams `words` onto the answer.
+pub fn ArcAnswerTask::append(self : ArcAnswerTask, words : String) -> Unit {
+  (self.append_)(words)
+}
+
+/// Shows the sources the answer cites.
+pub fn ArcAnswerTask::set_sources(self : ArcAnswerTask, sources : Array[ArcCommandSource]) -> Unit {
+  (self.sources_)(sources)
+}
+
+/// The answer is whole; `actions` are the next steps it offers.
+pub fn ArcAnswerTask::resolve(self : ArcAnswerTask, actions : Array[ArcCommandAction]) -> Unit {
+  (self.settle)(true, actions)
+}
+
+/// The answer failed (Retry shows).
+pub fn ArcAnswerTask::reject(self : ArcAnswerTask) -> Unit {
+  (self.settle)(false, [])
+}
+
+#derive(Eq)
+enum AskPhase {
+  AskIdle
+  AskThinking
+  AskStreaming
+  AskDone
+  AskFailed
+}
+
+let sim_answer : String = "Three invoices failed this week, all on cards that expired in October [1]. Retries ran twice and stopped; the customers were emailed on Tuesday [2]. Billing team owns the follow-up in Linear."
+
+/// `s` cut at its spaces.
+fn split_words(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut start = 0
+  for i in 0..<s.length() {
+    if s.code_unit_at(i) == 32 {
+      if i > start {
+        out.push(s.view(start, i).to_string())
+      }
+      start = i + 1
+    }
+  }
+  if start < s.length() {
+    out.push(s.view(start, s.length()).to_string())
+  }
+  out
+}
+
+/// An AI command palette in `parent` (see the file's head).
+pub fn ai_command_node(
+  parent : view::View,
+  items~ : Array[ArcCommandItem] = sample_command_items(),
+  on_select~ : (ArcCommandItem) -> Unit = fn(_i : ArcCommandItem) -> Unit { () },
+  on_ask? : (String, ArcAnswerTask) -> Unit,
+  on_action~ : (ArcCommandAction, String) -> Unit = fn(_a : ArcCommandAction, _r : String) -> Unit { () },
+  on_source_select~ : (ArcCommandSource) -> Unit = fn(_s : ArcCommandSource) -> Unit { () },
+  suggested_questions~ : Array[String] = ["Why did invoices fail this week?", "Which customers churned in October?", "Summarize open billing issues"],
+  model~ : String = "Claude Sonnet 5.5",
+  default_ask~ : Bool = false,
+  default_query~ : String = "",
+  on_mode_change~ : (Bool) -> Unit = fn(_ask : Bool) -> Unit { () },
+  on_close~ : () -> Unit = fn() -> Unit { () },
+  search_placeholder~ : String = "Search or ask a question",
+  ask_placeholder~ : String = "Ask anything about your workspace",
+  thinking_label~ : String = "Searching your workspace",
+  height~ : Double = 392.0,
+  elevated~ : Bool = false,
+  label~ : String = "Command palette",
+  loc~ : String = "",
+) -> view::View {
+  let ask = signals::signal(default_ask)
+  let query = signals::signal(default_query)
+  let lit = signals::signal(0)
+  let phase = signals::signal(AskIdle)
+  let question = signals::signal("")
+  let answer = signals::signal("")
+  let sources : signals::Signal[Array[ArcCommandSource]] = signals::signal([])
+  let actions : signals::Signal[Array[ArcCommandAction]] = signals::signal([])
+  let action_state : signals::Signal[Array[(String, Int)]] = signals::signal([])
+  let epoch = ui::ref_new(0)
+  let field = ui::Field::new(text=default_query)
+  let set_ask = fn(a : Bool) -> Unit {
+    if signals::untracked(fn() -> Bool { ask.get() }) != a {
+      ask.set(a)
+      lit.set(0)
+      on_mode_change(a)
+    }
+  }
+  // What the search shows: the matches (or the suggested rows) in their groups' order.
+  let results = fn() -> Array[ArcCommandItem] {
+    let q = arc_parts::lower_ascii(query.get())
+    let out : Array[ArcCommandItem] = []
+    for it in items {
+      let hit = if q == "" { it.suggested } else { contains(arc_parts::lower_ascii(it.label), q) || contains(arc_parts::lower_ascii(it.keywords), q) || contains(arc_parts::lower_ascii(it.group), q) }
+      if hit {
+        out.push(it)
+      }
+    }
+    out
+  }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let s = arc_parts::tokens_now(root).scale
+    let _ = panel(root).fills_across(view::Live::Is(true)).max_width(view::Live::Is(Some(680.0))).clips(view::Live::Is(true))
+    let _ = root.says(view::Live::Is(Some(view::said(view::Role::Group, label=label))))
+    if elevated {
+      let _ = root.shadow_outside(view::Live::Is(true)).shadow(view::Live::By(fn() -> (Double, Double, Int64) { if dark_of(root) { (27.5, 22.0, 0x00000057L) } else { (24.0, 20.0, 0x0000001BL) } }))
+    }
+    let run_ask = fn(q : String) -> Unit {
+      epoch.v = epoch.v + 1
+      let at = epoch.v
+      set_ask(true)
+      question.set(q)
+      answer.set("")
+      sources.set([])
+      actions.set([])
+      action_state.set([])
+      phase.set(AskThinking)
+      lit.set(0)
+      let append = fn(w : String) -> Unit {
+        if epoch.v == at {
+          answer.set(answer.untracked() + w)
+          phase.set(AskStreaming)
+        }
+      }
+      let settle = fn(ok : Bool, acts : Array[ArcCommandAction]) -> Unit {
+        if epoch.v == at {
+          actions.set(acts)
+          phase.set(if ok { AskDone } else { AskFailed })
+        }
+      }
+      match on_ask {
+        Some(f) => f(q, ArcAnswerTask::{ append_: append, sources_: fn(x : Array[ArcCommandSource]) -> Unit { if epoch.v == at { sources.set(x) } }, settle })
+        None => {
+          // The simulated engine: sources after 600 ms, then 3 to 7 words every 34 ms.
+          let words = split_words(sim_answer)
+          let k = ui::ref_new(0)
+          let step : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+          step.v = fn() -> Unit {
+            if epoch.v != at {
+              return
+            }
+            let n = 3 + (k.v * 7 % 5)
+            let sb = StringBuilder::new()
+            let mut i = 0
+            while i < n && k.v < words.length() {
+              sb.write_string((if answer.untracked() == "" && i == 0 { "" } else { " " }) + words[k.v])
+              k.v = k.v + 1
+              i = i + 1
+            }
+            append(sb.to_string())
+            if k.v < words.length() {
+              let _ = root.at_moment(root.cause_at() + 34.0, step.v)
+            } else {
+              settle(true, [
+                ArcCommandAction::{ id: "issue", label: "Create issue in Linear", meta: "Billing team", running_label: "Creating issue", done_label: "Created ENG-2481" },
+                ArcCommandAction::{ id: "email", label: "Draft follow-up email", meta: "3 customers", running_label: "Drafting", done_label: "Draft saved" },
+              ])
+            }
+          }
+          let _ = root.at_moment(root.cause_at() + 600.0, fn() -> Unit {
+            if epoch.v == at {
+              sources.set([
+                ArcCommandSource::{ id: "s1", title: "billing-api #1893", description: "Card expiry retries stopped after two attempts" },
+                ArcCommandSource::{ id: "s2", title: "Dunning emails", description: "Customer emails sent on Tuesday" },
+              ])
+              (step.v)()
+            }
+          })
+        }
+      }
+    }
+    let run_action = fn(a : ArcCommandAction) -> Unit {
+      let set_state = fn(st : Int) -> Unit {
+        let out : Array[(String, Int)] = []
+        for x in action_state.untracked() {
+          if x.0 != a.id {
+            out.push(x)
+          }
+        }
+        out.push((a.id, st))
+        action_state.set(out)
+      }
+      set_state(1)
+      let _ = root.at_moment(root.cause_at() + 900.0, fn() -> Unit {
+        set_state(2)
+        on_action(a, a.done_label)
+      })
+    }
+    // How many rows the arrows move over in the current view.
+    let row_count = fn() -> Int {
+      if !ask.get() {
+        results().length()
+      } else if phase.get() == AskIdle {
+        suggested_questions.length()
+      } else {
+        actions.get().length()
+      }
+    }
+    let enter = fn() -> Unit {
+      let k = lit.untracked()
+      if !ask.untracked() {
+        let r = results()
+        if r.length() == 0 {
+          if query.untracked() != "" {
+            run_ask(query.untracked())
+          }
+        } else if k < r.length() {
+          on_select(r[k])
+        }
+      } else if phase.untracked() == AskIdle {
+        let q = query.untracked()
+        if q != "" {
+          run_ask(q)
+        } else if k < suggested_questions.length() {
+          run_ask(suggested_questions[k])
+        }
+      } else if phase.untracked() == AskFailed {
+        run_ask(question.untracked())
+      } else {
+        let acts = actions.untracked()
+        if k < acts.length() {
+          run_action(acts[k])
+        }
+      }
+    }
+    let _ = root.on_key_first(fn(k : view::Key) -> Bool {
+      // Only while the focus is in the palette, and plain keys only (Shift+Tab still walks the focus back).
+      if k.mods != 0 || !signals::untracked(fn() -> Bool { arc_parts::focus_in(root) }) {
+        return false
+      }
+      let n = row_count()
+      if k.code == ui::key_code_down {
+        if n > 0 {
+          lit.set((lit.untracked() + 1) % n)
+        }
+        true
+      } else if k.code == ui::key_code_up {
+        if n > 0 {
+          lit.set((lit.untracked() - 1 + n) % n)
+        }
+        true
+      } else if k.code == ui::key_tab {
+        if ask.untracked() {
+          if phase.untracked() == AskIdle {
+            set_ask(false)
+          } else {
+            epoch.v = epoch.v + 1
+            phase.set(AskIdle)
+          }
+        } else if query.untracked() == "" {
+          phase.set(AskIdle)
+          set_ask(true)
+        } else {
+          run_ask(query.untracked())
+        }
+        true
+      } else if k.code == ui::key_escape {
+        if ask.untracked() {
+          epoch.v = epoch.v + 1
+          phase.set(AskIdle)
+          set_ask(false)
+        } else if query.untracked() != "" {
+          field.set("")
+          query.set("")
+          lit.set(0)
+        } else {
+          on_close()
+        }
+        true
+      } else {
+        false
+      }
+    })
+    // The bar: search icon, input, the mode toggle.
+    let _ = root.box(fn(bar : view::View) -> Unit {
+      let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0)).height(view::Live::Is(Some(56.0))).padding(view::Live::Is((20.0, 0.0, 20.0, 0.0)))
+      rule(bar, fn() -> Int64 { pal(bar).border_subtle }, foot=true)
+      let _ = bar.box(fn(ic : view::View) -> Unit {
+        let _ = ic.size(16.0, 16.0).center()
+        let _ = ic.pick(fn() -> Bool { ask.get() }, fn(x : view::View, a : Bool) -> Unit {
+          if a {
+            spark_mark(x, 16.0)
+          } else {
+            let _ = icon(x, "search", 16.0, fn() -> Int64 { pal(x).text_muted })
+          }
+        }, at_once=true)
+      })
+      let f = line_field(bar, field, search_placeholder, s.text_base, edited=fn(t : String) -> Unit {
+        query.set(t)
+        lit.set(0)
+      }, submitted=fn(_t : String) -> Unit { enter() }, label="Search or ask")
+      let _ = f
+      let _ = bar.box(fn(modes : view::View) -> Unit {
+        let at = arc_parts::follows(modes, fn() -> Bool { ask.get() }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+        let cell = fn() -> Double {
+          arc_parts::dmax(arc_parts::text_w("Search", s.text_sm), arc_parts::text_w("Ask AI", s.text_sm)) + 24.0
+        }
+        let _ = modes
+        .row(view::Live::Is(true))
+        .height(view::Live::Is(Some(32.0)))
+        .padding(view::Live::Is((2.0, 2.0, 2.0, 2.0)))
+        .radius(view::Live::Is(14.0))
+        .shrink(view::Live::Is(0.0))
+        .ground(view::Live::By(fn() -> Int64 { pal(modes).surface_muted }))
+        let _ = modes.box(fn(pill : view::View) -> Unit {
+          let _ = pill
+          .over(view::Live::Is(true), edges=(Some(2.0), Some(2.0), None, Some(2.0)))
+          .width(view::Live::By(fn() -> Option[Double] { Some(cell()) }))
+          .offset(view::Live::By(fn() -> (Double, Double) { (cell() * at(), 0.0) }))
+          .points(view::Live::Is(false))
+          .radius(view::Live::Is(12.0))
+          .ground(view::Live::By(fn() -> Int64 { pal(pill).surface }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(pill).border_subtle) }))
+          .shadow(view::Live::By(fn() -> (Double, Double, Int64) { arc_tokens::tokens(pill).shadow_resting() }))
+        })
+        for m in [false, true] {
+          let mode = m
+          let _ = headless::button(modes, fn() -> String { if mode { "Ask AI" } else { "Search" } }, fn(_b : view::View) -> Unit {
+            if mode && query.untracked() != "" && phase.untracked() == AskIdle {
+              run_ask(query.untracked())
+            } else {
+              set_ask(mode)
+            }
+            field.focus()
+          }, fn(b : view::View, hb : headless::Button) -> Unit {
+            let _ = b
+            .center()
+            .width(view::Live::By(fn() -> Option[Double] { Some(cell()) }))
+            .height(view::Live::Is(Some(28.0)))
+            .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Button, label=if mode { "Ask AI" } else { "Search" }, pressed=ask.get() == mode)) }))
+            let _ = line_text(b, fn() -> String { if mode { "Ask AI" } else { "Search" } }, s.text_sm, fn() -> Int64 {
+              let p = pal(b)
+              if ask.get() == mode { p.foreground } else if hb.hovered() { p.text_secondary } else { p.text_muted }
+            })
+            arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 12.0 }, inset=true)
+          }, focusable=false)
+        }
+      })
+    })
+    // The results area, of fixed height.
+    let _ = root.box(fn(body : view::View) -> Unit {
+      let _ = body.height(view::Live::Is(Some(height))).clips(view::Live::Is(true))
+      let view_key = fn() -> Int {
+        if !ask.get() {
+          0
+        } else if phase.get() == AskIdle {
+          1
+        } else {
+          2
+        }
+      }
+      let _ = body.pick(view_key, fn(v : view::View, which : Int) -> Unit {
+        let a = arc_parts::fades_in(v, ms=160.0)
+        let _ = v.fill().padding(view::Live::Is((8.0, 8.0, 8.0, 8.0))).alpha(view::Live::By(a)).offset(view::Live::By(fn() -> (Double, Double) { (0.0, 2.0 * (1.0 - a())) }))
+        if which == 0 {
+          search_view(v, results, lit, query, fn(it : ArcCommandItem) -> Unit { on_select(it) }, fn() -> Unit { run_ask(query.untracked()) })
+        } else if which == 1 {
+          let _ = v.box(fn(hd : view::View) -> Unit {
+            let _ = hd.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).height(view::Live::Is(Some(32.0))).padding(view::Live::Is((12.0, 0.0, 12.0, 6.0)))
+            let _ = line_text(hd, fn() -> String { "Suggested questions" }, s.text_xs, fn() -> Int64 { pal(hd).text_muted })
+          })
+          rows_under_highlight(v, fn() -> Array[(String, String, String)] {
+            let out : Array[(String, String, String)] = []
+            for q in suggested_questions {
+              out.push(("sparkles", q, ""))
+            }
+            out
+          }, lit, fn(k : Int) -> Unit { run_ask(suggested_questions[k]) }, fn(_k : Int) -> Array[String] { [] }, fn(_k : Int) -> Int { 0 })
+        } else {
+          answer_view(v, question, answer, phase, sources, actions, action_state, lit, thinking_label, fn(k : Int) -> Unit {
+            let acts = actions.untracked()
+            if k < acts.length() {
+              run_action(acts[k])
+            }
+          }, fn() -> Unit { run_ask(question.untracked()) }, on_source_select)
+        }
+      }, at_once=true)
+    })
+    // The footer: the model, and what Enter and Tab do.
+    let _ = root.box(fn(ft : view::View) -> Unit {
+      let _ = ft.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(16.0)).height(view::Live::Is(Some(40.0))).padding(view::Live::Is((20.0, 0.0, 16.0, 0.0)))
+      rule(ft, fn() -> Int64 { pal(ft).border_subtle })
+      let _ = ft.box(fn(m : view::View) -> Unit {
+        let _ = m.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        spark_mark(m, 16.0)
+        let _ = line_text(m, fn() -> String { model }, s.text_xs, fn() -> Int64 { pal(m).text_muted }, cut=true)
+      })
+      let hint = fn(key : String, words : () -> String) -> Unit {
+        let _ = ft.box(fn(h : view::View) -> Unit {
+          let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).shrink(view::Live::Is(0.0))
+          key_cap(h, key, 20.0)
+          let _ = line_text(h, words, s.text_xs, fn() -> Int64 { pal(h).text_muted })
+        })
+      }
+      hint("↵", fn() -> String {
+        if !ask.get() { "Open" } else if phase.get() == AskIdle { "Ask" } else if phase.get() == AskFailed { "Retry" } else { "Run" }
+      })
+      hint("⇥", fn() -> String { if ask.get() { "Search" } else { "Ask AI" } })
+    })
+  })
+}
+
+/// The model's spark: eight rays in the coral of the sample model's mark.
+fn spark_mark(parent : view::View, size : Double) -> Unit {
+  let _ = parent.box(fn(m : view::View) -> Unit {
+    let _ = m
+    .size(size, size)
+    .shrink(view::Live::Is(0.0))
+    .points(view::Live::Is(false))
+    .lines(view::Live::By(fn() -> Array[paint::Line] {
+      let c = size * 0.5
+      let out : Array[paint::Line] = []
+      for i in 0..<8 {
+        let a = i.to_double() * arc_parts::tau / 8.0 + 0.2
+        let r = if i % 2 == 0 { c * 0.92 } else { c * 0.72 }
+        out.push(paint::line([(c, c), (c + r * a.cos(), c + r * a.sin())], width=size / 11.0, color=0xD97757FFL))
+      }
+      out
+    }))
+  })
+}
+
+/// A key cap `h` tall: hairline, the surface, the muted ink.
+fn key_cap(parent : view::View, k : String, h : Double) -> Unit {
+  let _ = parent.box(fn(c : view::View) -> Unit {
+    let _ = c
+    .center()
+    .shrink(view::Live::Is(0.0))
+    .height(view::Live::Is(Some(h)))
+    .min_width(view::Live::Is(Some(h)))
+    .padding(view::Live::Is((4.0, 0.0, 4.0, 0.0)))
+    .radius(view::Live::Is(5.0))
+    .ground(view::Live::By(fn() -> Int64 { pal(c).surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(c).border) }))
+    .shadow(view::Live::By(fn() -> (Double, Double, Int64) { (0.0, 1.0, pal(c).border) }))
+    let _ = line_text(c, fn() -> String { k }, 11.0, fn() -> Int64 { pal(c).text_secondary }, weight=500)
+  })
+}
+
+/// An item's icon: an `invar/icons` icon, or the striped mark.
+fn item_icon(parent : view::View, name : String, ink : () -> Int64) -> Unit {
+  if name == "linear" {
+    let _ = parent.box(fn(m : view::View) -> Unit {
+      let _ = m.size(16.0, 16.0).shrink(view::Live::Is(0.0)).points(view::Live::Is(false)).shapes(view::Live::By(fn() -> Array[paint::Shape] {
+        let out = [disc(8.0, 8.0, 7.5, 0x5E6AD2FFL)]
+        for i in 0..<4 {
+          let d = i.to_double() * 2.4
+          out.push(poly([(0.9 + d * 0.35, 8.6 + d), (1.6 + d * 0.35, 9.3 + d), (8.4 - d * 0.0, 15.6), (7.8, 15.9)], pal(m).surface))
+        }
+        out
+      }))
+    })
+  } else if name != "" {
+    let _ = icon(parent, name, 16.0, ink)
+  }
+}
+
+/// Rows 40 pt tall under one highlight gliding between them: (icon, label, meta) each, `take(k)` on press or Enter.
+fn rows_under_highlight(
+  v : view::View,
+  rows : () -> Array[(String, String, String)],
+  lit : signals::Signal[Int],
+  take : (Int) -> Unit,
+  keys : (Int) -> Array[String],
+  status : (Int) -> Int,
+) -> Unit {
+  let s = arc_parts::tokens_now(v).scale
+  let _ = v.box(fn(lst : view::View) -> Unit {
+    let _ = lst.says(view::Live::Is(Some(view::said(view::Role::Listbox))))
+    let y = arc_parts::springs(lst, fn() -> Double { lit.get().to_double() * 40.0 }, fn(_m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween(130.0, ease=ui::Ease::Out) })
+    let _ = lst.box(fn(hl : view::View) -> Unit {
+      let _ = hl
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+      .height(view::Live::Is(Some(40.0)))
+      .points(view::Live::Is(false))
+      .radius(view::Live::Is(12.0))
+      .offset(view::Live::By(fn() -> (Double, Double) { (0.0, y()) }))
+      .ground(view::Live::By(fn() -> Int64 { pal(hl).surface_muted }))
+      .alpha(view::Live::By(fn() -> Double { if lit.get() < rows().length() { 1.0 } else { 0.0 } }))
+    })
+    let _ = lst.each(fn() -> Array[(Int, (String, String, String))] {
+      let out : Array[(Int, (String, String, String))] = []
+      let rs = rows()
+      for i in 0..<rs.length() {
+        out.push((i, rs[i]))
+      }
+      out
+    }, fn(e : (Int, (String, String, String))) -> String { e.0.to_string() + "|" + (e.1).1 }, fn(row : view::View, es : signals::Signal[(Int, (String, String, String))]) -> Unit {
+      let (i, trio) = es.untracked()
+      let (ic, label, meta) = trio
+      let _ = headless::button(row, fn() -> String { label }, fn(_b : view::View) -> Unit { take(i) }, fn(b : view::View, hb : headless::Button) -> Unit {
+        b.reacts(fn() -> Bool { hb.hovered() }, fn(h : Bool) -> Unit { if h { lit.set(i) } }, at_start=false)
+        let on = fn() -> Bool { lit.get() == i }
+        let _ = b
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .height(view::Live::Is(Some(40.0)))
+        .padding(view::Live::Is((12.0, 0.0, 12.0, 0.0)))
+        .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Option, label=label, selected=on())) }))
+        let _ = b.box(fn(x : view::View) -> Unit {
+          let _ = x.size(16.0, 16.0).center().margin(view::Live::Is((0.0, 0.0, 12.0, 0.0)))
+          let _ = x.pick(fn() -> Int { status(i) }, fn(y : view::View, st : Int) -> Unit {
+            if st == 1 {
+              let _ = arc_parts::spinner(y, 14.0, fn() -> Int64 { pal(y).text_secondary })
+            } else if st == 2 {
+              let _ = arc_parts::check_mark(y, 16.0, fn() -> Int64 { pal(y).success }, arc_parts::draws_in(y, fn() -> Bool { true }))
+            } else {
+              item_icon(y, ic, fn() -> Int64 { if on() { pal(y).foreground } else { pal(y).text_secondary } })
+            }
+          }, at_once=true)
+        })
+        let _ = line_text(b, fn() -> String { label }, s.text_sm, fn() -> Int64 { if status(i) == 1 { pal(b).text_secondary } else { pal(b).foreground } }, cut=true)
+        if meta != "" {
+          let _ = line_text(b, fn() -> String { meta }, s.text_sm, fn() -> Int64 { pal(b).text_muted }, cut=true).margin(view::Live::Is((8.0, 0.0, 0.0, 0.0)))
+        }
+        let _ = b.box(fn(g : view::View) -> Unit { let _ = g.grow(view::Live::Is(1.0)) })
+        let ks = keys(i)
+        if ks.length() > 0 {
+          let _ = b.box(fn(end : view::View) -> Unit {
+            let _ = end.row(view::Live::Is(true)).gap(view::Live::Is(4.0)).padding(view::Live::Is((12.0, 0.0, 0.0, 0.0))).alpha(view::Live::Is(0.9))
+            for k in ks {
+              key_cap(end, k, 20.0)
+            }
+          })
+        }
+      }, focusable=false)
+    })
+  })
+}
+
+fn search_view(
+  v : view::View,
+  results : () -> Array[ArcCommandItem],
+  lit : signals::Signal[Int],
+  query : signals::Signal[String],
+  select : (ArcCommandItem) -> Unit,
+  ask_now : () -> Unit,
+) -> Unit {
+  let s = arc_parts::tokens_now(v).scale
+  let _ = v.show(fn() -> Bool { results().length() == 0 }, fn(e : view::View) -> Unit {
+    let _ = headless::button(e, fn() -> String { "Ask AI about " + query.get() }, fn(_b : view::View) -> Unit { ask_now() }, fn(b : view::View, _hb : headless::Button) -> Unit {
+      let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(40.0))).padding(view::Live::Is((12.0, 0.0, 12.0, 0.0))).gap(view::Live::Is(12.0)).radius(view::Live::Is(12.0)).ground(view::Live::By(fn() -> Int64 { pal(b).surface_muted }))
+      spark_mark(b, 16.0)
+      let _ = line_text(b, fn() -> String { "Ask AI about " }, s.text_sm, fn() -> Int64 { pal(b).foreground })
+      let _ = line_text(b, fn() -> String { "\"" + query.get() + "\"" }, s.text_sm, fn() -> Int64 { pal(b).text_secondary }, cut=true)
+    }, focusable=false)
+  })
+  // The groups, each a heading then its rows; the highlight is shared, so each group lays its rows under one.
+  let _ = v.each(fn() -> Array[String] {
+    let gs : Array[String] = []
+    for it in results() {
+      if !gs.contains(it.group) {
+        gs.push(it.group)
+      }
+    }
+    gs
+  }, fn(g : String) -> String { g }, fn(grp : view::View, gs : signals::Signal[String]) -> Unit {
+    let g = gs.untracked()
+    // 4 pt between one group and the next.
+    let _ = grp.margin(view::Live::By(fn() -> (Double, Double, Double, Double) {
+      let rs = results()
+      (0.0, if rs.length() > 0 && rs[0].group == g { 0.0 } else { 4.0 }, 0.0, 0.0)
+    }))
+    let _ = grp.box(fn(hd : view::View) -> Unit {
+      let _ = hd.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).height(view::Live::Is(Some(32.0))).padding(view::Live::Is((12.0, 0.0, 12.0, 6.0)))
+      let _ = line_text(hd, fn() -> String { g }, s.text_xs, fn() -> Int64 { pal(hd).text_muted })
+    })
+    // This group's rows and where they start among all results.
+    let mine = fn() -> (Int, Array[ArcCommandItem]) {
+      let rs = results()
+      let out : Array[ArcCommandItem] = []
+      let mut first = -1
+      for i in 0..<rs.length() {
+        if rs[i].group == g {
+          if first < 0 {
+            first = i
+          }
+          out.push(rs[i])
+        }
+      }
+      (first, out)
+    }
+    let local = signals::signal(-1)
+    grp.reacts(fn() -> Int {
+      let (first, out) = mine()
+      let k = lit.get() - first
+      if k >= 0 && k < out.length() { k } else { 99 }
+    }, fn(k : Int) -> Unit { local.set(k) })
+    grp.reacts(fn() -> Int { local.get() }, fn(k : Int) -> Unit {
+      if k >= 0 && k < 99 {
+        let (first, _) = signals::untracked(mine)
+        if lit.untracked() != first + k {
+          lit.set(first + k)
+        }
+      }
+    }, at_start=false)
+    rows_under_highlight(grp, fn() -> Array[(String, String, String)] {
+      let out : Array[(String, String, String)] = []
+      for it in mine().1 {
+        out.push((it.icon, it.label, it.meta))
+      }
+      out
+    }, local, fn(k : Int) -> Unit {
+      let (_, out) = signals::untracked(mine)
+      if k < out.length() {
+        select(out[k])
+      }
+    }, fn(k : Int) -> Array[String] {
+      let (_, out) = signals::untracked(mine)
+      if k < out.length() { out[k].shortcut } else { [] }
+    }, fn(_k : Int) -> Int { 0 })
+  })
+}
+
+fn answer_view(
+  v : view::View,
+  question : signals::Signal[String],
+  answer : signals::Signal[String],
+  phase : signals::Signal[AskPhase],
+  sources : signals::Signal[Array[ArcCommandSource]],
+  actions : signals::Signal[Array[ArcCommandAction]],
+  action_state : signals::Signal[Array[(String, Int)]],
+  lit : signals::Signal[Int],
+  thinking_label : String,
+  run : (Int) -> Unit,
+  retry : () -> Unit,
+  on_source : (ArcCommandSource) -> Unit,
+) -> Unit {
+  let s = arc_parts::tokens_now(v).scale
+  let _ = ui::scroll_box(v, bar=true, fn(body : view::View) -> Unit {
+    let _ = body.padding(view::Live::Is((12.0, 0.0, 12.0, 8.0)))
+    let _ = body.box(fn(st : view::View) -> Unit {
+      let _ = st.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(40.0))).gap(view::Live::Is(12.0))
+      let _ = st.box(fn(ic : view::View) -> Unit {
+        let _ = ic.size(16.0, 16.0).center()
+        let _ = ic.pick(fn() -> AskPhase { phase.get() }, fn(x : view::View, ph : AskPhase) -> Unit {
+          match ph {
+            AskThinking | AskStreaming => { let _ = arc_parts::spinner(x, 14.0, fn() -> Int64 { pal(x).text_secondary }) }
+            AskFailed => { let _ = icon(x, "alert-circle", 16.0, fn() -> Int64 { pal(x).danger }) }
+            _ => spark_mark(x, 16.0)
+          }
+        }, at_once=true)
+      })
+      let _ = line_text(st, fn() -> String {
+        match phase.get() {
+          AskThinking => thinking_label
+          AskFailed => "Couldn't answer that"
+          _ => question.get()
+        }
+      }, s.text_sm, fn() -> Int64 { pal(st).text_secondary }, cut=true).grow(view::Live::Is(1.0))
+    })
+    let _ = body.show(fn() -> Bool { sources.get().length() > 0 }, fn(sr : view::View) -> Unit {
+      let _ = sr.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).padding(view::Live::Is((28.0, 0.0, 0.0, 12.0)))
+      let _ = sr.each(fn() -> Array[ArcCommandSource] { sources.get() }, fn(x : ArcCommandSource) -> String { x.id }, fn(chip : view::View, xs : signals::Signal[ArcCommandSource]) -> Unit {
+        let src = xs.untracked()
+        let n = {
+          let mut k = 0
+          let ss = sources.untracked()
+          for i in 0..<ss.length() {
+            if ss[i].id == src.id {
+              k = i + 1
+            }
+          }
+          k
+        }
+        let _ = headless::button(chip, fn() -> String { src.title + ": " + src.description }, fn(_b : view::View) -> Unit { on_source(src) }, fn(b : view::View, hb : headless::Button) -> Unit {
+          let _ = b
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(6.0))
+          .height(view::Live::Is(Some(28.0)))
+          .max_width(view::Live::Is(Some(200.0)))
+          .padding(view::Live::Is((8.0, 0.0, 10.0, 0.0)))
+          .radius(view::Live::Is(10.0))
+          .ground(view::Live::By(fn() -> Int64 { if hb.hovered() { arc_tokens::mix(pal(b).accent, 0.06, pal(b).surface) } else { pal(b).surface } }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, if hb.hovered() { arc_tokens::mix(pal(b).accent, 0.45, pal(b).border) } else { pal(b).border_subtle }) }))
+          let _ = line_text(b, fn() -> String { n.to_string() }, s.text_xs, fn() -> Int64 { pal(b).text_muted }, tabular=true)
+          let _ = line_text(b, fn() -> String { src.title }, s.text_xs, fn() -> Int64 { pal(b).text_secondary }, cut=true)
+          arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 10.0 })
+        })
+      })
+    })
+    let _ = body.box(fn(tx : view::View) -> Unit {
+      let _ = tx.padding(view::Live::Is((28.0, 0.0, 8.0, 4.0)))
+      let _ = para(tx, fn() -> String { answer.get() }, s.text_sm, fn() -> Int64 { pal(tx).foreground }, line=s.text_sm * 1.6)
+    })
+    let _ = body.show(fn() -> Bool { phase.get() == AskFailed }, fn(er : view::View) -> Unit {
+      let _ = er.padding(view::Live::Is((28.0, 8.0, 0.0, 0.0)))
+      let _ = action(er, fn() -> String { "Retry" }, retry, variant=arc_actions::ArcButtonVariant::Secondary, size=arc_actions::ArcButtonSize::Sm, leading="refresh")
+    })
+    let _ = body.show(fn() -> Bool { actions.get().length() > 0 }, fn(acts : view::View) -> Unit {
+      let _ = acts.margin(view::Live::Is((-12.0, 12.0, -12.0, 0.0)))
+      rows_under_highlight(acts, fn() -> Array[(String, String, String)] {
+        let out : Array[(String, String, String)] = []
+        for a in actions.get() {
+          let st = {
+            let mut k = 0
+            for x in action_state.get() {
+              if x.0 == a.id {
+                k = x.1
+              }
+            }
+            k
+          }
+          out.push((if a.id == "issue" { "linear" } else { "mail" }, if st == 1 { a.running_label } else if st == 2 { a.done_label } else { a.label }, if st == 2 { "Simulated, nothing was sent" } else { a.meta }))
+        }
+        out
+      }, lit, run, fn(_k : Int) -> Array[String] { [] }, fn(k : Int) -> Int {
+        let acts = actions.get()
+        if k >= acts.length() {
+          return 0
+        }
+        let mut st = 0
+        for x in action_state.get() {
+          if x.0 == acts[k].id {
+            st = x.1
+          }
+        }
+        st
+      })
+    })
+  })
+}
+
+/// `<AiCommand items={items} on_select={fn(it) { ... }} on_ask={fn(q, task) { task.append(...); task.resolve([]) }} />`
+pub fn AiCommand(
+  parent : view::View,
+  items~ : Array[ArcCommandItem] = sample_command_items(),
+  on_select~ : (ArcCommandItem) -> Unit = fn(_i : ArcCommandItem) -> Unit { () },
+  on_ask? : (String, ArcAnswerTask) -> Unit,
+  on_action~ : (ArcCommandAction, String) -> Unit = fn(_a : ArcCommandAction, _r : String) -> Unit { () },
+  on_source_select~ : (ArcCommandSource) -> Unit = fn(_s : ArcCommandSource) -> Unit { () },
+  suggested_questions~ : Array[String] = ["Why did invoices fail this week?", "Which customers churned in October?", "Summarize open billing issues"],
+  model~ : String = "Claude Sonnet 5.5",
+  default_ask~ : Bool = false,
+  default_query~ : String = "",
+  on_mode_change~ : (Bool) -> Unit = fn(_ask : Bool) -> Unit { () },
+  on_close~ : () -> Unit = fn() -> Unit { () },
+  height~ : Double = 392.0,
+  elevated~ : Bool = false,
+  label~ : String = "Command palette",
+  loc~ : String = "",
+) -> view::View {
+  ai_command_node(
+    parent,
+    items=items,
+    on_select=on_select,
+    on_ask?=on_ask,
+    on_action=on_action,
+    on_source_select=on_source_select,
+    suggested_questions=suggested_questions,
+    model=model,
+    default_ask=default_ask,
+    default_query=default_query,
+    on_mode_change=on_mode_change,
+    on_close=on_close,
+    height=height,
+    elevated=elevated,
+    label=label,
+    loc=loc,
+  )
+}
