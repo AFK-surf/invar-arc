@@ -41,6 +41,25 @@ changing a component.
   `ARC_SHOTS_OUT=shots $PIONC run packages/arc_shots`, and look at `shots/w0-light.png` and `shots/w0-dark.png`
   yourself before asking for review: sharp text, labels on one baseline, readable contrast, nothing clipped or
   overlapping, concentric corners.
+- **Pixel parity with the live reference, every wave**: every difference from <https://uiarc.dev> is one we keep on
+  purpose, never one we missed.
+  1. Add the wave's cases to `scripts/uiarc_cases.mjs` (each control in each state: variants, sizes, disabled,
+     keyboard focus, hover, every face) and take the reference once per slug, light and dark, neutral and violet:
+     `node scripts/capture_uiarc_ref.mjs --slug <slug> [--accent violet]` (local Chrome over the DevTools protocol,
+     no npm packages; never `playwright install` on a shared machine). A state the preview cannot reach is set with
+     the attribute its own styles read and marked `forced`.
+  2. Add the twin of every case to `packages/arc_shots/src/parity.pion` (same label, icon, variant, size, state) and
+     draw them: `ARC_SHOTS_PARITY=1 [ARC_SHOTS_ACCENT=violet] ARC_SHOTS_OUT=<dir> $PIONC run packages/arc_shots`.
+  3. Compare: `python3 scripts/parity_report.py --wave <wave> --cand <dir> [--accent violet]` (add the wave's slugs
+     to `WAVES` there). It writes `shots/parity/<wave>-parity-{light,dark}[-violet].png` (reference | Invar | heat map)
+     and per-case metrics; `scripts/pixel_compare.py` compares any two pictures.
+  4. Read every row of the sheets yourself. Fix each miss in the component (height, padding, radius, edge, ground,
+     ink, type size and weight, tracking, icon size and stroke, gap, shadow, disabled look, focus ring) with a unit
+     test pinning the measured value, and draw again until nothing is left outside the words and icons but what the
+     words' own advances move.
+  5. Write `docs/parity/<wave>.md`: method, metrics before and after, what was fixed, and every difference kept with
+     its measured size and why it stays ([`docs/parity/w0-actions.md`](docs/parity/w0-actions.md) is the model).
+     Commit the sheets and the document with the wave.
 
 ## 3. Repository rules
 
