@@ -7,7 +7,7 @@ regenerated rather than committed (see Method).
 ## Method
 
 Reference: each component's live preview captured once per theme with local headless Chrome over CDP at 2×
-(`node scripts/capture_uiarc_preview.mjs --slugs <slug,...>`): `preview.png` plus `preview.json` (every element's box,
+(`node scripts/capture_uiarc_scene.mjs --preview --slugs <slug,...>`): `preview.png` plus `preview.json` (every element's box,
 type, colours, borders, radii, padding and shadow read from the DOM).
 
 Ours: `ARC_SHOTS_SET=w3a-px ARC_SHOTS_OUT=<dir> $PIONC run packages/arc_shots` draws each input on Metal at 2× in a
@@ -15,9 +15,9 @@ frame the preview's size (neutral accent, the demo's words). Six demos show the 
 (input, textarea, password field and strength, search field, expanding search); they are compared over the whole
 preview. Fifteen demos wrap the component in a scene of their own (a card, a form, an inspector panel, an issue
 sheet): there the component alone is drawn where the demo draws it (`w3a_px_place`) and only its box, padded 12 pt,
-is compared (`FOCUS` in `scripts/preview_parity.py`), the scene's own ground standing in for the frame's around it.
+is compared (`FOCUS` in `scripts/parity_px.py`), the scene's own ground standing in for the frame's around it.
 
-Compare: `python3 scripts/preview_parity.py --wave w3a --cand <dir> --out <dir>/parity` aligns the candidate by the
+Compare: `python3 scripts/parity_px.py --wave w3a --cand <dir> --out <dir>/parity` aligns the candidate by the
 best integer offset, then counts pixels changed by more than 2 and 16 (of 255), and the same with the reference's
 words and icons set apart ("outside words": what geometry, ground, edges, radii and shadows leave). It writes
 `<out>/w3a/<slug>-<theme>.png` triptychs and `<out>/w3a-parity-<theme>.png` sheets; those are several MB and are

@@ -50,6 +50,14 @@ def oklch(l, c, h, alpha=1.0):
     return (_enc(r) << 24) | (_enc(g) << 16) | (_enc(b) << 8) | a
 
 
+def oklch_clipped(l, c, h):
+    """OKLCH -> 0xRRGGBBFF, each sRGB channel clipped where the colour falls outside sRGB (as a browser draws an
+    out-of-gamut relative colour; the reference's own hex fallbacks for the neutral series are exactly these)."""
+    rad = math.radians(h)
+    r, g, b = _oklab_to_linear(l, c * math.cos(rad), c * math.sin(rad))
+    return (_enc(r) << 24) | (_enc(g) << 16) | (_enc(b) << 8) | 0xFF
+
+
 def grey(l, alpha=1.0):
     return oklch(l, 0.0, 0.0, alpha)
 
@@ -158,18 +166,19 @@ def series(accent, dark):
     base_l = l if chromatic else (0.73 if dark else 0.58)
     base_c = c if chromatic else 0.15
     base_h = h if chromatic else 250.0
+    # The reference's `oklch(from var(--accent) ...)` rules, clipped to sRGB channel by channel as drawn there.
     if dark:
         return [
-            oklch(base_l, base_c, base_h),
-            oklch(clamp(0.485, base_l - 0.19, 0.665), 0.21, (base_h + 66) % 360),
-            oklch(clamp(0.485, base_l + 0.02, 0.665), 0.21, (base_h + 175) % 360),
-            oklch(clamp(0.485, base_l - 0.10, 0.665), 0.18, (base_h + 270) % 360),
+            oklch_clipped(base_l, base_c, base_h),
+            oklch_clipped(clamp(0.485, base_l - 0.19, 0.665), 0.21, (base_h + 66) % 360),
+            oklch_clipped(clamp(0.485, base_l + 0.02, 0.665), 0.21, (base_h + 175) % 360),
+            oklch_clipped(clamp(0.485, base_l - 0.10, 0.665), 0.18, (base_h + 270) % 360),
         ]
     return [
-        oklch(base_l, base_c, base_h),
-        oklch(clamp(0.45, base_l - 0.25, 0.76), 0.19, (base_h + 57) % 360),
-        oklch(clamp(0.45, base_l + 0.14, 0.76), 0.18, (base_h + 184) % 360),
-        oklch(clamp(0.45, base_l, 0.76), 0.21, (base_h + 292) % 360),
+        oklch_clipped(base_l, base_c, base_h),
+        oklch_clipped(clamp(0.45, base_l - 0.25, 0.76), 0.19, (base_h + 57) % 360),
+        oklch_clipped(clamp(0.45, base_l + 0.14, 0.76), 0.18, (base_h + 184) % 360),
+        oklch_clipped(clamp(0.45, base_l, 0.76), 0.21, (base_h + 292) % 360),
     ]
 
 

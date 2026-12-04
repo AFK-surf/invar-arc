@@ -26,6 +26,12 @@ changing a component.
   Keyboard focus draws the outline (`focus_outline`, keyboard focus only, never on a pointer press); controls inside a
   clipping container use `inset=true`. Hosts report key presses and auto-repeats, not releases: holds follow the
   repeat gap (`01_hold.pion`).
+- **Keys stay with their control.** A key is asked of every node that takes keys, topmost first, whatever holds the
+  focus: every `View::on_key` / `on_key_first` handler first returns `false` unless `arc_parts::focus_in(node)` (read
+  untracked) or an explicit active state of its own (an open menu, a pending question) says the key is its. Add a
+  test that mounts the control beside a focused neighbour taking no keys and presses its keys there
+  (`*/src/key_guard_test.pion`). A `view::Key`'s `mods` are ui's `mod_shift_key` (1), `mod_ctrl`, `mod_alt`,
+  `mod_cmd` (8); the `key_in_*` bits belong to a key catcher's `ui::KeyIn` only (there `key_in_shift` is 8).
 - **Motion.** Presses scale to the tokens' `press_scale` on the snappy spring; widths that follow new content spring
   (morph growing, smooth shrinking); labels fade in. Reduced motion (`tokens.motion.reduced`) turns springs into
   snaps; fades and progress still show.
@@ -51,16 +57,23 @@ changing a component.
      the attribute its own styles read and marked `forced`.
   2. Add the twin of every case to `packages/arc_shots/src/parity.pion` (same label, icon, variant, size, state) and
      draw them: `ARC_SHOTS_PARITY=1 [ARC_SHOTS_ACCENT=violet] ARC_SHOTS_OUT=<dir> $PIONC run packages/arc_shots`.
-  3. Compare: `python3 scripts/parity_report.py --wave <wave> --cand <dir> [--accent violet]` (add the wave's slugs
-     to `WAVES` there). It writes `shots/parity/<wave>-parity-{light,dark}[-violet].png` (reference | Invar | heat map)
-     and per-case metrics; `scripts/pixel_compare.py` compares any two pictures.
+  3. Compare: `python3 scripts/parity_report.py --wave <wave> --cand <dir> [--accent violet]` for cells, or
+     `python3 scripts/parity_px.py --wave <wave> --cand <dir>` for whole previews (add the wave's slugs to `WAVES`
+     there). They write `shots/parity/` sheets (reference | Invar | heat map) and per-case metrics;
+     `scripts/pixel_compare.py` compares any two pictures. Run them and read them every wave.
   4. Read every row of the sheets yourself. Fix each miss in the component (height, padding, radius, edge, ground,
      ink, type size and weight, tracking, icon size and stroke, gap, shadow, disabled look, focus ring) with a unit
      test pinning the measured value, and draw again until nothing is left outside the words and icons but what the
      words' own advances move.
   5. Write `docs/parity/<wave>.md`: method, metrics before and after, what was fixed, and every difference kept with
      its measured size and why it stays ([`docs/parity/w0-actions.md`](docs/parity/w0-actions.md) is the model).
-     Commit the sheets and the document with the wave.
+     Commit the document with the wave and attach the heat-map sheets to the PR for review. **Never commit
+     `shots/parity/*.png`** (several MB each, regenerated from the commands; `.gitignore` keeps them out).
+- **One set of parity tools.** The parity tools in `scripts/` are these shared CLIs: `capture_uiarc_ref.mjs` (cells
+  and the whole preview), `capture_uiarc_scene.mjs` (a preview's scene; `--preview` for its element dump),
+  `cdp_lib.mjs`, `uiarc_cases.mjs`, `parity_report.py` (cells), `parity_px.py` (whole previews; `frames` generates a
+  wave's audit frames), `pixel_compare.py`. Never add a wave's own capture or comparison script: give the shared one
+  a `WAVES` / `FRAMES` entry or a flag.
 
 ## 3. Repository rules
 
