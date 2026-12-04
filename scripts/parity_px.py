@@ -2,7 +2,7 @@
 """Whole-preview parity: each component's live preview against its Invar audit frame, and the frames themselves where a
 wave builds them from the reference's scenes. Standard library only.
 
-  python3 scripts/parity_px.py --wave <w2a|w3a|w3b|w6a> --cand <arc_shots out> [--ref <captures>] [--out <dir>]
+  python3 scripts/parity_px.py --wave <w2a|w3a|w3b|w6a|w6b> --cand <arc_shots out> [--ref <captures>] [--out <dir>]
                                [--only <slug> | --slugs a,b] [--themes light,dark] [--json <file>] [--search 48]
   python3 scripts/parity_px.py frames --wave w4b [--ref <captures>] [--out <file.pion>]
 
@@ -70,6 +70,13 @@ WAVES = {
         "celebrate-button", "slide-to-confirm", "charge-session", "arming-switch", "padlock-toggle", "dot-matrix-loader",
         "sticker-peel", "ticket-tear", "orbit-logos", "prize-wheel", "dot-grid", "image-trail", "gravity-well",
         "gesture-onboarding", "cursor-trail-draw",
+    ]),
+    "w6b": ("content", [
+        "provider-status", "training-run", "ai-command", "starter-prompts", "ai-mascot", "image-reveal", "ai-spark",
+        "pixel-mascot", "ghost-mascot", "cube-mascot", "tone-tuner", "upgrade-prompt", "referral-card", "trial-banner",
+        "team-switcher", "live-visitors", "social-proof-toast", "install-snippet", "data-flow", "payment-flow",
+        "dns-resolution", "model-training", "multi-region-failover", "vector-search", "branch-graph", "agent-loop",
+        "mixture-of-experts", "speculative-decoding", "prompt-cache", "reasoning-tree",
     ]),
 }
 

@@ -1,0 +1,761 @@
+// TrainingRun: a fine-tuning job card. The base model's mark, the job's name and facts, a status badge (Queued,
+// Training with a spinner, Paused, Completed, Failed, Cancelled); a train (raw faint and smoothed) and validation loss
+// curve over the whole run's steps with epoch bands, a head dot, a step inspector on the arrow keys; one progress
+// segment per epoch; epoch, learning rate, elapsed and ETA (results once completed); the newest three events; and the
+// dataset with Pause / Resume, Cancel (a second press on Confirm cancel within 3 s), Retry, Run again and Deploy.
+// With no `status` it plays a simulated run (queued, then training, an eval each epoch, completed); paused, queued at
+// rest or done, nothing reads the clock.
+
+import "arc_actions"
+import "arc_parts"
+import "arc_text"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// Where the job is.
+#derive(Eq)
+pub enum ArcRunStatus {
+  Queued
+  Running
+  Paused
+  Completed
+  Failed
+  Cancelled
+}
+
+/// A loss sample: the step, the train loss and the validation loss (negative where not measured).
+#derive(Eq)
+pub struct ArcLossSample {
+  pub step : Int
+  pub train : Double
+  pub vloss : Double
+}
+
+/// The kind of a run event.
+#derive(Eq)
+pub enum ArcRunEventKind {
+  EvStart
+  EvCheckpoint
+  EvEval
+  EvEpoch
+  EvInfo
+  EvWarning
+  EvError
+  EvDone
+}
+
+/// A run event: id, kind, words and the step it came at (negative for none).
+#derive(Eq)
+pub struct ArcRunEvent {
+  pub id : String
+  pub kind : ArcRunEventKind
+  pub label : String
+  pub step : Int
+}
+
+/// A result shown on completion: label, value, hint.
+#derive(Eq)
+pub struct ArcRunMetric {
+  pub label : String
+  pub value : String
+  pub hint : String
+}
+
+/// Everything a run shows at a moment (what the props stand for).
+#derive(Eq)
+pub struct ArcRunState {
+  pub status : ArcRunStatus
+  pub step : Int
+  pub loss : Array[ArcLossSample]
+  pub learning_rate : Double
+  pub elapsed : Int
+  pub eta : Int
+  pub events : Array[ArcRunEvent]
+  pub error : String
+}
+
+/// The train loss of the simulated run at `step`.
+fn sim_train(step : Int) -> Double {
+  let x = step.to_double()
+  0.34 + 1.62 * (-x / 260.0).exp() + 0.05 * (x * 0.37).sin() * (-x / 900.0).exp()
+}
+
+/// "1.84e-4".
+fn sci(x : Double) -> String {
+  if x <= 0.0 {
+    return "0"
+  }
+  let mut e = 0
+  let mut m = x
+  while m < 1.0 {
+    m = m * 10.0
+    e = e - 1
+  }
+  while m >= 10.0 {
+    m = m / 10.0
+    e = e + 1
+  }
+  fixed(m, 2) + "e" + e.to_string()
+}
+
+/// "18m 40s", "1h 2m", "12s".
+fn duration_text(s : Int) -> String {
+  if s < 60 {
+    "\{s}s"
+  } else if s < 3600 {
+    "\{s / 60}m \{s % 60}s"
+  } else {
+    "\{s / 3600}h \{s % 3600 / 60}m"
+  }
+}
+
+/// The base model's mark: an interlocked hexagon star in the accent's violet.
+fn model_mark(parent : view::View) -> Unit {
+  let _ = parent.box(fn(m : view::View) -> Unit {
+    let _ = m
+    .size(24.0, 24.0)
+    .shrink(view::Live::Is(0.0))
+    // On the run's name, the first of the two lines beside it.
+    .margin(view::Live::Is((0.0, -18.0, 0.0, 0.0)))
+    .points(view::Live::Is(false))
+    .lines(view::Live::By(fn() -> Array[paint::Line] {
+      let k = pal(m).tone_violet
+      let out : Array[paint::Line] = []
+      for i in 0..<3 {
+        let a = i.to_double() * arc_parts::tau / 3.0 - arc_parts::tau / 4.0
+        let p0 = (12.0 + 9.0 * a.cos(), 12.0 + 9.0 * a.sin())
+        let b = a + arc_parts::tau / 3.0
+        let p1 = (12.0 + 9.0 * b.cos(), 12.0 + 9.0 * b.sin())
+        out.push(paint::line([p0, p1], width=2.6, color=k))
+        out.push(paint::line([p0, (12.0 + 4.0 * (a + 0.9).cos(), 12.0 + 4.0 * (a + 0.9).sin())], width=2.2, color=arc_tokens::mix(k, 0.6, 0xFFFFFFFFL)))
+      }
+      out
+    }))
+  })
+}
+
+/// A training run card in `parent` (see the file's head).
+pub fn training_run_node(
+  parent : view::View,
+  state? : () -> ArcRunState,
+  name~ : String = "support-triage-v3",
+  model~ : String = "Qwen3.8 Max",
+  details~ : Array[String] = ["LoRA r16", "8× H200"],
+  dataset~ : String = "arcwork/support-tickets-oct",
+  dataset_examples~ : Int = 48210,
+  total_steps~ : Int = 1860,
+  epochs~ : Int = 3,
+  metrics~ : Array[ArcRunMetric] = [],
+  activity~ : String = "Waiting for 8× H200 · 2nd in queue",
+  on_pause? : () -> Unit,
+  on_resume? : () -> Unit,
+  on_cancel? : () -> Unit,
+  on_retry? : () -> Unit,
+  on_restart? : () -> Unit,
+  on_deploy? : (arc_parts::ArcTask) -> Unit,
+  queued_ms~ : Double = 2600.0,
+  loc~ : String = "",
+) -> view::View {
+  let simulated = state is None
+  let sim = signals::signal(ArcRunState::{ status: Queued, step: 0, loss: [], learning_rate: 0.0, elapsed: 0, eta: 1120, events: [], error: "" })
+  let run = match state {
+    Some(f) => f
+    None => fn() -> ArcRunState { sim.get() }
+  }
+  let confirming = signals::signal(false)
+  let deploying = signals::signal(false)
+  let deployed = signals::signal("")
+  let deploy_error = signals::signal("")
+  let epoch_tick = ui::ref_new(0)
+  let inspect = signals::signal(-1)
+  let per_epoch = arc_parts::imax(1, total_steps / arc_parts::imax(epochs, 1))
+  parent.box(loc=loc, fn(card : view::View) -> Unit {
+    let s = arc_parts::tokens_now(card).scale
+    let _ = panel(card).padding(view::Live::Is((20.0, 20.0, 20.0, 16.0))).gap(view::Live::Is(16.0)).fills_across(view::Live::Is(true)).max_width(view::Live::Is(Some(640.0)))
+    let _ = card.says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Region, label=name, value=status_word(run().status))) }))
+    // The simulation: queued for a moment, then 20 steps every 160 ms while running.
+    if simulated {
+      let stop : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+      let next : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+      let step = fn() -> Unit {
+        let r = sim.untracked()
+        match r.status {
+          Queued => {
+            sim.set({ ..r, status: Running, learning_rate: 0.0002, events: [ArcRunEvent::{ id: "start", kind: EvStart, label: "Training started", step: 0 }] })
+            (next.v)()
+          }
+          Running => {
+            let st = arc_parts::imax(0, r.step) + 20
+            let done = st >= total_steps
+            let at = if done { total_steps } else { st }
+            let loss = r.loss.copy()
+            let ep = at / per_epoch
+            let vloss = if at % per_epoch < 20 && at > 0 { sim_train(at) + 0.06 } else { -1.0 }
+            loss.push(ArcLossSample::{ step: at, train: sim_train(at) + 0.04 * ((at * 13 % 7).to_double() / 7.0 - 0.5), vloss })
+            let events = r.events.copy()
+            if vloss > 0.0 {
+              events.push(ArcRunEvent::{ id: "eval\{at}", kind: EvEval, label: "Eval · val loss " + fixed(vloss, 3), step: at })
+            }
+            if at % 300 == 0 {
+              events.push(ArcRunEvent::{ id: "ck\{at}", kind: EvCheckpoint, label: "Checkpoint saved", step: at })
+            }
+            if done {
+              events.push(ArcRunEvent::{ id: "done", kind: EvDone, label: "Training complete", step: at })
+            }
+            let _ = ep
+            let lr = 0.0002 * (0.5 + 0.5 * (arc_parts::tau * 0.5 * at.to_double() / total_steps.to_double()).cos())
+            sim.set({
+              ..r,
+              status: if done { Completed } else { Running },
+              step: at,
+              loss,
+              learning_rate: lr,
+              elapsed: r.elapsed + 1,
+              eta: arc_parts::imax(0, (total_steps - at) * 1120 / total_steps),
+              events,
+            })
+            if !done {
+              (next.v)()
+            }
+          }
+          _ => ()
+        }
+      }
+      next.v = fn() -> Unit {
+        (stop.v)()
+        let wait = if sim.untracked().status == Queued { queued_ms } else { 160.0 }
+        stop.v = card.at_moment(card.cause_at() + wait, step)
+      }
+      let _ = card.owns(fn() -> Unit { (stop.v)() })
+      card.reacts(fn() -> ArcRunStatus { sim.get().status }, fn(st : ArcRunStatus) -> Unit {
+        if st == Queued || st == Running {
+          (next.v)()
+        } else {
+          (stop.v)()
+          stop.v = fn() -> Unit { () }
+        }
+      })
+      let _ = epoch_tick
+    }
+    let set_status = fn(st : ArcRunStatus) -> Unit {
+      if simulated {
+        let r = sim.untracked()
+        let events = r.events.copy()
+        let label = match st {
+          Paused => "Paused"
+          Running => "Resumed"
+          Cancelled => "Cancelled"
+          _ => ""
+        }
+        if label != "" {
+          events.push(ArcRunEvent::{ id: "ev\{events.length()}", kind: EvInfo, label, step: r.step })
+        }
+        sim.set({ ..r, status: st, events })
+      }
+    }
+    // Header.
+    let _ = card.box(fn(hd : view::View) -> Unit {
+      let _ = hd.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0)).height(view::Live::Is(Some(40.0)))
+      model_mark(hd)
+      let _ = hd.box(fn(tx : view::View) -> Unit {
+        let _ = tx.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = line_text(tx, fn() -> String { name }, s.text_sm, fn() -> Int64 { pal(tx).foreground }, weight=500, cut=true, line=20.0).says(view::Live::Is(Some(view::said(view::Role::Heading))))
+        let meta = {
+          let sb = StringBuilder::new()
+          sb.write_string(model)
+          for d in details {
+            sb.write_string(" · ")
+            sb.write_string(d)
+          }
+          sb.to_string()
+        }
+        let _ = line_text(tx, fn() -> String { meta }, s.text_xs, fn() -> Int64 { pal(tx).text_muted }, cut=true, line=18.0)
+      })
+      let _ = hd.box(fn(b : view::View) -> Unit {
+        let a = arc_parts::arrives(b, fn() -> String { status_word(run().status) })
+        let _ = b
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(6.0))
+        .height(view::Live::Is(Some(24.0)))
+        .padding(view::Live::Is((8.0, 0.0, 10.0, 0.0)))
+        .radius(view::Live::Is(12.0))
+        .shrink(view::Live::Is(0.0))
+        .ground(view::Live::By(fn() -> Int64 { pal(b).surface_muted }))
+        let _ = b.box(fn(ic : view::View) -> Unit {
+          let _ = ic.alpha(view::Live::By(a))
+          let _ = ic.pick(fn() -> ArcRunStatus { run().status }, fn(x : view::View, st : ArcRunStatus) -> Unit {
+            match st {
+              Running => { let _ = arc_parts::spinner(x, 14.0, fn() -> Int64 { pal(x).accent }) }
+              Completed => { let _ = icon(x, "check-circle", 14.0, fn() -> Int64 { pal(x).success }) }
+              ArcRunStatus::Failed => { let _ = icon(x, "alert-circle", 14.0, fn() -> Int64 { pal(x).danger }) }
+              Paused => { let _ = icon(x, "pause", 14.0, fn() -> Int64 { pal(x).text_secondary }) }
+              Cancelled => { let _ = icon(x, "close", 14.0, fn() -> Int64 { pal(x).text_secondary }) }
+              Queued => { let _ = icon(x, "clock", 14.0, fn() -> Int64 { pal(x).text_secondary }) }
+            }
+          }, at_once=true)
+        })
+        let _ = line_text(b, fn() -> String { status_word(run().status) }, s.text_xs, fn() -> Int64 {
+          let p = pal(b)
+          match run().status {
+            Running | ArcRunStatus::Failed => p.foreground
+            _ => p.text_secondary
+          }
+        }, line=16.0).alpha(view::Live::By(a))
+      })
+    })
+    // The curve.
+    let _ = card.box(fn(cv : view::View) -> Unit {
+      let _ = cv.gap(view::Live::Is(8.0))
+      let _ = cv.box(fn(lg : view::View) -> Unit {
+        let _ = lg.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(16.0)).height(view::Live::Is(Some(20.0)))
+        let at = fn() -> Option[ArcLossSample] {
+          let l = run().loss
+          let k = inspect.get()
+          if k >= 0 && k < l.length() { Some(l[k]) } else if l.length() > 0 { Some(l[l.length() - 1]) } else { None }
+        }
+        let key = fn(label : String, vloss : Bool) -> Unit {
+          let _ = lg.box(fn(k : view::View) -> Unit {
+            let _ = k.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).min_width(view::Live::Is(Some(84.0)))
+            let _ = k.box(fn(sw : view::View) -> Unit {
+              let _ = sw.size(12.0, 2.0).radius(view::Live::Is(1.0)).ground(view::Live::By(fn() -> Int64 { if vloss { pal(sw).series_2 } else { pal(sw).series_1 } }))
+            })
+            let _ = line_text(k, fn() -> String { label }, s.text_xs, fn() -> Int64 { pal(k).text_secondary })
+            let _ = line_text(k, fn() -> String {
+              match at() {
+                Some(x) => {
+                  let v = if vloss { x.vloss } else { x.train }
+                  if v >= 0.0 { fixed(v, 3) } else { "" }
+                }
+                None => ""
+              }
+            }, s.text_xs, fn() -> Int64 { pal(k).foreground }, tabular=true)
+          })
+        }
+        key("Train", false)
+        key("Validation", true)
+        let _ = lg.box(fn(g : view::View) -> Unit { let _ = g.grow(view::Live::Is(1.0)) })
+        let _ = line_text(lg, fn() -> String {
+          let st = match at() {
+            Some(x) if inspect.get() >= 0 => x.step
+            _ => run().step
+          }
+          "Step " + grouped(st) + " / " + grouped(total_steps)
+        }, s.text_xs, fn() -> Int64 { pal(lg).text_muted }, tabular=true)
+      })
+      let _ = cv.by_room(fn(plot : view::View, room : view::Room) -> Unit {
+        let gutter = 32.0
+        let ph = 150.0
+        let w = fn() -> Double { arc_parts::dmax(room.width() - gutter, 1.0) }
+        let ymax = 2.0
+        let px = fn(step : Int) -> Double { gutter + w() * step.to_double() / arc_parts::imax(total_steps, 1).to_double() }
+        let py = fn(v : Double) -> Double { 28.0 + (ph - 36.0) * (1.0 - arc_parts::clamp01(v / ymax)) }
+        let shown = arc_parts::springs(plot, fn() -> Double { run().step.to_double() }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.smooth })
+        let _ = plot
+        .height(view::Live::Is(Some(ph)))
+        .radius(view::Live::Is(10.0))
+        .focusable(view::Live::Is(true))
+        .says(view::Live::By(fn() -> Option[view::Said] {
+          let l = run().loss
+          let last = if l.length() > 0 { " step " + grouped(l[l.length() - 1].step) + ", train " + fixed(l[l.length() - 1].train, 3) } else { "" }
+          Some(view::said(view::Role::Group, label="Loss curve" + last))
+        }))
+        .on_key(fn(k : view::Key) -> Bool {
+          if !signals::untracked(fn() -> Bool { arc_parts::focus_in(plot) }) {
+            return false
+          }
+          let n = signals::untracked(run).loss.length()
+          if n == 0 {
+            return false
+          }
+          let cur = if inspect.untracked() < 0 { n - 1 } else { inspect.untracked() }
+          let big = (k.mods & ui::mod_shift_key) != 0
+          if k.code == ui::key_code_left {
+            inspect.set(arc_parts::imax(0, cur - (if big { 10 } else { 1 })))
+            true
+          } else if k.code == ui::key_code_right {
+            inspect.set(if cur + (if big { 10 } else { 1 }) >= n { n - 1 } else { cur + (if big { 10 } else { 1 }) })
+            true
+          } else if k.code == ui::key_code_home {
+            inspect.set(0)
+            true
+          } else if k.code == ui::key_code_end {
+            inspect.set(n - 1)
+            true
+          } else if k.code == ui::key_escape && inspect.untracked() >= 0 {
+            inspect.set(-1)
+            true
+          } else {
+            false
+          }
+        })
+        let _ = plot.box(fn(gr : view::View) -> Unit {
+          let _ = gr
+          .over(view::Live::Is(true))
+          .points(view::Live::Is(false))
+          .lines(view::Live::By(fn() -> Array[paint::Line] {
+            let p = pal(gr)
+            let out : Array[paint::Line] = []
+            for v in [0.0, 1.0, 2.0] {
+              out.push(paint::line([(gutter, py(v)), (gutter + w(), py(v))], width=1.0, color=p.border_subtle))
+            }
+            for e in 1..<epochs {
+              let x = px(e * per_epoch)
+              let mut y = 0.0
+              while y < ph {
+                out.push(paint::line([(x, y), (x, arc_parts::dmin(y + 2.0, ph))], width=1.0, color=p.border))
+                y = y + 5.0
+              }
+            }
+            let l = run().loss
+            let upto = shown()
+            let raw : Array[(Double, Double)] = []
+            let smooth : Array[(Double, Double)] = []
+            let vals : Array[(Double, Double)] = []
+            let mut ema = -1.0
+            for x in l {
+              if x.step.to_double() <= upto + 0.5 {
+                raw.push((px(x.step), py(x.train)))
+                ema = if ema < 0.0 { x.train } else { ema * 0.8 + x.train * 0.2 }
+                smooth.push((px(x.step), py(ema)))
+                if x.vloss >= 0.0 {
+                  vals.push((px(x.step), py(x.vloss)))
+                }
+              }
+            }
+            if raw.length() > 1 {
+              out.push(paint::line(raw, width=1.25, color=arc_tokens::faded(p.series_1, 0.26)))
+              out.push(paint::line(smooth, width=2.0, color=p.series_1))
+            }
+            if vals.length() > 1 {
+              out.push(paint::line(vals, width=2.0, color=p.series_2))
+            }
+            let k = inspect.get()
+            if k >= 0 && k < l.length() {
+              let x = px(l[k].step)
+              out.push(paint::line([(x, 0.0), (x, ph)], width=1.0, color=arc_tokens::faded(p.foreground, 0.28)))
+            }
+            out
+          }))
+          .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+            let p = pal(gr)
+            let l = run().loss
+            if l.length() == 0 {
+              return []
+            }
+            let k = inspect.get()
+            let x = if k >= 0 && k < l.length() { l[k] } else { l[l.length() - 1] }
+            let ink = match run().status {
+              ArcRunStatus::Failed => p.danger
+              Paused | Cancelled => p.text_muted
+              _ => p.series_1
+            }
+            [disc(px(x.step), py(x.train), 5.0, p.surface), disc(px(x.step), py(x.train), 3.5, ink)]
+          }))
+        })
+        // The y ticks.
+        for v in [2.0, 1.0, 0.0] {
+          let vv = v
+          let _ = plot.box(fn(t : view::View) -> Unit {
+            let _ = t.over(view::Live::Is(true), edges=(Some(0.0), Some(py(vv) - 8.0), None, None)).points(view::Live::Is(false))
+            let _ = line_text(t, fn() -> String { fixed(vv, 1) }, s.text_xs, fn() -> Int64 { pal(t).text_muted }, tabular=true, line=16.0)
+          })
+        }
+        // What the chart waits on while queued or starting.
+        let _ = plot.show(fn() -> Bool { run().loss.length() == 0 && activity != "" }, fn(ov : view::View) -> Unit {
+          let _ = ov.over(view::Live::Is(true), edges=(Some(gutter), Some(8.0), Some(6.0), Some(6.0))).center().points(view::Live::Is(false))
+          let _ = ov.box(fn(b : view::View) -> Unit {
+            let _ = b.padding(view::Live::Is((12.0, 4.0, 12.0, 4.0))).radius(view::Live::Is(8.0)).ground(view::Live::By(fn() -> Int64 { pal(b).surface }))
+            let _ = b.pick(fn() -> Bool { run().status == Running }, fn(x : view::View, live : Bool) -> Unit {
+              if live {
+                let _ = arc_text::text_shimmer_node(x, fn() -> String { activity }, size=s.text_sm, weight=400)
+              } else {
+                let _ = line_text(x, fn() -> String { activity }, s.text_sm, fn() -> Int64 { pal(x).text_secondary })
+              }
+            }, at_once=true)
+          })
+        })
+        arc_parts::focus_outline(plot, fn() -> Bool { plot.focus_shown() }, fn() -> Double { 10.0 })
+      })
+      // One segment per epoch.
+      let _ = cv.box(fn(eps : view::View) -> Unit {
+        let _ = eps.row(view::Live::Is(true)).gap(view::Live::Is(4.0)).padding(view::Live::Is((32.0, 0.0, 0.0, 0.0)))
+        for e in 0..<epochs {
+          let k = e
+          let _ = eps.box(fn(ep : view::View) -> Unit {
+            let _ = ep.gap(view::Live::Is(6.0)).grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+            let _ = meter_bar(ep, fn() -> Double {
+              let st = run().step - k * per_epoch
+              st.to_double() / per_epoch.to_double()
+            }, fn() -> Int64 {
+              let p = pal(ep)
+              match run().status {
+                ArcRunStatus::Failed | Paused | Cancelled => arc_tokens::mix(p.text_muted, 0.7, p.surface)
+                _ => p.series_1
+              }
+            }, h=4.0)
+            let _ = line_text(ep, fn() -> String { "Epoch \{k + 1}" }, s.text_xs, fn() -> Int64 { pal(ep).text_muted }, cut=true, line=16.0)
+          })
+        }
+      })
+    })
+    // Stats (results once completed).
+    let _ = card.box(fn(st : view::View) -> Unit {
+      let _ = st.row(view::Live::Is(true)).gap(view::Live::Is(16.0))
+      let items = fn() -> Array[(String, String)] {
+        let r = run()
+        if r.status == Completed {
+          if metrics.length() > 0 {
+            let out : Array[(String, String)] = []
+            for m in metrics {
+              out.push((m.label, m.value))
+            }
+            out
+          } else {
+            let l = r.loss
+            let last_train = if l.length() > 0 { fixed(l[l.length() - 1].train, 3) } else { "–" }
+            let mut last_val = "–"
+            for x in l {
+              if x.vloss >= 0.0 {
+                last_val = fixed(x.vloss, 3)
+              }
+            }
+            [("Train loss", last_train), ("Val loss", last_val), ("Steps", grouped(r.step)), ("Duration", duration_text(r.elapsed))]
+          }
+        } else {
+          let ep = if r.step <= 0 { 0 } else { arc_parts::imax(1, (r.step + per_epoch - 1) / per_epoch) }
+          [
+            ("Epoch", "\{if ep > epochs { epochs } else { ep }} of \{epochs}"),
+            ("Learning rate", sci(r.learning_rate)),
+            ("Elapsed", duration_text(r.elapsed)),
+            ("ETA", if r.status == Queued { "About " + duration_text(r.eta) } else { duration_text(r.eta) }),
+          ]
+        }
+      }
+      for i in 0..<4 {
+        let k = i
+        let _ = st.box(fn(c : view::View) -> Unit {
+          let _ = c.gap(view::Live::Is(2.0)).grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+          let a = arc_parts::arrives(c, fn() -> String { items()[k].0 })
+          let _ = line_text(c, fn() -> String { items()[k].0 }, s.text_xs, fn() -> Int64 { pal(c).text_muted }, cut=true, line=18.0).alpha(view::Live::By(a))
+          let _ = line_text(c, fn() -> String { items()[k].1 }, s.text_sm, fn() -> Int64 { pal(c).foreground }, cut=true, tabular=true, line=20.0)
+        })
+      }
+    })
+    // Events: the newest three.
+    let _ = card.box(fn(evs : view::View) -> Unit {
+      let _ = evs.margin(view::Live::Is((-20.0, 0.0, -20.0, 0.0))).padding(view::Live::Is((20.0, 6.0, 20.0, 6.0)))
+      rule(evs, fn() -> Int64 { pal(evs).border_subtle })
+      let _ = evs.box(fn(lst : view::View) -> Unit {
+        let _ = lst.height(view::Live::Is(Some(96.0))).clips(view::Live::Is(true))
+        let _ = lst.show(fn() -> Bool { run().events.length() == 0 }, fn(e : view::View) -> Unit {
+          let _ = e.height(view::Live::Is(Some(32.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let _ = line_text(e, fn() -> String { "Evals and checkpoints show here" }, s.text_sm, fn() -> Int64 { pal(e).text_muted })
+        })
+        let _ = lst.each(fn() -> Array[ArcRunEvent] {
+          let es = run().events
+          let out : Array[ArcRunEvent] = []
+          let mut i = es.length() - 1
+          while i >= 0 && out.length() < 3 {
+            out.push(es[i])
+            i = i - 1
+          }
+          out
+        }, fn(e : ArcRunEvent) -> String { e.id }, fn(row : view::View, es : signals::Signal[ArcRunEvent]) -> Unit {
+          let e = es.untracked()
+          let a = arc_parts::fades_in(row, ms=160.0)
+          let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).height(view::Live::Is(Some(32.0))).alpha(view::Live::By(a))
+          let ink = fn() -> Int64 {
+            let p = pal(row)
+            match e.kind {
+              EvError => p.danger
+              EvDone => p.success
+              EvWarning => p.warning
+              _ => p.text_muted
+            }
+          }
+          let ic = match e.kind {
+            EvStart => "play"
+            EvCheckpoint => "bookmark"
+            EvEval => "check-circle"
+            EvEpoch => "layers"
+            EvWarning => "alert-triangle"
+            EvError => "alert-circle"
+            EvDone => "check-circle"
+            EvInfo => "info"
+          }
+          let _ = icon(row, ic, 14.0, ink)
+          let _ = line_text(row, fn() -> String { e.label }, s.text_sm, fn() -> Int64 { pal(row).foreground }, cut=true).grow(view::Live::Is(1.0))
+          if e.step >= 0 {
+            let _ = line_text(row, fn() -> String { "step " + grouped(e.step) }, s.text_xs, fn() -> Int64 { pal(row).text_muted }, tabular=true)
+          }
+        })
+      })
+    })
+    // Footer: the dataset (or the failure / the endpoint) and the actions.
+    let _ = card.box(fn(ft : view::View) -> Unit {
+      let _ = ft.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0)).min_height(view::Live::Is(Some(32.0))).margin(view::Live::Is((-20.0, -10.0, -20.0, 0.0))).padding(view::Live::Is((20.0, 16.0, 20.0, 0.0)))
+      rule(ft, fn() -> Int64 { pal(ft).border_subtle })
+      let _ = ft.box(fn(inf : view::View) -> Unit {
+        let _ = inf.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(32.0)))
+        let _ = inf.pick(fn() -> Int { if deployed.get() != "" { 2 } else if run().error != "" { 1 } else { 0 } }, fn(x : view::View, k : Int) -> Unit {
+          let _ = x.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).min_width(view::Live::Is(Some(0.0))).shrink(view::Live::Is(1.0))
+          if k == 2 {
+            let _ = icon(x, "globe", 14.0, fn() -> Int64 { pal(x).success })
+            let _ = line_text(x, fn() -> String { deployed.get() }, s.text_sm, fn() -> Int64 { pal(x).text_secondary }, cut=true)
+          } else if k == 1 {
+            let _ = icon(x, "alert-circle", 14.0, fn() -> Int64 { pal(x).danger })
+            let _ = line_text(x, fn() -> String { run().error }, s.text_sm, fn() -> Int64 { pal(x).text_secondary }, cut=true)
+          } else {
+            let _ = icon(x, "database", 14.0, fn() -> Int64 { pal(x).foreground })
+            let _ = line_text(x, fn() -> String { dataset }, s.text_sm, fn() -> Int64 { pal(x).text_secondary }, cut=true)
+            if dataset_examples > 0 {
+              let _ = line_text(x, fn() -> String { grouped(dataset_examples) + " examples" }, s.text_sm, fn() -> Int64 { pal(x).text_muted })
+            }
+          }
+        }, at_once=true)
+      })
+      let _ = ft.box(fn(acts : view::View) -> Unit {
+        let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).shrink(view::Live::Is(0.0))
+        let sm = arc_actions::ArcButtonSize::Sm
+        let sec = arc_actions::ArcButtonVariant::Secondary
+        let _ = acts.pick(fn() -> ArcRunStatus { run().status }, fn(x : view::View, st : ArcRunStatus) -> Unit {
+          let _ = x.row(view::Live::Is(true)).gap(view::Live::Is(8.0))
+          let pause_ok = simulated || on_pause is Some(_)
+          let resume_ok = simulated || on_resume is Some(_)
+          let cancel_ok = simulated || on_cancel is Some(_)
+          if st == Running && pause_ok {
+            let _ = action(x, fn() -> String { "Pause" }, fn() -> Unit {
+              match on_pause {
+                Some(f) => f()
+                None => set_status(Paused)
+              }
+            }, variant=sec, size=sm, leading="pause")
+          }
+          if st == Paused && resume_ok {
+            let _ = action(x, fn() -> String { "Resume" }, fn() -> Unit {
+              match on_resume {
+                Some(f) => f()
+                None => set_status(Running)
+              }
+            }, variant=sec, size=sm, leading="play")
+          }
+          if (st == Queued || st == Running || st == Paused) && cancel_ok {
+            let undo : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+            let _ = x.owns(fn() -> Unit { (undo.v)() })
+            let _ = action(x, fn() -> String { if confirming.get() { "Confirm cancel" } else { "Cancel" } }, fn() -> Unit {
+              if confirming.untracked() {
+                (undo.v)()
+                confirming.set(false)
+                match on_cancel {
+                  Some(f) => f()
+                  None => set_status(Cancelled)
+                }
+              } else {
+                confirming.set(true)
+                undo.v = x.at_moment(x.cause_at() + 3000.0, fn() -> Unit { confirming.set(false) })
+              }
+            }, variant=if confirming.untracked() { arc_actions::ArcButtonVariant::Danger } else { sec }, size=sm, leading="close")
+          }
+          if st == ArcRunStatus::Failed {
+            match on_retry {
+              Some(f) => { let _ = action(x, fn() -> String { "Retry from checkpoint" }, f, size=sm, leading="refresh") }
+              None => ()
+            }
+          }
+          if (st == Completed || st == ArcRunStatus::Failed || st == Cancelled) && (simulated || on_restart is Some(_)) {
+            let _ = action(x, fn() -> String { "Run again" }, fn() -> Unit {
+              match on_restart {
+                Some(f) => f()
+                None => {
+                  deployed.set("")
+                  sim.set(ArcRunState::{ status: Queued, step: 0, loss: [], learning_rate: 0.0, elapsed: 0, eta: 1120, events: [], error: "" })
+                }
+              }
+            }, variant=sec, size=sm, leading="refresh")
+          }
+          if st == Completed && (simulated || on_deploy is Some(_)) && deployed.untracked() == "" {
+            let _ = action(x, fn() -> String { if deploy_error.get() != "" { "Retry deploy" } else { "Deploy" } }, fn() -> Unit {
+              deploying.set(true)
+              deploy_error.set("")
+              let ep = ui::ref_new(0)
+              let done = fn(ok : Bool) -> Unit {
+                deploying.set(false)
+                if ok {
+                  deployed.set("api.arcwork.dev/v1/" + name)
+                } else {
+                  deploy_error.set("Deploy failed")
+                }
+              }
+              match on_deploy {
+                Some(f) => f(arc_parts::task_for(ep, done))
+                None => { let _ = x.at_moment(x.cause_at() + 900.0, fn() -> Unit { done(true) }) }
+              }
+            }, size=sm, busy=fn() -> Bool { deploying.get() }, leading="upload")
+          }
+        }, at_once=true)
+      })
+    })
+  })
+}
+
+/// The status as a word.
+fn status_word(s : ArcRunStatus) -> String {
+  match s {
+    Queued => "Queued"
+    Running => "Training"
+    Paused => "Paused"
+    Completed => "Completed"
+    ArcRunStatus::Failed => "Failed"
+    Cancelled => "Cancelled"
+  }
+}
+
+/// `<TrainingRun state_by=>{ run.get() } total_steps={1860} epochs={3} on_pause={...} />` (no state: the simulated run)
+pub fn TrainingRun(
+  parent : view::View,
+  state? : ArcRunState,
+  state_by? : () -> ArcRunState,
+  name~ : String = "support-triage-v3",
+  model~ : String = "Qwen3.8 Max",
+  details~ : Array[String] = ["LoRA r16", "8× H200"],
+  dataset~ : String = "arcwork/support-tickets-oct",
+  dataset_examples~ : Int = 48210,
+  total_steps~ : Int = 1860,
+  epochs~ : Int = 3,
+  metrics~ : Array[ArcRunMetric] = [],
+  activity~ : String = "Waiting for 8× H200 · 2nd in queue",
+  on_pause? : () -> Unit,
+  on_resume? : () -> Unit,
+  on_cancel? : () -> Unit,
+  on_retry? : () -> Unit,
+  on_restart? : () -> Unit,
+  on_deploy? : (arc_parts::ArcTask) -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  training_run_node(
+    parent,
+    state?=arc_parts::opt_getter(state, state_by),
+    name=name,
+    model=model,
+    details=details,
+    dataset=dataset,
+    dataset_examples=dataset_examples,
+    total_steps=total_steps,
+    epochs=epochs,
+    metrics=metrics,
+    activity=activity,
+    on_pause?=on_pause,
+    on_resume?=on_resume,
+    on_cancel?=on_cancel,
+    on_retry?=on_retry,
+    on_restart?=on_restart,
+    on_deploy?=on_deploy,
+    loc=loc,
+  )
+}

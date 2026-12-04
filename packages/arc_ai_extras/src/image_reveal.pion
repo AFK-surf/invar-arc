@@ -1,0 +1,489 @@
+// ImageReveal: image generation the way a diffusion sampler shows it. Queued is the calm surface with one broad soft
+// shimmer; generating starts from seeded latent noise (crisp blocks at an eighth of the size) over the model's current
+// prediction (the image itself, heavily blurred), and each step lowers the noise on a schedule that falls fast early
+// and sharpens the prediction; after the last step a tiled decode lands the sharp image tile by tile in raster order,
+// the pill shows how long it took, then fades. Auto mode (no `status`) runs queued, sampling over `duration`,
+// decoding, done, and loops after a hold; controlled, it follows `status` and `progress`. Without a `src` it draws a
+// seeded golden-hour landscape. Error shows its message with Retry. Nothing reads the clock while it rests.
+
+import "arc_actions"
+import "arc_parts"
+import "arc_tokens"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// Where a generation is.
+#derive(Eq)
+pub enum ArcRevealStatus {
+  RevealQueued
+  RevealGenerating
+  RevealDecoding
+  RevealDone
+  RevealError
+}
+
+/// How large the overlay draws.
+#derive(Eq)
+pub enum ArcRevealSize {
+  RevealSm
+  RevealMd
+  RevealLg
+}
+
+/// A seeded number in 0..1 for (`seed`, `a`, `b`).
+fn hash01(seed : Int, a : Int, b : Int) -> Double {
+  let mut h = (seed * 374761393 + a * 668265263 + b * 2147483647) % 2147483647
+  if h < 0 {
+    h = -h
+  }
+  h = (h ^ (h >> 13)) * 1274126177 % 2147483647
+  if h < 0 {
+    h = -h
+  }
+  (h % 10000).to_double() / 10000.0
+}
+
+/// The golden-hour palettes the sample landscapes take: sky top, sky bottom, sun, three hills.
+let landscape_palettes : Array[Array[Int64]] = [
+  [0xF6C98EFFL, 0xFBE7C6FFL, 0xFFF4DCFFL, 0xC98A5CFFL, 0x8F5E45FFL, 0x4F3A35FFL],
+  [0x9DB8D9FFL, 0xF2D2B6FFL, 0xFFF1D6FFL, 0x8AA39BFFL, 0x5D7A71FFL, 0x34493FFFL],
+  [0xE9A27CFFL, 0xF7D7A8FFL, 0xFFEBC8FFL, 0xB4756AFFL, 0x7E4E52FFL, 0x463440FFL],
+  [0xB9C7A3FFL, 0xF4DFAFFFL, 0xFFF5D8FFL, 0x9C9461FFL, 0x6C6C43FFL, 0x3E422EFFL],
+]
+
+/// The seeded landscape `w` x `h`: sky, sun, three hills.
+fn landscape(seed : Int, w : Double, h : Double) -> Array[paint::Shape] {
+  let pal4 = landscape_palettes[((seed % 4) + 4) % 4]
+  let out : Array[paint::Shape] = []
+  // The sky in bands from its top colour to its bottom.
+  for i in 0..<12 {
+    let t = i.to_double() / 11.0
+    let y0 = h * 0.7 * i.to_double() / 12.0
+    out.push(poly([(0.0, y0), (w, y0), (w, y0 + h * 0.7 / 12.0 + 1.0), (0.0, y0 + h * 0.7 / 12.0 + 1.0)], ui::blend(pal4[0], pal4[1], t)))
+  }
+  out.push(poly([(0.0, h * 0.68), (w, h * 0.68), (w, h), (0.0, h)], pal4[1]))
+  out.push(disc(w * (0.3 + 0.4 * hash01(seed, 1, 0)), h * (0.42 + 0.1 * hash01(seed, 2, 0)), w * 0.09, pal4[2]))
+  for layer in 0..<3 {
+    let base = h * (0.55 + 0.13 * layer.to_double())
+    let amp = h * (0.12 - 0.025 * layer.to_double())
+    let pts : Array[(Double, Double)] = [(0.0, h)]
+    let n = 24
+    let ph = hash01(seed, 3, layer) * arc_parts::tau
+    let fq = 1.2 + 1.6 * hash01(seed, 4, layer)
+    for i in 0..=n {
+      let x = w * i.to_double() / n.to_double()
+      let u = i.to_double() / n.to_double()
+      pts.push((x, base - amp * (0.5 + 0.5 * (u * fq * arc_parts::tau + ph).sin()) - amp * 0.3 * (u * fq * 2.7 * arc_parts::tau + ph * 1.7).sin()))
+    }
+    pts.push((w, h))
+    out.push(poly(pts, pal4[3 + layer]))
+  }
+  out
+}
+
+/// The noise left at `k` of the way through the steps: falls fast early, the last steps only refine.
+fn noise_left(k : Double) -> Double {
+  let x = arc_parts::clamp01(k)
+  (1.0 - x) * (1.0 - x) * (1.0 - x * 0.35)
+}
+
+/// An image reveal in `parent` (see the file's head).
+pub fn image_reveal_node(
+  parent : view::View,
+  src~ : String = "",
+  alt~ : String = "Generated image",
+  status? : () -> ArcRevealStatus,
+  progress? : () -> Double,
+  duration~ : Double = 4600.0,
+  decode_duration~ : Double = 560.0,
+  steps~ : Int = 30,
+  aspect~ : Double = 1.0,
+  size~ : ArcRevealSize = RevealMd,
+  show_progress~ : Bool = true,
+  queue_label~ : String = "Queued",
+  error_message~ : String = "Generation failed",
+  on_retry? : () -> Unit,
+  on_status_change~ : (ArcRevealStatus) -> Unit = fn(_s : ArcRevealStatus) -> Unit { () },
+  on_complete~ : () -> Unit = fn() -> Unit { () },
+  auto_play~ : Bool = true,
+  loop_run~ : Bool = true,
+  start_delay~ : Double = 0.0,
+  queue_duration~ : Double = 900.0,
+  hold_duration~ : Double = 2600.0,
+  run_key~ : () -> Int = fn() -> Int { 0 },
+  seed~ : Int = 1,
+  loc~ : String = "",
+) -> view::View {
+  let auto = status is None
+  let own_status = signals::signal(RevealQueued)
+  let own_step = signals::signal(0)
+  let shown_status = match status {
+    Some(f) => f
+    None => fn() -> ArcRevealStatus { own_status.get() }
+  }
+  let step = match progress {
+    Some(f) => fn() -> Int { (arc_parts::clamp01(f()) * steps.to_double()).floor().to_int() }
+    None => fn() -> Int { own_step.get() }
+  }
+  let decoded = signals::signal(0)
+  let took = signals::signal(0.0)
+  let started = ui::ref_new(0.0)
+  let run = signals::signal(0)
+  let tiles = 4
+  let inset = match size {
+    RevealSm => 8.0
+    RevealMd => 12.0
+    RevealLg => 16.0
+  }
+  let chip_h = match size {
+    RevealSm => 24.0
+    RevealMd => 28.0
+    RevealLg => 32.0
+  }
+  let font = match size {
+    RevealSm => 12.0
+    RevealMd => 13.0
+    RevealLg => 14.0
+  }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let r = fn() -> Double {
+      let sc = arc_tokens::tokens(root).scale
+      match size {
+        RevealSm => sc.radius_control
+        RevealMd => sc.radius_panel
+        RevealLg => sc.radius_surface
+      }
+    }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .max_width(view::Live::Is(Some(560.0)))
+    .radius(view::Live::By(r))
+    .clips(view::Live::Is(true))
+    .ground(view::Live::By(fn() -> Int64 { pal(root).surface_muted }))
+    .says(view::Live::By(fn() -> Option[view::Said] {
+      let label = match shown_status() {
+        RevealQueued => "Queued"
+        RevealGenerating => "Generating image, step \{step()} of \{steps}"
+        RevealDecoding => "Decoding image"
+        RevealDone => alt
+        RevealError => error_message
+      }
+      Some(view::said(view::Role::Image, label=label))
+    }))
+    // Auto mode: queued, the steps at an even pace, the tiled decode, done, a hold, again.
+    let stop : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let _ = root.owns(fn() -> Unit { (stop.v)() })
+    let set_status = fn(s : ArcRevealStatus) -> Unit {
+      own_status.set(s)
+      on_status_change(s)
+    }
+    let begin : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let decode_tile : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    decode_tile.v = fn() -> Unit {
+      let d = decoded.untracked() + 1
+      decoded.set(d)
+      if d < tiles * tiles {
+        stop.v = root.at_moment(root.cause_at() + decode_duration / (tiles * tiles).to_double(), decode_tile.v)
+      } else {
+        took.set((root.cause_at() - started.v) / 1000.0)
+        set_status(RevealDone)
+        on_complete()
+        if loop_run {
+          stop.v = root.at_moment(root.cause_at() + hold_duration, fn() -> Unit {
+            run.set(run.untracked() + 1)
+            (begin.v)()
+          })
+        }
+      }
+    }
+    let next_step : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    next_step.v = fn() -> Unit {
+      let k = own_step.untracked() + 1
+      own_step.set(k)
+      if k < steps {
+        stop.v = root.at_moment(root.cause_at() + duration / steps.to_double(), next_step.v)
+      } else {
+        set_status(RevealDecoding)
+        decoded.set(0)
+        (decode_tile.v)()
+      }
+    }
+    begin.v = fn() -> Unit {
+      (stop.v)()
+      own_step.set(0)
+      decoded.set(0)
+      set_status(RevealQueued)
+      stop.v = root.at_moment(root.cause_at() + queue_duration + start_delay, fn() -> Unit {
+        started.v = root.cause_at()
+        set_status(RevealGenerating)
+        stop.v = root.at_moment(root.cause_at() + duration / steps.to_double(), next_step.v)
+      })
+    }
+    if auto && auto_play {
+      (begin.v)()
+      root.reacts(run_key, fn(_k : Int) -> Unit { (begin.v)() }, at_start=false)
+    }
+    // A controlled run decodes as it reaches Decoding or Done.
+    if !auto {
+      root.reacts(shown_status, fn(s : ArcRevealStatus) -> Unit {
+        if s == RevealGenerating && started.v == 0.0 {
+          started.v = root.cause_at()
+        }
+        if s == RevealDecoding || s == RevealDone {
+          if decoded.untracked() < tiles * tiles {
+            (stop.v)()
+            (decode_tile.v)()
+          }
+        } else {
+          (stop.v)()
+          decoded.set(0)
+        }
+      })
+    }
+    let _ = root.by_room(fn(cv : view::View, room : view::Room) -> Unit {
+      let w = fn() -> Double { room.width() }
+      let h = fn() -> Double { room.width() / arc_parts::dmax(aspect, 0.1) }
+      let _ = cv.height(view::Live::By(fn() -> Option[Double] { Some(h()) })).points(view::Live::Is(false))
+      let k = fn() -> Double { step().to_double() / arc_parts::imax(steps, 1).to_double() }
+      let active = fn() -> Bool {
+        let s = shown_status()
+        s == RevealGenerating || s == RevealDecoding || s == RevealDone
+      }
+      // The prediction: the image, blurred less at each step (sharp once decoded).
+      let _ = cv.box(fn(img : view::View) -> Unit {
+        let _ = img
+        .over(view::Live::Is(true))
+        .alpha(view::Live::By(arc_parts::eases_to(img, active, ms=200.0)))
+        .blur(view::Live::By(fn() -> Double {
+          match shown_status() {
+            RevealDone => 0.0
+            RevealDecoding => 2.0
+            _ => 4.0 + 36.0 * noise_left(k())
+          }
+        }))
+        if src != "" {
+          let _ = img.image(view::Live::Is(Some((src, alt, 0)))).image_covers(view::Live::Is(true))
+        } else {
+          let _ = img.shapes(view::Live::By(fn() -> Array[paint::Shape] { landscape(seed + run.get(), w(), h()) }))
+        }
+      })
+      // The sharp image landing tile by tile over the prediction.
+      let _ = cv.box(fn(sharp : view::View) -> Unit {
+        let _ = sharp.over(view::Live::Is(true))
+        for i in 0..<(tiles * tiles) {
+          let ti = i
+          let _ = sharp.box(fn(tile : view::View) -> Unit {
+            let tx = (ti % tiles).to_double()
+            let ty = (ti / tiles).to_double()
+            let lit = arc_parts::eases_to(tile, fn() -> Bool { decoded.get() > ti }, ms=140.0)
+            let n = tiles.to_double()
+            // One binding each for the tile's place and its picture's (a tile's edges, the picture's whole frame
+            // reaching past them), so the room's width is read by few nodes.
+            let _ = tile
+            .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
+              let (ww, hh) = (w(), h())
+              (Some(ww * tx / n), Some(hh * ty / n), Some(arc_parts::dmax(ww * (n - tx - 1.0) / n - 0.5, 0.0)), Some(arc_parts::dmax(hh * (n - ty - 1.0) / n - 0.5, 0.0)))
+            }))
+            .clips(view::Live::Is(true))
+            .alpha(view::Live::By(lit))
+            .laid_nowhere(view::Live::By(fn() -> Bool { lit() <= 0.001 }))
+            let _ = tile.box(fn(full : view::View) -> Unit {
+              let _ = full.over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
+                let (ww, hh) = (w(), h())
+                (Some(-ww * tx / n), Some(-hh * ty / n), Some(-arc_parts::dmax(ww * (n - tx - 1.0) / n - 0.5, 0.0)), Some(-arc_parts::dmax(hh * (n - ty - 1.0) / n - 0.5, 0.0)))
+              }))
+              if src != "" {
+                let _ = full.image(view::Live::Is(Some((src, alt, 0)))).image_covers(view::Live::Is(true))
+              } else {
+                let _ = full.shapes(view::Live::By(fn() -> Array[paint::Shape] { landscape(seed + run.get(), w(), h()) }))
+              }
+            })
+          })
+        }
+      })
+      // The latent noise: seeded blocks at an eighth of the size, a new frame each step.
+      let _ = cv.box(fn(nz : view::View) -> Unit {
+        let _ = nz
+        .over(view::Live::Is(true))
+        .alpha(view::Live::By(fn() -> Double {
+          match shown_status() {
+            RevealGenerating => 0.92 * noise_left(k())
+            _ => 0.0
+          }
+        }))
+        .rects(view::Live::By(fn() -> Array[paint::Rect] {
+          if shown_status() != RevealGenerating {
+            return []
+          }
+          let cells = 24
+          let cw = w() / cells.to_double()
+          let ch = h() / cells.to_double()
+          let st = step()
+          let out : Array[paint::Rect] = []
+          for y in 0..<cells {
+            for x in 0..<cells {
+              let a = hash01(seed * 31 + st, x, y)
+              let b = hash01(seed * 17 + st, y + 99, x)
+              let c = hash01(seed * 7 + st, x + y * 3, 41)
+              let r = (a * 255.0).to_int64()
+              let g = ((a * 0.4 + b * 0.6) * 255.0).to_int64()
+              let bl = ((b * 0.5 + c * 0.5) * 255.0).to_int64()
+              out.push(paint::rect(x.to_double() * cw, y.to_double() * ch, cw + 0.4, ch + 0.4, color=(r << 24) | (g << 16) | (bl << 8) | 0xFFL))
+            }
+          }
+          out
+        }))
+      })
+      // Queued: one broad soft shimmer crossing the surface.
+      let _ = cv.show(fn() -> Bool { shown_status() == RevealQueued && !reduced_of(cv) }, fn(sh : view::View) -> Unit {
+        let _ = sh
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+          let t = sh.cycle(2600.0)
+          let x = -w() * 0.8 + t * w() * 2.6
+          let band = w() * 0.45
+          let p = pal(sh)
+          let out : Array[paint::Shape] = []
+          for i in 0..<8 {
+            let f = i.to_double() / 8.0
+            let a = 0.5 * (1.0 - (2.0 * f - 1.0).abs())
+            let x0 = x + band * f
+            out.push(poly([(x0, 0.0), (x0 + band / 8.0 + 1.0, 0.0), (x0 + band / 8.0 + 1.0 - h() * 0.25, h()), (x0 - h() * 0.25, h())], arc_tokens::faded(p.surface, a)))
+          }
+          out
+        }))
+      })
+      // The hairline round the canvas.
+      let _ = cv.box(fn(e : view::View) -> Unit {
+        let _ = e.over(view::Live::Is(true)).points(view::Live::Is(false)).radius(view::Live::By(r)).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::faded(pal(e).foreground, 0.07)) }))
+      })
+      // The error.
+      let _ = cv.show(fn() -> Bool { shown_status() == RevealError }, fn(er : view::View) -> Unit {
+        let _ = er.over(view::Live::Is(true)).center().gap(view::Live::Is(12.0)).padding(view::Live::Is((inset, inset, inset, inset)))
+        let _ = er.box(fn(t : view::View) -> Unit {
+          let _ = t.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+          let _ = icon(t, "alert-circle", 16.0, fn() -> Int64 { pal(t).text_secondary })
+          let _ = line_text(t, fn() -> String { error_message }, font, fn() -> Int64 { pal(t).text_secondary }, cut=true)
+        })
+        match on_retry {
+          Some(f) => { let _ = action(er, fn() -> String { "Retry" }, f, variant=arc_actions::ArcButtonVariant::Secondary, size=arc_actions::ArcButtonSize::Sm, leading="refresh") }
+          None => ()
+        }
+      })
+      // The progress pill.
+      if show_progress {
+        let _ = cv.box(fn(chip : view::View) -> Unit {
+          let gone = arc_parts::eases_to(chip, fn() -> Bool { shown_status() == RevealError }, ms=160.0)
+          let _ = chip
+          .over(view::Live::Is(true), edges=(Some(inset), None, None, Some(inset)))
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(8.0))
+          .height(view::Live::Is(Some(chip_h)))
+          .padding(view::Live::Is(((chip_h - 14.0) * 0.5, 0.0, chip_h * 0.4, 0.0)))
+          .radius(view::Live::Is(chip_h * 0.5))
+          .ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(pal(chip).surface, 0.86) }))
+          .shadow_outside(view::Live::Is(true))
+          // The shadow stays inside the picture's clip below the pill (its blur twice over and its drop within the inset).
+          .shadow(view::Live::By(fn() -> (Double, Double, Int64) { (arc_parts::dmin(6.0, (inset - 2.0) / 2.0), 2.0, if dark_of(chip) { 0x00000040L } else { 0x00000014L }) }))
+          .alpha(view::Live::By(fn() -> Double { 1.0 - gone() }))
+          .says(view::Live::By(fn() -> Option[view::Said] {
+            if shown_status() == RevealGenerating {
+              Some(view::said(view::Role::ProgressBar, label="Denoising", value="Step \{step()} of \{steps}", range=(0.0, steps.to_double(), step().to_double())))
+            } else {
+              None
+            }
+          }))
+          let _ = chip.pick(fn() -> ArcRevealStatus { shown_status() }, fn(x : view::View, st : ArcRevealStatus) -> Unit {
+            let a = arc_parts::fades_in(x, ms=160.0)
+            let _ = x.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).alpha(view::Live::By(a))
+            match st {
+              RevealQueued => {
+                let _ = arc_parts::spinner(x, 14.0, fn() -> Int64 { pal(x).text_secondary })
+                let _ = line_text(x, fn() -> String { queue_label }, font, fn() -> Int64 { pal(x).foreground }, weight=500)
+              }
+              RevealGenerating => {
+                let _ = ring_meter(x, 14.0, fn() -> Double { step().to_double() / arc_parts::imax(steps, 1).to_double() }, fn() -> Int64 { pal(x).accent }, fn() -> Int64 { arc_tokens::faded(pal(x).foreground, 0.14) })
+                if size != RevealSm {
+                  let _ = line_text(x, fn() -> String { "Denoising" }, font, fn() -> Int64 { pal(x).foreground }, weight=500)
+                }
+                // (as wide as the last step's count from the first, so the pill keeps one width as it counts)
+                let _ = line_text(x, fn() -> String { "\{step()} / \{steps}" }, font, fn() -> Int64 { pal(x).text_secondary }, tabular=true).min_width(
+                  view::Live::Is(Some(arc_parts::text_w(zero_digits("\{steps} / \{steps}"), font) + 1.0)),
+                )
+              }
+              RevealDecoding => {
+                let _ = arc_parts::spinner(x, 14.0, fn() -> Int64 { pal(x).accent })
+                let _ = line_text(x, fn() -> String { "Decoding" }, font, fn() -> Int64 { pal(x).foreground }, weight=500)
+              }
+              RevealDone => {
+                let _ = arc_parts::check_mark(x, 14.0, fn() -> Int64 { pal(x).foreground }, fn() -> Double { 1.0 })
+                let _ = line_text(x, fn() -> String { if took.get() > 0.0 { fixed(took.get(), 1) + "s" } else { "Done" } }, font, fn() -> Int64 { pal(x).foreground }, weight=500, tabular=true)
+              }
+              RevealError => ()
+            }
+          }, at_once=true)
+        })
+      }
+    })
+  })
+}
+
+/// `<ImageReveal src="https://…/out.png" status_by=>{ s.get() } progress_by=>{ p.get() } />` (no status: auto mode)
+pub fn ImageReveal(
+  parent : view::View,
+  src~ : String = "",
+  alt~ : String = "Generated image",
+  status? : ArcRevealStatus,
+  status_by? : () -> ArcRevealStatus,
+  progress? : Double,
+  progress_by? : () -> Double,
+  duration~ : Double = 4600.0,
+  decode_duration~ : Double = 560.0,
+  steps~ : Int = 30,
+  aspect~ : Double = 1.0,
+  size~ : ArcRevealSize = .RevealMd,
+  show_progress~ : Bool = true,
+  queue_label~ : String = "Queued",
+  error_message~ : String = "Generation failed",
+  on_retry? : () -> Unit,
+  on_status_change~ : (ArcRevealStatus) -> Unit = fn(_s : ArcRevealStatus) -> Unit { () },
+  on_complete~ : () -> Unit = fn() -> Unit { () },
+  auto_play~ : Bool = true,
+  loop_run~ : Bool = true,
+  start_delay~ : Double = 0.0,
+  queue_duration~ : Double = 900.0,
+  hold_duration~ : Double = 2600.0,
+  seed~ : Int = 1,
+  loc~ : String = "",
+) -> view::View {
+  image_reveal_node(
+    parent,
+    src=src,
+    alt=alt,
+    status?=arc_parts::opt_getter(status, status_by),
+    progress?=arc_parts::opt_getter(progress, progress_by),
+    duration=duration,
+    decode_duration=decode_duration,
+    steps=steps,
+    aspect=aspect,
+    size=size,
+    show_progress=show_progress,
+    queue_label=queue_label,
+    error_message=error_message,
+    on_retry?=on_retry,
+    on_status_change=on_status_change,
+    on_complete=on_complete,
+    auto_play=auto_play,
+    loop_run=loop_run,
+    start_delay=start_delay,
+    queue_duration=queue_duration,
+    hold_duration=hold_duration,
+    seed=seed,
+    loc=loc,
+  )
+}

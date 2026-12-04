@@ -1,0 +1,681 @@
+// ReferralCard: one referral programme card. The ask on top ("Give $20, get $20"), the invite link in a quiet field
+// with Copy, X, LinkedIn and email share buttons, and an invite-by-email field that turns each address into a chip
+// (Enter, comma or space; Backspace in the empty field takes the last chip back; each chip has its own remove button).
+// Under a divider the funnel as three rolling numbers (invited, signed up, earned), a segmented milestone bar with the
+// reward it unlocks, and the people invited (avatar, name, address and date, and the stage as an icon and a word) in
+// a list of fixed height. Sending spins Send while the handler works (`ArcTask`; simulated without one); the
+// addresses then join the top of the list as Invited. Reaching the goal turns the bar and its line to the unlocked
+// state.
+
+import "arc_actions"
+import "arc_parts"
+import "arc_text"
+import "arc_tokens"
+import "headless"
+import "hostapi"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// Where an invited person is.
+#derive(Eq)
+pub enum ArcReferralStage {
+  Invited
+  SignedUp
+  Earned
+}
+
+/// One person invited: an id, a name ("" for none), the address, whether an avatar picture stands for them (else
+/// their initials), their stage and the day invited ("Oct 26").
+#derive(Eq)
+pub struct ArcReferral {
+  pub id : String
+  pub name : String
+  pub email : String
+  pub avatar : Bool
+  pub stage : ArcReferralStage
+  pub invited_at : String
+}
+
+/// A referral (see `ArcReferral`).
+pub fn ArcReferral::new(id : String, email : String, stage~ : ArcReferralStage = Invited, name~ : String = "", avatar~ : Bool = true, invited_at~ : String = "") -> ArcReferral {
+  ArcReferral::{ id, name, email, avatar, stage, invited_at }
+}
+
+/// The milestone: paid referrals needed, the reward in a few words, a line shown once unlocked.
+pub struct ArcReferralMilestone {
+  pub goal : Int
+  pub reward : String
+  pub detail : String
+}
+
+/// An address: `user` at `host` (spelled out, so no address sits whole in the source).
+pub fn mail(user : String, host : String) -> String {
+  user + "@" + host
+}
+
+/// The sample programme, newest first: six invited, four signed up, three earned.
+pub fn sample_referrals() -> Array[ArcReferral] {
+  [
+    ArcReferral::new("ryan", mail("ryan", "ledgerly.com"), name="Ryan Sullivan", invited_at="Oct 26"),
+    ArcReferral::new("chloe", mail("chloe", "parcel.so"), name="Chloe Nguyen", stage=SignedUp, invited_at="Oct 23"),
+    ArcReferral::new("priya", mail("priya", "hexwork.io"), name="Priya Shah", avatar=false, invited_at="Oct 21"),
+    ArcReferral::new("daniel", mail("daniel", "orbit.dev"), name="Daniel Kim", stage=Earned, invited_at="Oct 18"),
+    ArcReferral::new("sofia", mail("sofia", "lumen.studio"), name="Sofia Martinez", stage=Earned, invited_at="Oct 12"),
+    ArcReferral::new("liam", mail("liam", "fieldnote.app"), name="Liam Walsh", stage=Earned, invited_at="Oct 9"),
+  ]
+}
+
+/// The share channels.
+#derive(Eq)
+pub enum ArcShareChannel {
+  ShareX
+  ShareLinkedIn
+  ShareEmail
+}
+
+/// The URL a share on `channel` opens for `link` with `message`.
+pub fn referral_share_url(channel : ArcShareChannel, link : String, message : String) -> String {
+  let enc = fn(s : String) -> String {
+    let sb = StringBuilder::new()
+    let hex = "0123456789ABCDEF"
+    for i in 0..<s.length() {
+      let c = s.code_unit_at(i)
+      let plain = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95 || c == 126
+      if plain {
+        sb.write_byte(c as Byte)
+      } else {
+        sb.write_byte(37 as Byte)
+        sb.write_byte(hex.code_unit_at((c >> 4) & 15) as Byte)
+        sb.write_byte(hex.code_unit_at(c & 15) as Byte)
+      }
+    }
+    sb.to_string()
+  }
+  match channel {
+    ShareX => "https://x.com/intent/post?text=" + enc(message) + "&url=" + enc(link)
+    ShareLinkedIn => "https://www.linkedin.com/sharing/share-offsite/?url=" + enc(link)
+    ShareEmail => "mailto:?subject=" + enc("An invite for you") + "&body=" + enc(message + " " + link)
+  }
+}
+
+/// Whether `s` looks like an address (a name, an at sign, then a domain with a dot in it).
+fn looks_like_email(s : String) -> Bool {
+  let mut at = -1
+  let mut dot = -1
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 64 {
+      if at >= 0 {
+        return false
+      }
+      at = i
+    } else if c == 46 && at >= 0 {
+      dot = i
+    } else if c == 32 {
+      return false
+    }
+  }
+  at > 0 && dot > at + 1 && dot < s.length() - 1
+}
+
+/// `s` split at commas, spaces and new lines, the empty pieces dropped.
+fn split_addresses(s : String) -> Array[String] {
+  let out : Array[String] = []
+  let sb = StringBuilder::new()
+  let flush = fn() -> Unit {
+    let w = sb.to_string()
+    if w != "" {
+      out.push(w)
+    }
+    sb.reset()
+  }
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 44 || c == 32 || c == 10 || c == 59 {
+      flush()
+    } else {
+      sb.write_byte(c as Byte)
+    }
+  }
+  flush()
+  out
+}
+
+/// The X mark, the LinkedIn mark and the envelope, 16 pt: polylines in a 24 box.
+fn share_mark(parent : view::View, ch : ArcShareChannel, ink : () -> Int64) -> Unit {
+  match ch {
+    ShareX => { let _ = stroke_icon(parent, 16.0, [[(4.0, 4.0), (20.0, 20.0)], [(20.0, 4.0), (4.0, 20.0)]], ink, stroke=2.4) }
+    ShareLinkedIn => {
+      let _ = parent.box(fn(b : view::View) -> Unit {
+        let _ = b
+        .size(16.0, 16.0)
+        .shrink(view::Live::Is(0.0))
+        .points(view::Live::Is(false))
+        .shapes(
+          view::Live::By(fn() -> Array[paint::Shape] {
+            let c = ink()
+            let g = pal(b).surface
+            [
+              poly(round_rect_pts(1.0, 1.0, 14.0, 14.0, 2.0), c),
+              poly(round_rect_pts(3.6, 6.4, 2.2, 6.4, 0.3), g),
+              disc(4.7, 4.3, 1.3, g),
+              poly(round_rect_pts(7.4, 6.4, 2.1, 6.4, 0.3), g),
+              poly([(9.2, 8.6), (10.4, 6.6), (12.0, 6.3), (13.0, 7.0), (13.4, 8.4), (13.4, 12.8), (11.3, 12.8), (11.3, 8.9), (10.9, 8.3), (10.0, 8.4), (9.5, 9.0)], g),
+            ]
+          }),
+        )
+      })
+    }
+    ShareEmail => { let _ = icon(parent, "mail", 16.0, ink) }
+  }
+}
+
+/// A referral card in `parent` (see the file's head).
+pub fn referral_card_node(
+  parent : view::View,
+  link~ : String = "https://northwind.app/r/emma20",
+  reward~ : Int = 20,
+  currency~ : String = "$",
+  title? : String,
+  description? : String,
+  referrals? : () -> Array[ArcReferral],
+  milestone~ : ArcReferralMilestone = ArcReferralMilestone::{ goal: 5, reward: "3 months free", detail: "Applied to your next invoice" },
+  share_message~ : String = "I've been using Northwind and think you'd like it.",
+  max_invites~ : Int = 10,
+  on_copy~ : (String) -> Unit = fn(_l : String) -> Unit { () },
+  on_share? : (ArcShareChannel, String) -> Unit,
+  on_invite? : (Array[String], arc_parts::ArcTask) -> Unit,
+  on_milestone~ : (ArcReferralMilestone) -> Unit = fn(_m : ArcReferralMilestone) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let own = signals::signal(sample_referrals())
+  let people = match referrals {
+    Some(f) => f
+    None => fn() -> Array[ArcReferral] { own.get() }
+  }
+  let chips : signals::Signal[Array[String]] = signals::signal([])
+  let hint = signals::signal("Press Enter after each address")
+  let hint_tone = signals::signal(0)
+  let sending = signals::signal(false)
+  let shared : signals::Signal[Option[ArcShareChannel]] = signals::signal(None)
+  let epoch = ui::ref_new(0)
+  let field = ui::Field::new()
+  let invited = fn() -> Int { people().length() }
+  let signed = fn() -> Int {
+    let mut n = 0
+    for r in people() {
+      if r.stage != Invited {
+        n = n + 1
+      }
+    }
+    n
+  }
+  let earned_n = fn() -> Int {
+    let mut n = 0
+    for r in people() {
+      if r.stage == Earned {
+        n = n + 1
+      }
+    }
+    n
+  }
+  let unlocked = fn() -> Bool { earned_n() >= milestone.goal }
+  let told_milestone = ui::ref_new(false)
+  let add_chips = fn(text : String) -> Unit {
+    let now = chips.untracked().copy()
+    let mut bad = ""
+    for a in split_addresses(text) {
+      if !looks_like_email(a) {
+        bad = a
+      } else if now.length() >= max_invites {
+        bad = "max"
+      } else if !now.contains(a) {
+        now.push(a)
+      }
+    }
+    chips.set(now)
+    if bad == "max" {
+      hint.set("Up to \{max_invites} addresses at a time")
+      hint_tone.set(1)
+    } else if bad != "" {
+      hint.set("\"" + bad + "\" isn't an email address")
+      hint_tone.set(1)
+    } else {
+      hint.set(if now.length() > 0 { "Press Enter to send" } else { "Press Enter after each address" })
+      hint_tone.set(0)
+    }
+  }
+  let money = fn(n : Int) -> String { currency + grouped(n) }
+  parent.box(loc=loc, fn(card : view::View) -> Unit {
+    let s = arc_parts::tokens_now(card).scale
+    let _ = panel(card)
+    .pad_all(s.space_6)
+    .gap(view::Live::Is(s.space_6))
+    .fills_across(view::Live::Is(true))
+    .max_width(view::Live::Is(Some(560.0)))
+    .says(view::Live::Is(Some(view::said(view::Role::Region, label="Referrals"))))
+    card.reacts(unlocked, fn(u : Bool) -> Unit {
+      if u && !told_milestone.v {
+        told_milestone.v = true
+        on_milestone(milestone)
+      }
+    })
+    let send = fn() -> Unit {
+      let pending = field.text()
+      if pending != "" {
+        add_chips(pending)
+        field.set("")
+      }
+      let list = chips.untracked()
+      if list.length() == 0 {
+        hint.set("Add an email address first")
+        hint_tone.set(1)
+        return
+      }
+      epoch.v = epoch.v + 1
+      sending.set(true)
+      let done = fn(ok : Bool) -> Unit {
+        sending.set(false)
+        if ok {
+          if referrals is None {
+            let next : Array[ArcReferral] = []
+            for a in list {
+              next.push(ArcReferral::new(a, a, avatar=false, invited_at="Today"))
+            }
+            for r in own.untracked() {
+              next.push(r)
+            }
+            own.set(next)
+          }
+          chips.set([])
+          hint.set("Sent \{list.length()} invite" + (if list.length() == 1 { "" } else { "s" }))
+          hint_tone.set(2)
+        } else {
+          hint.set("Couldn't send the invites. Try again.")
+          hint_tone.set(1)
+        }
+      }
+      match on_invite {
+        Some(f) => f(list, arc_parts::task_for(epoch, done))
+        None => {
+          let at = epoch.v
+          let _ = card.at_moment(card.cause_at() + 700.0, fn() -> Unit { if epoch.v == at { done(true) } })
+        }
+      }
+    }
+    // The ask.
+    let _ = card.box(fn(head : view::View) -> Unit {
+      let _ = head.gap(view::Live::Is(s.space_1))
+      let t = line_text(head, fn() -> String {
+        match title {
+          Some(x) => x
+          None => "Give " + money(reward) + ", get " + money(reward)
+        }
+      }, s.text_lg, fn() -> Int64 { pal(head).foreground }, weight=500, line=24.0)
+      let _ = t.says(view::Live::Is(Some(view::said(view::Role::Heading))))
+      let _ = head.box(fn(d : view::View) -> Unit {
+        let _ = d.max_width(view::Live::Is(Some(377.0)))
+        let _ = para(d, fn() -> String {
+          match description {
+            Some(x) => x
+            None => "Friends get " + money(reward) + " off their first month. You get " + money(reward) + " in credit for each friend who subscribes."
+          }
+        }, s.text_sm, fn() -> Int64 { pal(d).text_secondary }, line=20.0)
+      })
+    })
+    // Link, share, invite.
+    let _ = card.box(fn(acts : view::View) -> Unit {
+      let _ = acts.gap(view::Live::Is(s.space_3))
+      let _ = acts.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(s.space_2))
+        let _ = row.box(fn(lf : view::View) -> Unit {
+          let _ = field_box(lf, s.control_md, muted=true)
+          .grow(view::Live::Is(1.0))
+          .shrink(view::Live::Is(1.0))
+          .min_width(view::Live::Is(Some(0.0)))
+          .gap(view::Live::Is(s.space_2))
+          .padding(view::Live::Is((s.space_4, 0.0, 3.0, 0.0)))
+          let cut = {
+            let mut k = -1
+            for i in 0..<link.length() {
+              if link.code_unit_at(i) == 47 {
+                k = i
+              }
+            }
+            k + 1
+          }
+          let start = if link.starts_with("https://") { 8 } else if link.starts_with("http://") { 7 } else { 0 }
+          let base = link.view(start, cut).to_string()
+          let code = link.view(cut, link.length()).to_string()
+          let _ = lf.box(fn(txt : view::View) -> Unit {
+            let _ = txt.row(view::Live::Is(true)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+            let _ = line_text(txt, fn() -> String { base }, s.text_sm, fn() -> Int64 { pal(txt).text_muted })
+            let _ = line_text(txt, fn() -> String { code }, s.text_sm, fn() -> Int64 { pal(txt).foreground }, cut=true)
+          })
+          let _ = arc_actions::copy_button_node(lf, fn() -> String { link }, label=fn() -> String { "Copy" }, variant=arc_actions::ArcCopyVariant::Plain, on_copied=fn() -> Unit {
+            on_copy(link)
+          })
+        })
+        for ch in [ShareX, ShareLinkedIn, ShareEmail] {
+          let c = ch
+          let name = match c {
+            ShareX => "Post on X"
+            ShareLinkedIn => "Share on LinkedIn"
+            ShareEmail => "Share by email"
+          }
+          let _ = headless::button(row, fn() -> String { name }, fn(_v : view::View) -> Unit {
+            let url = referral_share_url(c, link, share_message)
+            match on_share {
+              Some(f) => f(c, url)
+              None => shared.set(Some(c))
+            }
+          }, fn(b : view::View, hb : headless::Button) -> Unit {
+            let r = fn() -> Double { arc_tokens::tokens(b).scale.radius_control }
+            arc_parts::press_scale(b, fn() -> Bool { true }, deeper=true)
+            let _ = b
+            .size(s.control_md, s.control_md)
+            .center()
+            .shrink(view::Live::Is(0.0))
+            .radius(view::Live::By(r))
+            .ground(view::Live::By(fn() -> Int64 { if hb.hovered() { pal(b).surface_muted } else { pal(b).surface } }))
+            .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(b).border) }))
+            let done = fn() -> Bool { shared.get() == Some(c) }
+            let _ = b.pick(done, fn(slot : view::View, d : Bool) -> Unit {
+              let a = arc_parts::fades_in(slot, ms=160.0)
+              let _ = slot.alpha(view::Live::By(a))
+              if d {
+                let _ = arc_parts::check_mark(slot, 16.0, fn() -> Int64 { pal(slot).success }, fn() -> Double { 1.0 })
+              } else {
+                share_mark(slot, c, fn() -> Int64 { pal(slot).foreground })
+              }
+            }, at_once=true)
+            arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, r)
+          })
+        }
+      })
+      let _ = acts.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(s.space_2))
+        let _ = row.box(fn(cf : view::View) -> Unit {
+          let _ = field_box(cf, s.control_md, invalid=fn() -> Bool { hint_tone.get() == 1 })
+          .grow(view::Live::Is(1.0))
+          .shrink(view::Live::Is(1.0))
+          .min_width(view::Live::Is(Some(0.0)))
+          .gap(view::Live::Is(s.space_1))
+          .padding(view::Live::Is((s.space_1 * 2.0, 0.0, s.space_1, 0.0)))
+          .clips(view::Live::Is(true))
+          let _ = cf.each_of(fn() -> Array[String] { chips.get() }, fn(chip : view::View, a : String) -> Unit {
+            let _ = chip
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(2.0))
+            .height(view::Live::Is(Some(28.0)))
+            .shrink(view::Live::Is(0.0))
+            .padding(view::Live::Is((s.space_3, 0.0, 3.0, 0.0)))
+            .radius(view::Live::Is(14.0))
+            .ground(view::Live::By(fn() -> Int64 { pal(chip).surface_muted }))
+            .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(chip).border_subtle) }))
+            let _ = line_text(chip, fn() -> String { a }, s.text_sm, fn() -> Int64 { pal(chip).foreground }, cut=true).max_width(view::Live::Is(Some(200.0)))
+            let _ = icon_button(chip, fn() -> String { "Remove " + a }, fn(face : view::View, ink : () -> Int64) -> Unit {
+              let _ = icon(face, "close", 12.0, ink)
+            }, fn() -> Unit {
+              let left : Array[String] = []
+              for x in chips.untracked() {
+                if x != a {
+                  left.push(x)
+                }
+              }
+              chips.set(left)
+            }, size=22.0, disabled=fn() -> Bool { sending.get() })
+          })
+          let f = line_field(cf, field, if chips.untracked().length() > 0 { "" } else { "Invite by email" }, s.text_sm, edited=fn(t : String) -> Unit {
+            let n = t.length()
+            if n > 0 {
+              let last = t.code_unit_at(n - 1)
+              if last == 44 || last == 32 || last == 59 || last == 10 {
+                add_chips(t)
+                field.set("")
+              }
+            }
+          }, submitted=fn(t : String) -> Unit {
+            if t == "" {
+              send()
+            } else {
+              add_chips(t)
+              field.set("")
+            }
+          }, label="Invite by email")
+          let _ = f.padding(view::Live::Is((s.space_2, 0.0, s.space_2, 0.0))).min_width(view::Live::Is(Some(120.0)))
+          let _ = cf.on_key_first(fn(k : view::Key) -> Bool {
+            if k.code == ui::key_code_backspace && k.mods == 0 && field.text() == "" && chips.untracked().length() > 0 && signals::untracked(fn() -> Bool { arc_parts::focus_in(cf) }) {
+              let c = chips.untracked()
+              let left : Array[String] = []
+              for i in 0..<(c.length() - 1) {
+                left.push(c[i])
+              }
+              chips.set(left)
+              true
+            } else {
+              false
+            }
+          })
+        })
+        let _ = row.box(fn(sb : view::View) -> Unit {
+          let _ = sb.min_width(view::Live::Is(Some(84.0))).row(view::Live::Is(true))
+          let _ = action(sb, fn() -> String { "Send" }, send, busy=fn() -> Bool { sending.get() }, fill=true)
+        })
+      })
+      let _ = acts.box(fn(h : view::View) -> Unit {
+        let _ = h
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(6.0))
+        .height(view::Live::Is(Some(20.0)))
+        .padding(view::Live::Is((s.space_1, 0.0, 0.0, 0.0)))
+        .margin(view::Live::Is((0.0, -s.space_1, 0.0, 0.0)))
+        .alpha(view::Live::By(arc_parts::arrives(h, fn() -> String { hint.get() })))
+        let _ = h.pick(fn() -> Int { hint_tone.get() }, fn(ic : view::View, tn : Int) -> Unit {
+          if tn == 1 {
+            let _ = icon(ic, "alert-circle", 14.0, fn() -> Int64 { pal(ic).danger })
+          } else if tn == 2 {
+            let _ = arc_parts::check_mark(ic, 14.0, fn() -> Int64 { pal(ic).success }, fn() -> Double { 1.0 })
+          }
+        }, at_once=true)
+        let _ = line_text(h, fn() -> String { hint.get() }, s.text_xs, fn() -> Int64 {
+          let p = pal(h)
+          match hint_tone.get() {
+            1 => p.danger
+            2 => p.text_secondary
+            _ => p.text_muted
+          }
+        }, cut=true)
+      })
+    })
+    // Progress: the funnel, the milestone, the people.
+    let _ = card.box(fn(prog : view::View) -> Unit {
+      let _ = prog.gap(view::Live::Is(s.space_4)).padding(view::Live::Is((0.0, s.space_6, 0.0, 0.0)))
+      rule(prog, fn() -> Int64 { pal(prog).border_subtle })
+      let _ = prog.box(fn(stats : view::View) -> Unit {
+        let _ = stats.row(view::Live::Is(true)).gap(view::Live::Is(s.space_4))
+        let stat = fn(label : String, value : () -> String, n : () -> Double) -> Unit {
+          let _ = stats.box(fn(st : view::View) -> Unit {
+            let _ = st.gap(view::Live::Is(2.0)).grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+            let _ = line_text(st, fn() -> String { label }, s.text_xs, fn() -> Int64 { pal(st).text_muted }, line=16.0)
+            let _ = st.box(fn(num : view::View) -> Unit {
+              let _ = num.row(view::Live::Is(true)).height(view::Live::Is(Some(24.0)))
+              let _ = arc_text::slot_text_node(num, value, numeric=true, number=n, duration_ms=600.0, size=s.text_lg)
+            })
+          })
+        }
+        stat("Invited", fn() -> String { invited().to_string() }, fn() -> Double { invited().to_double() })
+        stat("Signed up", fn() -> String { signed().to_string() }, fn() -> Double { signed().to_double() })
+        stat("Earned", fn() -> String { money(earned_n() * reward) }, fn() -> Double { (earned_n() * reward).to_double() })
+      })
+      let _ = prog.box(fn(ms : view::View) -> Unit {
+        let _ = ms.gap(view::Live::Is(s.space_2))
+        let _ = ms.box(fn(head : view::View) -> Unit {
+          let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(s.space_3))
+          let a = arc_parts::arrives(head, fn() -> String { if unlocked() { "u" } else { earned_n().to_string() } })
+          let _ = head.box(fn(txt : view::View) -> Unit {
+            let _ = txt
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Start)))
+            .gap(view::Live::Is(s.space_2))
+            .grow(view::Live::Is(1.0))
+            .shrink(view::Live::Is(1.0))
+            .min_width(view::Live::Is(Some(0.0)))
+            .alpha(view::Live::By(a))
+            let _ = txt.box(fn(ic : view::View) -> Unit {
+              let _ = ic.height(view::Live::Is(Some(20.0))).center()
+              let _ = stroke_icon(ic, 16.0, gift_paths, fn() -> Int64 { if unlocked() { pal(ic).success } else { pal(ic).text_secondary } }, stroke=1.75)
+            })
+            let _ = para(txt, fn() -> String {
+              if unlocked() {
+                milestone.reward + " unlocked. " + milestone.detail
+              } else {
+                let left = milestone.goal - earned_n()
+                "\{left} more paid referral" + (if left == 1 { "" } else { "s" }) + " to unlock " + milestone.reward
+              }
+            }, s.text_sm, fn() -> Int64 { pal(txt).text_secondary }, line=20.0)
+          })
+          let _ = line_text(head, fn() -> String {
+            let e = earned_n()
+            "\{if e > milestone.goal { milestone.goal } else { e }} of \{milestone.goal}"
+          }, s.text_sm, fn() -> Int64 { pal(head).text_muted }, tabular=true, line=20.0)
+        })
+        let _ = ms.box(fn(segs : view::View) -> Unit {
+          let n = if milestone.goal > 12 { 12 } else if milestone.goal < 1 { 1 } else { milestone.goal }
+          let _ = segs.row(view::Live::Is(true)).gap(view::Live::Is(s.space_1)).points(view::Live::Is(false))
+          let _ = segs.says(
+            view::Live::By(fn() -> Option[view::Said] {
+              Some(view::said(view::Role::ProgressBar, label="Milestone", value="\{earned_n()} of \{milestone.goal} paid referrals", range=(0.0, milestone.goal.to_double(), earned_n().to_double())))
+            }),
+          )
+          for i in 0..<n {
+            let k = i
+            let _ = segs.box(fn(seg : view::View) -> Unit {
+              let lit = arc_parts::eases_to(seg, fn() -> Bool { earned_n() * n / milestone.goal > k }, ms=240.0)
+              let _ = seg
+              .height(view::Live::Is(Some(6.0)))
+              .grow(view::Live::Is(1.0))
+              .basis(view::Live::Is(Some(0.0)))
+              .radius(view::Live::Is(3.0))
+              .ground(view::Live::By(fn() -> Int64 {
+                let p = pal(seg)
+                ui::blend(p.surface_muted, if unlocked() { p.success } else { p.accent }, lit())
+              }))
+              .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::faded(pal(seg).border_subtle, 1.0 - lit())) }))
+            })
+          }
+        })
+      })
+      // The people, in a list of fixed height (three and a half rows).
+      let _ = prog.box(fn(lst : view::View) -> Unit {
+        let _ = lst.height(view::Live::Is(Some(52.0 * 3.5))).says(view::Live::Is(Some(view::said(view::Role::Group, label="People invited"))))
+        rule(lst, fn() -> Int64 { pal(lst).border_subtle })
+        let _ = ui::scroll_box(lst, bar=true, fn(body : view::View) -> Unit {
+          let _ = body.each(people, fn(x : ArcReferral) -> String { x.id }, fn(row : view::View, rs : signals::Signal[ArcReferral]) -> Unit {
+            let r = rs.untracked()
+            let first = fn() -> Bool {
+              let ps = people()
+              ps.length() > 0 && ps[0].id == r.id
+            }
+            let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(s.space_3)).height(view::Live::Is(Some(52.0)))
+            let _ = row.box(fn(line : view::View) -> Unit {
+              let _ = line
+              .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+              .height(view::Live::Is(Some(1.0)))
+              .points(view::Live::Is(false))
+              .ground(view::Live::By(fn() -> Int64 { if first() { 0L } else { pal(line).border_subtle } }))
+            })
+            let _ = avatar(row, if r.name == "" { r.email } else { r.name }, r.email, 28.0, initials_only=!r.avatar)
+            let _ = row.box(fn(who : view::View) -> Unit {
+              let _ = who.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let _ = line_text(who, fn() -> String { if r.name == "" { r.email } else { r.name } }, s.text_sm, fn() -> Int64 { pal(who).foreground }, weight=500, cut=true, line=20.0)
+              let _ = who.box(fn(meta : view::View) -> Unit {
+                let _ = meta.row(view::Live::Is(true)).gap(view::Live::Is(4.0))
+                if r.name != "" {
+                  let _ = line_text(meta, fn() -> String { r.email }, s.text_xs, fn() -> Int64 { pal(meta).text_muted }, cut=true, line=16.0)
+                  let _ = line_text(meta, fn() -> String { "·" }, s.text_xs, fn() -> Int64 { pal(meta).text_muted }, line=16.0)
+                }
+                let _ = line_text(meta, fn() -> String { r.invited_at }, s.text_xs, fn() -> Int64 { pal(meta).text_muted }, line=16.0)
+              })
+            })
+            let _ = row.box(fn(st : view::View) -> Unit {
+              let _ = st.width(view::Live::Is(Some(104.0))).shrink(view::Live::Is(0.0)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+              let _ = st.box(fn(g : view::View) -> Unit { let _ = g.grow(view::Live::Is(1.0)) })
+              let ink = fn() -> Int64 {
+                let p = pal(st)
+                match r.stage {
+                  Invited => p.text_muted
+                  SignedUp => p.text_secondary
+                  Earned => p.foreground
+                }
+              }
+              match r.stage {
+                Invited => { let _ = icon(st, "mail", 16.0, ink) }
+                SignedUp => { let _ = icon(st, "user-plus", 16.0, ink) }
+                Earned => { let _ = icon(st, "check-circle", 16.0, fn() -> Int64 { pal(st).success }) }
+              }
+              let _ = line_text(st, fn() -> String {
+                match r.stage {
+                  Invited => "Invited"
+                  SignedUp => "Signed up"
+                  Earned => "Earned " + money(reward)
+                }
+              }, s.text_sm, ink)
+            })
+          })
+        })
+      })
+    })
+  })
+}
+
+/// The gift mark (a box with a bow), polylines in a 24 box.
+let gift_paths : Array[Array[(Double, Double)]] = [
+  [(3.0, 8.0), (21.0, 8.0), (21.0, 12.0), (3.0, 12.0), (3.0, 8.0)],
+  [(5.0, 12.0), (5.0, 21.0), (19.0, 21.0), (19.0, 12.0)],
+  [(12.0, 8.0), (12.0, 21.0)],
+  [(12.0, 8.0), (9.5, 7.6), (7.6, 6.4), (7.2, 4.6), (8.4, 3.4), (10.2, 3.6), (11.4, 5.4), (12.0, 8.0)],
+  [(12.0, 8.0), (14.5, 7.6), (16.4, 6.4), (16.8, 4.6), (15.6, 3.4), (13.8, 3.6), (12.6, 5.4), (12.0, 8.0)],
+]
+
+/// `<ReferralCard link="https://northwind.app/r/emma20" reward={20} on_invite={fn(emails, task) { ... }} />`
+pub fn ReferralCard(
+  parent : view::View,
+  link~ : String = "https://northwind.app/r/emma20",
+  reward~ : Int = 20,
+  currency~ : String = "$",
+  title? : String,
+  description? : String,
+  referrals? : Array[ArcReferral],
+  referrals_by? : () -> Array[ArcReferral],
+  milestone~ : ArcReferralMilestone = ArcReferralMilestone::{ goal: 5, reward: "3 months free", detail: "Applied to your next invoice" },
+  share_message~ : String = "I've been using Northwind and think you'd like it.",
+  max_invites~ : Int = 10,
+  on_copy~ : (String) -> Unit = fn(_l : String) -> Unit { () },
+  on_share? : (ArcShareChannel, String) -> Unit,
+  on_invite? : (Array[String], arc_parts::ArcTask) -> Unit,
+  on_milestone~ : (ArcReferralMilestone) -> Unit = fn(_m : ArcReferralMilestone) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  referral_card_node(
+    parent,
+    link=link,
+    reward=reward,
+    currency=currency,
+    title?=title,
+    description?=description,
+    referrals?=arc_parts::opt_getter(referrals, referrals_by),
+    milestone=milestone,
+    share_message=share_message,
+    max_invites=max_invites,
+    on_copy=on_copy,
+    on_share?=on_share,
+    on_invite?=on_invite,
+    on_milestone=on_milestone,
+    loc=loc,
+  )
+}

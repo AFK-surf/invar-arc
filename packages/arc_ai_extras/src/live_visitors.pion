@@ -1,0 +1,579 @@
+// LiveVisitors: a realtime visitors card. A live status (a dot that pulses while live, beside Live, Paused, Connecting
+// or Reconnecting), a count that rolls digit by digit, a dotted world map where new arrivals ping in with a ring and
+// fade, the top pages right now with bars scaled to the busiest, and a ticker of signups and upgrades with country
+// flags. With no `count` it plays a simulated stream (a new arrival every 600 ms, a conversion every 2.4 s, drifting
+// page counts); paused, it holds the last snapshot and nothing reads the clock.
+
+import "arc_parts"
+import "arc_text"
+import "arc_tokens"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// A page with people on it.
+#derive(Eq)
+pub struct ArcLivePage {
+  pub path : String
+  pub visitors : Int
+}
+
+/// A recent arrival on the map: an id, where (latitude, longitude), and whether it was an event (a stronger ring).
+#derive(Eq)
+pub struct ArcLivePing {
+  pub id : String
+  pub lat : Double
+  pub lon : Double
+  pub event : Bool
+}
+
+/// A recent conversion: id, what happened, the city and its country (ISO alpha-2) and how long ago (seconds).
+#derive(Eq)
+pub struct ArcLiveEvent {
+  pub id : String
+  pub label : String
+  pub city : String
+  pub country : String
+  pub ago : Int
+}
+
+/// The stream's state.
+#derive(Eq)
+pub enum ArcLiveConnection {
+  Live
+  Connecting
+  Reconnecting
+}
+
+/// The cities the simulated stream draws from: name, country, latitude, longitude.
+let sim_cities : Array[(String, String, Double, Double)] = [
+  ("Berlin", "DE", 52.5, 13.4), ("San Francisco", "US", 37.8, -122.4), ("Tokyo", "JP", 35.7, 139.7), ("London", "GB", 51.5, -0.1),
+  ("New York", "US", 40.7, -74.0), ("Paris", "FR", 48.9, 2.35), ("Amsterdam", "NL", 52.4, 4.9), ("Stockholm", "SE", 59.3, 18.1),
+  ("Zurich", "CH", 47.4, 8.5), ("Mumbai", "IN", 19.1, 72.9), ("São Paulo", "BR", -23.6, -46.6), ("Austin", "US", 30.3, -97.7),
+]
+
+/// The dotted land the map draws (one character a dot: '#' land), 96 columns by 36 rows over the map's box.
+let world_rows : Array[String] = [
+  ".............#######..........##########.....................##......#######....................",
+  "..###..............##...##.....#########............##..........##########################......",
+  "############################...#####.............##############################################.",
+  "#####################...####....##..............###.##########################################..",
+  ".###...#############....####...................####..###################################.#......",
+  ".#.......#############..#####...............#...##.################################.....##......",
+  "..........####################.............###.#####################################............",
+  "............#################................#######################################............",
+  "............################.................#########..###.#######################.............",
+  "............##############.................###...#.##.##.##.#####################...............",
+  "............#############..................##......#.######.##################..#...............",
+  ".............###########....................#####......#######################...###............",
+  "..............#########....................####################################.................",
+  "................###....#..................#############.###.###################.................",
+  "................###......................#####################...#############..................",
+  ".................##..#...##..............###############.#####....###..####.....................",
+  "....................##...................###############.###......##....###.....................",
+  "......................#..................################.........##......##....................",
+  ".......................######.............#################.....................................",
+  "........................#######............#...############..............#...#..................",
+  "........................########................##########..................##.#................",
+  "........................#########...............#########................#..###...##............",
+  ".......................#############.............#######...........................###..........",
+  "........................############.............########.............................#.........",
+  ".........................##########..............########........................##.#...........",
+  "..........................#########..............#######..#....................#######..........",
+  "..........................#########..............######...#...................########..........",
+  "..........................#######.................#####...#..................##########.........",
+  "..........................######..................#####......................###########........",
+  "..........................#####....................###.......................####.#####.........",
+  "..........................####.....................................................####.........",
+  ".........................####................................................................#..",
+  ".........................###....................................................................",
+  ".........................##................................................................#....",
+  ".........................##.....................................................................",
+  "................................................................................................",
+]
+
+/// Where a place sits on the map, as shares of its width and height.
+fn map_at(lat : Double, lon : Double) -> (Double, Double) {
+  let x = (613.5 + lon * 2.774 - 148.0) / 960.0
+  let y = (398.0 - (lat - 37.8) * 2.92 - 286.0) / 345.6
+  (x, y)
+}
+
+/// The flag of `country` 16 x 12 as rectangles and shapes (a muted swatch for a country without one).
+fn flag_node(parent : view::View, country : String) -> Unit {
+  let _ = parent.box(fn(f : view::View) -> Unit {
+    let _ = f
+    .size(16.0, 12.0)
+    .shrink(view::Live::Is(0.0))
+    .radius(view::Live::Is(2.0))
+    .clips(view::Live::Is(true))
+    .points(view::Live::Is(false))
+    .ground(view::Live::By(fn() -> Int64 { pal(f).surface_muted }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::faded(pal(f).foreground, 0.14)) }))
+    let stripes = fn(cs : Array[Int64], across : Bool) -> Array[paint::Rect] {
+      let out : Array[paint::Rect] = []
+      let n = cs.length().to_double()
+      for i in 0..<cs.length() {
+        let k = i.to_double()
+        out.push(if across { paint::rect(16.0 * k / n, 0.0, 16.0 / n + 0.2, 12.0, color=cs[i]) } else { paint::rect(0.0, 12.0 * k / n, 16.0, 12.0 / n + 0.2, color=cs[i]) })
+      }
+      out
+    }
+    let _ = f.rects(view::Live::By(fn() -> Array[paint::Rect] {
+      match country {
+        "DE" => stripes([0x000000FFL, 0xDD0000FFL, 0xFFCE00FFL], false)
+        "FR" => stripes([0x0055A4FFL, 0xFFFFFFFFL, 0xEF4135FFL], true)
+        "NL" => stripes([0xAE1C28FFL, 0xFFFFFFFFL, 0x21468BFFL], false)
+        "IN" => stripes([0xFF9933FFL, 0xFFFFFFFFL, 0x138808FFL], false)
+        "JP" => [paint::rect(0.0, 0.0, 16.0, 12.0, color=0xFFFFFFFFL)]
+        "CH" => [paint::rect(0.0, 0.0, 16.0, 12.0, color=0xDA291CFFL), paint::rect(6.8, 2.5, 2.4, 7.0, color=0xFFFFFFFFL), paint::rect(4.5, 4.8, 7.0, 2.4, color=0xFFFFFFFFL)]
+        "SE" => [paint::rect(0.0, 0.0, 16.0, 12.0, color=0x006AA7FFL), paint::rect(5.0, 0.0, 2.2, 12.0, color=0xFECC00FFL), paint::rect(0.0, 4.9, 16.0, 2.2, color=0xFECC00FFL)]
+        "BR" => [paint::rect(0.0, 0.0, 16.0, 12.0, color=0x009739FFL)]
+        "US" => {
+          let out : Array[paint::Rect] = []
+          for i in 0..<7 {
+            out.push(paint::rect(0.0, i.to_double() * 12.0 / 7.0, 16.0, 12.0 / 13.0 + 0.1, color=0xB22234FFL))
+            out.push(paint::rect(0.0, i.to_double() * 12.0 / 7.0 + 12.0 / 13.0, 16.0, 12.0 / 13.0 + 0.1, color=0xFFFFFFFFL))
+          }
+          out.push(paint::rect(0.0, 0.0, 7.0, 6.5, color=0x3C3B6EFFL))
+          out
+        }
+        "GB" => [paint::rect(0.0, 0.0, 16.0, 12.0, color=0x012169FFL), paint::rect(6.4, 0.0, 3.2, 12.0, color=0xFFFFFFFFL), paint::rect(0.0, 4.4, 16.0, 3.2, color=0xFFFFFFFFL), paint::rect(7.1, 0.0, 1.8, 12.0, color=0xC8102EFFL), paint::rect(0.0, 5.1, 16.0, 1.8, color=0xC8102EFFL)]
+        _ => []
+      }
+    }))
+    let _ = f.lines(view::Live::By(fn() -> Array[paint::Line] {
+      if country == "GB" {
+        [paint::line([(0.0, 0.0), (16.0, 12.0)], width=2.0, color=0xFFFFFFFFL), paint::line([(16.0, 0.0), (0.0, 12.0)], width=2.0, color=0xFFFFFFFFL)]
+      } else {
+        []
+      }
+    }))
+    let _ = f.shapes(view::Live::By(fn() -> Array[paint::Shape] {
+      match country {
+        "JP" => [disc(8.0, 6.0, 3.4, 0xBC002DFFL)]
+        "BR" => [poly([(8.0, 1.6), (14.4, 6.0), (8.0, 10.4), (1.6, 6.0)], 0xFEDD00FFL), disc(8.0, 6.0, 2.6, 0x012169FFL)]
+        _ => []
+      }
+    }))
+  })
+}
+
+/// "now", "17s", "1m".
+fn ago_text(s : Int) -> String {
+  if s < 5 { "now" } else if s < 60 { "\{s}s" } else { "\{s / 60}m" }
+}
+
+/// A live visitors card in `parent` (see the file's head).
+pub fn live_visitors_node(
+  parent : view::View,
+  count? : () -> Int,
+  pages~ : () -> Array[ArcLivePage] = fn() -> Array[ArcLivePage] { [] },
+  visitors~ : () -> Array[ArcLivePing] = fn() -> Array[ArcLivePing] { [] },
+  events~ : () -> Array[ArcLiveEvent] = fn() -> Array[ArcLiveEvent] { [] },
+  connection~ : () -> ArcLiveConnection = fn() -> ArcLiveConnection { Live },
+  paused? : () -> Bool,
+  default_paused~ : Bool = false,
+  on_paused_change~ : (Bool) -> Unit = fn(_p : Bool) -> Unit { () },
+  hide_pause~ : Bool = false,
+  label~ : (Int) -> String = fn(n : Int) -> String { if n == 1 { "person on the site now" } else { "people on the site now" } },
+  max_pages~ : Int = 4,
+  max_events~ : Int = 4,
+  title~ : String = "Live visitors",
+  loc~ : String = "",
+) -> view::View {
+  let (is_paused, set_paused) = arc_parts::owned_state(paused, default_paused, on_paused_change)
+  let simulated = count is None
+  // The simulated stream.
+  let sim_count = signals::signal(128)
+  let sim_pages = signals::signal([
+    ArcLivePage::{ path: "/pricing", visitors: 31 },
+    ArcLivePage::{ path: "/docs/quickstart", visitors: 25 },
+    ArcLivePage::{ path: "/", visitors: 18 },
+    ArcLivePage::{ path: "/changelog", visitors: 12 },
+    ArcLivePage::{ path: "/blog/launch-week", visitors: 9 },
+  ])
+  let sim_pings : signals::Signal[Array[ArcLivePing]] = signals::signal([
+    ArcLivePing::{ id: "p1", lat: 37.8, lon: -122.4, event: false },
+    ArcLivePing::{ id: "p2", lat: 30.3, lon: -97.7, event: false },
+    ArcLivePing::{ id: "p3", lat: 40.7, lon: -74.0, event: false },
+    ArcLivePing::{ id: "p4", lat: 51.5, lon: -0.1, event: false },
+    ArcLivePing::{ id: "p5", lat: 52.5, lon: 13.4, event: true },
+    ArcLivePing::{ id: "p6", lat: 35.7, lon: 139.7, event: false },
+    ArcLivePing::{ id: "p7", lat: 19.1, lon: 72.9, event: false },
+  ])
+  let sim_events = signals::signal([
+    ArcLiveEvent::{ id: "e1", label: "Signed up", city: "Berlin", country: "DE", ago: 0 },
+    ArcLiveEvent::{ id: "e2", label: "Upgraded to Pro", city: "San Francisco", country: "US", ago: 17 },
+    ArcLiveEvent::{ id: "e3", label: "Signed up", city: "Tokyo", country: "JP", ago: 39 },
+    ArcLiveEvent::{ id: "e4", label: "Signed up", city: "London", country: "GB", ago: 64 },
+  ])
+  let seq = ui::ref_new(8)
+  let the_count = fn() -> Int {
+    match count {
+      Some(f) => f()
+      None => sim_count.get()
+    }
+  }
+  let the_pages = fn() -> Array[ArcLivePage] {
+    let ps = if simulated { sim_pages.get() } else { pages() }
+    // Busiest first (a stable insertion sort: few pages).
+    let sorted : Array[ArcLivePage] = []
+    for p in ps {
+      let mut at = sorted.length()
+      while at > 0 && sorted[at - 1].visitors < p.visitors {
+        at = at - 1
+      }
+      sorted.push(p)
+      let mut i = sorted.length() - 1
+      while i > at {
+        sorted[i] = sorted[i - 1]
+        i = i - 1
+      }
+      sorted[at] = p
+    }
+    let out : Array[ArcLivePage] = []
+    for i in 0..<sorted.length() {
+      if i < max_pages {
+        out.push(sorted[i])
+      }
+    }
+    out
+  }
+  let the_pings = fn() -> Array[ArcLivePing] { if simulated { sim_pings.get() } else { visitors() } }
+  let the_events = fn() -> Array[ArcLiveEvent] {
+    let es = if simulated { sim_events.get() } else { events() }
+    let out : Array[ArcLiveEvent] = []
+    for i in 0..<es.length() {
+      if i < max_events {
+        out.push(es[i])
+      }
+    }
+    out
+  }
+  let live = fn() -> Bool { !is_paused() && connection() == Live }
+  parent.box(loc=loc, fn(card : view::View) -> Unit {
+    let s = arc_parts::tokens_now(card).scale
+    let _ = panel(card).fills_across(view::Live::Is(true)).max_width(view::Live::Is(Some(640.0)))
+    let _ = card.says(view::Live::By(fn() -> Option[view::Said] {
+      Some(view::said(view::Role::Region, label=title, description="\{the_count()} " + label(the_count())))
+    }))
+    // The simulation: one step every 600 ms while live (nothing scheduled while paused).
+    if simulated {
+      let stop : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+      let next : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+      let tick = fn() -> Unit {
+        seq.v = seq.v + 1
+        let n = seq.v
+        let c = sim_cities[(n * 7) % sim_cities.length()]
+        let pings = sim_pings.untracked()
+        let kept : Array[ArcLivePing] = []
+        let from = if pings.length() >= 8 { 1 } else { 0 }
+        for i in from..<pings.length() {
+          kept.push(pings[i])
+        }
+        kept.push(ArcLivePing::{ id: "p\{n}", lat: c.2 + ((n * 13) % 5).to_double() - 2.0, lon: c.3 + ((n * 17) % 7).to_double() - 3.0, event: n % 4 == 0 })
+        sim_pings.set(kept)
+        let drift = [1, -1, 2, 0, -2, 1, 0, -1]
+        sim_count.set(arc_parts::imax(90, sim_count.untracked() + drift[n % drift.length()]))
+        let ps = sim_pages.untracked().copy()
+        let k = n % ps.length()
+        ps[k] = ArcLivePage::{ ..ps[k], visitors: arc_parts::imax(3, ps[k].visitors + drift[(n * 3) % drift.length()]) }
+        sim_pages.set(ps)
+        let es = sim_events.untracked()
+        let aged : Array[ArcLiveEvent] = []
+        for e in es {
+          aged.push(ArcLiveEvent::{ ..e, ago: e.ago + 1 })
+        }
+        if n % 4 == 0 {
+          let ev = ArcLiveEvent::{ id: "e\{n}", label: if n % 8 == 0 { "Upgraded to Pro" } else { "Signed up" }, city: c.0, country: c.1, ago: 0 }
+          let out = [ev]
+          for i in 0..<aged.length() {
+            if i < 5 {
+              out.push(aged[i])
+            }
+          }
+          sim_events.set(out)
+        } else {
+          sim_events.set(aged)
+        }
+        (next.v)()
+      }
+      next.v = fn() -> Unit {
+        (stop.v)()
+        stop.v = card.at_moment(card.cause_at() + 600.0, tick)
+      }
+      let _ = card.owns(fn() -> Unit { (stop.v)() })
+      card.reacts(live, fn(on : Bool) -> Unit {
+        if on {
+          (next.v)()
+        } else {
+          (stop.v)()
+          stop.v = fn() -> Unit { () }
+        }
+      })
+    }
+    // Head: status, count and the pause button.
+    let _ = card.box(fn(hd : view::View) -> Unit {
+      let _ = hd.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(16.0)).padding(view::Live::Is((20.0, 20.0, 20.0, 0.0)))
+      let _ = hd.box(fn(tx : view::View) -> Unit {
+        let _ = tx.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = tx.box(fn(st : view::View) -> Unit {
+          let _ = st.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).height(view::Live::Is(Some(20.0)))
+          let _ = st.box(fn(dot : view::View) -> Unit {
+            let ink = fn() -> Int64 {
+              let p = pal(dot)
+              if is_paused() || connection() == Connecting { p.text_muted } else if connection() == Reconnecting { p.warning } else { p.success }
+            }
+            let _ = dot.size(8.0, 8.0).shrink(view::Live::Is(0.0)).radius(view::Live::Is(4.0)).ground(view::Live::By(ink))
+            // The pulse: only while live and motion is not reduced.
+            let _ = dot.show(fn() -> Bool { live() && !reduced_of(dot) }, fn(pl : view::View) -> Unit {
+              let k = fn() -> Double { pl.cycle(1600.0) }
+              let _ = pl
+              .over(view::Live::Is(true))
+              .points(view::Live::Is(false))
+              .radius(view::Live::Is(4.0))
+              .ground(view::Live::By(ink))
+              .scale(view::Live::By(fn() -> Double { 1.0 + 1.4 * k() }))
+              .alpha(view::Live::By(fn() -> Double { 0.5 * (1.0 - k()) }))
+            })
+          })
+          let _ = line_text(st, fn() -> String {
+            if is_paused() {
+              "Paused"
+            } else {
+              match connection() {
+                Live => "Live"
+                Connecting => "Connecting"
+                Reconnecting => "Reconnecting"
+              }
+            }
+          }, s.text_sm, fn() -> Int64 { pal(st).text_secondary }, line=20.0)
+        })
+        let _ = tx.box(fn(cr : view::View) -> Unit {
+          let _ = cr.row(view::Live::Is(true)).lines_up_baseline(view::Live::Is(true)).gap(view::Live::Is(8.0)).margin(view::Live::Is((0.0, 4.0, 0.0, 0.0)))
+          let _ = cr.box(fn(num : view::View) -> Unit {
+            let _ = num.height(view::Live::Is(Some(40.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            let _ = arc_text::slot_text_node(num, fn() -> String { the_count().to_string() }, numeric=true, number=fn() -> Double { the_count().to_double() }, duration_ms=280.0, stagger_ms=0.0, size=32.0, weight=500)
+          })
+          let _ = line_text(cr, fn() -> String { label(the_count()) }, s.text_sm, fn() -> Int64 { pal(cr).text_secondary }, cut=true)
+        })
+      })
+      let _ = hd.box(fn(acts : view::View) -> Unit {
+        let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).margin(view::Live::Is((0.0, -6.0, 0.0, 0.0)))
+        if simulated {
+          let _ = line_text(acts, fn() -> String { "Sample data" }, s.text_xs, fn() -> Int64 { pal(acts).text_muted }, line=16.0)
+        }
+        if !hide_pause {
+          let _ = icon_button(acts, fn() -> String { if is_paused() { "Resume live updates" } else { "Pause live updates" } }, fn(face : view::View, ink : () -> Int64) -> Unit {
+            let _ = face.pick(is_paused, fn(g : view::View, p : Bool) -> Unit {
+              if p {
+                let _ = icon(g, "play", 16.0, ink)
+              } else {
+                let _ = icon(g, "pause", 16.0, ink)
+              }
+            }, at_once=true)
+          }, fn() -> Unit { set_paused(!signals::untracked(is_paused)) }, radius=10.0)
+        }
+      })
+    })
+    // The map.
+    let _ = card.by_room(fn(mp : view::View, room : view::Room) -> Unit {
+      let _ = mp.padding(view::Live::Is((20.0, 16.0, 20.0, 0.0)))
+      let _ = mp.box(fn(m : view::View) -> Unit {
+        let w = fn() -> Double { arc_parts::dmax(room.width() - 40.0, 0.0) }
+        let h = fn() -> Double { w() * 216.0 / 600.0 }
+        let _ = m
+        .height(view::Live::By(fn() -> Option[Double] { Some(h()) }))
+        .points(view::Live::Is(false))
+        .rects(view::Live::By(fn() -> Array[paint::Rect] {
+          let ww = w()
+          let k = ww / 480.0
+          let pitch = 5.085 * k
+          let d = 2.4 * k
+          let ink = arc_tokens::faded(pal(m).text_muted, 0.46)
+          let out : Array[paint::Rect] = []
+          for j in 0..<world_rows.length() {
+            let r = world_rows[j]
+            let y = (-5.0 + j.to_double() * 5.085) * k
+            for i in 0..<r.length() {
+              if r.code_unit_at(i) == 35 {
+                let x = 3.65 * k + i.to_double() * pitch
+                out.push(paint::rect(x - d * 0.5, y - d * 0.5, d, d, color=ink, corners=(d * 0.5, d * 0.5, d * 0.5, d * 0.5)))
+              }
+            }
+          }
+          out
+        }))
+        let _ = m.each(the_pings, fn(x : ArcLivePing) -> String { x.id }, fn(pv : view::View, ps : signals::Signal[ArcLivePing]) -> Unit {
+          let p = ps.untracked()
+          let shown = arc_parts::fades_in(pv, ms=400.0)
+          let ring = arc_parts::fades_in(pv, ms=if p.event { 1200.0 } else { 900.0 })
+          let _ = pv
+          .over(view::Live::Is(true))
+          .points(view::Live::Is(false))
+          .alpha(view::Live::By(shown))
+          .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+            let (fx, fy) = map_at(p.lat, p.lon)
+            let x = fx * w()
+            let y = fy * h()
+            let pp = pal(pv)
+            let out : Array[paint::Shape] = []
+            let r = ring()
+            if r < 1.0 && !reduced_of(pv) {
+              out.push(ring_shape(x, y, 3.0 + 9.0 * r, arc_tokens::faded(pp.accent, 1.0 - r), if p.event { 1.5 } else { 1.25 }))
+            }
+            if p.event {
+              out.push(disc(x, y, 3.4, pp.surface))
+            }
+            out.push(disc(x, y, if p.event { 2.6 } else { 2.2 }, pp.accent))
+            out
+          }))
+        })
+      })
+    })
+    // The lists.
+    let _ = card.by_room(fn(ls : view::View, room : view::Room) -> Unit {
+      // The card's inner width (inside its hairline) below 520 pt stacks the lists.
+      let stack = fn() -> Bool { room.width() - 2.0 < 520.0 }
+      let _ = ls
+      .row(view::Live::By(fn() -> Bool { !stack() }))
+      .gap(view::Live::By(fn() -> Double { if stack() { 16.0 } else { 24.0 } }))
+      .margin(view::Live::Is((0.0, 16.0, 0.0, 0.0)))
+      // 20 pt at the foot keeps the last row's bar out of the card's corner (the reference's 16 leaves it 10 and 16 in).
+      .padding(view::Live::Is((10.0, 16.0, 10.0, 20.0)))
+      rule(ls, fn() -> Int64 { pal(ls).border_subtle })
+      let head = fn(p : view::View, a : String, b : String) -> Unit {
+        let _ = p.box(fn(h : view::View) -> Unit {
+          let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0)).height(view::Live::Is(Some(20.0))).padding(view::Live::Is((10.0, 0.0, 10.0, 0.0))).margin(view::Live::Is((0.0, 0.0, 0.0, 8.0)))
+          let _ = line_text(h, fn() -> String { a }, s.text_sm, fn() -> Int64 { pal(h).foreground }, weight=500)
+          let _ = h.box(fn(g : view::View) -> Unit { let _ = g.grow(view::Live::Is(1.0)) })
+          let _ = line_text(h, fn() -> String { b }, s.text_xs, fn() -> Int64 { pal(h).text_muted }, cut=true)
+        })
+      }
+      let _ = ls.box(fn(pp : view::View) -> Unit {
+        let _ = pp.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+        head(pp, "Top pages", "Visitors")
+        let _ = pp.box(fn(rows : view::View) -> Unit {
+          let _ = rows.gap(view::Live::Is(4.0)).min_height(view::Live::Is(Some(max_pages.to_double() * 36.0 - 4.0)))
+          let _ = rows.each(the_pages, fn(x : ArcLivePage) -> String { x.path }, fn(r : view::View, pgs : signals::Signal[ArcLivePage]) -> Unit {
+            let pg = pgs.untracked()
+            let top = fn() -> Int {
+              let ps = the_pages()
+              if ps.length() > 0 { ps[0].visitors } else { 1 }
+            }
+            let share = arc_parts::springs(r, fn() -> Double {
+              let mine = {
+                let mut v = pg.visitors
+                for x in the_pages() {
+                  if x.path == pg.path {
+                    v = x.visitors
+                  }
+                }
+                v
+              }
+              mine.to_double() / arc_parts::imax(top(), 1).to_double()
+            }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.smooth })
+            let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0)).height(view::Live::Is(Some(32.0))).padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
+            let _ = r.box(fn(bar : view::View) -> Unit {
+              let _ = bar
+              .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+              .points(view::Live::Is(false))
+              .width(view::Live::By(fn() -> Option[Double] {
+                let full = match r.laid_size_told() {
+                  Some((ww, _)) => ww
+                  None => 0.0
+                }
+                Some(full * arc_parts::clamp01(share()))
+              }))
+              .radius(view::Live::Is(8.0))
+              .ground(view::Live::By(fn() -> Int64 { pal(bar).accent_subtle }))
+            })
+            let _ = line_text(r, fn() -> String { pg.path }, s.text_sm, fn() -> Int64 { pal(r).foreground }, cut=true).grow(view::Live::Is(1.0))
+            let _ = line_text(r, fn() -> String {
+              let mut v = pg.visitors
+              for x in the_pages() {
+                if x.path == pg.path {
+                  v = x.visitors
+                }
+              }
+              v.to_string()
+            }, s.text_sm, fn() -> Int64 { pal(r).text_secondary }, tabular=true)
+          })
+        })
+      })
+      let _ = ls.box(fn(ep : view::View) -> Unit {
+        let _ = ep.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+        head(ep, "Just now", "Signups and upgrades")
+        let _ = ep.box(fn(rows : view::View) -> Unit {
+          let _ = rows.gap(view::Live::Is(4.0)).min_height(view::Live::Is(Some(max_events.to_double() * 36.0 - 4.0)))
+          let _ = rows.each(the_events, fn(x : ArcLiveEvent) -> String { x.id }, fn(r : view::View, es : signals::Signal[ArcLiveEvent]) -> Unit {
+            let e = es.untracked()
+            let a = arc_parts::fades_in(r, ms=160.0)
+            let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0)).height(view::Live::Is(Some(32.0))).padding(view::Live::Is((10.0, 0.0, 10.0, 0.0))).alpha(view::Live::By(a))
+            flag_node(r, e.country)
+            let _ = r.box(fn(tx : view::View) -> Unit {
+              let _ = tx.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let _ = line_text(tx, fn() -> String { e.label }, s.text_sm, fn() -> Int64 { pal(tx).foreground }, cut=true)
+              let _ = line_text(tx, fn() -> String { e.city }, s.text_sm, fn() -> Int64 { pal(tx).text_muted }, cut=true)
+            })
+            let _ = line_text(r, fn() -> String {
+              let mut ago = e.ago
+              for x in the_events() {
+                if x.id == e.id {
+                  ago = x.ago
+                }
+              }
+              ago_text(ago)
+            }, s.text_xs, fn() -> Int64 { pal(r).text_muted }, tabular=true, line=16.0)
+          })
+        })
+      })
+    })
+  })
+}
+
+/// `<LiveVisitors count_by=>{ n.get() } pages_by=>{ ps.get() } events_by=>{ es.get() } />` (no count: the simulated stream)
+pub fn LiveVisitors(
+  parent : view::View,
+  count? : Int,
+  count_by? : () -> Int,
+  into pages~ : view::Live[Array[ArcLivePage]] = .Is([]),
+  pages_by? : () -> Array[ArcLivePage],
+  into visitors~ : view::Live[Array[ArcLivePing]] = .Is([]),
+  visitors_by? : () -> Array[ArcLivePing],
+  into events~ : view::Live[Array[ArcLiveEvent]] = .Is([]),
+  events_by? : () -> Array[ArcLiveEvent],
+  into connection~ : view::Live[ArcLiveConnection] = .Is(.Live),
+  connection_by? : () -> ArcLiveConnection,
+  paused? : Bool,
+  paused_by? : () -> Bool,
+  default_paused~ : Bool = false,
+  on_paused_change~ : (Bool) -> Unit = fn(_p : Bool) -> Unit { () },
+  hide_pause~ : Bool = false,
+  label~ : (Int) -> String = fn(n : Int) -> String { if n == 1 { "person on the site now" } else { "people on the site now" } },
+  max_pages~ : Int = 4,
+  max_events~ : Int = 4,
+  title~ : String = "Live visitors",
+  loc~ : String = "",
+) -> view::View {
+  live_visitors_node(
+    parent,
+    count?=arc_parts::opt_getter(count, count_by),
+    pages=arc_parts::live_getter(pages, pages_by),
+    visitors=arc_parts::live_getter(visitors, visitors_by),
+    events=arc_parts::live_getter(events, events_by),
+    connection=arc_parts::live_getter(connection, connection_by),
+    paused?=arc_parts::opt_getter(paused, paused_by),
+    default_paused=default_paused,
+    on_paused_change=on_paused_change,
+    hide_pause=hide_pause,
+    label=label,
+    max_pages=max_pages,
+    max_events=max_events,
+    title=title,
+    loc=loc,
+  )
+}

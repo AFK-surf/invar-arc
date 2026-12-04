@@ -1,0 +1,439 @@
+// SpeculativeDecoding: speculative decoding in one card. A draft model lane proposes a few ghost tokens quickly; a
+// target model lane checks them in one sweep. Accepted guesses get a check and travel into the answer, the first
+// miss is struck through and replaced by the target's token, and the rest fade away. Rounds repeat until the sentence
+// is done. A compare switch races a second line where the target writes one token a pass, while the speedup, the
+// share of drafts accepted and the tokens per target pass roll up below. Every token of the answer is underlined in
+// the colour of the model that wrote it. The run is a pure function of the seed, the tokens and the draft length,
+// played by one playhead; paused or finished, nothing reads the clock.
+
+import "arc_parts"
+import "arc_pickers"
+import "arc_tokens"
+import "paint"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+/// A token of the target's answer (with its leading space), how likely the draft guesses it (0..1) and what the
+/// draft proposes when it misses.
+#derive(Eq)
+pub struct ArcDecodeToken {
+  pub text : String
+  pub ease : Double
+  pub miss : String
+}
+
+/// The sample answer.
+pub fn sample_decode_tokens() -> Array[ArcDecodeToken] {
+  let t = fn(text : String, ease : Double, miss : String) -> ArcDecodeToken { ArcDecodeToken::{ text, ease, miss } }
+  [
+    t("Your", 0.95, "The"), t(" preview", 0.9, " build"), t(" deploy", 0.0, " build"), t(" finished", 0.85, " passed"),
+    t(" in", 0.9, " after"), t(" 42", 0.0, " 40"), t(" seconds", 0.9, " secs"), t(" and", 0.85, ","),
+    t(" all", 0.8, " the"), t(" checks", 0.85, " tests"), t(" passed", 0.9, " ran"), t(".", 0.95, "!"),
+  ]
+}
+
+/// One round: where it starts, the drafted tokens (text, guessed right), how many were accepted, the target's token.
+struct DecodeRound {
+  at : Int
+  drafts : Array[(String, Bool)]
+  accepted : Int
+  target : String
+}
+
+fn plan_rounds(tokens : Array[ArcDecodeToken], draft_length : Int, seed : Int) -> Array[DecodeRound] {
+  let out : Array[DecodeRound] = []
+  let n = tokens.length()
+  let mut p = 0
+  while p < n {
+    let drafts : Array[(String, Bool)] = []
+    let mut accepted = 0
+    let mut missed = false
+    for j in 0..<draft_length {
+      let i = p + j
+      if i >= n {
+        break
+      }
+      let ok = hash01(seed, i, 41) < tokens[i].ease
+      if !missed && ok {
+        accepted = accepted + 1
+        drafts.push((tokens[i].text, true))
+      } else if !missed {
+        missed = true
+        drafts.push((tokens[i].miss, false))
+      } else {
+        drafts.push((tokens[i].text, false))
+      }
+    }
+    let ti = p + accepted
+    out.push(DecodeRound::{ at: p, drafts, accepted, target: if ti < n { tokens[ti].text } else { "" } })
+    p = p + accepted + (if ti < n { 1 } else { 0 })
+  }
+  out
+}
+
+let draft_chip_ms : Double = 180.0
+
+let travel_ms : Double = 420.0
+
+let rest_ms : Double = 360.0
+
+/// A speculative decoding card in `parent` (see the file's head).
+pub fn speculative_decoding_node(
+  parent : view::View,
+  tokens~ : Array[ArcDecodeToken] = sample_decode_tokens(),
+  draft_length? : () -> Int,
+  default_draft_length~ : Int = 4,
+  on_draft_length_change~ : (Int) -> Unit = fn(_n : Int) -> Unit { () },
+  compare? : () -> Bool,
+  default_compare~ : Bool = false,
+  on_compare_change~ : (Bool) -> Unit = fn(_b : Bool) -> Unit { () },
+  autoplay~ : Bool = true,
+  seed~ : Int = 12,
+  draft_cost~ : Double = 0.1,
+  pass_ms~ : Double = 640.0,
+  title~ : String = "Speculative decoding",
+  draft_label~ : String = "Draft model",
+  draft_detail~ : String = "Small, fast",
+  target_label~ : String = "Target model",
+  target_detail~ : String = "Large",
+  loc~ : String = "",
+) -> view::View {
+  let (dl, set_dl) = arc_parts::owned_state(draft_length, default_draft_length, on_draft_length_change)
+  let (cmp, set_cmp) = arc_parts::owned_state(compare, default_compare, on_compare_change)
+  let paused = signals::signal(!autoplay)
+  let n = tokens.length()
+  parent.box(loc=loc, fn(card : view::View) -> Unit {
+    let s = arc_parts::tokens_now(card).scale
+    let reduced = arc_parts::tokens_now(card).motion.reduced
+    let rounds = fn() -> Array[DecodeRound] { plan_rounds(tokens, arc_parts::imax(2, imin(8, dl())), seed) }
+    let round_ms = fn() -> Double { draft_chip_ms * arc_parts::imax(2, imin(8, dl())).to_double() + pass_ms + travel_ms + rest_ms }
+    let total = fn() -> Double { round_ms() * rounds().length().to_double() }
+    let finished = signals::signal(false)
+    let ph = playhead(card, 600000.0, fn() -> Bool { !paused.get() && !finished.get() && !reduced }, start=0.0)
+    let t = fn() -> Double { arc_parts::dmin(ph.at(), total()) }
+    card.reacts(fn() -> Bool { ph.at() >= total() }, fn(d : Bool) -> Unit { if d { finished.set(true) } })
+    card.reacts(dl, fn(_n : Int) -> Unit {
+      ph.seek(0.0)
+      finished.set(false)
+    }, at_start=false)
+    // Where the run is: (round, share through it).
+    let at = fn() -> (Int, Double) {
+      let rs = rounds()
+      if rs.length() == 0 {
+        return (0, 0.0)
+      }
+      let r = imin(rs.length() - 1, (t() / round_ms()).floor().to_int())
+      (r, (t() - r.to_double() * round_ms()) / round_ms())
+    }
+    let draft_end = fn() -> Double { draft_chip_ms * arc_parts::imax(2, imin(8, dl())).to_double() / round_ms() }
+    let sweep_end = fn() -> Double { draft_end() + pass_ms / round_ms() }
+    let written = fn() -> Int {
+      // Tokens in the answer: every earlier round's, and this one's once it has travelled.
+      let rs = rounds()
+      let (r, u) = at()
+      let mut w = 0
+      for i in 0..<rs.length() {
+        let take = rs[i].accepted + (if rs[i].target != "" { 1 } else { 0 })
+        if i < r || (i == r && u >= sweep_end() + travel_ms / round_ms() * 0.5) || finished.get() {
+          w = w + take
+        }
+      }
+      imin(w, n)
+    }
+    let passes = fn() -> Int {
+      let (r, u) = at()
+      if finished.get() { rounds().length() } else { r + (if u >= sweep_end() + travel_ms / round_ms() { 1 } else { 0 }) }
+    }
+    let by_draft = fn(i : Int) -> Bool {
+      // Whether the draft wrote answer token `i`.
+      for rd in rounds() {
+        if i >= rd.at && i < rd.at + rd.accepted {
+          return true
+        }
+      }
+      false
+    }
+    let _ = card
+    .fills_across(view::Live::Is(true))
+    .max_width(view::Live::Is(Some(560.0)))
+    .padding(view::Live::Is((16.0, 16.0, 16.0, 24.0)))
+    .gap(view::Live::Is(0.0))
+    .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(card).scale.radius_surface }))
+    .ground(view::Live::By(fn() -> Int64 { pal(card).surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(card).border) }))
+    .says(view::Live::Is(Some(view::said(view::Role::Group, label=title))))
+    // Header and status.
+    let _ = card.box(fn(hd : view::View) -> Unit {
+      // The transport buttons 6 pt further in: out of the card's 24 pt corner, which they do not follow.
+      let _ = hd.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(8.0)).margin(view::Live::Is((0.0, 0.0, 6.0, 0.0)))
+      let _ = hd.box(fn(tx : view::View) -> Unit {
+        let _ = tx.grow(view::Live::Is(1.0)).gap(view::Live::Is(12.0))
+        let _ = line_text(tx, fn() -> String { title }, s.text_lg, fn() -> Int64 { pal(tx).foreground }, weight=500, line=24.0).says(view::Live::Is(Some(view::said(view::Role::Heading))))
+        let a = arc_parts::arrives(tx, fn() -> String { at().0.to_string() + finished.get().to_string() })
+        let _ = line_text(tx, fn() -> String {
+          if finished.get() {
+            "Done in \{passes()} passes instead of \{n}"
+          } else {
+            let (r, u) = at()
+            let rd = rounds()[r]
+            if u < draft_end() { "Draft guesses \{rd.drafts.length()} tokens" } else if u < sweep_end() { "Target checks all \{rd.drafts.length()} in one pass" } else { "Accepted \{rd.accepted} of \{rd.drafts.length()}" + (if rd.target != "" { ", target adds 1" } else { "" }) }
+          }
+        }, s.text_sm, fn() -> Int64 { pal(tx).text_secondary }, cut=true).alpha(view::Live::By(a))
+      })
+      let _ = transport_button(hd, fn() -> String { if paused.get() { "Play" } else { "Pause" } }, fn(face : view::View, ink : () -> Int64) -> Unit {
+        let _ = face.pick(fn() -> Bool { paused.get() || finished.get() }, fn(x : view::View, p : Bool) -> Unit { let _ = icon(x, if p { "play" } else { "pause" }, 16.0, ink) }, at_once=true)
+      }, fn() -> Unit {
+        if finished.untracked() {
+          ph.seek(0.0)
+          finished.set(false)
+          paused.set(false)
+        } else {
+          paused.set(!paused.untracked())
+        }
+      }).radius(view::Live::Is(18.0))
+      let _ = transport_button(hd, fn() -> String { "Restart" }, fn(face : view::View, ink : () -> Int64) -> Unit { let _ = icon(face, "undo", 16.0, ink) }, fn() -> Unit {
+        ph.seek(0.0)
+        finished.set(false)
+        paused.set(false)
+      })
+    })
+    // The lanes.
+    let _ = card.box(fn(lanes : view::View) -> Unit {
+      let _ = lanes.gap(view::Live::Is(10.0)).padding(view::Live::Is((0.0, 20.0, 0.0, 16.0)))
+      let _ = lanes.box(fn(key : view::View) -> Unit {
+        let _ = key.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+        let dot = fn(c : (arc_tokens::ArcPalette) -> Int64, size : Double) -> Unit {
+          let _ = key.box(fn(d : view::View) -> Unit { let _ = d.size(size, size).radius(view::Live::Is(size * 0.5)).ground(view::Live::By(fn() -> Int64 { c(pal(d)) })) })
+        }
+        dot(fn(p) { p.series_2 }, 6.0)
+        let _ = line_text(key, fn() -> String { draft_label }, s.text_sm, fn() -> Int64 { pal(key).foreground }, weight=500)
+        let _ = line_text(key, fn() -> String { draft_detail }, s.text_sm, fn() -> Int64 { pal(key).text_muted })
+        let _ = key.box(fn(g : view::View) -> Unit { let _ = g.width(view::Live::Is(Some(8.0))) })
+        dot(fn(p) { p.series_1 }, 10.0)
+        let _ = line_text(key, fn() -> String { target_label }, s.text_sm, fn() -> Int64 { pal(key).foreground }, weight=500)
+        let _ = line_text(key, fn() -> String { target_detail }, s.text_sm, fn() -> Int64 { pal(key).text_muted })
+      })
+      // Draft chips over target cells, column by column.
+      let _ = lanes.box(fn(grid : view::View) -> Unit {
+        let _ = grid.min_height(view::Live::Is(Some(72.0)))
+        // A round's cells are its own: the next round's come in new (a cell never changes width under its words).
+        let _ = grid.pick(fn() -> Int { at().0 }, fn(gr : view::View, _round : Int) -> Unit {
+          let _ = gr.row(view::Live::Is(true)).gap(view::Live::Is(6.0))
+          for c in 0..<8 {
+            let col = c
+            let _ = gr.show(fn() -> Bool { col < rounds()[at().0].drafts.length() }, fn(cell : view::View) -> Unit {
+              let _ = cell.gap(view::Live::Is(8.0)).shrink(view::Live::Is(0.0))
+              let info = fn() -> (String, Bool, Int) {
+                let rd = rounds()[at().0]
+                // (a round with fewer drafts may come before this cell goes: it reads as empty meanwhile)
+                if col >= rd.drafts.length() {
+                  return ("", false, rd.accepted)
+                }
+                let (txt, ok) = rd.drafts[col]
+                (txt, ok, rd.accepted)
+              }
+              let w = fn() -> Double {
+                let (txt, _, acc) = info()
+                let tgt = rounds()[at().0].target
+                arc_parts::dmax(arc_parts::text_w(trimmed(txt), s.text_sm), if col == acc { arc_parts::text_w(trimmed(tgt), s.text_sm) + 18.0 } else { 0.0 }) + 26.0
+              }
+              let shown = fn() -> Double { span01(at().1, draft_chip_ms * col.to_double() / round_ms(), draft_chip_ms * (col + 1).to_double() / round_ms()) }
+              let swept = fn() -> Bool { at().1 >= draft_end() + (sweep_end() - draft_end()) * (col + 1).to_double() / rounds()[at().0].drafts.length().to_double() }
+              let _ = cell.box(fn(d : view::View) -> Unit {
+                let _ = d
+                .width(view::Live::By(fn() -> Option[Double] { Some(w()) }))
+                .height(view::Live::Is(Some(32.0)))
+                .center()
+                .radius(view::Live::Is(10.0))
+                .alpha(view::Live::By(fn() -> Double {
+                  let (_, _, acc) = info()
+                  shown() * (if swept() && col > acc { 0.45 } else { 1.0 })
+                }))
+                .offset(view::Live::By(fn() -> (Double, Double) { (-4.0 * (1.0 - shown()), 0.0) }))
+                .ground(view::Live::By(fn() -> Int64 {
+                  let p = pal(d)
+                  let (_, _, acc) = info()
+                  if swept() && col == acc { arc_tokens::mix(p.danger, 0.06, p.surface) } else if swept() && col > acc { arc_tokens::mix(p.series_2, 0.04, p.surface) } else { arc_tokens::mix(p.series_2, 0.12, p.surface) }
+                }))
+                .edge(view::Live::By(fn() -> (Double, Int64) {
+                  let p = pal(d)
+                  let (_, _, acc) = info()
+                  (1.0, if swept() && col == acc { arc_tokens::mix(p.danger, 0.55, p.border) } else if swept() && col > acc { arc_tokens::mix(p.series_2, 0.25, p.border) } else { arc_tokens::mix(p.series_2, 0.45, p.border) })
+                }))
+                .edge_dashed(view::Live::By(fn() -> Bool { swept() && col >= info().2 }))
+                let _ = d.box(fn(tx : view::View) -> Unit {
+                  let _ = line_text(tx, fn() -> String { trimmed(info().0) }, s.text_sm, fn() -> Int64 {
+                    let (_, _, acc) = info()
+                    if swept() && col > acc { pal(tx).text_muted } else { pal(tx).foreground }
+                  })
+                  let _ = tx.show(fn() -> Bool { swept() && col == info().2 }, fn(st : view::View) -> Unit {
+                    let _ = st.over(view::Live::Is(true)).points(view::Live::Is(false)).lines(view::Live::By(fn() -> Array[paint::Line] {
+                      let ww = match st.laid_size_told() {
+                        Some((x, _)) => x
+                        None => 0.0
+                      }
+                      [paint::line([(0.0, 9.5), (ww, 9.5)], width=1.25, color=pal(st).danger)]
+                    }))
+                  })
+                })
+              })
+              let _ = cell.box(fn(tc : view::View) -> Unit {
+                let _ = tc
+                .width(view::Live::By(fn() -> Option[Double] { Some(w()) }))
+                .height(view::Live::Is(Some(32.0)))
+                .row(view::Live::Is(true))
+                .center()
+                .gap(view::Live::Is(6.0))
+                .radius(view::Live::Is(10.0))
+                .alpha(view::Live::By(shown))
+                .ground(view::Live::By(fn() -> Int64 {
+                  let p = pal(tc)
+                  let (_, _, acc) = info()
+                  if swept() && col <= acc { arc_tokens::mix(p.series_1, 0.18, p.surface) } else { p.surface_muted }
+                }))
+                let _ = tc.pick(fn() -> Int {
+                  let (_, _, acc) = info()
+                  if !swept() { 0 } else if col < acc { 1 } else if col == acc { 2 } else { 0 }
+                }, fn(x : view::View, v : Int) -> Unit {
+                  let a = arc_parts::fades_in(x, ms=160.0)
+                  let _ = x.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).alpha(view::Live::By(a))
+                  if v == 1 {
+                    let _ = arc_parts::check_mark(x, 14.0, fn() -> Int64 { pal(x).success }, fn() -> Double { 1.0 })
+                  } else if v == 2 {
+                    let _ = stroke_icon(x, 12.0, [[(5.0, 5.0), (19.0, 19.0)], [(19.0, 5.0), (5.0, 19.0)]], fn() -> Int64 { pal(x).danger })
+                    let _ = line_text(x, fn() -> String { trimmed(rounds()[at().0].target) }, s.text_sm, fn() -> Int64 { pal(x).foreground })
+                  }
+                }, at_once=true)
+              })
+            })
+          }
+        }, at_once=true)
+      })
+    })
+    // The answer.
+    let _ = card.box(fn(out : view::View) -> Unit {
+      let _ = out.gap(view::Live::Is(10.0)).padding(view::Live::Is((0.0, 16.0, 0.0, 16.0)))
+      rule(out, fn() -> Int64 { pal(out).border })
+      let _ = out.box(fn(hd : view::View) -> Unit {
+        let _ = hd.row(view::Live::Is(true))
+        let _ = line_text(hd, fn() -> String { "Output" }, s.text_sm, fn() -> Int64 { pal(hd).foreground }, weight=500).grow(view::Live::Is(1.0))
+        let _ = line_text(hd, fn() -> String { "\{passes()} passes" }, s.text_sm, fn() -> Int64 { pal(hd).text_muted }, tabular=true)
+      })
+      let _ = out.box(fn(ans : view::View) -> Unit {
+        let _ = ans.min_height(view::Live::Is(Some(56.0)))
+        let _ = ans.words_runs(view::Live::By(fn() -> Array[text::Run] { answer_runs(tokens, written(), by_draft, pal(ans)) }), look=view::WordsLook::of(s.text_base, line=s.text_base * 1.7, wrap=true)).fills_across(view::Live::Is(true))
+      })
+      let _ = out.show(cmp, fn(base : view::View) -> Unit {
+        let _ = base.gap(view::Live::Is(4.0))
+        let _ = line_text(base, fn() -> String { "Without speculation" }, s.text_xs, fn() -> Int64 { pal(base).text_muted })
+        let _ = base.words_runs(view::Live::By(fn() -> Array[text::Run] {
+          let k = imin(n, (t() / pass_ms).floor().to_int())
+          answer_runs(tokens, k, fn(_i : Int) -> Bool { false }, pal(base))
+        }), look=view::WordsLook::of(s.text_base, line=s.text_base * 1.7, wrap=true)).fills_across(view::Live::Is(true))
+      })
+    })
+    // Stats.
+    let _ = card.box(fn(st : view::View) -> Unit {
+      let _ = st.row(view::Live::Is(true)).padding(view::Live::Is((0.0, 20.0, 0.0, 16.0)))
+      rule(st, fn() -> Int64 { pal(st).border })
+      let stat = fn(name : String, value : () -> String) -> Unit {
+        let _ = st.box(fn(c : view::View) -> Unit {
+          let _ = c.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).gap(view::Live::Is(6.0))
+          let _ = line_text(c, value, s.text_base, fn() -> Int64 { pal(c).foreground }, weight=500, tabular=true)
+          let _ = line_text(c, fn() -> String { name }, s.text_sm, fn() -> Int64 { pal(c).text_muted })
+        })
+      }
+      let drafted = fn() -> Int {
+        let mut d = 0
+        for i in 0..<imin(passes(), rounds().length()) {
+          d = d + rounds()[i].drafts.length()
+        }
+        d
+      }
+      let accepted = fn() -> Int {
+        let mut d = 0
+        for i in 0..<imin(passes(), rounds().length()) {
+          d = d + rounds()[i].accepted
+        }
+        d
+      }
+      stat("Faster", fn() -> String {
+        let p = passes()
+        if p == 0 { "–" } else { fixed(written().to_double() / (p.to_double() + drafted().to_double() * draft_cost), 1) + "×" }
+      })
+      stat("Drafts accepted", fn() -> String { if drafted() == 0 { "–" } else { (accepted() * 100 / drafted()).to_string() + "%" } })
+      stat("Tokens per pass", fn() -> String { if passes() == 0 { "–" } else { fixed(written().to_double() / passes().to_double(), 1) } })
+    })
+    // Draft length and compare.
+    let _ = card.box(fn(ctl : view::View) -> Unit {
+      let _ = ctl.gap(view::Live::Is(12.0))
+      let _ = arc_pickers::slider_node(ctl, fn() -> String { "Draft length" }, value=fn() -> Double { dl().to_double() }, on_value_change=fn(v : Double) -> Unit {
+        let k = v.round().to_int()
+        if k != signals::untracked(dl) {
+          set_dl(k)
+        }
+      }, min=2.0, max=8.0, step=1.0, format=fn(v : Double) -> String { v.round().to_int().to_string() + " tokens" })
+      let _ = arc_pickers::switch_node(ctl, label=fn() -> String { "Compare without speculation" }, checked=cmp, on_checked_change=set_cmp)
+    })
+  })
+}
+
+/// `s` without its leading space.
+fn trimmed(s : String) -> String {
+  if s.length() > 0 && s.code_unit_at(0) == 32 { s.view(1, s.length()).to_string() } else { s }
+}
+
+/// The answer's first `k` tokens, each underlined in the colour of the model that wrote it.
+fn answer_runs(tokens : Array[ArcDecodeToken], k : Int, by_draft : (Int) -> Bool, p : arc_tokens::ArcPalette) -> Array[text::Run] {
+  let out : Array[text::Run] = []
+  for i in 0..<imin(k, tokens.length()) {
+    let tok = tokens[i].text
+    if tok.length() > 0 && tok.code_unit_at(0) == 32 {
+      out.push(text::span(" ", color=p.foreground))
+    }
+    out.push(text::span(trimmed(tok), color=p.foreground, underline=true, bg=arc_tokens::faded(if by_draft(i) { p.series_2 } else { p.series_1 }, 0.1)))
+  }
+  if out.length() == 0 {
+    out.push(text::span(" ", color=p.foreground))
+  }
+  out
+}
+
+/// `<SpeculativeDecoding default_draft_length={4} seed={12} />`
+pub fn SpeculativeDecoding(
+  parent : view::View,
+  tokens~ : Array[ArcDecodeToken] = sample_decode_tokens(),
+  draft_length? : Int,
+  draft_length_by? : () -> Int,
+  default_draft_length~ : Int = 4,
+  on_draft_length_change~ : (Int) -> Unit = fn(_n : Int) -> Unit { () },
+  compare? : Bool,
+  compare_by? : () -> Bool,
+  default_compare~ : Bool = false,
+  on_compare_change~ : (Bool) -> Unit = fn(_b : Bool) -> Unit { () },
+  autoplay~ : Bool = true,
+  seed~ : Int = 12,
+  draft_cost~ : Double = 0.1,
+  pass_ms~ : Double = 640.0,
+  title~ : String = "Speculative decoding",
+  loc~ : String = "",
+) -> view::View {
+  speculative_decoding_node(
+    parent,
+    tokens=tokens,
+    draft_length?=arc_parts::opt_getter(draft_length, draft_length_by),
+    default_draft_length=default_draft_length,
+    on_draft_length_change=on_draft_length_change,
+    compare?=arc_parts::opt_getter(compare, compare_by),
+    default_compare=default_compare,
+    on_compare_change=on_compare_change,
+    autoplay=autoplay,
+    seed=seed,
+    draft_cost=draft_cost,
+    pass_ms=pass_ms,
+    title=title,
+    loc=loc,
+  )
+}

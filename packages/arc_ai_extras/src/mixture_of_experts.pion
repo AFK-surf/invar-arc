@@ -1,0 +1,509 @@
+// MixtureOfExperts: sparse mixture-of-experts routing in one card. Tokens slide in one at a time; a router scores
+// every expert with a small bar; the token travels to its top-k experts, which light in a first and second choice
+// colour while their load counters roll, and their outputs merge into the token's output. A capacity limit makes a
+// full expert skip a token (shown as a warning). Hover or focus a token to freeze on its scores, hover an expert to
+// see what it handles; Top 1 / Top 2 rolls the active parameter readout; a load balance bar sits underneath. One
+// playhead drives it (2.2 s a token at speed 1); paused, frozen or under reduced motion nothing reads the clock.
+
+import "arc_parts"
+import "arc_pickers"
+import "arc_tokens"
+import "headless"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// A routed expert: its name, what it tends to handle, its `invar/icons` icon (or a short glyph).
+#derive(Eq)
+pub struct ArcExpert {
+  pub name : String
+  pub handles : String
+  pub icon : String
+}
+
+/// A token: its text and gate scores (one per expert; empty for stable sample scores).
+#derive(Eq)
+pub struct ArcMoeToken {
+  pub text : String
+  pub scores : Array[Double]
+}
+
+/// The eight illustrative experts.
+pub fn sample_experts() -> Array[ArcExpert] {
+  [
+    ArcExpert::{ name: "Code", handles: "Identifiers, commands and paths", icon: "code" },
+    ArcExpert::{ name: "Numbers", handles: "Amounts, counts and digits", icon: "hash" },
+    ArcExpert::{ name: "Punctuation", handles: "Commas, stops and quotes", icon: "”" },
+    ArcExpert::{ name: "Names", handles: "People, places and products", icon: "user" },
+    ArcExpert::{ name: "Grammar", handles: "Articles and prepositions", icon: "ab" },
+    ArcExpert::{ name: "Verbs", handles: "Actions and tenses", icon: "zap" },
+    ArcExpert::{ name: "Dates", handles: "Months, days and times", icon: "calendar" },
+    ArcExpert::{ name: "Symbols", handles: "Currency and math signs", icon: "Σ" },
+  ]
+}
+
+/// The sample sentence with hand-tuned scores.
+pub fn sample_moe_tokens() -> Array[ArcMoeToken] {
+  let t = fn(text : String, s : Array[Double]) -> ArcMoeToken { ArcMoeToken::{ text, scores: s } }
+  [
+    t("Maya", [4.0, 7.0, 6.0, 46.0, 8.0, 21.0, 3.0, 5.0]),
+    t("paid", [3.0, 6.0, 4.0, 9.0, 22.0, 48.0, 4.0, 4.0]),
+    t("$", [2.0, 24.0, 10.0, 3.0, 3.0, 4.0, 3.0, 51.0]),
+    t("1", [4.0, 58.0, 8.0, 3.0, 3.0, 3.0, 12.0, 9.0]),
+    t(",", [3.0, 18.0, 55.0, 3.0, 10.0, 3.0, 4.0, 4.0]),
+    t("240", [4.0, 61.0, 6.0, 3.0, 3.0, 3.0, 9.0, 11.0]),
+    t("on", [3.0, 4.0, 8.0, 5.0, 52.0, 9.0, 16.0, 3.0]),
+    t("Oct", [3.0, 8.0, 4.0, 14.0, 6.0, 3.0, 59.0, 3.0]),
+    t("21", [3.0, 31.0, 5.0, 3.0, 3.0, 3.0, 49.0, 3.0]),
+    t(",", [3.0, 14.0, 57.0, 3.0, 12.0, 3.0, 4.0, 4.0]),
+    t("then", [4.0, 3.0, 9.0, 4.0, 47.0, 21.0, 9.0, 3.0]),
+    t("ran", [12.0, 3.0, 3.0, 5.0, 14.0, 57.0, 3.0, 3.0]),
+    t("npm", [55.0, 4.0, 3.0, 21.0, 4.0, 5.0, 3.0, 5.0]),
+    t("test", [49.0, 4.0, 3.0, 5.0, 9.0, 24.0, 3.0, 3.0]),
+    t(".", [4.0, 5.0, 62.0, 3.0, 14.0, 4.0, 4.0, 4.0]),
+  ]
+}
+
+let moe_token_ms : Double = 2200.0
+
+/// A mixture of experts card in `parent` (see the file's head).
+pub fn mixture_of_experts_node(
+  parent : view::View,
+  tokens~ : Array[ArcMoeToken] = sample_moe_tokens(),
+  experts~ : Array[ArcExpert] = sample_experts(),
+  top_k? : () -> Int,
+  default_top_k~ : Int = 2,
+  on_top_k_change~ : (Int) -> Unit = fn(_k : Int) -> Unit { () },
+  total_b~ : Int = 671,
+  shared_b~ : Int = 5,
+  per_expert_b~ : Int = 16,
+  capacity_factor~ : Double = 1.0,
+  speed~ : () -> Double = fn() -> Double { 1.0 },
+  paused? : () -> Bool,
+  default_paused~ : Bool = false,
+  on_paused_change~ : (Bool) -> Unit = fn(_p : Bool) -> Unit { () },
+  label~ : String = "Mixture of experts routing",
+  loc~ : String = "",
+) -> view::View {
+  let (k, set_k) = arc_parts::owned_state(top_k, default_top_k, on_top_k_change)
+  let (is_paused, set_paused) = arc_parts::owned_state(paused, default_paused, on_paused_change)
+  let ne = experts.length()
+  let nt = tokens.length()
+  let pinned = signals::signal(-1)
+  let hover_expert = signals::signal(-1)
+  // Each token's scores normalized to sum to 1.
+  let norm = fn(i : Int) -> Array[Double] {
+    let raw = tokens[i].scores
+    let out : Array[Double] = []
+    let mut sum = 0.0
+    for e in 0..<ne {
+      let v = if e < raw.length() { arc_parts::dmax(raw[e], 0.0) } else { hash01(i, e, 13) + 0.05 }
+      out.push(v)
+      sum = sum + v
+    }
+    for e in 0..<ne {
+      out[e] = if sum > 0.0 { out[e] / sum } else { 1.0 / ne.to_double() }
+    }
+    out
+  }
+  // The routes at top `kk`: for each token its chosen experts (best first) and which of them were full.
+  let routes = fn(kk : Int) -> Array[(Array[Int], Array[Bool])] {
+    let cap = (capacity_factor * nt.to_double() * kk.to_double() / ne.to_double()).ceil().to_int()
+    let load : Array[Int] = Array::make(ne, 0)
+    let out : Array[(Array[Int], Array[Bool])] = []
+    for i in 0..<nt {
+      let sc = norm(i)
+      let picks : Array[Int] = []
+      for _r in 0..<kk {
+        let mut best = -1
+        for e in 0..<ne {
+          if !picks.contains(e) && (best < 0 || sc[e] > sc[best]) {
+            best = e
+          }
+        }
+        picks.push(best)
+      }
+      let full : Array[Bool] = []
+      for e in picks {
+        let over = load[e] >= cap
+        full.push(over)
+        if !over {
+          load[e] = load[e] + 1
+        }
+      }
+      out.push((picks, full))
+    }
+    out
+  }
+  parent.box(loc=loc, fn(card : view::View) -> Unit {
+    let s = arc_parts::tokens_now(card).scale
+    let reduced = arc_parts::tokens_now(card).motion.reduced
+    let ph = playhead(card, moe_token_ms * nt.to_double() + 1800.0, fn() -> Bool { !is_paused() && pinned.get() < 0 }, speed=speed, start=if reduced { moe_token_ms * nt.to_double() } else { 300.0 })
+    let at = fn() -> (Int, Double) {
+      // (the token now, how far it has come)
+      let tt = ph.at()
+      let i = (tt / moe_token_ms).floor().to_int()
+      if i >= nt { (nt - 1, 1.0) } else { (i, (tt - i.to_double() * moe_token_ms) / moe_token_ms) }
+    }
+    let now = fn() -> Int { if pinned.get() >= 0 { pinned.get() } else { at().0 } }
+    let phase = fn() -> Double { if pinned.get() >= 0 { 1.0 } else { at().1 } }
+    let rt = fn() -> Array[(Array[Int], Array[Bool])] { routes(k()) }
+    let loads = fn() -> Array[Int] {
+      let out : Array[Int] = Array::make(ne, 0)
+      let r = rt()
+      let upto = now()
+      for i in 0..<nt {
+        if i < upto || (i == upto && phase() >= 0.62) {
+          let (picks, full) = r[i]
+          for j in 0..<picks.length() {
+            if !full[j] {
+              out[picks[j]] = out[picks[j]] + 1
+            }
+          }
+        }
+      }
+      out
+    }
+    let _ = card
+    .fills_across(view::Live::Is(true))
+    .max_width(view::Live::Is(Some(560.0)))
+    // 24 pt above (the reference's 20): the controls along the top stand out of the 24 pt corners.
+    .padding(view::Live::Is((20.0, 24.0, 20.0, 20.0)))
+    .gap(view::Live::Is(16.0))
+    .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(card).scale.radius_surface }))
+    .ground(view::Live::By(fn() -> Int64 { pal(card).surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(card).border) }))
+    .says(view::Live::Is(Some(view::said(view::Role::Region, label=label))))
+    let _ = card.on_key(fn(key : view::Key) -> Bool {
+      if key.code == ui::key_escape && key.mods == 0 && pinned.untracked() >= 0 && signals::untracked(fn() -> Bool { arc_parts::focus_in(card) }) {
+        pinned.set(-1)
+        true
+      } else {
+        false
+      }
+    })
+    // Header.
+    let _ = card.box(fn(hd : view::View) -> Unit {
+      let _ = hd.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(16.0))
+      let _ = arc_pickers::segmented_control_node(hd, [arc_pickers::ArcSegment::new("1", "Top 1"), arc_pickers::ArcSegment::new("2", "Top 2")], value=fn() -> String { k().to_string() }, on_value_change=fn(v : String) -> Unit {
+        set_k(if v == "1" { 1 } else { 2 })
+      }, label=fn() -> String { "Experts per token" })
+      let _ = hd.box(fn(ap : view::View) -> Unit {
+        let _ = ap.row(view::Live::Is(true)).lines_up_baseline(view::Live::Is(true)).gap(view::Live::Is(6.0)).grow(view::Live::Is(1.0))
+        let _ = line_text(ap, fn() -> String { "Active parameters" }, s.text_sm, fn() -> Int64 { pal(ap).text_secondary })
+        let _ = line_text(ap, fn() -> String { "\{shared_b + per_expert_b * k()}B" }, s.text_sm, fn() -> Int64 { pal(ap).foreground }, weight=500, tabular=true)
+        let _ = line_text(ap, fn() -> String { "of \{total_b}B" }, s.text_sm, fn() -> Int64 { pal(ap).text_secondary })
+      })
+      let _ = transport_button(hd, fn() -> String { if is_paused() { "Play" } else { "Pause" } }, fn(face : view::View, ink : () -> Int64) -> Unit {
+        let _ = face.pick(is_paused, fn(x : view::View, p : Bool) -> Unit { let _ = icon(x, if p { "play" } else { "pause" }, 16.0, ink) }, at_once=true)
+      }, fn() -> Unit { set_paused(!signals::untracked(is_paused)) }).radius(view::Live::Is(18.0))
+    })
+    // Router, experts and output.
+    let _ = card.by_room(fn(stage : view::View, room : view::Room) -> Unit {
+      let w = fn() -> Double { room.width() }
+      let col_w = fn() -> Double { (w() - 7.0 * 4.0) / ne.to_double() }
+      let col_x = fn(e : Int) -> Double { e.to_double() * (col_w() + 4.0) + col_w() * 0.5 }
+      let _ = stage.height(view::Live::Is(Some(272.0))).points(view::Live::Is(true))
+      let first_ink = fn(p : arc_tokens::ArcPalette) -> Int64 { p.series_1 }
+      let second_ink = fn(p : arc_tokens::ArcPalette) -> Int64 { p.series_2 }
+      let rank_of = fn(e : Int) -> Int {
+        let (picks, _) = rt()[now()]
+        let mut r = -1
+        for j in 0..<picks.length() {
+          if picks[j] == e {
+            r = j
+          }
+        }
+        r
+      }
+      let _ = stage.box(fn(lay : view::View) -> Unit {
+        let _ = lay.over(view::Live::Is(true)).points(view::Live::Is(false))
+        let _ = lay.shapes(view::Live::By(fn() -> Array[paint::Shape] {
+          let p = pal(lay)
+          [paint::shape_of([(flat(round_rect_pts(0.0, 50.0, w(), 91.0, 16.0)), true)], fill=p.surface_muted, stroke=p.border, width=1.0)]
+        }))
+        let _ = lay.lines(view::Live::By(fn() -> Array[paint::Line] {
+          let p = pal(lay)
+          let out : Array[paint::Line] = []
+          let sc = norm(now())
+          let ph2 = phase()
+          // The stem from the token into the router.
+          out.push(paint::line([(w() * 0.5, 27.0), (w() * 0.5, 50.0)], width=1.0, color=p.text_secondary))
+          for e in 0..<ne {
+            let x = col_x(e)
+            // The bar's track and its share (the router's score).
+            out.push(paint::line([(x, 82.0), (x, 128.0)], width=4.0, color=p.border_subtle))
+            let share = sc[e] * span01(ph2, 0.18, 0.4)
+            let r = rank_of(e)
+            out.push(paint::line([(x, 128.0), (x, 128.0 - arc_parts::dmax(46.0 * share * 1.8, 0.01))], width=4.0, color=if r == 0 { first_ink(p) } else if r == 1 { second_ink(p) } else { p.text_muted }))
+            // Router to expert, expert to the merge point.
+            let lit = r >= 0 && ph2 >= 0.4
+            out.push(paint::line([(x, 141.0), (x, 162.0)], width=if lit { 1.75 } else { 1.0 }, color=if lit { if r == 0 { first_ink(p) } else { second_ink(p) } } else { p.border }))
+            out.push(paint::line(link((x, 212.0), (w() * 0.5, 236.0), vertical=true, n=16), width=if lit && ph2 >= 0.75 { 1.75 } else { 1.0 }, color=if lit && ph2 >= 0.75 { if r == 0 { first_ink(p) } else { second_ink(p) } } else { p.border_subtle }))
+          }
+          out.push(paint::line([(w() * 0.5, 236.0), (w() * 0.5, 255.0)], width=1.0, color=p.border))
+          out
+        }))
+      })
+      // The input token.
+      let _ = stage.box(fn(tk : view::View) -> Unit {
+        let _ = tk.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(28.0))).points(view::Live::Is(false))
+        let _ = line_text(tk, fn() -> String { "Input" }, s.text_sm, fn() -> Int64 { pal(tk).text_secondary }).margin(view::Live::Is((0.0, 4.0, 0.0, 0.0)))
+        let _ = tk.box(fn(ch : view::View) -> Unit {
+          let a = arc_parts::arrives(ch, fn() -> String { now().to_string() })
+          let tw = fn() -> Double { arc_parts::text_w(tokens[now()].text, s.text_sm) + 24.0 }
+          let _ = ch
+          .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) { (Some(w() * 0.5 - tw() * 0.5), Some(0.0), None, None) }))
+          .width(view::Live::By(fn() -> Option[Double] { Some(tw()) }))
+          .height(view::Live::Is(Some(28.0)))
+          .center()
+          .radius(view::Live::Is(10.0))
+          .ground(view::Live::By(fn() -> Int64 { pal(ch).surface }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(ch).border_strong) }))
+          .alpha(view::Live::By(a))
+          let _ = line_text(ch, fn() -> String { tokens[now()].text }, s.text_sm, fn() -> Int64 { pal(ch).foreground })
+        })
+      })
+      // Percentages over the bars.
+      for e in 0..<ne {
+        let j = e
+        let _ = stage.box(fn(pc : view::View) -> Unit {
+          let _ = pc
+          .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) { (Some(col_x(j) - 24.0), Some(57.0), None, None) }))
+          .width(view::Live::Is(Some(48.0)))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .points(view::Live::Is(false))
+          let _ = line_text(pc, fn() -> String { (norm(now())[j] * 100.0).round().to_int().to_string() + "%" }, s.text_xs, fn() -> Int64 { if rank_of(j) >= 0 { pal(pc).text_secondary } else { pal(pc).text_muted } }, tabular=true)
+        })
+      }
+      // Expert tiles.
+      for e in 0..<ne {
+        let j = e
+        let ex = experts[j]
+        let _ = headless::button(stage, fn() -> String { ex.name + ": " + ex.handles }, fn(_b : view::View) -> Unit {
+          hover_expert.set(if hover_expert.untracked() == j { -1 } else { j })
+        }, fn(b : view::View, hb : headless::Button) -> Unit {
+          b.reacts(fn() -> Bool { hb.hovered() }, fn(h : Bool) -> Unit {
+            if h { hover_expert.set(j) } else if hover_expert.untracked() == j { hover_expert.set(-1) }
+          }, at_start=false)
+          let r = fn() -> Int { rank_of(j) }
+          let lit = fn() -> Bool { r() >= 0 && phase() >= 0.45 }
+          let _ = b
+          .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) { (Some(col_x(j) - col_w() * 0.5), Some(162.0), None, None) }))
+          .width(view::Live::By(fn() -> Option[Double] { Some(col_w()) }))
+          .height(view::Live::Is(Some(50.0)))
+          .center()
+          .gap(view::Live::Is(6.0))
+          .radius(view::Live::Is(12.0))
+          .ground(view::Live::By(fn() -> Int64 {
+            let p = pal(b)
+            if lit() { arc_tokens::mix(if r() == 0 { p.series_1 } else { p.series_2 }, 0.1, p.surface) } else { p.surface }
+          }))
+          .edge(view::Live::By(fn() -> (Double, Int64) {
+            let p = pal(b)
+            (1.0, if lit() { arc_tokens::mix(if r() == 0 { p.series_1 } else { p.series_2 }, 0.55, p.border) } else { p.border })
+          }))
+          let is_icon = ex.icon.length() > 2 && {
+            let mut ok = true
+            for q in 0..<ex.icon.length() {
+              let c = ex.icon.code_unit_at(q)
+              if !((c >= 97 && c <= 122) || c == 45) {
+                ok = false
+              }
+            }
+            ok
+          }
+          if !is_icon {
+            let _ = line_text(b, fn() -> String { ex.icon }, s.text_sm, fn() -> Int64 { pal(b).text_secondary }, weight=500)
+          } else {
+            let _ = icon(b, ex.icon, 14.0, fn() -> Int64 { pal(b).text_secondary })
+          }
+          let _ = line_text(b, fn() -> String { loads()[j].to_string() }, s.text_sm, fn() -> Int64 { pal(b).text_secondary }, tabular=true)
+          arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 12.0 })
+        }, focusable=false)
+      }
+      let _ = stage.box(fn(ol : view::View) -> Unit {
+        let _ = ol.over(view::Live::Is(true), edges=(Some(0.0), Some(250.0), None, None)).points(view::Live::Is(false))
+        let _ = line_text(ol, fn() -> String { "Output" }, s.text_sm, fn() -> Int64 { pal(ol).text_secondary })
+      })
+    })
+    // The sequence: every token, the current one outlined; hover or focus freezes on it.
+    let _ = card.box(fn(seq : view::View) -> Unit {
+      let _ = seq.padding(view::Live::Is((0.0, 16.0, 0.0, 0.0))).row(view::Live::Is(true)).fills_across(view::Live::Is(true))
+      rule(seq, fn() -> Int64 { pal(seq).border })
+      let _ = seq.by_room(fn(flow : view::View, room : view::Room) -> Unit {
+        // The tokens laid in lines as wide as the room allows.
+        let lines = fn() -> Array[Array[Int]] {
+          let out : Array[Array[Int]] = [[]]
+          let mut x = 0.0
+          for i in 0..<nt {
+            let tw = arc_parts::text_w(tokens[i].text, s.text_sm) + 20.0
+            if x + tw > room.width() && out[out.length() - 1].length() > 0 {
+              out.push([])
+              x = 0.0
+            }
+            out[out.length() - 1].push(i)
+            x = x + tw + 4.0
+          }
+          out
+        }
+        let _ = flow.gap(view::Live::Is(4.0))
+        let _ = flow.each_of(lines, fn(line : view::View, ids : Array[Int]) -> Unit {
+          let _ = line.row(view::Live::Is(true)).gap(view::Live::Is(4.0))
+          for id in ids {
+            let i = id
+            let _ = headless::button(line, fn() -> String { "Token " + tokens[i].text }, fn(_b : view::View) -> Unit {
+              pinned.set(if pinned.untracked() == i { -1 } else { i })
+            }, fn(b : view::View, hb : headless::Button) -> Unit {
+              let _ = b.height(view::Live::Is(Some(28.0))).center().padding(view::Live::Is((10.0, 0.0, 10.0, 0.0))).shrink(view::Live::Is(0.0))
+              .radius(view::Live::Is(10.0))
+              .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, if now() == i { pal(b).border_strong } else { 0L }) }))
+              let _ = line_text(b, fn() -> String { tokens[i].text }, s.text_sm, fn() -> Int64 { if now() == i { pal(b).foreground } else if i < now() { pal(b).text_secondary } else { pal(b).text_muted } })
+              arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 10.0 })
+            })
+          }
+        })
+      })
+    })
+    // The route of the token now.
+    let _ = card.box(fn(rr : view::View) -> Unit {
+      // Room for the routing line and two lines of words, so a longer note never moves what is under it.
+      let _ = rr.gap(view::Live::Is(6.0)).min_height(view::Live::Is(Some(70.0)))
+      let a = arc_parts::arrives(rr, fn() -> String { now().to_string() + k().to_string() })
+      let _ = rr.alpha(view::Live::By(a))
+      let route_words = fn() -> Array[(String, Double)] {
+        let (picks, _) = rt()[now()]
+        let sc = norm(now())
+        let mut sum = 0.0
+        for e in picks {
+          sum = sum + sc[e]
+        }
+        let out : Array[(String, Double)] = []
+        for e in picks {
+          out.push((experts[e].name, if sum > 0.0 { sc[e] / sum } else { 0.0 }))
+        }
+        out
+      }
+      let _ = rr.box(fn(line : view::View) -> Unit {
+        let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0))
+        let _ = line.box(fn(ch : view::View) -> Unit {
+          let _ = ch.height(view::Live::Is(Some(24.0))).center().padding(view::Live::Is((8.0, 0.0, 8.0, 0.0))).radius(view::Live::Is(8.0)).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(ch).border_strong) }))
+          let _ = line_text(ch, fn() -> String { tokens[now()].text }, s.text_sm, fn() -> Int64 { pal(ch).foreground })
+        })
+        let _ = icon(line, "arrow-right", 14.0, fn() -> Int64 { pal(line).text_muted })
+        for j in 0..<2 {
+          let jj = j
+          let _ = line.show(fn() -> Bool { jj < route_words().length() }, fn(c : view::View) -> Unit {
+            let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+            let _ = c.box(fn(d : view::View) -> Unit {
+              let _ = d.size(8.0, 8.0).radius(view::Live::Is(4.0)).ground(view::Live::By(fn() -> Int64 { if jj == 0 { pal(d).series_1 } else { pal(d).series_2 } }))
+            })
+            let _ = line_text(c, fn() -> String { route_words()[jj].0 }, s.text_sm, fn() -> Int64 { pal(c).foreground })
+            let _ = line_text(c, fn() -> String { (route_words()[jj].1 * 100.0).round().to_int().to_string() + "%" }, s.text_sm, fn() -> Int64 { pal(c).text_secondary }, tabular=true)
+          })
+        }
+      })
+      let _ = para(rr, fn() -> String {
+        let rw = route_words()
+        let (_, full) = rt()[now()]
+        let dropped = full.contains(true)
+        if rw.length() >= 2 {
+          rw[0].0 + " and " + rw[1].0 + " process " + tokens[now()].text + ". Their outputs blend " + (rw[0].1 * 100.0).round().to_int().to_string() + " to " + (rw[1].1 * 100.0).round().to_int().to_string() + "." + (if dropped { " One expert was full and skipped it." } else { "" })
+        } else if rw.length() == 1 {
+          rw[0].0 + " processes " + tokens[now()].text + "." + (if dropped { " It was full, so the token passes through unchanged." } else { "" })
+        } else {
+          ""
+        }
+      }, s.text_sm, fn() -> Int64 { pal(rr).text_secondary }, line=20.0)
+    })
+    // Load balance.
+    let _ = card.box(fn(lb : view::View) -> Unit {
+      let _ = lb.gap(view::Live::Is(10.0)).padding(view::Live::Is((0.0, 12.0, 0.0, 0.0)))
+      let _ = lb.box(fn(hd : view::View) -> Unit {
+        let _ = hd.row(view::Live::Is(true))
+        let _ = line_text(hd, fn() -> String { "Load balance" }, s.text_sm, fn() -> Int64 { pal(hd).text_secondary }).grow(view::Live::Is(1.0))
+        let _ = line_text(hd, fn() -> String {
+          let ls = loads()
+          let mut sum = 0
+          let mut most = 0
+          for x in ls {
+            sum = sum + x
+            most = arc_parts::imax(most, x)
+          }
+          if sum == 0 { "No routes yet" } else { "Busiest expert takes " + (most * 100 / sum).to_string() + "%" }
+        }, s.text_sm, fn() -> Int64 { pal(hd).text_muted }, tabular=true)
+      })
+      let _ = lb.box(fn(bar : view::View) -> Unit {
+        let _ = bar.height(view::Live::Is(Some(8.0))).fills_across(view::Live::Is(true)).radius(view::Live::Is(4.0)).ground(view::Live::By(fn() -> Int64 { pal(bar).surface_muted })).rects(view::Live::By(fn() -> Array[paint::Rect] {
+          let p = pal(bar)
+          let ww = match bar.laid_size_told() {
+            Some((x, _)) => x
+            None => 0.0
+          }
+          let ls = loads()
+          let mut sum = 0
+          for x in ls {
+            sum = sum + x
+          }
+          if sum == 0 {
+            return []
+          }
+          let out : Array[paint::Rect] = []
+          let mut x = 0.0
+          let tones = [p.series_1, p.series_2, p.series_3, p.series_4]
+          for e in 0..<ne {
+            let wseg = ww * ls[e].to_double() / sum.to_double()
+            if wseg > 0.0 {
+              out.push(paint::rect(x, 0.0, arc_parts::dmax(wseg - 1.0, 0.5), 8.0, color=arc_tokens::faded(tones[e % 4], 0.55 + 0.1 * (e / 4).to_double())))
+            }
+            x = x + wseg
+          }
+          out
+        }))
+      })
+    })
+  })
+}
+
+/// `<MixtureOfExperts default_top_k={2} capacity_factor={1.0} />`
+pub fn MixtureOfExperts(
+  parent : view::View,
+  tokens~ : Array[ArcMoeToken] = sample_moe_tokens(),
+  experts~ : Array[ArcExpert] = sample_experts(),
+  top_k? : Int,
+  top_k_by? : () -> Int,
+  default_top_k~ : Int = 2,
+  on_top_k_change~ : (Int) -> Unit = fn(_k : Int) -> Unit { () },
+  total_b~ : Int = 671,
+  shared_b~ : Int = 5,
+  per_expert_b~ : Int = 16,
+  capacity_factor~ : Double = 1.0,
+  into speed~ : view::Live[Double] = .Is(1.0),
+  speed_by? : () -> Double,
+  paused? : Bool,
+  paused_by? : () -> Bool,
+  default_paused~ : Bool = false,
+  on_paused_change~ : (Bool) -> Unit = fn(_p : Bool) -> Unit { () },
+  label~ : String = "Mixture of experts routing",
+  loc~ : String = "",
+) -> view::View {
+  mixture_of_experts_node(
+    parent,
+    tokens=tokens,
+    experts=experts,
+    top_k?=arc_parts::opt_getter(top_k, top_k_by),
+    default_top_k=default_top_k,
+    on_top_k_change=on_top_k_change,
+    total_b=total_b,
+    shared_b=shared_b,
+    per_expert_b=per_expert_b,
+    capacity_factor=capacity_factor,
+    speed=arc_parts::live_getter(speed, speed_by),
+    paused?=arc_parts::opt_getter(paused, paused_by),
+    default_paused=default_paused,
+    on_paused_change=on_paused_change,
+    label=label,
+    loc=loc,
+  )
+}

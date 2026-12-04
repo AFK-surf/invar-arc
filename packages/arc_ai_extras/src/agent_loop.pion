@@ -1,0 +1,528 @@
+// AgentLoop: the agent loop of gather context, take action, verify, repeat. A bright head with a soft trail runs
+// clockwise round a ring past three stations with the model at the centre. At Gather context a block joins the
+// context stack and the token count rolls up; at Take action a tool call drops from the ring on a short pin and
+// resolves with its result; at Verify a check passes or leaves a retry note that sends the loop round again. A counter
+// rolls with each loop, and the last ends done (the ring drawn in, a check at the centre, the summary as the caption)
+// or stopped when the last check fails. Play / pause, step, restart and speed (0.5x, 1x, 2x) drive it; the run is
+// sample data and calls nothing. Paused or done, nothing reads the clock; reduced motion opens on the done state.
+
+import "arc_parts"
+import "arc_pickers"
+import "arc_text"
+import "arc_tokens"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// A context block: its words, a detail, its tokens and an `invar/icons` mark.
+#derive(Eq)
+pub struct ArcLoopContext {
+  pub label : String
+  pub detail : String
+  pub tokens : Int
+  pub mark : String
+}
+
+/// A tool call: the tool, its mark, what it does, its result, and whether it failed.
+#derive(Eq)
+pub struct ArcLoopCall {
+  pub tool : String
+  pub mark : String
+  pub action : String
+  pub result : String
+  pub failed : Bool
+}
+
+/// One loop: the context gathered, the calls made, and the check (passed, its note).
+#derive(Eq)
+pub struct ArcLoopIteration {
+  pub gather : ArcLoopContext
+  pub calls : Array[ArcLoopCall]
+  pub passed : Bool
+  pub note : String
+}
+
+/// The sample triage run: three loops.
+pub fn sample_loop_iterations() -> Array[ArcLoopIteration] {
+  [
+    ArcLoopIteration::{
+      gather: ArcLoopContext::{ label: "Task from Maya", detail: "EU card declines at checkout", tokens: 1200, mark: "chat" },
+      calls: [ArcLoopCall::{ tool: "Stripe", mark: "zap", action: "Search declines", result: "214 declines, all 3DS", failed: false }],
+      passed: false,
+      note: "Only EU cards fail. Check the 3DS rules.",
+    },
+    ArcLoopIteration::{
+      gather: ArcLoopContext::{ label: "Stripe logs", detail: "3DS challenge failures", tokens: 3400, mark: "file-text" },
+      calls: [
+        ArcLoopCall::{ tool: "Stripe", mark: "zap", action: "Read Radar rules", result: "A rule blocks 3DS retries", failed: false },
+        ArcLoopCall::{ tool: "Linear", mark: "check-circle", action: "Create issue", result: "Created ENG-2481", failed: false },
+      ],
+      passed: true,
+      note: "Cause found",
+    },
+    ArcLoopIteration::{
+      gather: ArcLoopContext::{ label: "Team thread", detail: "#payments", tokens: 900, mark: "users" },
+      calls: [ArcLoopCall::{ tool: "Slack", mark: "send", action: "Post update", result: "Posted in #payments", failed: false }],
+      passed: true,
+      note: "Team updated",
+    },
+  ]
+}
+
+let gather_ms : Double = 2000.0
+
+let call_ms : Double = 1600.0
+
+let verify_ms : Double = 1400.0
+
+/// An agent loop card in `parent` (see the file's head).
+pub fn agent_loop_node(
+  parent : view::View,
+  iterations~ : Array[ArcLoopIteration] = sample_loop_iterations(),
+  task~ : String = "Find out why EU cards are declined at checkout, then update the team.",
+  summary~ : String = "Fixed in 3 loops with 4 tool calls: a Radar rule blocked 3DS retries.",
+  model~ : String = "Claude Opus 5.5",
+  title~ : String = "Agent loop",
+  auto_play~ : Bool = true,
+  speed? : () -> Double,
+  default_speed~ : Double = 1.0,
+  on_speed_change~ : (Double) -> Unit = fn(_s : Double) -> Unit { () },
+  controls~ : Bool = true,
+  on_done~ : () -> Unit = fn() -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let (spd, set_spd) = arc_parts::owned_state(speed, default_speed, on_speed_change)
+  let paused = signals::signal(!auto_play)
+  // When each loop starts, and the run's end.
+  let starts : Array[Double] = []
+  let mut acc = 0.0
+  for it in iterations {
+    starts.push(acc)
+    acc = acc + gather_ms + call_ms * it.calls.length().to_double() + verify_ms
+  }
+  let total = acc
+  let period = total + 1000.0
+  parent.box(loc=loc, fn(card : view::View) -> Unit {
+    let s = arc_parts::tokens_now(card).scale
+    let reduced = arc_parts::tokens_now(card).motion.reduced
+    let finished = signals::signal(false)
+    let ph = playhead(card, period, fn() -> Bool { !paused.get() && !finished.get() }, speed=spd, start=if reduced { total + 10.0 } else { 0.0 })
+    let t = fn() -> Double { arc_parts::dmin(ph.at(), total + 10.0) }
+    card.reacts(fn() -> Bool { ph.at() >= total }, fn(d : Bool) -> Unit {
+      if d && !finished.untracked() {
+        finished.set(true)
+        on_done()
+      }
+    })
+    // Where the run is: (loop, station 0 gather / 1 act / 2 verify, call index, share of the beat).
+    let beat = fn() -> (Int, Int, Int, Double) {
+      let tt = t()
+      let mut k = 0
+      for i in 0..<starts.length() {
+        if tt >= starts[i] {
+          k = i
+        }
+      }
+      let it = iterations[k]
+      let local = tt - starts[k]
+      if local < gather_ms {
+        (k, 0, 0, local / gather_ms)
+      } else if local < gather_ms + call_ms * it.calls.length().to_double() {
+        let c = ((local - gather_ms) / call_ms).floor().to_int()
+        (k, 1, c, (local - gather_ms - c.to_double() * call_ms) / call_ms)
+      } else {
+        (k, 2, 0, arc_parts::clamp01((local - gather_ms - call_ms * it.calls.length().to_double()) / verify_ms))
+      }
+    }
+    let done = fn() -> Bool { t() >= total }
+    let stopped = fn() -> Bool { done() && iterations.length() > 0 && !iterations[iterations.length() - 1].passed }
+    let ctx = fn() -> Array[ArcLoopContext] {
+      let out : Array[ArcLoopContext] = []
+      let (k, _, _, _) = beat()
+      for i in 0..<iterations.length() {
+        if i < k || i == k || done() {
+          out.push(iterations[i].gather)
+        }
+      }
+      out
+    }
+    let tokens = fn() -> Int {
+      let mut n = 0
+      for c in ctx() {
+        n = n + c.tokens
+      }
+      n
+    }
+    let ktok = fn(n : Int) -> String { if n >= 1000 { fixed(n.to_double() / 1000.0, 1) + "K" } else { n.to_string() } }
+    let _ = card
+    .fills_across(view::Live::Is(true))
+    .max_width(view::Live::Is(Some(560.0)))
+    .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(card).scale.radius_surface }))
+    .ground(view::Live::By(fn() -> Int64 { pal(card).surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(card).border) }))
+    .says(view::Live::Is(Some(view::said(view::Role::Region, label=title))))
+    let _ = card.box(fn(body : view::View) -> Unit {
+      let _ = body.padding(view::Live::Is((24.0, 24.0, 24.0, 20.0))).gap(view::Live::Is(0.0))
+      // Title, status, the task (or the summary).
+      let _ = body.box(fn(hd : view::View) -> Unit {
+        let _ = hd.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0))
+        let _ = line_text(hd, fn() -> String { title }, s.text_lg, fn() -> Int64 { pal(hd).foreground }, weight=500).grow(view::Live::Is(1.0))
+        let _ = hd.box(fn(st : view::View) -> Unit {
+          let _ = st.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+          let _ = st.pick(fn() -> Int { if stopped() { 2 } else if done() { 1 } else if paused.get() { 3 } else { 0 } }, fn(x : view::View, k : Int) -> Unit {
+            let _ = x.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+            if k == 0 {
+              let _ = arc_parts::spinner(x, 14.0, fn() -> Int64 { pal(x).series_1 })
+            } else if k == 1 {
+              let _ = arc_parts::check_mark(x, 14.0, fn() -> Int64 { pal(x).success }, fn() -> Double { 1.0 })
+            } else if k == 2 {
+              let _ = icon(x, "alert-circle", 14.0, fn() -> Int64 { pal(x).danger })
+            } else {
+              let _ = icon(x, "pause", 14.0, fn() -> Int64 { pal(x).text_secondary })
+            }
+            let _ = line_text(x, fn() -> String { if k == 0 { "Running" } else if k == 1 { "Done" } else if k == 2 { "Stopped" } else { "Paused" } }, s.text_sm, fn() -> Int64 { pal(x).text_secondary })
+          }, at_once=true)
+        })
+      })
+      let _ = body.box(fn(cap : view::View) -> Unit {
+        let _ = cap.margin(view::Live::Is((0.0, 4.0, 0.0, 0.0))).alpha(view::Live::By(arc_parts::arrives(cap, fn() -> String { if done() { "d" } else { "r" } })))
+        let _ = para(cap, fn() -> String { if done() { summary } else { task } }, s.text_sm, fn() -> Int64 { pal(cap).text_secondary }, line=20.0)
+      })
+      // The ring and its stations.
+      let _ = body.by_room(fn(stage : view::View, room : view::Room) -> Unit {
+        let w = fn() -> Double { room.width() }
+        let cx = fn() -> Double { w() * 0.5 }
+        let cy = 150.0
+        let r = 94.0
+        let ang = [-0.25 * arc_parts::tau, arc_parts::tau / 12.0, arc_parts::tau * 5.0 / 12.0]
+        let st_at = fn(i : Int) -> (Double, Double) { (cx() + r * ang[i].cos(), cy + r * ang[i].sin()) }
+        let _ = stage.height(view::Live::Is(Some(310.0))).points(view::Live::Is(false))
+        // The head's angle: easing from the station before to this one at the start of each beat.
+        let head = fn() -> Double {
+          let (k, st, ci, u) = beat()
+          let target = ang[st]
+          let from = if st == 0 { ang[2] - arc_parts::tau } else { ang[st - 1] }
+          if (st == 1 && ci > 0) || (k == 0 && st == 0) {
+            target
+          } else {
+            let k = ease_io(span01(u, 0.0, if st == 0 { 0.3 } else { 0.35 }))
+            from + (target - from) * k
+          }
+        }
+        let _ = stage.box(fn(lay : view::View) -> Unit {
+          let _ = lay.over(view::Live::Is(true))
+          let _ = lay.lines(view::Live::By(fn() -> Array[paint::Line] {
+            let p = pal(lay)
+            let out = [paint::line(circle_pts(cx(), cy, r), width=1.5, color=p.border_strong)]
+            // Direction chevrons on the track.
+            for a in [arc_parts::tau * -0.13, arc_parts::tau * 0.25, arc_parts::tau * -0.37] {
+              let x = cx() + r * a.cos()
+              let y = cy + r * a.sin()
+              let tx = -a.sin()
+              let ty = a.cos()
+              let nx = a.cos()
+              let ny = a.sin()
+              out.push(paint::line([(x - tx * 5.0 + nx * 4.0, y - ty * 5.0 + ny * 4.0), (x, y), (x - tx * 5.0 - nx * 4.0, y - ty * 5.0 - ny * 4.0)], width=1.5, color=p.text_muted))
+            }
+            if done() && !stopped() {
+              let k = span01(ph.at(), total, total + 760.0)
+              out.push(paint::line(paint::arc(cx(), cy, r, from=-0.25 * arc_parts::tau, sweep=arc_parts::tau * (if reduced { 1.0 } else { k })), width=2.0, color=p.series_1))
+            } else if !done() {
+              // The head's trail.
+              let a = head()
+              out.push(paint::line(paint::arc(cx(), cy, r, from=a - 0.5, sweep=0.5), width=2.0, color=arc_tokens::faded(p.series_1, 0.35)))
+            }
+            // Pins down to the lanes.
+            let (ax, ay) = st_at(1)
+            let (vx, vy) = st_at(2)
+            out.push(paint::line([(ax, ay + 8.0), (ax, 258.0)], width=1.0, color=p.border))
+            out.push(paint::line([(vx, vy + 8.0), (vx, 258.0)], width=1.0, color=p.border))
+            out
+          }))
+          let _ = lay.shapes(view::Live::By(fn() -> Array[paint::Shape] {
+            let p = pal(lay)
+            let out : Array[paint::Shape] = []
+            let (_, now, _, _) = beat()
+            for i in 0..<3 {
+              let (x, y) = st_at(i)
+              let on = !done() && now == i
+              if on {
+                out.push(ring_shape(x, y, 10.0, arc_tokens::faded(p.series_1, 0.35), 2.0, fill=p.surface))
+              }
+              out.push(ring_shape(x, y, 5.5, if on { p.series_1 } else { p.border_strong }, 1.5, fill=p.surface))
+            }
+            if !done() {
+              let a = head()
+              out.push(disc(cx() + r * a.cos(), cy + r * a.sin(), 4.5, p.series_1))
+            }
+            out
+          }))
+        })
+        // Station names.
+        let names = [("Gather context", "layers"), ("Take action", "settings"), ("Verify", "list")]
+        for i in 0..<3 {
+          let j = i
+          let (n, ic) = names[j]
+          let _ = stage.box(fn(lb : view::View) -> Unit {
+            let (_, now, _, _) = (0, 0, 0, 0.0)
+            let _ = now
+            let _ = lb
+            .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
+              let (x, y) = st_at(j)
+              if j == 0 { (Some(x - 70.0), Some(y - 36.0), None, None) } else if j == 1 { (Some(x + 14.0), Some(y - 11.0), None, None) } else { (Some(x - 104.0), Some(y - 11.0), None, None) }
+            }))
+            .width(view::Live::Is(Some(if j == 0 { 140.0 } else { 90.0 })))
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(6.0))
+            let on = fn() -> Bool {
+              let (_, st, _, _) = beat()
+              !done() && st == j
+            }
+            if j == 2 {
+              let _ = lb.box(fn(g : view::View) -> Unit { let _ = g.grow(view::Live::Is(1.0)) })
+              let _ = line_text(lb, fn() -> String { n }, s.text_sm, fn() -> Int64 { if on() { pal(lb).foreground } else { pal(lb).text_secondary } })
+              let _ = icon(lb, ic, 14.0, fn() -> Int64 { if on() { pal(lb).series_1 } else { pal(lb).text_muted } })
+            } else {
+              let _ = icon(lb, ic, 14.0, fn() -> Int64 { if on() { pal(lb).series_1 } else { pal(lb).text_muted } })
+              let _ = line_text(lb, fn() -> String { n }, s.text_sm, fn() -> Int64 { if on() { pal(lb).foreground } else { pal(lb).text_secondary } })
+            }
+          })
+        }
+        // The model at the centre.
+        let _ = stage.box(fn(m : view::View) -> Unit {
+          let _ = m
+          .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) { (Some(cx() - 80.0), Some(cy - 42.0), None, None) }))
+          .width(view::Live::Is(Some(160.0)))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(4.0))
+          let _ = m.pick(done, fn(x : view::View, d : Bool) -> Unit {
+            if d && !stopped() {
+              let _ = arc_parts::check_mark(x, 22.0, fn() -> Int64 { pal(x).success }, arc_parts::draws_in(x, fn() -> Bool { true }))
+            } else {
+              spark_mark(x, 22.0)
+            }
+          }, at_once=true)
+          let _ = line_text(m, fn() -> String { model }, s.text_sm, fn() -> Int64 { pal(m).foreground }, weight=500)
+          let _ = line_text(m, fn() -> String {
+            let (k, _, _, _) = beat()
+            if done() { "\{iterations.length()} loops" } else { "Loop \{k + 1}" }
+          }, s.text_sm, fn() -> Int64 { pal(m).text_secondary }, tabular=true)
+        })
+        // The two lanes: checks under Verify, tool calls under Take action.
+        let lane = fn(i : Int, empty : String, now : () -> Option[(String, String, String, Int)]) -> Unit {
+          let _ = stage.box(fn(l : view::View) -> Unit {
+            let _ = l
+            .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
+              let half = (w() - 12.0) * 0.5
+              (Some(if i == 0 { 0.0 } else { half + 12.0 }), Some(255.0), None, None)
+            }))
+            .width(view::Live::By(fn() -> Option[Double] { Some((w() - 12.0) * 0.5) }))
+            .height(view::Live::Is(Some(55.0)))
+            .center()
+            .radius(view::Live::Is(14.0))
+            .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, if now() is Some(_) { pal(l).border } else { pal(l).border_strong }) }))
+            .edge_dashed(view::Live::By(fn() -> Bool { now() is None }))
+            .ground(view::Live::By(fn() -> Int64 { if now() is Some(_) { pal(l).surface_raised } else { 0L } }))
+            let _ = l.pick(fn() -> String {
+              match now() {
+                Some((a, b, _, st)) => a + b + st.to_string()
+                None => ""
+              }
+            }, fn(x : view::View, key : String) -> Unit {
+              let a = arc_parts::fades_in(x, ms=160.0)
+              let _ = x.fill().center().alpha(view::Live::By(a)).offset(view::Live::By(fn() -> (Double, Double) { (0.0, -6.0 * (1.0 - a())) }))
+              if key == "" {
+                let _ = line_text(x, fn() -> String { empty }, s.text_sm, fn() -> Int64 { pal(x).text_muted })
+              } else {
+                let _ = x.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0)).padding(view::Live::Is((14.0, 0.0, 14.0, 0.0)))
+                let info = signals::untracked(now)
+                match info {
+                  Some((head_txt, sub, ic, st)) => {
+                    let _ = x.box(fn(ix : view::View) -> Unit {
+                      // On the first of the two lines beside it.
+                      let _ = ix.size(16.0, 16.0).center().shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, -17.0, 0.0, 0.0)))
+                      if st == 0 {
+                        let _ = arc_parts::spinner(ix, 14.0, fn() -> Int64 { pal(ix).text_secondary })
+                      } else if st == 1 {
+                        let _ = arc_parts::check_mark(ix, 16.0, fn() -> Int64 { pal(ix).success }, arc_parts::draws_in(ix, fn() -> Bool { true }))
+                      } else {
+                        let _ = icon(ix, if ic == "" { "alert-circle" } else { ic }, 16.0, fn() -> Int64 { pal(ix).danger })
+                      }
+                    })
+                    let _ = x.box(fn(tx : view::View) -> Unit {
+                      let _ = tx.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                      let _ = line_text(tx, fn() -> String { head_txt }, s.text_sm, fn() -> Int64 { pal(tx).foreground }, weight=500, cut=true)
+                      let _ = line_text(tx, fn() -> String { sub }, s.text_xs, fn() -> Int64 { pal(tx).text_secondary }, cut=true)
+                    })
+                  }
+                  None => ()
+                }
+              }
+            }, at_once=true)
+          })
+        }
+        lane(0, "Checks land here", fn() -> Option[(String, String, String, Int)] {
+          let (k, st, _, u) = beat()
+          if done() {
+            let it = iterations[iterations.length() - 1]
+            Some((if it.passed { "Check passed" } else { "Check failed" }, it.note, "", if it.passed { 1 } else { 2 }))
+          } else if st == 2 {
+            let it = iterations[k]
+            if u < 0.3 { Some(("Checking", "Loop \{k + 1}", "", 0)) } else { Some((if it.passed { "Check passed" } else { "Retry" }, it.note, "", if it.passed { 1 } else { 2 })) }
+          } else {
+            None
+          }
+        })
+        lane(1, "Tool calls land here", fn() -> Option[(String, String, String, Int)] {
+          let (k, st, ci, u) = beat()
+          if st == 1 && !done() {
+            let c = iterations[k].calls[ci]
+            if u < 0.45 { Some((c.tool + " · " + c.action, "Running", c.mark, 0)) } else { Some((c.tool + " · " + c.action, c.result, c.mark, if c.failed { 2 } else { 1 })) }
+          } else {
+            None
+          }
+        })
+      })
+      // The context stack.
+      let _ = body.box(fn(cx : view::View) -> Unit {
+        let _ = cx.gap(view::Live::Is(12.0)).padding(view::Live::Is((0.0, 20.0, 0.0, 0.0)))
+        rule(cx, fn() -> Int64 { pal(cx).border })
+        let _ = cx.box(fn(hd : view::View) -> Unit {
+          let _ = hd.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let _ = line_text(hd, fn() -> String { "Context" }, s.text_sm, fn() -> Int64 { pal(hd).foreground }, weight=500).grow(view::Live::Is(1.0))
+          let _ = line_text(hd, fn() -> String { ktok(tokens()) + " tokens" }, s.text_xs, fn() -> Int64 { pal(hd).text_muted }, tabular=true)
+        })
+        let _ = cx.box(fn(grid : view::View) -> Unit {
+          let _ = grid.gap(view::Live::Is(8.0)).min_height(view::Live::Is(Some(55.0 * 2.0 + 8.0)))
+          for r in 0..<((iterations.length() + 1) / 2) {
+            let rr = r
+            let _ = grid.box(fn(row : view::View) -> Unit {
+              let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(12.0))
+              for c in 0..<2 {
+                let i = rr * 2 + c
+                let _ = row.box(fn(cell : view::View) -> Unit {
+                  let _ = cell.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(55.0)))
+                  if i < iterations.length() {
+                    let g = iterations[i].gather
+                    let _ = cell.show(fn() -> Bool { ctx().length() > i }, fn(b : view::View) -> Unit {
+                      let a = arc_parts::fades_in(b, ms=200.0)
+                      let newest = fn() -> Bool { ctx().length() == i + 1 && !done() }
+                      let _ = b
+                      .fill()
+                      .row(view::Live::Is(true))
+                      .lines_up(view::Live::Is(Some(view::Along::Start)))
+                      .gap(view::Live::Is(10.0))
+                      .padding(view::Live::Is((12.0, 10.0, 12.0, 10.0)))
+                      .radius(view::Live::Is(14.0))
+                      .ground(view::Live::By(fn() -> Int64 { pal(b).surface_raised }))
+                      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, if newest() { arc_tokens::mix(pal(b).series_1, 0.5, pal(b).border) } else { pal(b).border }) }))
+                      .alpha(view::Live::By(a))
+                      .offset(view::Live::By(fn() -> (Double, Double) { (0.0, -4.0 * (1.0 - a())) }))
+                      let _ = icon(b, g.mark, 16.0, fn() -> Int64 { pal(b).text_secondary })
+                      let _ = b.box(fn(tx : view::View) -> Unit {
+                        let _ = tx.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                        let _ = tx.box(fn(h : view::View) -> Unit {
+                          let _ = h.row(view::Live::Is(true))
+                          let _ = line_text(h, fn() -> String { g.label }, s.text_sm, fn() -> Int64 { pal(h).foreground }, weight=500, cut=true).grow(view::Live::Is(1.0))
+                          let _ = line_text(h, fn() -> String { ktok(g.tokens) }, s.text_xs, fn() -> Int64 { pal(h).text_muted }, tabular=true)
+                        })
+                        let _ = line_text(tx, fn() -> String { g.detail }, s.text_xs, fn() -> Int64 { pal(tx).text_secondary }, cut=true)
+                      })
+                    })
+                  }
+                })
+              }
+            })
+          }
+        })
+      })
+    })
+    if controls {
+      let _ = card.box(fn(ft : view::View) -> Unit {
+        let _ = ft.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).padding(view::Live::Is((24.0, 16.0, 24.0, 20.0)))
+        rule(ft, fn() -> Int64 { pal(ft).border_subtle })
+        let _ = transport_button(ft, fn() -> String { if paused.get() || finished.get() { "Play" } else { "Pause" } }, fn(face : view::View, ink : () -> Int64) -> Unit {
+          let _ = face.pick(fn() -> Bool { paused.get() || finished.get() }, fn(x : view::View, p : Bool) -> Unit {
+            let _ = icon(x, if p { "play" } else { "pause" }, 16.0, ink)
+          }, at_once=true)
+        }, fn() -> Unit {
+          if finished.untracked() {
+            ph.seek(0.0)
+            finished.set(false)
+            paused.set(false)
+          } else {
+            paused.set(!paused.untracked())
+          }
+        })
+        let _ = transport_button(ft, fn() -> String { "Step" }, fn(face : view::View, ink : () -> Int64) -> Unit { step_mark(face, ink) }, fn() -> Unit {
+          // To the next beat: the next station or loop.
+          paused.set(true)
+          let tt = ph.at()
+          let mut next = total
+          for i in 0..<iterations.length() {
+            let it = iterations[i]
+            let marks = [starts[i], starts[i] + gather_ms]
+            for c in 0..<it.calls.length() {
+              marks.push(starts[i] + gather_ms + call_ms * (c + 1).to_double())
+            }
+            for m in marks {
+              if m > tt + 1.0 && m < next {
+                next = m
+              }
+            }
+          }
+          ph.seek(next + 1.0)
+        })
+        let _ = transport_button(ft, fn() -> String { "Restart" }, fn(face : view::View, ink : () -> Int64) -> Unit {
+          let _ = icon(face, "undo", 16.0, ink)
+        }, fn() -> Unit {
+          ph.seek(0.0)
+          finished.set(false)
+          paused.set(false)
+        })
+        let _ = ft.box(fn(g : view::View) -> Unit { let _ = g.grow(view::Live::Is(1.0)) })
+        let _ = line_text(ft, fn() -> String { "Speed" }, s.text_sm, fn() -> Int64 { pal(ft).text_secondary }).margin(view::Live::Is((0.0, 0.0, 6.0, 0.0)))
+        let _ = arc_pickers::segmented_control_node(ft, [arc_pickers::ArcSegment::new("0.5", "0.5×"), arc_pickers::ArcSegment::new("1", "1×"), arc_pickers::ArcSegment::new("2", "2×")], value=fn() -> String {
+          let v = spd()
+          if v < 0.75 { "0.5" } else if v > 1.5 { "2" } else { "1" }
+        }, on_value_change=fn(v : String) -> Unit { set_spd(if v == "0.5" { 0.5 } else if v == "2" { 2.0 } else { 1.0 }) }, label=fn() -> String { "Speed" })
+      })
+    }
+  })
+}
+
+/// `<AgentLoop iterations={run} task="..." on_done={fn() { ... }} />`
+pub fn AgentLoop(
+  parent : view::View,
+  iterations~ : Array[ArcLoopIteration] = sample_loop_iterations(),
+  task~ : String = "Find out why EU cards are declined at checkout, then update the team.",
+  summary~ : String = "Fixed in 3 loops with 4 tool calls: a Radar rule blocked 3DS retries.",
+  model~ : String = "Claude Opus 5.5",
+  title~ : String = "Agent loop",
+  auto_play~ : Bool = true,
+  speed? : Double,
+  speed_by? : () -> Double,
+  default_speed~ : Double = 1.0,
+  on_speed_change~ : (Double) -> Unit = fn(_s : Double) -> Unit { () },
+  controls~ : Bool = true,
+  on_done~ : () -> Unit = fn() -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  agent_loop_node(
+    parent,
+    iterations=iterations,
+    task=task,
+    summary=summary,
+    model=model,
+    title=title,
+    auto_play=auto_play,
+    speed?=arc_parts::opt_getter(speed, speed_by),
+    default_speed=default_speed,
+    on_speed_change=on_speed_change,
+    controls=controls,
+    on_done=on_done,
+    loc=loc,
+  )
+}
