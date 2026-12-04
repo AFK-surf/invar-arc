@@ -1,0 +1,844 @@
+// Menus every Arc action that opens one shares (DropdownMenu, SplitButton, ButtonGroup's chevron, ContextMenu,
+// UserMenu): the entries a caller hands over, the floating layer a menu is drawn in, and the menu panel itself.
+//
+// A menu floats in a layer the window's root holds (drawn and pressed over everything the page holds, as a portal
+// would put it), tied to the control that opened it (gone with it, hidden while it leaves) and reading the same Arc
+// tokens as that control. Its behaviour is `headless::menu` inside `headless::Popover`'s content (Escape, outside
+// presses, focus into it as it opens and back to its trigger as it closes, arrows, Home / End, typeahead, submenus by
+// `Menu::sub_trigger`), placed by `View::beside`. One highlight lives under the items: it glides between them on the
+// snappy spring for the pointer and jumps for the keys, and fades in where it lands when it comes from nowhere.
+
+import "arc_tokens"
+import "headless"
+import "icons"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+/// One row of an Arc menu: an item, a hairline between groups, a group heading, or a submenu.
+pub enum ArcMenuEntry {
+  Item(ArcMenuItem)
+  Separator
+  Heading(String)
+  Sub(ArcSubmenu)
+  Row(ArcMenuRow)
+}
+
+/// An action of a menu. `icon` names an `invar/icons` symbol ("" for none); `keys` are the shortcut hint drawn at
+/// the row's end (the component binds nothing); `checked` (Some) makes it a check item, drawn with a check where it has
+/// no icon; `destructive` draws it in the danger colour.
+pub struct ArcMenuItem {
+  pub label : String
+  pub icon : String
+  pub keys : Array[String]
+  pub destructive : Bool
+  pub disabled : Bool
+  pub checked : Option[Bool]
+  pub on_select : () -> Unit
+}
+
+/// A row that opens a menu of its own beside it.
+pub struct ArcSubmenu {
+  pub label : String
+  pub icon : String
+  pub entries : Array[ArcMenuEntry]
+  pub disabled : Bool
+}
+
+/// A menu row its caller draws (an inline switch, an action with progress): an item of the menu (lit, reached by the
+/// keys, read out by `label`) whose look is `look`'s, `act` run as it is pressed (the menu stays open), `on_key` asked
+/// first for the keys while it has the focus, `height` its height.
+pub struct ArcMenuRow {
+  pub label : () -> String
+  pub height : Double
+  pub look : (view::View, headless::MenuItem) -> Unit
+  pub act : () -> Unit
+  pub on_key : (view::Key) -> Bool
+}
+
+/// A menu action (see `ArcMenuItem`).
+pub fn menu_item(
+  label : String,
+  on_select~ : () -> Unit = fn() -> Unit { () },
+  icon~ : String = "",
+  keys~ : Array[String] = [],
+  destructive~ : Bool = false,
+  disabled~ : Bool = false,
+  checked? : Bool,
+) -> ArcMenuEntry {
+  Item(ArcMenuItem::{ label, icon, keys, destructive, disabled, checked, on_select })
+}
+
+/// A hairline between two groups of a menu.
+pub fn menu_separator() -> ArcMenuEntry {
+  Separator
+}
+
+/// A quiet heading over a group of a menu.
+pub fn menu_heading(label : String) -> ArcMenuEntry {
+  Heading(label)
+}
+
+/// A row opening `entries` beside it.
+pub fn submenu(label : String, entries : Array[ArcMenuEntry], icon~ : String = "", disabled~ : Bool = false) -> ArcMenuEntry {
+  Sub(ArcSubmenu::{ label, icon, entries, disabled })
+}
+
+/// The label of an entry ("" for a separator).
+fn entry_label(e : ArcMenuEntry) -> String {
+  match e {
+    Item(i) => i.label
+    Separator => ""
+    Heading(s) => s
+    Sub(s) => s.label
+    Row(r) => (r.label)()
+  }
+}
+
+/// The measures of a menu under `t`: inner padding, item height, heading height, separator height, corner radii
+/// (the panel's and, concentric inside its padding, an item's), type sizes and the icon.
+struct MenuMetrics {
+  pad : Double
+  item_h : Double
+  heading_h : Double
+  sep_h : Double
+  radius : Double
+  item_r : Double
+  text : Double
+  small : Double
+  icon : Double
+  item_pad : Double
+  gap : Double
+}
+
+/// Whether the menus under a node are drawn compact (the account menu's tighter type and corners).
+let compact_menu : ui::Context[Bool] = ui::Context::new(fn() -> Bool { false }, same=fn(a : Bool, b : Bool) -> Bool { a == b })
+
+/// The measures of the menu `v` is in.
+fn menu_metrics_of(v : view::View) -> MenuMetrics {
+  menu_metrics(arc_tokens::tokens(v), compact=compact_menu.get(v))
+}
+
+fn menu_metrics(t : arc_tokens::ArcTokens, compact~ : Bool = false) -> MenuMetrics {
+  let s = t.scale
+  // Rows keep the 36 pt pointer target (the reference draws 32 pt rows); padding, corners and type follow it.
+  if compact {
+    let pad = 4.0
+    let radius = 10.0
+    MenuMetrics::{
+      pad,
+      item_h: hit_least,
+      heading_h: 28.0,
+      sep_h: 9.0,
+      radius,
+      item_r: radius - pad,
+      text: s.text_xs,
+      small: s.text_xs,
+      icon: 16.0,
+      item_pad: 8.0,
+      gap: 10.0,
+    }
+  } else {
+    let pad = 5.0
+    let radius = s.radius_panel
+    MenuMetrics::{
+      pad,
+      item_h: hit_least,
+      heading_h: 28.0,
+      sep_h: 9.0,
+      radius,
+      item_r: radius - pad,
+      text: s.text_sm,
+      small: s.text_xs,
+      icon: 16.0,
+      item_pad: 11.0,
+      gap: 10.0,
+    }
+  }
+}
+
+fn entry_h(m : MenuMetrics, e : ArcMenuEntry) -> Double {
+  match e {
+    Item(_) | Sub(_) => m.item_h
+    Separator => m.sep_h
+    Heading(_) => m.heading_h
+    Row(r) => r.height
+  }
+}
+
+/// A layer the window's root holds, over everything its page holds, made in `make`: it reads `owner`'s Arc tokens, is
+/// let go with `owner`, and is laid out nowhere while `owner` leaves. It takes no pointer itself.
+fn float_layer(owner : view::View, make : (view::View) -> Unit) -> Unit {
+  let _ = owner.tree.root().box(fn(layer : view::View) -> Unit {
+    let _ = layer.over(view::Live::Is(true)).stacked(view::Live::Is(1)).points(view::Live::Is(false))
+    arc_tokens::provide_tokens(layer, tokens_by=fn() -> arc_tokens::ArcTokens { arc_tokens::tokens(owner) })
+    let _ = layer.lives_with(owner)
+    make(layer)
+  })
+}
+
+/// `c` (0xRRGGBBAA) with its alpha scaled by `a`.
+fn faded(c : Int64, a : Double) -> Int64 {
+  let al = (c & 0xFFL).to_double() * clamp01(a)
+  (c & 0xFFFFFF00L) | al.round().to_int64()
+}
+
+/// What floats over the page (a menu, a tray, a sheet) drawn in `v` as `shown` goes 0 -> 1: its ground, edge and soft
+/// shadow come first and are whole (0.9 opaque and up) before its words show, so nothing under it reads through them;
+/// going, the words leave first. The alpha its content takes.
+fn float_surface(v : view::View, shown : () -> Double, radius : () -> Double) -> () -> Double {
+  let ground_a = fn() -> Double { clamp01(shown() * 1.7) }
+  let _ = v
+  .radius(view::Live::By(radius))
+  .ground(view::Live::By(fn() -> Int64 { faded(arc_tokens::tokens(v).palette.surface_raised, ground_a()) }))
+  .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, faded(arc_tokens::tokens(v).palette.border, ground_a())) }))
+  .shadow(
+    view::Live::By(fn() -> (Double, Double, Int64) {
+      // The reference's floating shadow: 48 pt blur 20 pt down at 10.5 % (dark: 55 pt, 22 pt down, 34 %).
+      if arc_tokens::tokens(v).dark() { (27.5, 22.0, faded(0x00000057L, ground_a())) } else { (24.0, 20.0, faded(0x0000001BL, ground_a())) }
+    }),
+  )
+  fn() -> Double { clamp01((shown() - 0.5) * 2.0) }
+}
+
+/// How a menu's focus starts as it opens: on the menu itself (a pointer opened it), its first item or its last (the
+/// keys opened it).
+#derive(Eq)
+enum MenuStart {
+  OnMenu
+  First
+  Last
+}
+
+/// What opens and places a menu: made once per control by `menu_panel`.
+struct MenuHandle {
+  pop : headless::Popover
+  start : signals::Ref[MenuStart]
+  // Whether the opening now came by the keys (its first or last item took them).
+  by_keys : signals::Ref[Bool]
+}
+
+/// Opened with the focus starting at `start`.
+fn MenuHandle::open_at(self : MenuHandle, start : MenuStart, set_open : (Bool) -> Unit) -> Unit {
+  self.start.v = start
+  set_open(true)
+}
+
+/// A menu over `entries`, open while `open` says so (`set_open` told what it is to be), floating in a layer of
+/// `owner`'s beside `anchor()` (on `side`, lined up `along` it), or, where `point()` gives one, beside that point of
+/// the anchor (in the anchor's own terms: a right click's). `label` names it. `on_close_focus` is asked to put the focus
+/// back where it belongs as it closes without a trigger of the popover's own (a context menu's area). The popover the
+/// trigger is made by (`Popover::trigger`), and the start the next opening takes.
+fn menu_panel(
+  owner : view::View,
+  open : () -> Bool,
+  set_open : (Bool) -> Unit,
+  entries : () -> Array[ArcMenuEntry],
+  label : () -> String,
+  anchor : () -> Option[view::View],
+  side~ : view::Side = view::Side::Bottom,
+  along~ : view::Along = view::Along::Start,
+  point~ : () -> Option[(Double, Double)] = fn() -> Option[(Double, Double)] { None },
+  min_w~ : Double = 192.0,
+  width~ : () -> Option[Double] = fn() -> Option[Double] { None },
+  on_close_focus~ : (Bool) -> Unit = fn(_keys : Bool) -> Unit { () },
+  header? : (view::View, () -> Unit) -> Unit,
+  header_h~ : Double = 0.0,
+  sheet~ : () -> Bool = fn() -> Bool { false },
+  compact~ : Bool = false,
+) -> MenuHandle {
+  let pop = headless::Popover::new(open, set_open)
+  let start = ui::ref_new(MenuStart::OnMenu)
+  let by_keys = ui::ref_new(false)
+  let shown_panel : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  // Closed from inside (Escape, a pick): the focus goes back shown where the keys opened it or are in it now.
+  let close = fn() -> Unit {
+    if signals::untracked(open) {
+      let keys = by_keys.v ||
+      (match shown_panel.v {
+        Some(pn) if pn.alive() => signals::untracked(fn() -> Bool { focus_shown_in(pn) })
+        _ => false
+      })
+      set_open(false)
+      on_close_focus(keys)
+    }
+  }
+  // Whether this opening is a sheet: decided as it opens (as where it goes is), false while closed, followed by the
+  // scrim.
+  let as_sheet = signals::signal(false)
+  float_layer(owner, fn(layer : view::View) -> Unit {
+    if compact {
+      compact_menu.provide_is(layer, true)
+    }
+    let _ = layer.reacts(open, fn(o : Bool) -> Unit { as_sheet.set(o && signals::untracked(sheet)) })
+    // A sheet's scrim, under it.
+    layer.show(fn() -> Bool { open() && as_sheet.get() }, fn(scrim : view::View) -> Unit {
+      let shown = fades_in(scrim, ms=200.0)
+      let _ = scrim
+      .over(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .ground(view::Live::By(fn() -> Int64 { faded(0x00000066L, shown()) }))
+    }, leave=140.0)
+    pop.layer(
+      layer,
+      label,
+      fn(panel : view::View, opener : Option[view::View]) -> Unit {
+        if as_sheet.untracked() {
+          sheet_body(panel, layer, close)
+          shown_panel.v = Some(panel)
+          menu_body(panel, entries, label, close, start, by_keys, min_w, fn() -> Option[Double] { None }, header?=header, header_h=header_h, sheet=true)
+          return
+        }
+        let a = match signals::untracked(anchor) {
+          Some(o) => Some(o)
+          None => opener
+        }
+        match a {
+          Some(an) =>
+          match signals::untracked(point) {
+            Some((px, py)) => {
+              let _ = panel.beside(
+                an.id(),
+                side=view::Side::Bottom,
+                along=view::Along::Start,
+                offset=2.0,
+                padding=12.0,
+                piece=fn(_w : Double, _h : Double) -> Option[(Double, Double, Double, Double)] { Some((px, py, 0.0, 0.0)) },
+              )
+            }
+            None => { let _ = panel.beside(an.id(), side=side, along=along, offset=4.0, padding=12.0) }
+          }
+          None => ()
+        }
+        shown_panel.v = Some(panel)
+        menu_body(panel, entries, label, close, start, by_keys, min_w, width, header?=header, header_h=header_h)
+      },
+      leave=140.0,
+    )
+  })
+  MenuHandle::{ pop, start, by_keys }
+}
+
+/// A menu opened as a sheet: as wide as the window, its foot on the window's bottom edge, a grabber at its top, and a
+/// downward drag that it follows, closing past a short distance (or a quick flick) and springing back short of it.
+fn sheet_body(panel : view::View, layer : view::View, close : () -> Unit) -> Unit {
+  let _ = panel.beside(
+    layer.id(),
+    side=view::Side::Top,
+    along=view::Along::Start,
+    offset=0.0,
+    padding=0.0,
+    width=view::BesideWidth::Anchor,
+    piece=fn(w : Double, h : Double) -> Option[(Double, Double, Double, Double)] { Some((0.0, h, w, 0.0)) },
+    flip=false,
+  )
+  let pull = motion::NodeWay::new(0.0)
+  let start_y = ui::ref_new(0.0)
+  let _ = panel.offset(view::Live::By(fn() -> (Double, Double) { (0.0, dmax(pull.shown(panel), 0.0)) }))
+  let _ = panel.box(fn(grab : view::View) -> Unit {
+    let _ = grab.height(view::Live::Is(Some(20.0))).shrink(view::Live::Is(0.0)).center()
+    let _ = grab.box(fn(bar : view::View) -> Unit {
+      let _ = bar
+      .size(36.0, 4.0)
+      .radius(view::Live::Is(2.0))
+      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(bar).palette.border_strong }))
+      .points(view::Live::Is(false))
+    })
+    let _ = grab.on_drag(fn(d : view::Drag) -> Unit {
+      if tokens_now(panel).motion.reduced {
+        return
+      }
+      match d.kind {
+        view::DragIs::Down => start_y.v = d.wy
+        view::DragIs::Moved => pull.put(dmax(d.wy - start_y.v, 0.0))
+        view::DragIs::Up => {
+          let dy = d.wy - start_y.v
+          if dy > 72.0 || d.vy() * 1000.0 > 600.0 {
+            close()
+          } else {
+            pull.go(panel, 0.0, tokens_now(panel).motion.smooth)
+          }
+        }
+        view::DragIs::Off => pull.go(panel, 0.0, tokens_now(panel).motion.smooth)
+      }
+    })
+  })
+}
+
+/// The panel of a menu in `panel` (a popover's content, placed already): presence, the headless menu, its rows and
+/// the highlight under them.
+fn menu_body(
+  panel : view::View,
+  entries : () -> Array[ArcMenuEntry],
+  label : () -> String,
+  close : () -> Unit,
+  start : signals::Ref[MenuStart],
+  by_keys : signals::Ref[Bool],
+  min_w : Double,
+  width : () -> Option[Double],
+  header? : (view::View, () -> Unit) -> Unit,
+  header_h~ : Double = 0.0,
+  sheet~ : Bool = false,
+) -> Unit {
+  let m = fn() -> MenuMetrics { menu_metrics_of(panel) }
+  let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(panel).palette }
+  // Presence: in over the enter tween (scaled from the side it grew out of), out faster while it leaves.
+  let shown = motion::NodeWay::new(0.0)
+  shown.go(panel, 1.0, motion::tween(160.0, ease=ui::Ease::Out))
+  panel.reacts(
+    fn() -> Bool { panel.leaving() },
+    fn(l : Bool) -> Unit {
+      if l {
+        shown.go(panel, 0.0, motion::tween(120.0, ease=ui::Ease::Out))
+      }
+    },
+    at_start=false,
+  )
+  let words_a = float_surface(panel, fn() -> Double { shown.shown(panel) }, fn() -> Double { m().radius })
+  if sheet {
+    // Rounded at its top only, rising from the bottom edge.
+    let _ = panel
+    .corners(view::Live::By(fn() -> Option[(Double, Double, Double, Double)] { let r = m().radius + 6.0; Some((r, r, 0.0, 0.0)) }))
+    .shift(
+      view::Live::By(fn() -> (Double, Double) {
+        if arc_tokens::tokens(panel).motion.reduced { (0.0, 0.0) } else { (0.0, (1.0 - clamp01(shown.shown(panel))) * 48.0) }
+      }),
+    )
+  } else {
+    let _ = panel.scale(
+      view::Live::By(fn() -> Double {
+        if arc_tokens::tokens(panel).motion.reduced { 1.0 } else { 0.96 + 0.04 * clamp01(shown.shown(panel)) }
+      }),
+      about=view::Pivot::FromBeside,
+    )
+  }
+  let list = signals::untracked(entries)
+  let has_lead = has_leading(list)
+  let _ = headless::menu(
+    panel,
+    fn(mv : view::View, menu : headless::Menu) -> Unit {
+      let _ = mv
+      .alpha(view::Live::By(words_a))
+      .padding(view::Live::By(fn() -> (Double, Double, Double, Double) { let pd = m().pad; (pd, pd, pd, pd) }))
+      .min_width(view::Live::Is(Some(if sheet { 0.0 } else { min_w })))
+      .width(view::Live::By(width))
+      if sheet {
+        let _ = mv.padding(view::Live::By(fn() -> (Double, Double, Double, Double) { let pd = m().pad * 2.0; (pd, 4.0, pd, pd * 3.0) }))
+      }
+      match header {
+        Some(h) => h(mv, close)
+        None => ()
+      }
+      menu_rows(mv, menu, list, entries, has_lead, close, header_h=header_h, sheet=sheet)
+      // The keys opened it: they go to its first or last item once its rows are made.
+      let s = start.v
+      start.v = MenuStart::OnMenu
+      by_keys.v = s != MenuStart::OnMenu
+      if s != MenuStart::OnMenu {
+        let _ = mv.at_moment(mv.cause_at(), fn() -> Unit {
+          let _ = if s == MenuStart::First { menu.focus_first(visible=true) } else { menu.focus_last(visible=true) }
+        })
+      }
+      // Tab leaves a menu that is not modal: it closes and the keys move on from its trigger.
+      let _ = mv.on_key(fn(k : view::Key) -> Bool {
+        if k.code == ui::key_tab {
+          close()
+        }
+        false
+      })
+    },
+    label=label,
+    on_close=close,
+    takes_focus=true,
+    roving=true,
+  )
+}
+
+/// Whether any item of `list` draws something before its label (an icon or a check), so all labels line up after one.
+fn has_leading(list : Array[ArcMenuEntry]) -> Bool {
+  for e in list {
+    match e {
+      Item(i) => if i.icon != "" || i.checked is Some(_) { return true }
+      Sub(s) => if s.icon != "" { return true }
+      _ => ()
+    }
+  }
+  false
+}
+
+/// The rows of `list` in `mv` (a headless menu's node) with one highlight under them.
+fn menu_rows(
+  mv : view::View,
+  menu : headless::Menu,
+  list : Array[ArcMenuEntry],
+  live : () -> Array[ArcMenuEntry],
+  has_lead : Bool,
+  close : () -> Unit,
+  header_h~ : Double = 0.0,
+  sheet~ : Bool = false,
+) -> Unit {
+  let m = fn() -> MenuMetrics { menu_metrics_of(mv) }
+  let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(mv).palette }
+  // The rows' side and top padding (a sheet's is wider at the sides and slimmer at the top).
+  let side_pad = fn() -> Double { if sheet { m().pad * 2.0 } else { m().pad } }
+  // The lit row (-1 none) and how it came: the keys (the highlight jumps) or the pointer (it glides).
+  let lit = signals::signal(-1)
+  let by_keys = ui::ref_new(false)
+  let tops : Array[Double] = []
+  let danger : Array[Bool] = []
+  let heights : Array[Double] = []
+  // The highlight: one box over the rows' column, moved to the lit row.
+  let hl = mv.box(fn(h : view::View) -> Unit {
+    let _ = h
+    .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
+      let pd = side_pad()
+      (Some(pd), Some(0.0), Some(pd), None)
+    }))
+    .points(view::Live::Is(false))
+  })
+  let y_way = motion::NodeWay::new(0.0)
+  let on_way = motion::NodeWay::new(0.0)
+  let header_top = ui::ref_new(header_h)
+  mv.reacts(
+    fn() -> Int { lit.get() },
+    fn(i : Int) -> Unit {
+      let t = tokens_now(mv)
+      if i < 0 {
+        on_way.go(mv, 0.0, motion::tween(t.motion.fast_ms, ease=ui::Ease::Out))
+        return
+      }
+      let y = header_top.v + tops[i]
+      if on_way.target() < 0.5 || by_keys.v || t.motion.reduced {
+        y_way.put(y)
+      } else {
+        y_way.go(mv, y, t.motion.snappy)
+      }
+      on_way.go(mv, 1.0, motion::tween(t.motion.fast_ms, ease=ui::Ease::Out))
+    },
+    at_start=false,
+  )
+  let _ = hl
+  .offset(view::Live::By(fn() -> (Double, Double) { (0.0, y_way.shown(mv)) }))
+  // As tall as the lit row (a custom row may be taller than an item).
+  .height(
+    view::Live::By(fn() -> Option[Double] {
+      let i = lit.get()
+      Some(if i >= 0 && i < heights.length() { heights[i] } else { m().item_h })
+    }),
+  )
+  .radius(view::Live::By(fn() -> Double { m().item_r }))
+  .alpha(view::Live::By(fn() -> Double { clamp01(on_way.shown(mv)) }))
+  .ground(
+    view::Live::By(fn() -> Int64 {
+      let i = lit.get()
+      let pp = p()
+      if i >= 0 && i < danger.length() && danger[i] {
+        ui::blend(pp.surface_raised, pp.danger, 0.12)
+      } else {
+        pp.surface_muted
+      }
+    }),
+  )
+  let mut top = if sheet { 4.0 } else { m().pad }
+  for e in list {
+    let at = tops.length()
+    match e {
+      Item(it) => {
+        tops.push(top)
+        danger.push(it.destructive)
+        let row_look = fn(r : view::View, mi : headless::MenuItem) -> Unit {
+          item_look(r, mi, it.label, it.icon, it.keys, it.destructive, it.checked, has_lead, false)
+          watch_lit(r, mi, at, lit, by_keys, menu)
+        }
+        let act = fn(_v : view::View) -> Unit {
+          match it.checked {
+            Some(_) => it.on_select()
+            None => {
+              close()
+              it.on_select()
+            }
+          }
+        }
+        match it.checked {
+          Some(c) => {
+            // Checked as the entries say now (a caller turning it while the menu is open is seen at once).
+            let checked = fn() -> Bool {
+              let now = live()
+              if at < now.length() {
+                match now[at] {
+                  Item(i) => i.checked == Some(true)
+                  _ => c
+                }
+              } else {
+                c
+              }
+            }
+            let _ = menu.check_item(mv, fn() -> String { it.label }, checked, act, row_look, disabled=fn() -> Bool { it.disabled })
+          }
+          None => { let _ = menu.item(mv, fn() -> String { it.label }, act, row_look, disabled=fn() -> Bool { it.disabled }) }
+        }
+      }
+      Sub(s) => {
+        tops.push(top)
+        danger.push(false)
+        let sub_open = signals::signal(false)
+        let sub = headless::Submenu::new(fn() -> Bool { sub_open.get() }, fn(o : Bool) -> Unit { sub_open.set(o) })
+        let trig = menu.sub_trigger(mv, sub, fn() -> String { s.label }, fn(r : view::View, mi : headless::MenuItem) -> Unit {
+          item_look(r, mi, s.label, s.icon, [], false, None, has_lead, true)
+          watch_lit(r, mi, at, lit, by_keys, menu)
+        }, disabled=fn() -> Bool { s.disabled })
+        let sub_list = s.entries
+        mv.show(fn() -> Bool { sub_open.get() }, fn(slot : view::View) -> Unit {
+          let _ = sub.menu(slot, fn(sv : view::View, sm : headless::Menu) -> Unit {
+            let _ = sv.beside(trig.id(), side=view::Side::Right, along=view::Along::Start, offset=4.0, padding=12.0)
+            let shown = fades_in(sv, ms=160.0)
+            let words_a = float_surface(sv, shown, fn() -> Double { m().radius })
+            let _ = sv.box(fn(inner : view::View) -> Unit {
+              let _ = inner
+              .alpha(view::Live::By(words_a))
+              .padding(view::Live::By(fn() -> (Double, Double, Double, Double) { let pd = m().pad; (pd, pd, pd, pd) }))
+              .min_width(view::Live::Is(Some(176.0)))
+              menu_rows(inner, sm, sub_list, fn() -> Array[ArcMenuEntry] { sub_list }, has_leading(sub_list), close)
+            })
+          }, label=fn() -> String { s.label })
+        })
+      }
+      Row(row) => {
+        tops.push(top)
+        danger.push(false)
+        let _ = menu.item(mv, row.label, fn(_v : view::View) -> Unit { (row.act)() }, fn(r : view::View, mi : headless::MenuItem) -> Unit {
+          let _ = r
+          .height(view::Live::Is(Some(row.height)))
+          .shrink(view::Live::Is(0.0))
+          .radius(view::Live::By(fn() -> Double { m().item_r }))
+          (row.look)(r, mi)
+          let _ = r.on_key(fn(k : view::Key) -> Bool { r.focused() && (row.on_key)(k) })
+          focus_outline(r, fn() -> Bool { mi.focus_shown() }, fn() -> Double { m().item_r }, inset=true)
+          watch_lit(r, mi, at, lit, by_keys, menu)
+        })
+      }
+      Separator => {
+        tops.push(top)
+        danger.push(false)
+        let _ = mv.box(fn(sep : view::View) -> Unit {
+          let _ = sep
+          .height(view::Live::By(fn() -> Option[Double] { Some(m().sep_h) }))
+          .shrink(view::Live::Is(0.0))
+          .center()
+          .points(view::Live::Is(false))
+          .says(view::Live::Is(Some(view::said(view::Role::Separator))))
+          let _ = sep.box(fn(line : view::View) -> Unit {
+            let _ = line
+            .height(view::Live::Is(Some(1.0)))
+            .fills_across(view::Live::Is(true))
+            // Inset in a standard menu; edge to edge in a compact one (the account menu's).
+            .margin(view::Live::By(fn() -> (Double, Double, Double, Double) {
+              if compact_menu.get(line) { let e = -m().pad; (e, 0.0, e, 0.0) } else { (6.0, 0.0, 6.0, 0.0) }
+            }))
+            .ground(view::Live::By(fn() -> Int64 { p().border_subtle }))
+          })
+        })
+      }
+      Heading(h) => {
+        tops.push(top)
+        danger.push(false)
+        let _ = mv.box(fn(hd : view::View) -> Unit {
+          let _ = hd
+          .height(view::Live::By(fn() -> Option[Double] { Some(m().heading_h) }))
+          .shrink(view::Live::Is(0.0))
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (m().item_pad, 0.0, m().item_pad, 0.0) }))
+          .points(view::Live::Is(false))
+          let _ = hd.box(fn(w : view::View) -> Unit {
+            let _ = w
+            .words(view::Live::Is(h), look=label_look(signals::untracked(fn() -> Double { m().small }), weight=600))
+            .ink(view::Live::By(fn() -> Int64 { p().text_muted }))
+          })
+        })
+      }
+    }
+    let eh = signals::untracked(fn() -> Double { entry_h(m(), e) })
+    heights.push(eh)
+    top = top + eh
+  }
+}
+
+/// `lit` follows `mi`: the row the keys are on is lit; the pointer coming onto an enabled row moves the keys there
+/// (unseen), and leaving it for no other row puts them back on the menu itself, unlit.
+fn watch_lit(
+  r : view::View,
+  mi : headless::MenuItem,
+  at : Int,
+  lit : signals::Signal[Int],
+  by_keys : signals::Ref[Bool],
+  menu : headless::Menu,
+) -> Unit {
+  r.reacts(
+    fn() -> Bool { mi.hovered() },
+    fn(h : Bool) -> Unit {
+      if mi.disabled() {
+        return
+      }
+      if h {
+        if !r.focused() {
+          let _ = r.ask_focus(visible=false)
+        }
+      } else if r.focused() {
+        let _ = menu.node().ask_focus(visible=false)
+      }
+    },
+    at_start=false,
+  )
+  r.reacts(
+    fn() -> Bool { mi.focused() },
+    fn(f : Bool) -> Unit {
+      if f {
+        by_keys.v = mi.focus_shown()
+        lit.set(at)
+      } else if lit.untracked() == at {
+        lit.set(-1)
+      }
+    },
+    at_start=false,
+  )
+}
+
+/// A menu row: leading icon or check, label, shortcut keys or a submenu's chevron.
+fn item_look(
+  r : view::View,
+  mi : headless::MenuItem,
+  label : String,
+  icon : String,
+  keys : Array[String],
+  destructive : Bool,
+  checked : Option[Bool],
+  has_lead : Bool,
+  opens : Bool,
+) -> Unit {
+  let m = fn() -> MenuMetrics { menu_metrics_of(r) }
+  let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(r).palette }
+  let mm = signals::untracked(m)
+  let ink = fn() -> Int64 {
+    let pp = p()
+    if mi.disabled() {
+      pp.text_muted
+    } else if destructive {
+      pp.danger
+    } else {
+      pp.foreground
+    }
+  }
+  let _ = r
+  .row(view::Live::Is(true))
+  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+  .gap(view::Live::By(fn() -> Double { m().gap }))
+  .height(view::Live::By(fn() -> Option[Double] { Some(m().item_h) }))
+  .shrink(view::Live::Is(0.0))
+  .padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (m().item_pad, 0.0, m().item_pad, 0.0) }))
+  .radius(view::Live::By(fn() -> Double { m().item_r }))
+  .alpha(view::Live::By(fn() -> Double { if mi.disabled() { 0.55 } else { 1.0 } }))
+  if has_lead {
+    let _ = r.box(fn(lead : view::View) -> Unit {
+      let _ = lead.size(mm.icon, mm.icon).shrink(view::Live::Is(0.0)).center().points(view::Live::Is(false))
+      if icon != "" {
+        let _ = icons::icon_node(lead, icon, size=mm.icon, ink=ink)
+      } else {
+        match checked {
+          Some(_) => {
+            let _ = lead.show(fn() -> Bool { mi.checked() }, fn(c : view::View) -> Unit {
+              let _ = check_mark(c, mm.icon, ink, fn() -> Double { 1.0 })
+            })
+          }
+          None => ()
+        }
+      }
+    })
+  }
+  let _ = r.box(fn(w : view::View) -> Unit {
+    let _ = w
+    .words(view::Live::Is(label), look=label_look(mm.text, weight=400))
+    .ink(view::Live::By(ink))
+    .grow(view::Live::Is(1.0))
+    .shrink(view::Live::Is(1.0))
+  })
+  if keys.length() > 0 {
+    let _ = r.box(fn(k : view::View) -> Unit {
+      let _ = k.row(view::Live::Is(true)).gap(view::Live::Is(2.0)).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+      for key in keys {
+        let _ = k.box(fn(w : view::View) -> Unit {
+          let _ = w.words(view::Live::Is(key), look=label_look(mm.small)).ink(view::Live::By(fn() -> Int64 { p().text_muted }))
+        })
+      }
+    })
+  }
+  if opens {
+    let _ = icons::icon_node(r, "chevron-right", size=14.0, ink=fn() -> Int64 { p().text_muted })
+  }
+  // The keys' ring sits inside the row (the panel's padding is narrower than an outline outside it).
+  focus_outline(r, fn() -> Bool { mi.focus_shown() }, fn() -> Double { m().item_r }, inset=true)
+}
+
+/// The label of `list`'s first entry that is an item, for tests and defaults.
+fn first_item_label(list : Array[ArcMenuEntry]) -> String {
+  for e in list {
+    match e {
+      Item(_) | Sub(_) => return entry_label(e)
+      _ => ()
+    }
+  }
+  ""
+}
+
+/// A tip naming `v` (its label and shortcut) floating on `side` of it: shown once the pointer has rested on it for
+/// half a second, at once for the keys' focus, gone as both leave. It takes no pointer and is read out by nothing (the
+/// control's own name says the same).
+fn hover_tip(v : view::View, text : () -> String, side~ : view::Side = view::Side::Top) -> Unit {
+  let shown = signals::signal(false)
+  let wait : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+  v.reacts(
+    fn() -> Bool { v.pointed() || v.focus_shown() },
+    fn(on : Bool) -> Unit {
+      (wait.v)()
+      wait.v = fn() -> Unit { () }
+      if !on {
+        shown.set(false)
+      } else if signals::untracked(fn() -> Bool { v.focus_shown() }) {
+        shown.set(true)
+      } else {
+        wait.v = v.at_moment(v.cause_at() + 500.0, fn() -> Unit { shown.set(true) })
+      }
+    },
+    at_start=false,
+  )
+  let _ = v.owns(fn() -> Unit { (wait.v)() })
+  float_layer(v, fn(layer : view::View) -> Unit {
+    layer.show(fn() -> Bool { shown.get() }, fn(tip : view::View) -> Unit {
+      let s = motion::NodeWay::new(0.0)
+      s.go(tip, 1.0, motion::tween(120.0, ease=ui::Ease::Out))
+      tip.reacts(
+        fn() -> Bool { tip.leaving() },
+        fn(l : Bool) -> Unit {
+          if l {
+            s.go(tip, 0.0, motion::tween(90.0, ease=ui::Ease::Out))
+          }
+        },
+        at_start=false,
+      )
+      let ground_a = fn() -> Double { clamp01(s.shown(tip) * 1.7) }
+      let _ = tip
+      .beside(v.id(), side=side, along=view::Along::Middle, offset=8.0, padding=8.0)
+      .points(view::Live::Is(false))
+      .padding(view::Live::Is((8.0, 5.0, 8.0, 5.0)))
+      .radius(view::Live::Is(8.0))
+      .ground(view::Live::By(fn() -> Int64 { faded(arc_tokens::tokens(tip).palette.foreground, ground_a()) }))
+      let _ = tip.box(fn(w : view::View) -> Unit {
+        let _ = w
+        .words(view::Live::By(text), look=label_look(12.0, weight=500))
+        .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(w).palette.background }))
+        .alpha(view::Live::By(fn() -> Double { clamp01((s.shown(tip) - 0.5) * 2.0) }))
+      })
+    }, leave=90.0)
+  })
+}

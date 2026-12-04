@@ -1,0 +1,430 @@
+// SwipeActions: a list of rows whose actions reveal under their left and right edges on a horizontal swipe
+// (`headless::SwipeActions`: the axis locks after the first movement so a column still scrolls, the row rubber-bands
+// past its last stop and snaps open or closed by distance or a flick). A long swipe past the larger of the open width
+// plus 48 pt or 56 % of the row commits the outermost action: it stretches across the row as the threshold is passed,
+// then the row slides out (or springs home with `keep_row`). The list keeps one row open at a time and closes it on a
+// press outside it or on Escape. Every row also has a "More actions for <label>" menu with the same actions, so the
+// gesture is never required; the revealed buttons are pointer-only and out of the tab order.
+
+import "arc_tokens"
+import "headless"
+import "icons"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+/// The fill of a revealed action.
+#derive(Eq)
+pub enum ArcSwipeTone {
+  SwipeNeutral
+  SwipeAccent
+  SwipeDanger
+}
+
+/// One action of a swipe row: shown under its icon when revealed, and in the row's menu.
+pub struct ArcSwipeAction {
+  pub label : String
+  pub icon : String
+  pub tone : ArcSwipeTone
+  pub keep_row : Bool
+  pub on_select : () -> Unit
+}
+
+/// A swipe action (see `ArcSwipeAction`). `keep_row` springs the row home after it instead of sliding it away.
+pub fn swipe_action(
+  label : String,
+  icon~ : String,
+  tone~ : ArcSwipeTone = SwipeNeutral,
+  keep_row~ : Bool = false,
+  on_select~ : () -> Unit = fn() -> Unit { () },
+) -> ArcSwipeAction {
+  ArcSwipeAction::{ label, icon, tone, keep_row, on_select }
+}
+
+/// How wide one revealed action is.
+pub let swipe_action_w : Double = 76.0
+
+/// The list a row belongs to: which row is open (one at a time).
+struct SwipeList {
+  open : signals::Signal[Int]
+  next : signals::Ref[Int]
+  total : signals::Signal[Int]
+}
+
+let swipe_list_ctx : ui::Context[Option[SwipeList]] = ui::Context::new(fn() -> Option[SwipeList] { None }, same=fn(a : Option[SwipeList], b : Option[SwipeList]) -> Bool {
+  match (a, b) {
+    (None, None) => true
+    (Some(x), Some(y)) => physical_equal(x, y)
+    _ => false
+  }
+})
+
+fn swipe_paint(p : arc_tokens::ArcPalette, tone : ArcSwipeTone) -> (Int64, Int64) {
+  match tone {
+    SwipeAccent => {
+      let g = ui::blend(p.foreground, p.background, 0.215)
+      (g, ink_on(g))
+    }
+    SwipeNeutral => {
+      let g = ui::blend(p.background, p.foreground, 0.17)
+      (g, ink_on(g))
+    }
+    SwipeDanger => (p.danger, ink_on(p.danger))
+  }
+}
+
+/// A swipe list in `parent` holding the rows `rows` makes, named `label`. `divider_inset` is how far from the left the
+/// hairline between rows starts.
+pub fn swipe_actions_node(
+  parent : view::View,
+  label : () -> String,
+  rows : (view::View) -> Unit,
+  divider_inset~ : Double = 16.0,
+  loc~ : String = "",
+) -> view::View {
+  let list = SwipeList::{ open: signals::signal(-1), next: ui::ref_new(0), total: signals::signal(0) }
+  parent.box(loc=loc, fn(card : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(card).palette }
+    swipe_list_ctx.provide_is(card, Some(list))
+    divider_ctx.provide_is(card, divider_inset)
+    let _ = card
+    .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(card).scale.radius_panel }))
+    .ground(view::Live::By(fn() -> Int64 { p().surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) }))
+    .padding(view::Live::Is((1.0, 1.0, 1.0, 1.0)))
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Group, label=label())) }))
+    // Escape puts an open row away.
+    let _ = card.on_key(fn(k : view::Key) -> Bool {
+      if k.code == ui::key_escape && list.open.untracked() >= 0 {
+        list.open.set(-1)
+        true
+      } else {
+        false
+      }
+    })
+    rows(card)
+    // (the rows know which is last once all are made: its foot takes the card's corners)
+    list.total.set(list.next.v)
+  })
+}
+
+let divider_ctx : ui::Context[Double] = ui::Context::new(fn() -> Double { 16.0 }, same=fn(a : Double, b : Double) -> Bool { a == b })
+
+/// A swipe row in `parent` (inside a swipe list) whose `content` reveals `leading` actions on a swipe right and
+/// `trailing` ones on a swipe left. `label` names its More actions button.
+pub fn swipe_actions_row_node(
+  parent : view::View,
+  label : () -> String,
+  content : (view::View) -> Unit,
+  leading~ : Array[ArcSwipeAction] = [],
+  trailing~ : Array[ArcSwipeAction] = [],
+  full_swipe~ : Bool = true,
+  loc~ : String = "",
+) -> view::View {
+  parent.box(loc=loc, fn(row : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(row).palette }
+    let me = match swipe_list_ctx.untracked(row) {
+      Some(l) => {
+        let id = l.next.v
+        l.next.v = id + 1
+        Some((l, id))
+      }
+      None => None
+    }
+    let lw = swipe_action_w * leading.length().to_double()
+    let rw = swipe_action_w * trailing.length().to_double()
+    // Where the row is going: the gesture's offset, or a slide out / a commit's stretch.
+    let leaving_to = signals::signal(0.0)
+    let committing : signals::Signal[Int] = signals::signal(0)
+    let swipe = headless::SwipeActions::new(left_width=lw, right_width=rw, on_open=fn(side : Option[headless::SwipeSide]) -> Unit {
+      match (me, side) {
+        (Some((l, id)), Some(_)) => l.open.set(id)
+        (Some((l, id)), None) => if l.open.untracked() == id { l.open.set(-1) }
+        _ => ()
+      }
+    })
+    // Another row opening, Escape or an outside press closes this one.
+    match me {
+      Some((l, id)) => {
+        row.reacts(
+          fn() -> Int { l.open.get() },
+          fn(o : Int) -> Unit {
+            if o != id && signals::untracked(fn() -> Option[headless::SwipeSide] { swipe.open_side() }) is Some(_) {
+              swipe.close()
+            }
+          },
+          at_start=false,
+        )
+        row.reacts(
+          fn() -> Int { row.window_downs() },
+          fn(_n : Int) -> Unit {
+            if l.open.untracked() == id && !signals::untracked(fn() -> Bool { row.pointer_within() }) {
+              swipe.close()
+            }
+          },
+          at_start=false,
+        )
+      }
+      None => ()
+    }
+    // How far a release has to travel to commit the outermost action, as the rubber band draws it.
+    let band = fn(over : Double) -> Double { if over <= 0.0 { 0.0 } else { over * 0.35 / (1.0 + over / 120.0) } }
+    let commit_at = fn(open_w : Double) -> Double {
+      let row_w = signals::untracked(fn() -> Double { row.laid_window_now().2 })
+      let raw = dmax(open_w + 48.0, row_w * 0.56)
+      open_w + band(raw - open_w)
+    }
+    let last_drag = ui::ref_new(0.0)
+    row.reacts(
+      fn() -> Double { swipe.offset() },
+      fn(o : Double) -> Unit {
+        if signals::untracked(fn() -> Bool { swipe.dragging() }) {
+          last_drag.v = o
+          let over = if o > 0.0 && lw > 0.0 && o >= commit_at(lw) { 1 } else if o < 0.0 && rw > 0.0 && -o >= commit_at(rw) { -1 } else { 0 }
+          committing.set(if full_swipe { over } else { 0 })
+        }
+      },
+      at_start=false,
+    )
+    let run = fn(a : ArcSwipeAction, toward : Int) -> Unit {
+      if a.keep_row {
+        swipe.close()
+        a.on_select()
+      } else {
+        let row_w = signals::untracked(fn() -> Double { row.laid_window_now().2 })
+        leaving_to.set(toward.to_double() * (row_w + 8.0))
+        let _ = row.at_moment(row.cause_at() + (if tokens_now(row).motion.reduced { 0.0 } else { 220.0 }), fn() -> Unit {
+          a.on_select()
+        })
+      }
+    }
+    // A release past the threshold commits the outermost action.
+    row.reacts(
+      fn() -> Bool { swipe.dragging() },
+      fn(d : Bool) -> Unit {
+        if !d && full_swipe {
+          let o = last_drag.v
+          if o > 0.0 && lw > 0.0 && o >= commit_at(lw) {
+            committing.set(0)
+            run(leading[0], 1)
+          } else if o < 0.0 && rw > 0.0 && -o >= commit_at(rw) {
+            committing.set(0)
+            run(trailing[trailing.length() - 1], -1)
+          } else {
+            committing.set(0)
+          }
+        }
+      },
+      at_start=false,
+    )
+    let shown_x = motion::NodeWay::new(0.0)
+    row.reacts(
+      fn() -> Double { if leaving_to.get() != 0.0 { leaving_to.get() } else { swipe.offset() } },
+      fn(x : Double) -> Unit {
+        let m = tokens_now(row).motion
+        if signals::untracked(fn() -> Bool { swipe.dragging() }) || m.reduced {
+          shown_x.put(x)
+        } else {
+          shown_x.go(row, x, m.smooth)
+        }
+      },
+      at_start=false,
+    )
+    let x = fn() -> Double { shown_x.shown(row) }
+    let first = match me {
+      Some((_, id)) => id == 0
+      None => true
+    }
+    let last = fn() -> Bool {
+      match me {
+        Some((l, id)) => l.total.get() == id + 1
+        None => true
+      }
+    }
+    let inset = divider_ctx.untracked(row)
+    let _ = row.says(view::Live::Is(Some(view::said(view::Role::Group, label=signals::untracked(label)))))
+    // What the swipe moves is clipped to the row (rounded with the card where the row is its first or last); the
+    // More actions button lies over it, outside the clip, so its keyboard ring is never cut.
+    let _ = row.box(fn(track : view::View) -> Unit {
+      let row_corner = fn() -> Double { arc_tokens::tokens(track).scale.radius_panel - 1.0 }
+      let _ = track
+      .clips(view::Live::Is(true))
+      .corners(
+        view::Live::By(fn() -> Option[(Double, Double, Double, Double)] {
+          let r = row_corner()
+          let t = if first { r } else { 0.0 }
+          let b = if last() { r } else { 0.0 }
+          Some((t, t, b, b))
+        }),
+      )
+      // The trays under the row's edges.
+      let tray = fn(acts : Array[ArcSwipeAction], left : Bool) -> Unit {
+        let _ = track.box(fn(tr : view::View) -> Unit {
+          let _ = tr
+          .over(view::Live::Is(true), edges=if left { (Some(0.0), Some(0.0), None, Some(0.0)) } else { (None, Some(0.0), Some(0.0), Some(0.0)) })
+          .row(view::Live::Is(true))
+          .width(view::Live::By(fn() -> Option[Double] { Some(dmax(if left { x() } else { -x() }, 0.0)) }))
+          .clips(view::Live::Is(true))
+          .hides(view::Live::Is(true))
+          let n = acts.length()
+          for i in 0..<n {
+            let a = acts[i]
+            // As a commit is armed the outermost stretches across the tray and the others fold to nothing.
+            let outer = if left { i == 0 } else { i == n - 1 }
+            let stretch = eases_to(tr, fn() -> Bool { committing.get() == (if left { 1 } else { -1 }) }, ms=160.0)
+            let _ = tr.box(fn(b : view::View) -> Unit {
+              let (ground, ink) = (fn() -> Int64 { swipe_paint(p(), a.tone).0 }, fn() -> Int64 { swipe_paint(p(), a.tone).1 })
+              let _ = b
+              .width(
+                view::Live::By(fn() -> Option[Double] {
+                  let open = dmax(if left { x() } else { -x() }, 0.0)
+                  let share = open / n.to_double()
+                  Some(share + (open - share) * stretch() * (if outer { 1.0 } else { 0.0 }) - (if outer { 0.0 } else { share * stretch() }))
+                }),
+              )
+              .shrink(view::Live::Is(0.0))
+              .ground(view::Live::By(ground))
+              .center()
+              .gap(view::Live::Is(4.0))
+              .presses(view::Live::Is(true))
+              .on_press(fn() -> Unit { run(a, if left { 1 } else { -1 }) })
+              let _ = icons::icon_node(b, a.icon, size=18.0, ink=ink)
+              let _ = b.box(fn(w : view::View) -> Unit {
+                let _ = w.words(view::Live::Is(a.label), look=label_look(12.0)).ink(view::Live::By(ink)).shrink(view::Live::Is(0.0))
+              })
+            })
+          }
+        })
+      }
+      if leading.length() > 0 {
+        tray(leading, true)
+      }
+      if trailing.length() > 0 {
+        tray(trailing, false)
+      }
+      // The row's face, moved by the swipe.
+      let _ = track.box(fn(face : view::View) -> Unit {
+        let _ = face
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .padding(view::Live::Is((16.0, 12.0, 8.0 + hit_least + 8.0, 12.0)))
+        .gap(view::Live::Is(8.0))
+        .ground(view::Live::By(fn() -> Int64 { p().surface }))
+        .offset(view::Live::By(fn() -> (Double, Double) { (x(), 0.0) }))
+        swipe.bind(face)
+        let _ = face.box(fn(c : view::View) -> Unit {
+          let _ = c.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0))
+          content(c)
+        })
+      })
+    })
+    // The More actions button over the row's end, away while the row is swiped open.
+    let _ = row.box(fn(end : view::View) -> Unit {
+      let _ = end
+      .over(view::Live::Is(true), edges=(None, Some(0.0), Some(8.0), Some(0.0)))
+      .width(view::Live::Is(Some(hit_least)))
+      .center()
+      .laid_nowhere(view::Live::By(fn() -> Bool { x().abs() > 0.5 }))
+      let face = end
+      // The menu with the same actions, for the pointer and the keys.
+      let open = signals::signal(false)
+      let entries = fn() -> Array[ArcMenuEntry] {
+        let out : Array[ArcMenuEntry] = []
+        for a in leading {
+          out.push(menu_item(a.label, icon=a.icon, destructive=a.tone == SwipeDanger, on_select=fn() -> Unit { run(a, 1) }))
+        }
+        for a in trailing {
+          out.push(menu_item(a.label, icon=a.icon, destructive=a.tone == SwipeDanger, on_select=fn() -> Unit { run(a, -1) }))
+        }
+        out
+      }
+      let more = fn() -> String { "More actions for " + label() }
+      let trig : signals::Ref[Option[view::View]] = ui::ref_new(None)
+      let handle : signals::Ref[Option[MenuHandle]] = ui::ref_new(None)
+      let set_open = fn(o : Bool) -> Unit {
+        match (handle.v, trig.v) {
+          (Some(h), Some(t)) if o && h.start.v == MenuStart::OnMenu && signals::untracked(fn() -> Bool { t.focus_shown() }) =>
+          h.start.v = MenuStart::First
+          _ => ()
+        }
+        open.set(o)
+      }
+      let h = menu_panel(face, fn() -> Bool { open.get() }, set_open, entries, more, fn() -> Option[view::View] { trig.v }, along=view::Along::End)
+      handle.v = Some(h)
+      let t = h.pop.trigger(face, more, fn(v : view::View, d : headless::Disclosure) -> Unit {
+        let _ = v
+        .size(hit_least, hit_least)
+        .shrink(view::Live::Is(0.0))
+        .center()
+        // A soft disc under the glyph while pointed at or open (none at rest).
+        v.show(fn() -> Bool { d.hovered() || d.open() }, fn(disc : view::View) -> Unit {
+          let _ = disc
+          .over(view::Live::Is(true), edges=(Some(4.0), Some(4.0), Some(4.0), Some(4.0)))
+          .points(view::Live::Is(false))
+          .radius(view::Live::Is(14.0))
+          .ground(view::Live::By(fn() -> Int64 { p().surface_muted }))
+        })
+        let _ = icons::icon_node(v, "more-horizontal", size=16.0, ink=fn() -> Int64 { p().text_muted })
+        focus_outline(v, fn() -> Bool { d.focus_shown() }, fn() -> Double { 0.0 }, inset=true)
+      })
+      trig.v = Some(t)
+    })
+    // The hairline between rows.
+    if !first {
+      let _ = row.box(fn(line : view::View) -> Unit {
+        let _ = line
+        .over(view::Live::Is(true), edges=(Some(inset), Some(0.0), Some(0.0), None))
+        .height(view::Live::Is(Some(1.0)))
+        .ground(view::Live::By(fn() -> Int64 { p().border_subtle }))
+        .points(view::Live::Is(false))
+      })
+    }
+  })
+}
+
+/// `<SwipeActions label="Inbox"><SwipeActionsRow label="Atlas launch" trailing={[swipe_action("Archive", icon="archive")]}>…</SwipeActionsRow></SwipeActions>`
+pub fn SwipeActions(
+  parent : view::View,
+  into label~ : view::Live[String] = .Is(""),
+  label_by? : () -> String,
+  divider_inset~ : Double = 16.0,
+  children? : (view::View) -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  swipe_actions_node(
+    parent,
+    live_getter(label, label_by),
+    match children {
+      Some(c) => c
+      None => fn(_v : view::View) -> Unit { () }
+    },
+    divider_inset=divider_inset,
+    loc=loc,
+  )
+}
+
+/// See `swipe_actions_row_node`.
+pub fn SwipeActionsRow(
+  parent : view::View,
+  into label~ : view::Live[String] = .Is(""),
+  label_by? : () -> String,
+  leading~ : Array[ArcSwipeAction] = [],
+  trailing~ : Array[ArcSwipeAction] = [],
+  full_swipe~ : Bool = true,
+  children? : (view::View) -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  swipe_actions_row_node(
+    parent,
+    live_getter(label, label_by),
+    match children {
+      Some(c) => c
+      None => fn(_v : view::View) -> Unit { () }
+    },
+    leading=leading,
+    trailing=trailing,
+    full_swipe=full_swipe,
+    loc=loc,
+  )
+}

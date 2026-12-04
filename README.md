@@ -6,8 +6,8 @@ A multi-style component library for [Invar](https://github.com/AFK-surf/invar), 
 renderer. Nothing is ported from web sources: each component is rebuilt from its published interaction, keyboard,
 accessibility and motion specification.
 
-**Status: Wave 2B.** The design-token foundation, 5 action components, 6 text effects and all 12 feedback components
-are done; the other 236 are tracked in [`catalog/components.json`](catalog/components.json) (summary in [`catalog.json`](catalog.json) and
+**Status: Wave 2B.** The design-token foundation, all 20 action components, 6 text effects and all 12 feedback
+components are done; the other 221 are tracked in [`catalog/components.json`](catalog/components.json) (summary in [`catalog.json`](catalog.json) and
 [`llms.txt`](llms.txt)).
 
 | Light | Dark |
@@ -15,6 +15,7 @@ are done; the other 236 are tracked in [`catalog/components.json`](catalog/compo
 | ![Wave 0, light](shots/w0-light.png) | ![Wave 0, dark](shots/w0-dark.png) |
 | ![Keyboard focus, light](shots/w0-focus-light.png) | ![Keyboard focus, dark](shots/w0-focus-dark.png) |
 | ![Text effects, light](shots/w1b-light.png) | ![Text effects, dark](shots/w1b-dark.png) |
+| ![Actions, menus and groups, light](shots/w1a-light.png) | ![Actions, menus and groups, dark](shots/w1a-dark.png) |
 | ![Wave 2B feedback, light](shots/w2b-light.png) | ![Wave 2B feedback, dark](shots/w2b-dark.png) |
 
 ## Packages
@@ -22,7 +23,7 @@ are done; the other 236 are tracked in [`catalog/components.json`](catalog/compo
 | Package | What it holds |
 | --- | --- |
 | [`arc_tokens`](packages/arc_tokens) | Theme mode, 8 accents, density, the semantic palette (light and dark × 8 accents), type / space / radius scale, motion presets (`motion::Spec`), and the `theme_ctx` (`ui::Context[ArcTokens]`) with `<ArcProvider>` |
-| [`arc_actions`](packages/arc_actions) | `Button`, `ActionButton`, `CopyButton`, `ConfirmMorph`, `HoldToConfirm` |
+| [`arc_actions`](packages/arc_actions) | `Button`, `ActionButton`, `SplitButton`, `ButtonGroup`, `FloatingButtonGroup`, `ExpandingButtonGroup`, `CopyButton`, `ActionSwap`, `IconMorph`, `ConfirmMorph`, `HoldToConfirm`, `SwipeActions`, `Reactions`, `DropdownMenu`, `ContextMenu`, `UserMenu`, `ThemeSwitch` (+ `Eclipse`, `Split`, `Rise`, `ThemeTransition`) |
 | [`arc_text`](packages/arc_text) | `TextReveal`, `InViewTitle`, `TextMorph`, `TextShimmer`, `WaveText`, `SlotText` |
 | [`arc_feedback`](packages/arc_feedback) | `Alert`, `Toast`, `ToastStack` (+ `ToastStackProvider`, `ArcToaster`), `AnnouncementBar`, `CookieConsent`, `UndoToast` (+ `UndoToastRow`, `UndoToastRowAction`), `Progress`, `Skeleton`, `Stepper`, `Countdown`, `UsageMeter`, `OnboardingChecklist` |
 | [`arc`](packages/arc) | The facade: every tag behind one import |
@@ -68,8 +69,9 @@ $PIONC fmt --check && $PIONC check && $PIONC test                         # the 
 python3 scripts/gen_catalog.py --check                                    # catalogue and llms.txt in step
 python3 scripts/gen_palette.py --check                                    # generated palette in step
 python3 scripts/check_hygiene.py                                          # nothing machine-local committed
-ARC_SHOTS_OUT=shots $PIONC run packages/arc_shots                         # shots/{w0,w0-focus,w1b,w2b}-{light,dark}.png (macOS / Linux)
+ARC_SHOTS_OUT=shots $PIONC run packages/arc_shots                         # shots/{w0,w0-focus,w1b,w1a,w1a-more,w1a-menus,w2b}-{light,dark}.png (macOS / Linux)
 ARC_SHOTS_SET=w2b-stages ARC_SHOTS_OUT=/tmp/stages $PIONC run packages/arc_shots  # each feedback stage alone, at uiarc.dev's preview size
+ARC_SHOTS_SET=w1a-audit ARC_SHOTS_OUT=/tmp/audit $PIONC run packages/arc_shots   # each wave 1A component alone, for the pixel audit
 ```
 
 See [`AGENTS.md`](AGENTS.md) for the rules every component follows.
