@@ -1,0 +1,573 @@
+// TypewriterTerminal: a terminal window that types a scripted CLI session with a seeded human cadence (a short think
+// before the first key, quick bursts inside words, small stalls at word breaks), colours each command as shell syntax
+// while it is typed (the program, flags, quoted strings, env assignments), and streams the output underneath: plain
+// lines (success, warning and danger ones carry a mark), progress bars that fill with a stall in the middle and a
+// percentage, and tasks whose spinner resolves to a tick and its timing. The whole screen is a pure function of one
+// session time, so the scrubber under the window (a slider: arrows and Page keys jump between commands, Home / End,
+// Space or K plays and pauses) untypes and retypes it under the pointer. The screen keeps `rows` rows and follows the
+// newest line. It loops after a short rest unless `loop_` is off; the play button replays then. A hidden transcript is
+// what screen readers read. Reduced motion shows the finished session at once and the scrubber jumps between steps.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "paint"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+/// What a command prints: a plain line (`tone`: "" default, muted, success, warning, danger, accent), a progress bar
+/// (`label`, filling over `duration` s) or a task (`label`, a spinner for `duration` s, then a tick and `done`).
+#derive(Eq)
+pub enum ArcTermOutput {
+  TermLine(String, String)
+  TermProgress(String, Double)
+  TermTask(String, String, Double)
+}
+
+/// One step of the session: the command, what it prints, an optional working directory (this prompt and later) and
+/// the rest after it in seconds.
+#derive(Eq)
+pub struct ArcTermStep {
+  pub command : String
+  pub output : Array[ArcTermOutput]
+  pub cwd : String
+  pub pause : Double
+}
+
+/// A step of the terminal (see `ArcTermStep`).
+pub fn term_step(command : String, output~ : Array[ArcTermOutput] = [], cwd~ : String = "", pause~ : Double = 0.6) -> ArcTermStep {
+  ArcTermStep::{ command, output, cwd, pause }
+}
+
+/// A plain output line.
+pub fn term_line(text : String, tone~ : String = "") -> ArcTermOutput {
+  TermLine(text, tone)
+}
+
+/// A progress output line.
+pub fn term_progress(label : String, duration~ : Double = 1.2) -> ArcTermOutput {
+  TermProgress(label, duration)
+}
+
+/// A task output line.
+pub fn term_task(label : String, done~ : String = "", duration~ : Double = 0.6) -> ArcTermOutput {
+  TermTask(label, done, duration)
+}
+
+/// The timed session: for each step its start, the time each typed key lands, when Enter lands, each output's start,
+/// and the step's end.
+struct Plan {
+  starts : Array[Double]
+  keys : Array[Array[Double]]
+  enters : Array[Double]
+  outs : Array[Array[Double]]
+  total : Double
+}
+
+fn plan_of(steps : Array[ArcTermStep]) -> Plan {
+  let starts : Array[Double] = []
+  let keys : Array[Array[Double]] = []
+  let enters : Array[Double] = []
+  let outs : Array[Array[Double]] = []
+  let mut t = 0.0
+  let mut seed = 17
+  for s in steps {
+    starts.push(t)
+    t = t + 0.45
+    let ks : Array[Double] = []
+    for i in 0..<s.command.length() {
+      seed = (seed * 1103 + s.command.code_unit_at(i) * 97 + 12345) % 65521
+      let c = s.command.code_unit_at(i)
+      let base = if c == 32 { 0.11 } else if c >= 65 && c <= 90 || c == 45 || c == 64 { 0.085 } else { 0.045 }
+      t = t + base + (seed % 40).to_double() / 1000.0
+      ks.push(t)
+    }
+    keys.push(ks)
+    t = t + 0.22
+    enters.push(t)
+    let os : Array[Double] = []
+    for o in s.output {
+      t = t + 0.12
+      os.push(t)
+      t = t + (match o {
+        TermLine(_, _) => 0.0
+        TermProgress(_, d) => d
+        TermTask(_, _, d) => d
+      })
+    }
+    outs.push(os)
+    t = t + s.pause
+  }
+  Plan::{ starts, keys, enters, outs, total: t + 0.4 }
+}
+
+/// One drawn row of the screen: its runs (text, colour role) and, for a progress line, its share.
+struct Row {
+  runs : Array[(String, Int)]
+  bar : Double
+}
+
+// Colour roles: 0 foreground, 1 muted, 2 accent, 3 success, 4 warning, 5 danger, 6 secondary.
+
+fn syntax(cmd : String) -> Array[(String, Int)] {
+  let out : Array[(String, Int)] = []
+  let mut first = true
+  let mut word = ""
+  let flush = fn(w : String, is_first : Bool) -> (String, Int) {
+    if w.length() == 0 {
+      (w, 0)
+    } else if is_first {
+      (w, 2)
+    } else if w.code_unit_at(0) == 45 {
+      (w, 6)
+    } else if w.code_unit_at(0) == 34 || w.code_unit_at(0) == 39 {
+      (w, 3)
+    } else if contains_ci(w, "=") {
+      (w, 4)
+    } else {
+      (w, 0)
+    }
+  }
+  for i in 0..<cmd.length() {
+    let c = cmd.code_unit_at(i)
+    if c == 32 {
+      out.push(flush(word, first))
+      if word.length() > 0 {
+        first = false
+      }
+      out.push((" ", 0))
+      word = ""
+    } else {
+      word = word + cmd.slice(i, i + 1)
+    }
+  }
+  out.push(flush(word, first))
+  out
+}
+
+fn rows_at(steps : Array[ArcTermStep], p : Plan, t : Double, cwd0 : String, symbol : String, caret_on : Bool) -> Array[Row] {
+  let out : Array[Row] = []
+  let mut cwd = cwd0
+  for i in 0..<steps.length() {
+    if t < p.starts[i] {
+      break
+    }
+    let s = steps[i]
+    if s.cwd != "" {
+      cwd = s.cwd
+    }
+    let mut typed = 0
+    for k in p.keys[i] {
+      if k <= t {
+        typed = typed + 1
+      }
+    }
+    let runs : Array[(String, Int)] = [(cwd + " ", 1), (symbol + " ", 1)]
+    for r in syntax(s.command.slice(0, typed)) {
+      runs.push(r)
+    }
+    let entered = t >= p.enters[i]
+    if !entered && caret_on {
+      runs.push(("\u{2588}", 2))
+    }
+    out.push(Row::{ runs, bar: -1.0 })
+    if !entered {
+      return out
+    }
+    for j in 0..<s.output.length() {
+      let at = p.outs[i][j]
+      if t < at {
+        return out
+      }
+      match s.output[j] {
+        TermLine(text, tone) => {
+          let role = match tone {
+            "muted" => 1
+            "accent" => 2
+            "success" => 3
+            "warning" => 4
+            "danger" => 5
+            _ => 0
+          }
+          let mark = match tone {
+            "success" => "\u{2713} "
+            "warning" => "! "
+            "danger" => "\u{2717} "
+            _ => ""
+          }
+          out.push(Row::{ runs: [(mark + text, role)], bar: -1.0 })
+        }
+        TermProgress(label, d) => {
+          let x = arc_parts::clamp01((t - at) / arc_parts::dmax(d, 0.01))
+          // A quick start, a stall round the middle, a steady finish.
+          let k = if x < 0.4 { x / 0.4 * 0.55 } else if x < 0.6 { 0.55 + (x - 0.4) / 0.2 * 0.05 } else { 0.6 + (x - 0.6) / 0.4 * 0.4 }
+          let pct = (k * 100.0).round().to_int()
+          // The percentage padded to three figures (a monospaced row): the bar after it never moves as it counts.
+          let pad = if pct < 10 { "  " } else if pct < 100 { " " } else { "" }
+          out.push(Row::{ runs: [(label + "  ", 0), (pad + "\{pct}%", 6)], bar: k })
+        }
+        TermTask(label, done, d) => {
+          if t - at >= d {
+            out.push(Row::{ runs: [("\u{2713} ", 3), (label, 0), (if done != "" { "  " + done } else { "" }, 1)], bar: -1.0 })
+          } else {
+            let frames = ["\u{280B}", "\u{2819}", "\u{2839}", "\u{2838}", "\u{283C}", "\u{2834}", "\u{2826}", "\u{2827}", "\u{2807}", "\u{280F}"]
+            let f = ((t - at) * 12.0).floor().to_int() % frames.length()
+            out.push(Row::{ runs: [(frames[f] + " ", 2), (label, 0)], bar: -1.0 })
+          }
+        }
+      }
+    }
+  }
+  if steps.length() > 0 && t >= p.enters[steps.length() - 1] {
+    out.push(Row::{ runs: [(cwd + " ", 1), (symbol + " ", 1), (if caret_on { "\u{2588}" } else { "" }, 2)], bar: -1.0 })
+  }
+  out
+}
+
+/// A typewriter terminal in `parent` over `steps`.
+pub fn typewriter_terminal_node(
+  parent : view::View,
+  steps : () -> Array[ArcTermStep],
+  title~ : () -> String = fn() -> String { "zsh" },
+  cwd~ : String = "~",
+  symbol~ : String = "$",
+  speed~ : Double = 1.0,
+  paused~ : () -> Bool = fn() -> Bool { false },
+  loop_~ : Bool = true,
+  rows~ : Int = 11,
+  copyable~ : Bool = true,
+  label~ : () -> String = fn() -> String { "Terminal session" },
+  loc~ : String = "",
+) -> view::View {
+  let all = signals::untracked(steps)
+  let plan = plan_of(all)
+  let held = signals::signal(0.0)
+  let playing = signals::signal(true)
+  let offset = ui::ref_new(0.0)
+  let line_h = 22.0
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let reduced = fn() -> Bool { arc_tokens::tokens(root).motion.reduced }
+    let period = plan.total * 1000.0 / arc_parts::dmax(speed, 0.05)
+    let live = fn() -> Bool { playing.get() && !paused() && !reduced() }
+    // Played once (`loop_` off): a linear way from where it starts to the end, and a moment at the end that holds the
+    // session there and stops (no clock is read once it has played).
+    let run = motion::NodeWay::new(0.0)
+    let end_off : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let run_from = fn(t0 : Double) -> Unit {
+      (end_off.v)()
+      let ms = (plan.total - t0) * 1000.0 / arc_parts::dmax(speed, 0.05)
+      run.put(t0)
+      run.go_ms(root, plan.total, ms, ease=ui::Ease::Linear)
+      end_off.v = root.at_moment(root.cause_at() + ms, fn() -> Unit {
+        if playing.untracked() {
+          held.set(plan.total)
+          playing.set(false)
+        }
+      })
+    }
+    let halt_run = fn() -> Unit {
+      (end_off.v)()
+      end_off.v = fn() -> Unit { () }
+      run.stop()
+    }
+    // The session time: the clock's while playing (looping), the run's (once), held while paused or scrubbed.
+    let now = fn() -> Double {
+      if reduced() && playing.get() {
+        return plan.total
+      }
+      if live() {
+        if loop_ {
+          let t = root.cycle(period) * plan.total + offset.v
+          t - (t / plan.total).floor() * plan.total
+        } else {
+          arc_parts::clampd(run.shown(root), 0.0, plan.total)
+        }
+      } else {
+        held.get()
+      }
+    }
+    let hold_now = fn() -> Unit { held.set(signals::untracked(now)) }
+    // Where the scrubber shows the session: the time, except in the rest before a loop starts again, where it glides
+    // back to the start (so it never jumps from the end to the start).
+    let shown_t = fn() -> Double {
+      let t = now()
+      let rest_from = plan.total - 0.4
+      if loop_ && live() && t > rest_from {
+        let k = arc_parts::clamp01((t - rest_from) / 0.4)
+        rest_from * (1.0 - k * k * (3.0 - 2.0 * k))
+      } else {
+        t
+      }
+    }
+    let resume = fn() -> Unit {
+      if loop_ {
+        offset.v = held.untracked() - signals::untracked(fn() -> Double { root.cycle(period) }) * plan.total
+      } else {
+        run_from(if held.untracked() >= plan.total { 0.0 } else { held.untracked() })
+      }
+      playing.set(true)
+    }
+    if !loop_ {
+      run_from(0.0)
+    }
+    let seek = fn(t : Double) -> Unit {
+      hold_now()
+      halt_run()
+      playing.set(false)
+      held.set(arc_parts::clampd(t, 0.0, plan.total))
+    }
+    let step_at = fn(t : Double) -> Int {
+      let mut k = 0
+      for i in 0..<plan.starts.length() {
+        if plan.starts[i] <= t + 0.001 {
+          k = i
+        }
+      }
+      k
+    }
+    let _ = root.fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0))
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Group, label=label())) }))
+    // The window.
+    let _ = root.box(fn(win : view::View) -> Unit {
+      let _ = win.fills_across(view::Live::Is(true)).radius(view::Live::Is(22.0)).clips(view::Live::Is(true))
+      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(win).palette.surface_raised }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(win).palette.border) }))
+      .shadow(view::Live::By(fn() -> (Double, Double, Int64) { float_shadow(arc_tokens::tokens(win), 1.0) }))
+      let _ = win.box(fn(bar : view::View) -> Unit {
+        let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(44.0))).padding(view::Live::Is((12.0, 4.0, 4.0, 4.0))).fills_across(view::Live::Is(true))
+        let _ = bar.box(fn(dots : view::View) -> Unit {
+          let _ = dots.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).width(view::Live::Is(Some(72.0))).points(view::Live::Is(false))
+          for _i in 0..<3 {
+            let _ = dots.box(fn(d : view::View) -> Unit {
+              let _ = d.size(9.0, 9.0).radius(view::Live::Is(4.5)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(d).palette.surface_muted })).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(d).palette.border) }))
+            })
+          }
+        })
+        let _ = bar.box(fn(tt : view::View) -> Unit {
+          let _ = tt.grow(view::Live::Is(1.0)).center()
+          let _ = line_text(tt, title, 13.0, secondary_ink(tt), weight=500)
+        })
+        let _ = bar.box(fn(end : view::View) -> Unit {
+          let _ = end.width(view::Live::Is(Some(72.0))).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End))
+          if copyable {
+            let _ = icon_button(end, fn() -> String { "Copy commands" }, fn() -> String { "copy" }, fn() -> Unit {
+              let cmds : Array[String] = []
+              for s in all {
+                cmds.push(s.command)
+              }
+              ui::clipboard_set(cmds.join("\n"))
+            })
+          }
+        })
+      })
+      let _ = win.box(fn(rule : view::View) -> Unit {
+        let _ = rule.height(view::Live::Is(Some(1.0))).fills_across(view::Live::Is(true)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(rule).palette.border_subtle }))
+      })
+      // The screen: the newest `rows` rows.
+      let _ = win.box(fn(screen : view::View) -> Unit {
+        let _ = screen.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(line_h * rows.to_double() + 32.0))).padding(view::Live::Is((16.0, 16.0, 16.0, 16.0))).clips(view::Live::Is(true))
+        for r in 0..<rows {
+          let k = r
+          let _ = screen.box(fn(line : view::View) -> Unit {
+            let _ = line.height(view::Live::Is(Some(line_h))).fills_across(view::Live::Is(true)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).points(view::Live::Is(false))
+            let row_at = fn() -> Option[Row] {
+              let t = now()
+              let caret = !live() || (t * 2.0).floor().to_int() % 2 == 0
+              let all_rows = rows_at(all, plan, t, cwd, symbol, caret)
+              let first = arc_parts::imax(0, all_rows.length() - rows)
+              let i = first + k
+              if i < all_rows.length() { Some(all_rows[i]) } else { None }
+            }
+            let _ = line.box(fn(tx : view::View) -> Unit {
+              let _ = tx
+              .words_runs(view::Live::By(fn() -> Array[text::Run] {
+                let p = arc_tokens::tokens(tx).palette
+                let out : Array[text::Run] = []
+                match row_at() {
+                  Some(rw) => {
+                    for piece in rw.runs {
+                      let ink = match piece.1 {
+                        1 => p.text_muted
+                        2 => p.accent
+                        3 => p.success
+                        4 => p.warning
+                        5 => p.danger
+                        6 => p.text_secondary
+                        _ => p.foreground
+                      }
+                      out.push(text::span(piece.0, mono=true, color=ink))
+                    }
+                  }
+                  None => ()
+                }
+                out
+              }), look=view::WordsLook::of(13.0, weight=400, wrap=false))
+              .shrink(view::Live::Is(0.0))
+            })
+            let _ = line.box(fn(bar : view::View) -> Unit {
+              let _ = bar.width(view::Live::Is(Some(120.0))).height(view::Live::Is(Some(6.0))).margin(view::Live::Is((12.0, 0.0, 0.0, 0.0))).radius(view::Live::Is(3.0))
+              .laid_nowhere(view::Live::By(fn() -> Bool {
+                match row_at() {
+                  Some(rw) => rw.bar < 0.0
+                  None => true
+                }
+              }))
+              .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(bar).palette.surface_muted }))
+              .rects(view::Live::By(fn() -> Array[paint::Rect] {
+                match row_at() {
+                  Some(rw) if rw.bar >= 0.0 => [paint::rect(0.0, 0.0, 120.0 * rw.bar, 6.0, color=arc_tokens::tokens(bar).palette.accent, corners=(3.0, 3.0, 3.0, 3.0))]
+                  _ => []
+                }
+              }))
+            })
+          })
+        }
+        // The transcript screen readers read.
+        let _ = screen.box(fn(tr : view::View) -> Unit {
+          let _ = tr.over(view::Live::Is(true)).size(1.0, 1.0).points(view::Live::Is(false))
+          .says(view::Live::By(fn() -> Option[view::Said] {
+            let lines : Array[String] = []
+            for s in all {
+              lines.push(symbol + " " + s.command)
+              for o in s.output {
+                lines.push(match o {
+                  TermLine(text, _) => text
+                  TermProgress(l, _) => l
+                  TermTask(l, d, _) => l + " " + d
+                })
+              }
+            }
+            Some(view::said(view::Role::Text, label=lines.join("\n")))
+          }))
+        })
+      })
+    })
+    // Controls: play / pause, the scrubber, the time, replay.
+    let _ = root.box(fn(ctl : view::View) -> Unit {
+      let _ = ctl.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0)).fills_across(view::Live::Is(true)).padding(view::Live::Is((4.0, 0.0, 4.0, 0.0)))
+      let toggle = fn() -> Unit {
+        if signals::untracked(live) {
+          hold_now()
+          halt_run()
+          playing.set(false)
+        } else {
+          resume()
+        }
+      }
+      let _ = icon_button(ctl, fn() -> String { if live() { "Pause" } else { "Play" } }, fn() -> String { if live() { "pause" } else { "play" } }, toggle, side=36.0, glyph_size=18.0)
+      let _ = ctl.box(fn(sc : view::View) -> Unit {
+        let _ = sc.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(36.0))).focusable(view::Live::Is(true))
+        .says(view::Live::By(fn() -> Option[view::Said] {
+          let t = now()
+          let k = step_at(t)
+          Some(view::said(view::Role::Slider, label="Session", value="Step \{k + 1} of \{all.length()}: " + (if k < all.length() { all[k].command } else { "" }), range=(0.0, t, plan.total)))
+        }))
+        let _ = sc.on_key(fn(key : view::Key) -> Bool {
+          if !sc.focused() || key.mods != 0 {
+            return false
+          }
+          let t = signals::untracked(now)
+          let k = step_at(t)
+          if key.code == ui::key_code_right || key.code == ui::key_code_up || key.code == ui::key_code_page_up {
+            seek(if k + 1 < plan.starts.length() { plan.starts[k + 1] } else { plan.total })
+          } else if key.code == ui::key_code_left || key.code == ui::key_code_down || key.code == ui::key_code_page_down {
+            seek(if t - plan.starts[k] > 0.3 { plan.starts[k] } else if k > 0 { plan.starts[k - 1] } else { 0.0 })
+          } else if key.code == ui::key_code_home {
+            seek(0.0)
+          } else if key.code == ui::key_code_end {
+            seek(plan.total)
+          } else if key.code == ui::key_space || key.code == 1107 {
+            toggle()
+          } else {
+            return false
+          }
+          true
+        })
+        let _ = sc.on_drag(fn(d : view::Drag) -> Unit {
+          let w = match sc.laid_size_told() {
+            Some((ww, _)) => ww
+            None => 300.0
+          }
+          match d.kind {
+            view::DragIs::Down | view::DragIs::Moved | view::DragIs::Up => seek(arc_parts::clamp01(d.x / w) * plan.total)
+            _ => ()
+          }
+        }, captures=true)
+        let _ = sc.rects(view::Live::By(fn() -> Array[paint::Rect] {
+          let w = match sc.laid_size_told() {
+            Some((ww, _)) => ww
+            None => 300.0
+          }
+          let p = arc_tokens::tokens(sc).palette
+          let x = shown_t() / plan.total * w
+          let out : Array[paint::Rect] = [paint::rect(0.0, 16.0, w, 4.0, color=p.surface_muted, corners=(2.0, 2.0, 2.0, 2.0)), paint::rect(0.0, 16.0, x, 4.0, color=p.accent, corners=(2.0, 2.0, 2.0, 2.0))]
+          for st in plan.starts {
+            if st > 0.0 {
+              out.push(paint::rect(st / plan.total * w - 1.0, 13.0, 2.0, 10.0, color=p.border_strong, corners=(1.0, 1.0, 1.0, 1.0)))
+            }
+          }
+          out
+        }))
+        let _ = sc.box(fn(knob : view::View) -> Unit {
+          let _ = knob.over(view::Live::Is(true), edges=(Some(0.0), Some(7.0), None, None)).size(22.0, 22.0).radius(view::Live::Is(11.0)).points(view::Live::Is(false))
+          .offset(view::Live::By(fn() -> (Double, Double) {
+            let w = match sc.laid_size_told() {
+              Some((ww, _)) => ww
+              None => 300.0
+            }
+            (shown_t() / plan.total * w - 11.0, 0.0)
+          }))
+          .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(knob).palette.surface_raised }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(knob).palette.border) }))
+          .shadow(view::Live::By(fn() -> (Double, Double, Int64) { arc_tokens::tokens(knob).shadow_resting() }))
+        })
+        arc_parts::focus_outline(sc, fn() -> Bool { sc.focus_shown() }, fn() -> Double { 12.0 })
+      })
+      let _ = ctl.box(fn(tm : view::View) -> Unit {
+        let _ = tm.words(view::Live::By(fn() -> String { clock_text(now()) + " / " + clock_text(plan.total) }), look=arc_parts::label_look(13.0, weight=400)).words_tabular(view::Live::Is(Some(true))).ink(view::Live::By(muted_ink(tm))).shrink(view::Live::Is(0.0))
+      })
+      let _ = icon_button(ctl, fn() -> String { "Replay" }, fn() -> String { "rotate-ccw" }, fn() -> Unit {
+        held.set(0.0)
+        resume()
+      }, side=36.0, glyph_size=18.0)
+    })
+  })
+}
+
+/// `<TypewriterTerminal title="Install" steps={[term_step("npm install @acme/sdk", output=[term_progress("Fetching packages")])]} rows={8} />`
+pub fn TypewriterTerminal(
+  parent : view::View,
+  steps~ : Array[ArcTermStep] = [],
+  into title~ : view::Live[String] = .Is("zsh"),
+  cwd~ : String = "~",
+  symbol~ : String = "$",
+  speed~ : Double = 1.0,
+  paused~ : Bool = false,
+  paused_by? : () -> Bool,
+  loop_~ : Bool = true,
+  rows~ : Int = 11,
+  copyable~ : Bool = true,
+  into label~ : view::Live[String] = .Is("Terminal session"),
+  loc~ : String = "",
+) -> view::View {
+  typewriter_terminal_node(
+    parent,
+    fn() -> Array[ArcTermStep] { steps },
+    title=title.to_getter(),
+    cwd=cwd,
+    symbol=symbol,
+    speed=speed,
+    paused=match paused_by {
+      Some(f) => f
+      None => fn() -> Bool { paused }
+    },
+    loop_=loop_,
+    rows=rows,
+    copyable=copyable,
+    label=label.to_getter(),
+    loc=loc,
+  )
+}

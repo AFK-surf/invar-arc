@@ -1,0 +1,740 @@
+// LinkUnfurl: a message composer that unfurls links. An address pasted (or typed and followed by a space) leaves the
+// words and becomes a link in the lane under them: a pill with a globe and the muted address under a soft loading
+// sweep. Once its preview resolves the favicon pops in, the title rolls up and the pill's width follows it; with
+// `auto_expand` the pill then unrolls into a card (width first, height after, lifting on a shadow mid flight): the
+// header keeps the favicon and title where the pill had them, and the body brings the site, description and picture
+// (1.91 : 1, settling from a slight zoom). Clicking the link, its collapse button or Alt+Enter folds the card back
+// (dragging the card up past about 40 %, or flicking it, does too); its remove button takes the link out. Enter (or the
+// send button) hands `on_send` the words with the links written out and the resolved previews as an `ArcTask`:
+// resolved, the composer clears and the button confirms with a check; rejected, the error shows under the composer.
+// Sample links (buttons under the field) paste themselves, then show or fold their card. A failed preview leaves the
+// link without a card; clicking it tries again. Reduced motion (or `paused`) opens and folds at once, the sweep a
+// still tint.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// A link's preview: its address, site, title, description, picture and favicon tint.
+#derive(Eq)
+pub struct ArcUnfurlPreview {
+  pub url : String
+  pub site : String
+  pub title : String
+  pub description : String
+  pub image : ArcPicture
+  pub tint : Int64
+}
+
+/// A preview (see `ArcUnfurlPreview`).
+pub fn unfurl_preview(url : String, site : String, title : String, description~ : String = "", image~ : ArcPicture = picture(""), tint~ : Int64 = 0x5B5BD6FFL) -> ArcUnfurlPreview {
+  ArcUnfurlPreview::{ url, site, title, description, image, tint }
+}
+
+/// What is sent: the words (links written out as addresses) and the previews that resolved.
+#derive(Eq)
+pub struct ArcUnfurlMessage {
+  pub text : String
+  pub previews : Array[ArcUnfurlPreview]
+}
+
+// A link in the message: its address, where its preview stands (0 loading, 1 resolved, 2 none), the preview, and how
+// open its card is (a way, so a drag can hold it).
+struct UnfurlLink {
+  id : Int
+  url : String
+  state : signals::Signal[Int]
+  preview : signals::Signal[Option[ArcUnfurlPreview]]
+  open : signals::Signal[Bool]
+  k : motion::NodeWay
+  // How much it is in the lane (coming in, going out).
+  here : motion::NodeWay
+}
+
+let unfurl_pill_h : Double = 28.0
+
+let unfurl_head_h : Double = 36.0
+
+let unfurl_card_most : Double = 440.0
+
+let unfurl_link_most : Double = 224.0
+
+// Where `c` (a code unit) first (`last`: last) stands in `s`, or -1.
+fn unit_at(s : String, c : Int, last~ : Bool = false) -> Int {
+  let mut at = -1
+  for i in 0..<s.length() {
+    if s.code_unit_at(i) == c {
+      at = i
+      if !last {
+        return at
+      }
+    }
+  }
+  at
+}
+
+/// Whether `w` reads as a web address: a scheme, or a dotted host (a top level of two letters or more) with no spaces.
+pub fn is_address(w : String) -> Bool {
+  if w.length() < 4 || unit_at(w, 32) >= 0 {
+    return false
+  }
+  if starts_with_ci(w, "http://") || starts_with_ci(w, "https://") {
+    return w.length() > 8
+  }
+  let slash = unit_at(w, 47)
+  let host = if slash >= 0 { w.slice(0, slash) } else { w }
+  let i = unit_at(host, 46, last=true)
+  if i < 1 || host.length() - i - 1 < 2 {
+    return false
+  }
+  for j in (i + 1)..<host.length() {
+    let c = host.code_unit_at(j)
+    if !(c >= 97 && c <= 122 || c >= 65 && c <= 90) {
+      return false
+    }
+  }
+  true
+}
+
+/// `url` as shown: without its scheme or `www.`.
+pub fn bare_address(url : String) -> String {
+  let mut s = url
+  for p in ["https://", "http://", "www."] {
+    if starts_with_ci(s, p) {
+      s = s.slice(p.length(), s.length())
+    }
+  }
+  if s.length() > 1 && s.code_unit_at(s.length() - 1) == 47 {
+    s = s.slice(0, s.length() - 1)
+  }
+  s
+}
+
+fn host_of(url : String) -> String {
+  let s = bare_address(url)
+  let i = unit_at(s, 47)
+  if i >= 0 { s.slice(0, i) } else { s }
+}
+
+// `words` with every address followed by white space taken out (`all`: the last one too), and the addresses.
+fn take_addresses(words : String, all : Bool) -> (String, Array[String]) {
+  let found : Array[String] = []
+  let mut kept = ""
+  let mut from = 0
+  let n = words.length()
+  for i in 0..=n {
+    let c = if i < n { words.code_unit_at(i) } else { -1 }
+    if c == 32 || c == 10 || c == 9 || c == -1 {
+      let w = words.slice(from, i)
+      if (c != -1 || all) && is_address(w) {
+        found.push(w)
+      } else {
+        kept = kept + w
+      }
+      if c != -1 {
+        kept = kept + words.slice(i, i + 1)
+      }
+      from = i + 1
+    }
+  }
+  if found.length() == 0 {
+    return (words, found)
+  }
+  // Two spaces where an address was become one (and none lead).
+  let mut out = ""
+  let mut last = 32
+  for i in 0..<kept.length() {
+    let c = kept.code_unit_at(i)
+    if c == 32 && last == 32 {
+      continue
+    }
+    out = out + kept.slice(i, i + 1)
+    last = c
+  }
+  (out, found)
+}
+
+/// A link unfurling composer in `parent`.
+pub fn link_unfurl_node(
+  parent : view::View,
+  label~ : () -> String = fn() -> String { "Message #lisbon-offsite" },
+  placeholder~ : () -> String = fn() -> String { "Message #lisbon-offsite" },
+  default_value~ : String = "",
+  samples~ : () -> Array[ArcUnfurlPreview] = fn() -> Array[ArcUnfurlPreview] { [] },
+  resolve? : (String, (Option[ArcUnfurlPreview]) -> Unit) -> Unit,
+  auto_expand~ : Bool = true,
+  auto_play~ : Bool = false,
+  speed~ : Double = 1.0,
+  paused~ : Bool = false,
+  send_label~ : () -> String = fn() -> String { "Send message" },
+  on_send~ : (ArcUnfurlMessage, arc_parts::ArcTask) -> Unit = fn(_m : ArcUnfurlMessage, t : arc_parts::ArcTask) -> Unit { t.resolve() },
+  loc~ : String = "",
+) -> view::View {
+  let field = ui::Field::new(text=default_value)
+  // The links (kept here) and their ids in order (what the lane follows).
+  let store : signals::Ref[Array[UnfurlLink]] = ui::ref_new([])
+  let ids : signals::Signal[Array[Int]] = signals::signal([])
+  let set_links = fn(ls : Array[UnfurlLink]) -> Unit {
+    store.v = ls
+    let out : Array[Int] = []
+    for l in ls {
+      out.push(l.id)
+    }
+    ids.set(out)
+  }
+  let next_id = ui::ref_new(0)
+  let said = signals::signal("")
+  let error = signals::signal("")
+  let busy = signals::signal(false)
+  let sent = signals::signal(false)
+  let epoch = ui::ref_new(0)
+  let touched = ui::ref_new(false)
+  let has_words = signals::signal(default_value.trim(" ").length() > 0)
+  let pace = if speed <= 0.0 { 1.0 } else { speed }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let still = fn() -> Bool { paused || arc_parts::tokens_now(root).motion.reduced }
+    let open_spec = fn(opening : Bool) -> motion::Spec {
+      if still() {
+        arc_parts::tokens_now(root).motion.snappy
+      } else {
+        motion::spring(ratio=1.0, stiffness=(if opening { 170.0 } else { 260.0 }) * pace * pace, threshold=0.001)
+      }
+    }
+    let set_open = fn(l : UnfurlLink, o : Bool) -> Unit {
+      l.open.set(o)
+      l.k.go(root, if o { 1.0 } else { 0.0 }, open_spec(o))
+      match l.preview.untracked() {
+        Some(p) => said.set(if o { "Preview opened: \{p.site}, \{p.title}" } else { "Preview collapsed" })
+        None => ()
+      }
+    }
+    let settle = fn(l : UnfurlLink, got : Option[ArcUnfurlPreview]) -> Unit {
+      let mut alive = false
+      for x in store.v {
+        if x.id == l.id {
+          alive = true
+        }
+      }
+      if !alive {
+        return
+      }
+      match got {
+        Some(p) => {
+          l.preview.set(Some(p))
+          l.state.set(1)
+          if auto_expand {
+            set_open(l, true)
+          } else {
+            said.set("Preview ready: \{p.title}")
+          }
+        }
+        None => {
+          l.state.set(2)
+          said.set("No preview for \{bare_address(l.url)}")
+        }
+      }
+    }
+    let fetch = fn(l : UnfurlLink) -> Unit {
+      l.state.set(0)
+      said.set("Loading a preview of \{bare_address(l.url)}")
+      match resolve {
+        Some(r) => r(l.url, fn(got : Option[ArcUnfurlPreview]) -> Unit { settle(l, got) })
+        None => {
+          // The built-in resolver: samples by address, any other link a plain preview of its address, after a moment.
+          let mut found : Option[ArcUnfurlPreview] = None
+          for s in signals::untracked(samples) {
+            if bare_address(s.url) == bare_address(l.url) {
+              found = Some(s)
+            }
+          }
+          let p = match found {
+            Some(s) => s
+            None => {
+              let host = host_of(l.url)
+              unfurl_preview(l.url, host, bare_address(l.url), description="A page on \{host}.", tint=0x6B7280FFL)
+            }
+          }
+          let _ = root.at_moment(root.cause_at() + 1150.0 / pace, fn() -> Unit { settle(l, Some(p)) })
+        }
+      }
+    }
+    let add_link = fn(url : String) -> Unit {
+      for l in store.v {
+        if bare_address(l.url) == bare_address(url) {
+          return
+        }
+      }
+      next_id.v = next_id.v + 1
+      let l = UnfurlLink::{ id: next_id.v, url, state: signals::signal(0), preview: signals::signal(None), open: signals::signal(false), k: motion::NodeWay::new(0.0), here: motion::NodeWay::new(0.0) }
+      let ls = store.v.copy()
+      ls.push(l)
+      set_links(ls)
+      l.here.go(root, 1.0, if still() { arc_parts::tokens_now(root).motion.snappy } else { arc_parts::tokens_now(root).motion.smooth })
+      said.set("Link added: \{bare_address(url)}")
+      fetch(l)
+    }
+    // Links leave the lane shutting (what is under them glides up), then are let go.
+    let drop_links = fn(gone : (UnfurlLink) -> Bool) -> Unit {
+      let m = arc_parts::tokens_now(root).motion
+      for x in store.v {
+        if gone(x) {
+          x.here.go(root, 0.0, if still() { m.snappy } else { m.smooth })
+        }
+      }
+      let _ = root.at_moment(root.cause_at() + (if still() { 0.0 } else { 360.0 }), fn() -> Unit {
+        let ls : Array[UnfurlLink] = []
+        for x in store.v {
+          if !gone(x) {
+            ls.push(x)
+          }
+        }
+        set_links(ls)
+      })
+    }
+    let remove_link = fn(id : Int) -> Unit {
+      drop_links(fn(x : UnfurlLink) -> Bool { x.id == id })
+      said.set("Link removed")
+      field.focus()
+    }
+    let take = fn(text : String, all : Bool) -> Unit {
+      let (kept, found) = take_addresses(text, all)
+      if found.length() > 0 {
+        field.set(kept)
+        for u in found {
+          add_link(u)
+        }
+      }
+      has_words.set(field.text().trim(" ").length() > 0)
+    }
+    let can_send = fn() -> Bool { !busy.get() && (has_words.get() || ids.get().length() > 0) }
+    let send = fn() -> Unit {
+      if !can_send() {
+        return
+      }
+      let parts : Array[String] = []
+      let words = field.text().trim(" ")
+      if words != "" {
+        parts.push(words)
+      }
+      let previews : Array[ArcUnfurlPreview] = []
+      for l in store.v {
+        parts.push(l.url)
+        match l.preview.untracked() {
+          Some(p) => previews.push(p)
+          None => ()
+        }
+      }
+      busy.set(true)
+      error.set("")
+      epoch.v = epoch.v + 1
+      on_send(ArcUnfurlMessage::{ text: parts.join(" "), previews }, arc_parts::task_for(epoch, fn(ok : Bool) -> Unit {
+        busy.set(false)
+        if ok {
+          field.set("")
+          has_words.set(false)
+          drop_links(fn(_x : UnfurlLink) -> Bool { true })
+          sent.set(true)
+          said.set("Message sent")
+          let _ = root.at_moment(root.cause_at() + 1600.0, fn() -> Unit { sent.set(false) })
+        } else {
+          error.set("Could not send the message. Try again.")
+        }
+      }))
+    }
+    let _ = root.fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0))
+    let _ = root.on_key_first(fn(k : view::Key) -> Bool {
+      if !arc_parts::focus_in(root) {
+        return false
+      }
+      touched.v = true
+      // Alt+Enter shows or folds the last link's card.
+      if k.code == ui::key_enter && k.mods == ui::mod_alt {
+        let ls = store.v
+        for j in 0..<ls.length() {
+          let l = ls[ls.length() - 1 - j]
+          if l.state.untracked() == 1 {
+            set_open(l, !l.open.untracked())
+            return true
+          }
+        }
+      }
+      false
+    })
+    // The composer.
+    let _ = root.box(fn(box : view::View) -> Unit {
+      let _ = box
+      .fills_across(view::Live::Is(true))
+      .padding(view::Live::Is((18.0, 16.0, 10.0, 10.0)))
+      .gap(view::Live::Is(6.0))
+      .radius(view::Live::Is(28.0))
+      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(box).palette.surface_raised }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { let p = arc_tokens::tokens(box).palette; (1.0, if arc_parts::focus_in(box) { p.border_strong } else { p.border }) }))
+      .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Group, label=label())) }))
+      let _ = box.box(fn(fb : view::View) -> Unit {
+        let _ = fb.fills_across(view::Live::Is(true)).padding(view::Live::Is((0.0, 0.0, 8.0, 0.0)))
+        let _ = ui::field(
+          fb,
+          field,
+          placeholder_by=placeholder,
+          font_size=15.0,
+          min_lines=1,
+          max_lines=6,
+          enter_sends=true,
+          label=label(),
+          // An address followed by white space, or pasted, leaves the words for the lane.
+          edit=fn(e : ui::FieldEdit) -> Unit {
+            touched.v = true
+            if e.by == ui::FieldEditBy::Typed || e.by == ui::FieldEditBy::Pasted {
+              take(e.now, e.by == ui::FieldEditBy::Pasted)
+            } else {
+              has_words.set(e.now.trim(" ").length() > 0)
+            }
+          },
+          submitted=fn(_s : String) -> Unit { send() },
+          colors_by=fn() -> (Int64, Int64, Int64) {
+            let p = arc_tokens::tokens(fb).palette
+            (p.foreground, p.text_muted, p.accent)
+          },
+        )
+      })
+      // The lane of links (each a pill that unrolls into its card).
+      let _ = box.box(fn(lane : view::View) -> Unit {
+        let _ = lane.fills_across(view::Live::Is(true))
+        lane.switch_by(fn() -> Array[Int] { ids.get() }, fn(lane : view::View, shown : Array[Int]) -> Unit {
+          let _ = lane.fills_across(view::Live::Is(true))
+          for id in shown {
+            for l in store.v {
+              if l.id == id {
+                unfurl_card(lane, l, set_open, fn() -> Unit { fetch(l) }, fn() -> Unit { remove_link(l.id) }, open_spec, still)
+              }
+            }
+          }
+        })
+      })
+      // The toolbar: samples, then the send button.
+      let _ = box.box(fn(bar : view::View) -> Unit {
+        let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).fills_across(view::Live::Is(true)).margin(view::Live::Is((0.0, 10.0, 0.0, 0.0)))
+        let ss = signals::untracked(samples)
+        if ss.length() > 0 {
+          let _ = bar.box(fn(t : view::View) -> Unit {
+            let _ = t.padding(view::Live::Is((8.0, 0.0, 2.0, 0.0)))
+            let _ = line_text(t, fn() -> String { "Try" }, 14.0, muted_ink(t))
+          })
+          for s in ss {
+            let _ = sample_button(bar, s, fn() -> Unit {
+              touched.v = true
+              let mut have : Option[UnfurlLink] = None
+              for l in store.v {
+                if bare_address(l.url) == bare_address(s.url) {
+                  have = Some(l)
+                }
+              }
+              match have {
+                Some(l) => if l.state.untracked() == 1 { set_open(l, !l.open.untracked()) } else if l.state.untracked() == 2 { fetch(l) }
+                None => add_link(s.url)
+              }
+            })
+          }
+        }
+        let _ = bar.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+        let _ = headless::button(bar, send_label, fn(_b : view::View) -> Unit { send() }, fn(b : view::View, hb : headless::Button) -> Unit {
+          let _ = b.size(36.0, 36.0).radius(view::Live::Is(18.0)).center().shrink(view::Live::Is(0.0))
+          .ground(view::Live::By(fn() -> Int64 { let p = arc_tokens::tokens(b).palette; if sent.get() { p.success } else if hb.hovered() { ui::blend(p.foreground, p.background, 0.14) | 0xFFL } else { p.foreground } }))
+          .alpha(view::Live::By(fn() -> Double { if can_send() || sent.get() { 1.0 } else { 0.4 } }))
+          let ink = fn() -> Int64 { arc_tokens::tokens(b).palette.background }
+          b.switch_by(fn() -> Int { if sent.get() { 2 } else if busy.get() { 1 } else { 0 } }, fn(b : view::View, face : Int) -> Unit {
+            match face {
+              2 => {
+                let drawn = arc_parts::draws_in(b, fn() -> Bool { true }, ms=320.0)
+                let _ = arc_parts::check_mark(b, 18.0, ink, arc_parts::stroke_drawn(b, drawn))
+              }
+              1 => { let _ = arc_parts::spinner(b, 16.0, ink) }
+              _ => { let _ = glyph(b, "arrow-up", 18.0, ink, stroke=2.0) }
+            }
+          })
+          arc_parts::press_scale(b, fn() -> Bool { can_send() })
+          arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 18.0 })
+        }, disabled=fn() -> Bool { !can_send() })
+      })
+    })
+    // A failed send.
+    let _ = root.box(fn(er : view::View) -> Unit {
+      let _ = er.padding(view::Live::Is((12.0, 0.0, 12.0, 0.0)))
+      er.switch_by(fn() -> String { error.get() }, fn(er : view::View, e : String) -> Unit {
+        if e != "" {
+          let _ = er.box(fn(w : view::View) -> Unit {
+            let _ = w.says(view::Live::Is(Some(view::said(view::Role::Status, label=e))))
+            let _ = line_text(w, fn() -> String { e }, 13.0, fn() -> Int64 { arc_tokens::tokens(w).palette.danger })
+          })
+        }
+      })
+    })
+    let _ = root.box(fn(st : view::View) -> Unit {
+      let _ = st.over(view::Live::Is(true)).size(1.0, 1.0).points(view::Live::Is(false))
+      .says(view::Live::By(fn() -> Option[view::Said] { if said.get() == "" { None } else { Some(view::said(view::Role::Status, label=said.get())) } }))
+    })
+    // Autoplay: the first sample pastes itself once, unless someone got there first.
+    if auto_play && !paused {
+      let _ = root.at_moment(root.cause_at() + 700.0, fn() -> Unit {
+        let ss = signals::untracked(samples)
+        if !touched.v && ss.length() > 0 && store.v.length() == 0 {
+          add_link(ss[0].url)
+        }
+      })
+    }
+  })
+}
+
+// A sample's button: its favicon and site.
+fn sample_button(parent : view::View, s : ArcUnfurlPreview, press : () -> Unit) -> view::View {
+  headless::button(parent, fn() -> String { "Paste a \{s.site} link" }, fn(_b : view::View) -> Unit { press() }, fn(b : view::View, hb : headless::Button) -> Unit {
+    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).height(view::Live::Is(Some(36.0))).padding(view::Live::Is((9.0, 0.0, 14.0, 0.0))).radius(view::Live::Is(18.0)).shrink(view::Live::Is(0.0))
+    .ground(view::Live::By(fn() -> Int64 { let p = arc_tokens::tokens(b).palette; if hb.hovered() { p.surface_muted } else { p.surface_raised } }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(b).palette.border) }))
+    let _ = favicon(b, s.site, s.tint, 18.0)
+    let _ = line_text(b, fn() -> String { s.site }, 14.0, fg_ink(b))
+    arc_parts::press_scale(b, fn() -> Bool { true })
+    arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 18.0 })
+  })
+}
+
+// A favicon: the site's first letter on its tint.
+fn favicon(parent : view::View, site : String, tint : Int64, side : Double) -> view::View {
+  parent.box(fn(f : view::View) -> Unit {
+    let _ = f.size(side, side).radius(view::Live::Is(side * 0.5)).center().shrink(view::Live::Is(0.0)).points(view::Live::Is(false)).ground(view::Live::Is(tint))
+    let letter = if site.length() > 0 { upper(site.slice(0, 1)) } else { "" }
+    let _ = f.box(fn(l : view::View) -> Unit {
+      let _ = l.words(view::Live::Is(letter), look=arc_parts::label_look(side * 0.62, weight=700)).ink(view::Live::Is(arc_parts::ink_on(tint)))
+    })
+  })
+}
+
+// A link's pill, unrolling into its card as its way goes 0 -> 1: width first, then height.
+fn unfurl_card(
+  lane : view::View,
+  l : UnfurlLink,
+  set_open : (UnfurlLink, Bool) -> Unit,
+  retry : () -> Unit,
+  remove : () -> Unit,
+  open_spec : (Bool) -> motion::Spec,
+  still : () -> Bool,
+) -> Unit {
+  let _ = arc_parts::opening(lane, fn() -> Double { l.here.shown(lane) }, fn(slot : view::View) -> Unit {
+    let _ = slot.fills_across(view::Live::Is(true)).padding(view::Live::Is((0.0, 0.0, 0.0, 6.0)))
+    let _ = slot.box(fn(card : view::View) -> Unit {
+      let k = fn() -> Double { l.k.shown(card) }
+      // Width first, height after: each eased in and out of its own share of the way (no corner in either path).
+      let smooth = fn(x : Double) -> Double { let c = arc_parts::clamp01(x); c * c * (3.0 - 2.0 * c) }
+      let wk = fn() -> Double { let c = arc_parts::clamp01(k()); 1.0 - (1.0 - c) * (1.0 - c) * (1.0 - c) }
+      let hk = fn() -> Double { smooth((k() - 0.25) / 0.75) }
+      let words = fn() -> String {
+        match l.preview.get() {
+          Some(p) if l.state.get() == 1 => p.title
+          _ => bare_address(l.url)
+        }
+      }
+      // The pill's width: its words (cut at the link's most), springing as they change.
+      let pill_w = arc_parts::springs(card, fn() -> Double { arc_parts::dmin(unfurl_link_most, 12.0 + 18.0 + 8.0 + arc_parts::text_w(words(), 14.0, weight=500) + 14.0) }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { if m.reduced { m.snappy } else { m.smooth } })
+      let full_w = fn() -> Double {
+        match lane.laid_size_told() {
+          Some((w, _)) => arc_parts::dmin(unfurl_card_most, w)
+          None => unfurl_card_most
+        }
+      }
+      let _ = card
+      .width(view::Live::By(fn() -> Option[Double] { Some(lerp(pill_w(), full_w(), wk())) }))
+      .shrink(view::Live::Is(0.0))
+      .clips(view::Live::Is(true))
+      // The plate: the pill's ground (inset to its 28 pt inside the 36 pt hit row) growing into the card's.
+      let _ = card.box(fn(plate : view::View) -> Unit {
+        let inset = fn() -> Double { (unfurl_head_h - unfurl_pill_h) * 0.5 * (1.0 - wk()) }
+        let _ = plate.over(view::Live::By(fn() -> Bool { true }), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
+        .padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (0.0, inset(), 0.0, inset()) }))
+        let _ = plate.box(fn(g : view::View) -> Unit {
+          // 14 pt round the 28 pt pill, 18 pt round the card (its 32 pt buttons 2 pt in from its corner).
+          let _ = g.grow(view::Live::Is(1.0)).fills_across(view::Live::Is(true)).radius(view::Live::By(fn() -> Double { lerp(14.0, 18.0, wk()) }))
+          .ground(view::Live::By(fn() -> Int64 { let p = arc_tokens::tokens(g).palette; ui::blend(p.surface_muted, p.surface_raised, wk()) | 0xFFL }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(g).palette.border) }))
+          .shadow(view::Live::By(fn() -> (Double, Double, Int64) { let lift = (arc_parts::tau * 0.5 * k()).sin(); if still() || lift < 0.02 { (0.0, 0.0, 0L) } else { (18.0 * lift, 8.0 * lift, 0x0000002EL) } }))
+          // The loading sweep (a still tint where motion is reduced).
+          let _ = g.box(fn(sw : view::View) -> Unit {
+            let _ = sw.over(view::Live::Is(true)).points(view::Live::Is(false)).radius(view::Live::By(fn() -> Double { lerp(14.0, 18.0, wk()) }))
+            .alpha(view::Live::By(fn() -> Double { if l.state.get() == 0 { 1.0 } else { 0.0 } }))
+            .gradient(
+              view::Live::By(fn() -> Option[paint::LinearGradient] {
+                if l.state.get() != 0 {
+                  return None
+                }
+                let p = arc_tokens::tokens(sw).palette
+                let hi = arc_parts::fade_ink(p.surface_raised, 0.85)
+                let lo = arc_parts::fade_ink(p.surface_raised, 0.0)
+                if still() {
+                  Some(paint::linear_gradient(from=arc_parts::fade_ink(p.surface_raised, 0.35), to=arc_parts::fade_ink(p.surface_raised, 0.35), angle=90.0))
+                } else {
+                  let c = sw.cycle(1300.0)
+                  // A band of light travelling left to right: the gradient's two ends swap ink as the band passes.
+                  let a = (arc_parts::tau * c).sin() * 0.5 + 0.5
+                  Some(paint::linear_gradient(from=ui::blend(lo, hi, a), to=ui::blend(hi, lo, a), angle=90.0))
+                }
+              }),
+            )
+          })
+        })
+      })
+      // The header: favicon and words where the pill had them; the collapse and remove buttons fading in at its end.
+      let _ = card.box(fn(hd : view::View) -> Unit {
+        let _ = hd.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(unfurl_head_h)))
+        let start_y = ui::ref_new(0.0)
+        let moved = ui::ref_new(false)
+        let toggle = fn() -> Unit {
+          match l.state.untracked() {
+            1 => set_open(l, !l.open.untracked())
+            2 => retry()
+            _ => ()
+          }
+        }
+        let link = headless::button(hd, fn() -> String {
+          match l.preview.get() {
+            Some(p) if l.state.get() == 1 => "\{p.title}, \{p.site}"
+            _ => if l.state.get() == 0 { "\{bare_address(l.url)}, loading a preview" } else { "\{bare_address(l.url)}, no preview, try again" }
+          }
+        }, fn(_b : view::View) -> Unit { toggle() }, fn(b : view::View, hb : headless::Button) -> Unit {
+          let _ = b.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).width(view::Live::By(fn() -> Option[Double] { Some(pill_w()) }))
+          .row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).padding(view::Live::Is((12.0, 0.0, 14.0, 0.0))).radius(view::Live::Is(14.0))
+          let _ = b.box(fn(ic : view::View) -> Unit {
+            let _ = ic.size(18.0, 18.0).center().shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+            ic.switch_by(fn() -> Int { l.state.get() }, fn(ic : view::View, st : Int) -> Unit {
+              match l.preview.untracked() {
+                Some(p) if st == 1 => {
+                  let pop = arc_parts::fades_in(ic, ms=260.0)
+                  let _ = ic.box(fn(f : view::View) -> Unit {
+                    let _ = f.scale(view::Live::By(fn() -> Double { if still() { 1.0 } else { 0.6 + 0.4 * pop() } })).alpha(view::Live::By(pop))
+                    let _ = favicon(f, p.site, p.tint, 18.0)
+                  })
+                }
+                _ => { let _ = glyph(ic, "globe", 18.0, muted_ink(ic)) }
+              }
+            })
+          })
+          let _ = b.box(fn(wb : view::View) -> Unit {
+            let _ = wb.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).points(view::Live::Is(false))
+            wb.switch_by(fn() -> Int { l.state.get() }, fn(wb : view::View, st : Int) -> Unit {
+              let up = arc_parts::fades_in(wb, ms=240.0)
+              let _ = wb.box(fn(w : view::View) -> Unit {
+                let _ = w.fills_across(view::Live::Is(true))
+                .offset(view::Live::By(fn() -> (Double, Double) { if st == 1 && !still() { (0.0, 8.0 * (1.0 - up())) } else { (0.0, 0.0) } }))
+                .alpha(view::Live::By(fn() -> Double { if st == 1 { up() } else { 1.0 } }))
+                let _ = w.words(view::Live::By(words), look=view::WordsLook::of(14.0, weight=500, wrap=false)).allow_ellipsis(view::Live::Is(true))
+                .ink(view::Live::By(fn() -> Int64 { let p = arc_tokens::tokens(w).palette; if st == 1 { p.accent } else { p.text_muted } }))
+              })
+            })
+          })
+          arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 14.0 }, inset=true)
+        })
+        // Dragging the open card's header up folds it with the pointer; a press that never moved is a click.
+        let _ = link.on_drag(fn(dr : view::Drag) -> Unit {
+          match dr.kind {
+            view::DragIs::Down => {
+              start_y.v = dr.wy
+              moved.v = false
+            }
+            view::DragIs::Moved => {
+              let dy = dr.wy - start_y.v
+              if !l.open.untracked() || !moved.v && dy.abs() < 6.0 {
+                return
+              }
+              moved.v = true
+              let h = match card.laid_size_told() {
+                Some((_, hh)) => arc_parts::dmax(hh, 1.0)
+                None => 200.0
+              }
+              l.k.put(arc_parts::clamp01(1.0 + rubber(dy, -h, 0.0, room=16.0) / h))
+            }
+            view::DragIs::Up | view::DragIs::Off => {
+              if !moved.v {
+                if dr.kind == view::DragIs::Up && link.finger_target(dr.wx, dr.wy) {
+                  toggle()
+                }
+                return
+              }
+              let fold = dr.kind == view::DragIs::Up && (l.k.shown(card) < 0.6 || dr.vy() * 1000.0 < -400.0)
+              if fold {
+                set_open(l, false)
+              } else {
+                l.k.go(card, 1.0, open_spec(true))
+              }
+            }
+          }
+        }, captures=true)
+        let _ = hd.box(fn(acts : view::View) -> Unit {
+          let _ = acts.over(view::Live::Is(true), edges=(None, Some(0.0), Some(0.0), Some(0.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, 0.0, 0.0, 0.0)))
+          .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(k() * 2.0 - 1.0) }))
+          .points(view::Live::By(fn() -> Bool { l.open.get() }))
+          let name = fn() -> String {
+            match l.preview.get() {
+              Some(p) => p.title
+              None => bare_address(l.url)
+            }
+          }
+          // Folded, the card is inert: its buttons take no press and no focus.
+          let _ = icon_button(acts, fn() -> String { "Collapse preview of \{name()}" }, fn() -> String { "chevron-up" }, fn() -> Unit { set_open(l, false) }, side=32.0, glyph_size=16.0, disabled=fn() -> Bool { !l.open.get() })
+          let _ = icon_button(acts, fn() -> String { "Remove link \{name()}" }, fn() -> String { "x" }, remove, side=32.0, glyph_size=16.0, disabled=fn() -> Bool { !l.open.get() })
+        })
+      })
+      // The body: the site, the description and the picture, unrolling after the width.
+      let _ = arc_parts::opening(card, hk, fn(body : view::View) -> Unit {
+        let _ = body.fills_across(view::Live::Is(true)).padding(view::Live::Is((14.0, 0.0, 14.0, 14.0))).gap(view::Live::Is(6.0)).points(view::Live::Is(false))
+        .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(hk() * 1.4 - 0.2) }))
+        body.switch_by(fn() -> Option[ArcUnfurlPreview] { l.preview.get() }, fn(body : view::View, pv : Option[ArcUnfurlPreview]) -> Unit {
+          match pv {
+            Some(p) => {
+              let _ = body.fills_across(view::Live::Is(true)).gap(view::Live::Is(6.0))
+              let _ = line_text(body, fn() -> String { p.site }, 12.0, muted_ink(body), weight=500)
+              if p.description != "" {
+                let _ = body.box(fn(d : view::View) -> Unit {
+                  let _ = d.fills_across(view::Live::Is(true))
+                  let _ = d.words(view::Live::Is(p.description), look=view::WordsLook::of(13.0, max_lines=2)).ink(view::Live::By(secondary_ink(d)))
+                })
+              }
+              if p.image.src != "" || p.image.tone != picture("").tone {
+                let _ = body.box(fn(im : view::View) -> Unit {
+                  let _ = im.fills_across(view::Live::Is(true)).aspect(view::Live::Is(1.91)).radius(view::Live::Is(4.0)).clips(view::Live::Is(true)).margin(view::Live::Is((0.0, 4.0, 0.0, 0.0)))
+                  let _ = im.box(fn(pic : view::View) -> Unit {
+                    let _ = pic.over(view::Live::Is(true)).points(view::Live::Is(false))
+                    .scale(view::Live::By(fn() -> Double { if still() { 1.0 } else { 1.0 + 0.06 * (1.0 - hk()) } }))
+                    picture_fill(pic, fn() -> ArcPicture { p.image })
+                  })
+                })
+              }
+            }
+            None => ()
+          }
+        })
+      })
+    })
+  })
+}
+
+/// `<LinkUnfurl label="Message #design" samples={[unfurl_preview("fieldnote.app/notes/42", "Fieldnote", "Weekly review")]} />`
+pub fn LinkUnfurl(
+  parent : view::View,
+  into label~ : view::Live[String] = .Is("Message #lisbon-offsite"),
+  into placeholder~ : view::Live[String] = .Is("Message #lisbon-offsite"),
+  default_value~ : String = "",
+  samples~ : Array[ArcUnfurlPreview] = [],
+  resolve? : (String, (Option[ArcUnfurlPreview]) -> Unit) -> Unit,
+  auto_expand~ : Bool = true,
+  auto_play~ : Bool = false,
+  speed~ : Double = 1.0,
+  paused~ : Bool = false,
+  into send_label~ : view::Live[String] = .Is("Send message"),
+  on_send~ : (ArcUnfurlMessage, arc_parts::ArcTask) -> Unit = fn(_m : ArcUnfurlMessage, t : arc_parts::ArcTask) -> Unit { t.resolve() },
+  loc~ : String = "",
+) -> view::View {
+  link_unfurl_node(parent, label=label.to_getter(), placeholder=placeholder.to_getter(), default_value=default_value, samples=fn() -> Array[ArcUnfurlPreview] { samples }, resolve?=resolve, auto_expand=auto_expand, auto_play=auto_play, speed=speed, paused=paused, send_label=send_label.to_getter(), on_send=on_send, loc=loc)
+}

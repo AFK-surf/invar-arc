@@ -1,0 +1,365 @@
+// KeycapKeyboard: a board of sculpted keycaps. Physical typing (while the board or its text has the focus) and clicks
+// press the matching cap into its housing (92 % of its travel in 35 ms, back in 200 ms with a small lift past rest),
+// bloom a faint light under it that fades over 700 ms, and add the character to the wrapping text above the board (new
+// characters fade in; the caret holds still while typing and blinks again after 600 ms idle). Backspace deletes the last
+// character, Enter starts a new line, Shift latches for the next character. `layout` is a full 60 % board or three letter
+// rows with shift, delete and a space bar; `rows` overrides it. Every cap is a real button named by its character or
+// function (Space, Delete, Return, Shift); each cap's hit area is at least 36 pt. Reduced motion removes cap travel,
+// character fades and the blink; the light still responds.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+/// The board's keys.
+#derive(Eq)
+pub enum ArcKeyLayout {
+  KeysCompact
+  KeysLetters
+}
+
+/// A cap: what it types or does ("space", "backspace", "enter", "shift", "tab", "caps", a modifier, or one character)
+/// and how many units wide it is.
+struct Cap {
+  key : String
+  units : Double
+}
+
+fn cap_units(k : String) -> Double {
+  match k {
+    "backspace" => 2.0
+    "tab" => 1.5
+    "\\" => 1.5
+    "caps" => 1.75
+    "enter" => 2.25
+    "shift" => 2.25
+    "rshift" => 2.75
+    "ctrl" | "rctrl" => 1.25
+    "opt" | "ropt" => 1.25
+    "cmd" | "rcmd" => 1.5
+    "space" => 6.25
+    _ => 1.0
+  }
+}
+
+fn layout_rows(l : ArcKeyLayout) -> Array[Array[String]] {
+  match l {
+    KeysCompact =>
+    [
+      ["`", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "backspace"],
+      ["tab", "q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "[", "]", "\\"],
+      ["caps", "a", "s", "d", "f", "g", "h", "j", "k", "l", ";", "'", "enter"],
+      ["shift", "z", "x", "c", "v", "b", "n", "m", ",", ".", "/", "rshift"],
+      ["ctrl", "opt", "cmd", "space", "rcmd", "ropt", "rctrl"],
+    ]
+    KeysLetters => [["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"], ["a", "s", "d", "f", "g", "h", "j", "k", "l", "backspace"], ["shift", "z", "x", "c", "v", "b", "n", "m", "enter"], ["space"]]
+  }
+}
+
+fn cap_name(k : String) -> String {
+  match k {
+    "space" => "Space"
+    "backspace" => "Delete"
+    "enter" => "Return"
+    "shift" => "Shift"
+    "rshift" => "Right Shift"
+    "tab" => "Tab"
+    "caps" => "Caps lock"
+    "ctrl" => "Control"
+    "opt" => "Option"
+    "cmd" => "Command"
+    "rctrl" => "Right Control"
+    "ropt" => "Right Option"
+    "rcmd" => "Right Command"
+    _ => k
+  }
+}
+
+fn cap_legend(k : String) -> (String, String) {
+  // (words, icon)
+  match k {
+    "backspace" => ("", "delete-back")
+    "enter" => ("", "return")
+    "shift" | "rshift" => ("", "arrow-up")
+    "tab" | "caps" | "ctrl" | "opt" | "cmd" => (k, "")
+    "rctrl" | "ropt" | "rcmd" => (k.slice(1, k.length()), "")
+    "space" => ("", "")
+    _ => (k, "")
+  }
+}
+
+/// The cap a key press stands for ("" for none).
+fn cap_of_key(k : view::Key) -> String {
+  if k.code == ui::key_code_backspace {
+    return "backspace"
+  }
+  if k.code == ui::key_enter {
+    return "enter"
+  }
+  if k.code == ui::key_tab {
+    return "tab"
+  }
+  if k.code == ui::key_space {
+    return "space"
+  }
+  let c = key_char(k)
+  if c == "" {
+    return ""
+  }
+  let low = c.code_unit_at(0)
+  if low >= 65 && low <= 90 {
+    let sb = StringBuilder::new()
+    sb.write_byte((low + 32) as Byte)
+    return sb.to_string()
+  }
+  c
+}
+
+let unit : Double = 37.0
+
+/// A keycap keyboard in `parent`.
+pub fn keycap_keyboard_node(
+  parent : view::View,
+  value? : () -> String,
+  default_value~ : String = "",
+  on_value_change~ : (String) -> Unit = fn(_v : String) -> Unit { () },
+  layout~ : ArcKeyLayout = KeysCompact,
+  rows? : Array[Array[String]],
+  max_length~ : Int = 280,
+  placeholder~ : String = "Start typing",
+  show_output~ : Bool = true,
+  label~ : () -> String = fn() -> String { "Keyboard" },
+  loc~ : String = "",
+) -> view::View {
+  let (text, set_text) = arc_parts::owned_state(value, default_value, on_value_change)
+  let shift = signals::signal(false)
+  // Typing just now: the caret holds still, and blinks again 600 ms after the last key.
+  let typing = signals::signal(false)
+  let typing_off : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+  // The newest character's fade (0 … 1 over 140 ms; 1 once it has come in, or where motion is reduced).
+  let fresh = motion::NodeWay::new(1.0)
+  let board_rows = match rows {
+    Some(r) => r
+    None => layout_rows(layout)
+  }
+  let pressers : Array[(String, () -> Unit)] = []
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let type_cap = fn(k : String) -> Unit {
+      typing.set(true)
+      (typing_off.v)()
+      typing_off.v = root.at_moment(root.cause_at() + 600.0, fn() -> Unit { typing.set(false) })
+      let now = signals::untracked(text)
+      let adds = match k {
+        "backspace" | "shift" | "rshift" | "tab" | "caps" | "ctrl" | "opt" | "cmd" | "rctrl" | "ropt" | "rcmd" => false
+        _ => true
+      }
+      if adds && !arc_parts::tokens_now(root).motion.reduced {
+        fresh.put(0.0)
+        fresh.go_ms(root, 1.0, 140.0, ease=ui::Ease::Linear)
+      } else {
+        fresh.put(1.0)
+      }
+      match k {
+        "backspace" => if now.length() > 0 { set_text(now.slice(0, now.length() - 1)) }
+        "enter" => set_text(now + "\n")
+        "space" => set_text(now + " ")
+        "shift" | "rshift" => shift.set(!shift.untracked())
+        "tab" | "caps" | "ctrl" | "opt" | "cmd" | "rctrl" | "ropt" | "rcmd" => ()
+        _ => {
+          let c = if shift.untracked() { upper(k) } else { k }
+          shift.set(false)
+          let next = now + c
+          set_text(if next.length() > max_length { next.slice(next.length() - max_length, next.length()) } else { next })
+        }
+      }
+    }
+    let _ = root.gap(view::Live::Is(16.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0))
+    // The typed text.
+    if show_output {
+      let _ = root.box(fn(out : view::View) -> Unit {
+        let _ = out.min_height(view::Live::Is(Some(44.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).lies_along(view::Live::Is(view::Lies::Middle))
+        .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::TextField, label="Typed text", value=text())) }))
+        let empty = fn() -> Bool { text() == "" }
+        // The caret, in the accent: before the placeholder, after the text; on for half of each 1.06 s while idle,
+        // still while typing and where motion is reduced.
+        let caret = fn(before : Bool) -> Unit {
+          let _ = out.box(fn(c : view::View) -> Unit {
+            let _ = c.size(2.0, 32.0).radius(view::Live::Is(1.0)).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+            .margin(view::Live::Is(if before { (0.0, 0.0, 2.0, 0.0) } else { (2.0, 0.0, 0.0, 0.0) }))
+            .laid_nowhere(view::Live::By(fn() -> Bool { empty() != before }))
+            .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(c).palette.accent }))
+            .alpha(view::Live::By(fn() -> Double {
+              if arc_tokens::tokens(c).motion.reduced || typing.get() || c.cycle_resident(1060.0) < 0.5 { 1.0 } else { 0.0 }
+            }))
+          })
+        }
+        caret(true)
+        let _ = out.box(fn(tx : view::View) -> Unit {
+          // The text, its newest character coming in.
+          let _ = tx.words_runs(view::Live::By(fn() -> Array[text::Run] {
+            let s = text()
+            if s == "" {
+              return [text::span(placeholder)]
+            }
+            let k = arc_parts::clamp01(fresh.shown(tx))
+            if k >= 1.0 || s.length() < 1 {
+              return [text::span(s)]
+            }
+            let fg = arc_tokens::tokens(tx).palette.foreground
+            [text::span(s.slice(0, s.length() - 1)), text::span(s.slice(s.length() - 1, s.length()), color=arc_tokens::faded(fg, k))]
+          }), look=view::WordsLook::of(30.0, weight=400, wrap=true, tracking=view::Spacing::Points(-0.6)))
+          .ink(view::Live::By(fn() -> Int64 { let p = arc_tokens::tokens(tx).palette; if empty() { p.text_muted } else { p.foreground } }))
+          .words_centered(view::Live::Is(true))
+          .max_width(view::Live::Is(Some(560.0)))
+        })
+        caret(false)
+      })
+    }
+    // The board.
+    let _ = root.box(fn(board : view::View) -> Unit {
+      let _ = board
+      .gap(view::Live::Is(3.0))
+      .padding(view::Live::Is((12.0, 12.0, 12.0, 12.0)))
+      // Concentric with the caps in its corners (9 pt, 13.5 in).
+      .radius(view::Live::Is(22.5))
+      .focusable(view::Live::Is(true))
+      .ground(view::Live::By(fn() -> Int64 { let t = arc_tokens::tokens(board); if t.dark() { 0x1F1F1FFFL } else { 0xF3F3F3FFL } }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(board).palette.border) }))
+      .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Group, label=label())) }))
+      let _ = board.on_key_first(fn(k : view::Key) -> Bool {
+        if !arc_parts::focus_in(board) || (k.mods & (ui::mod_cmd | ui::mod_ctrl | ui::mod_alt)) != 0 {
+          return false
+        }
+        let c = cap_of_key(k)
+        if c == "" || c == "tab" {
+          return false
+        }
+        for p in pressers {
+          if p.0 == c {
+            (p.1)()
+            break
+          }
+        }
+        if (k.mods & ui::mod_shift_key) != 0 && c.length() == 1 {
+          shift.set(true)
+        }
+        type_cap(c)
+        true
+      })
+      arc_parts::focus_outline(board, fn() -> Bool { board.focus_shown() }, fn() -> Double { 22.5 })
+      for r in board_rows {
+        let _ = board.box(fn(row : view::View) -> Unit {
+          let _ = row.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Middle))
+          for k0 in r {
+            let k = k0
+            let w = cap_units(k) * unit
+            let sink = motion::NodeWay::new(0.0)
+            let glow = motion::NodeWay::new(0.0)
+            let press_cap = fn() -> Unit {
+              let m = arc_parts::tokens_now(row).motion
+              glow.put(1.0)
+              glow.go(row, 0.0, motion::tween(700.0, ease=ui::Ease::Out))
+              if !m.reduced {
+                sink.put(0.0)
+                sink.go(row, 0.92, motion::tween(35.0, ease=ui::Ease::Out))
+                let _ = row.at_moment(row.cause_at() + 35.0, fn() -> Unit { sink.go(row, 0.0, motion::motion_spring(0.2, bounce=0.3, threshold=0.001)) })
+              }
+            }
+            pressers.push((k, press_cap))
+            let _ = headless::button(row, fn() -> String { cap_name(k) }, fn(_v : view::View) -> Unit {
+              press_cap()
+              type_cap(k)
+            }, fn(b : view::View, hb : headless::Button) -> Unit {
+              let _ = b.size(w, 40.0).shrink(view::Live::Is(0.0)).center()
+              let travel = 3.0
+              let dark_cap = k == "enter"
+              let _ = b.box(fn(key : view::View) -> Unit {
+                let _ = key.size(w - 3.0, 34.0 + travel).points(view::Live::Is(false))
+                // The light under the cap.
+                let _ = key.box(fn(g : view::View) -> Unit {
+                  let _ = g.over(view::Live::Is(true), edges=(Some(-6.0), Some(-6.0), Some(-6.0), Some(-6.0))).radius(view::Live::Is(14.0))
+                  .ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(arc_tokens::tokens(g).palette.accent, 0.22 * arc_parts::clamp01(glow.shown(row))) }))
+                  .blur(view::Live::Is(6.0))
+                })
+                // The cap, sinking into the housing.
+                let _ = key.box(fn(cap : view::View) -> Unit {
+                  let _ = cap.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(travel))).radius(view::Live::Is(9.0))
+                  .offset(view::Live::By(fn() -> (Double, Double) { (0.0, travel * sink.shown(row)) }))
+                  .ground(view::Live::By(fn() -> Int64 {
+                    let t = arc_tokens::tokens(cap)
+                    if dark_cap { if t.dark() { 0xE8E8E8FFL } else { 0x2E2E2EFFL } } else if t.dark() { 0x3A3A3AFFL } else { 0xF7F7F7FFL }
+                  }))
+                  .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::faded(arc_tokens::tokens(cap).palette.foreground, 0.09)) }))
+                  // The housing under it: a hard shadow as deep as what is left of its travel.
+                  .shadow(view::Live::By(fn() -> (Double, Double, Int64) {
+                    let t = arc_tokens::tokens(cap)
+                    (0.5, travel * (1.0 - sink.shown(row)) + 0.5, if t.dark() { 0x000000E6L } else { 0x00000038L })
+                  }))
+                  let corner = k.length() > 1 && k != "space"
+                  let _ = cap.box(fn(face : view::View) -> Unit {
+                    let _ = face.over(view::Live::Is(true), edges=(Some(3.0), Some(3.0), Some(3.0), Some(3.0))).radius(view::Live::Is(6.0))
+                    .padding(view::Live::Is(if corner { (6.0, 0.0, 6.0, 4.0) } else { (0.0, 0.0, 0.0, 0.0) }))
+                    .lies_along(view::Live::Is(if corner { view::Lies::End } else { view::Lies::Middle }))
+                    .lines_up(view::Live::Is(Some(if corner { view::Along::Start } else { view::Along::Middle })))
+                    .ground(view::Live::By(fn() -> Int64 {
+                      let t = arc_tokens::tokens(face)
+                      if dark_cap { if t.dark() { 0xDDDDDDFFL } else { 0x262626FFL } } else if t.dark() { 0x333333FFL } else { 0xFDFDFDFFL }
+                    }))
+                    let (words, icon) = cap_legend(k)
+                    let ink = fn() -> Int64 {
+                      let t = arc_tokens::tokens(face)
+                      let on = (k == "shift" || k == "rshift") && shift.get()
+                      if dark_cap { if t.dark() { 0x111111FFL } else { 0xF5F5F5FFL } } else if on { t.palette.accent } else if corner { t.palette.text_secondary } else { t.palette.foreground }
+                    }
+                    if icon != "" {
+                      let _ = glyph(face, icon, 12.0, ink)
+                    } else if words != "" {
+                      let _ = line_text(face, fn() -> String { words }, if corner { 10.0 } else { 13.0 }, ink)
+                    }
+                  })
+                })
+              })
+              let _ = hb
+              arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 10.0 }, inset=true)
+            }, focusable=true)
+          }
+        })
+      }
+    })
+  })
+}
+
+/// `<KeycapKeyboard placeholder="Type anything" />`, `<KeycapKeyboard layout={.KeysLetters} />`
+pub fn KeycapKeyboard(
+  parent : view::View,
+  value? : String,
+  value_by? : () -> String,
+  default_value~ : String = "",
+  on_value_change~ : (String) -> Unit = fn(_v : String) -> Unit { () },
+  layout~ : ArcKeyLayout = KeysCompact,
+  rows? : Array[Array[String]],
+  max_length~ : Int = 280,
+  placeholder~ : String = "Start typing",
+  show_output~ : Bool = true,
+  into label~ : view::Live[String] = .Is("Keyboard"),
+  loc~ : String = "",
+) -> view::View {
+  keycap_keyboard_node(
+    parent,
+    value?=arc_parts::opt_getter(value, value_by),
+    default_value=default_value,
+    on_value_change=on_value_change,
+    layout=layout,
+    rows?=rows,
+    max_length=max_length,
+    placeholder=placeholder,
+    show_output=show_output,
+    label=label.to_getter(),
+    loc=loc,
+  )
+}
