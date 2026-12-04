@@ -1,0 +1,421 @@
+// LlmCostCalculator: a pricing calculator for LLM workloads in one panel. The header shows the selected model's
+// monthly total. Below it, workload presets (a Custom segment lights when the sliders match none), sliders for input
+// tokens per request, output tokens per request and requests per day (each on its stops), a Cached input switch with
+// its hit rate, then every model ranked by its monthly cost with a bar against the dearest (Arrow up / down picks),
+// and a breakdown of the selected model: input, cached, output and per request, with its prices and the fine print.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+/// A model's list prices in dollars per million tokens (`cached` < 0: no cache price, cache reads bill as input).
+#derive(Eq)
+pub struct ArcModelPrice {
+  pub id : String
+  pub name : String
+  pub mark : String
+  pub mark_ink : Int64
+  pub input : Double
+  pub output : Double
+  pub cached : Double
+}
+
+/// A model `id` called `name` at `input` / `output` dollars per million tokens.
+pub fn ArcModelPrice::new(id : String, name : String, input : Double, output : Double, cached~ : Double = -1.0, mark~ : String = "mark", mark_ink~ : Int64 = 0L) -> ArcModelPrice {
+  ArcModelPrice::{ id, name, mark, mark_ink, input, output, cached }
+}
+
+/// A workload: tokens in and out per request, requests a day, and whether input is cached.
+#derive(Eq)
+pub struct ArcWorkload {
+  pub input : Double
+  pub output : Double
+  pub per_day : Double
+  pub cached : Bool
+}
+
+/// A workload.
+pub fn ArcWorkload::new(input : Double, output : Double, per_day : Double, cached~ : Bool = false) -> ArcWorkload {
+  ArcWorkload::{ input, output, per_day, cached }
+}
+
+/// What a workload costs a month on a model: input, cached input, output, the total, and per request.
+#derive(Eq)
+pub struct ArcMonthlyCost {
+  pub input : Double
+  pub cached : Double
+  pub output : Double
+  pub total : Double
+  pub per_request : Double
+}
+
+/// The monthly cost of `w` on `m`: `hit_rate` of the input billed at the cache price while caching.
+pub fn compute_llm_cost(m : ArcModelPrice, w : ArcWorkload, hit_rate~ : Double = 0.6, days~ : Double = 30.0) -> ArcMonthlyCost {
+  let reqs = w.per_day * days
+  let tokens_in = w.input * reqs
+  let hit = if w.cached { arc_parts::clamp01(hit_rate) } else { 0.0 }
+  let cached_rate = if m.cached < 0.0 { m.input } else { m.cached }
+  let input = tokens_in * (1.0 - hit) * m.input / 1.0e6
+  let cached = tokens_in * hit * cached_rate / 1.0e6
+  let output = w.output * reqs * m.output / 1.0e6
+  let total = input + cached + output
+  ArcMonthlyCost::{ input, cached, output, total, per_request: if reqs > 0.0 { total / reqs } else { 0.0 } }
+}
+
+let input_stops : Array[Double] = [500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0, 32000.0, 64000.0, 128000.0]
+
+let output_stops : Array[Double] = [100.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0]
+
+let day_stops : Array[Double] = [100.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 50000.0, 100000.0]
+
+fn nearest(stops : Array[Double], x : Double) -> Int {
+  let mut best = 0
+  for i, s in stops {
+    if (s - x).abs() < (stops[best] - x).abs() {
+      best = i
+    }
+  }
+  best
+}
+
+/// A whole dollar amount (`$4,437`).
+fn dollars(x : Double) -> String {
+  "$" + grouped(x.round().to_int64())
+}
+
+/// An LLM cost calculator in `parent`.
+pub fn llm_cost_calculator_node(
+  parent : view::View,
+  models : Array[ArcModelPrice],
+  default_usage~ : ArcWorkload = ArcWorkload::new(16000.0, 500.0, 5000.0, cached=true),
+  on_usage_change~ : (ArcWorkload) -> Unit = fn(_w : ArcWorkload) -> Unit { () },
+  default_selected~ : String = "",
+  on_selected_change~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  presets~ : Array[(String, ArcWorkload)] = [
+    ("Chat", ArcWorkload::new(2000.0, 500.0, 2000.0)),
+    ("RAG", ArcWorkload::new(16000.0, 500.0, 5000.0, cached=true)),
+    ("Agent", ArcWorkload::new(64000.0, 2000.0, 1000.0, cached=true)),
+    ("Batch", ArcWorkload::new(4000.0, 1000.0, 50000.0)),
+  ],
+  hit_rate~ : Double = 0.6,
+  days~ : Double = 30.0,
+  loading~ : () -> Bool = fn() -> Bool { false },
+  error~ : () -> String = fn() -> String { "" },
+  on_retry? : () -> Unit,
+  title~ : String = "Estimated monthly cost",
+  description~ : String = "Sample list prices per 1M tokens",
+  note~ : String = "Sample prices for illustration, not a quote.",
+  loc~ : String = "",
+) -> view::View {
+  let usage = signals::signal(default_usage)
+  let selected = signals::signal(if default_selected != "" { default_selected } else if models.length() > 1 { models[1].id } else if models.length() > 0 { models[0].id } else { "" })
+  let set_usage = fn(w : ArcWorkload) -> Unit {
+    usage.set(w)
+    on_usage_change(w)
+  }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let sm = arc_parts::tokens_now(root).scale.text_sm
+    let xs = arc_parts::tokens_now(root).scale.text_xs
+    let ranked = fn() -> Array[(ArcModelPrice, ArcMonthlyCost)] {
+      let w = usage.get()
+      let rows : Array[(ArcModelPrice, ArcMonthlyCost)] = []
+      for m in models {
+        rows.push((m, compute_llm_cost(m, w, hit_rate~, days~)))
+      }
+      // cheapest first
+      let out : Array[(ArcModelPrice, ArcMonthlyCost)] = []
+      let mut left = rows
+      while left.length() > 0 {
+        let mut best = 0
+        for k, r in left {
+          if r.1.total < left[best].1.total {
+            best = k
+          }
+        }
+        out.push(left[best])
+        let next : Array[(ArcModelPrice, ArcMonthlyCost)] = []
+        for k, r in left {
+          if k != best {
+            next.push(r)
+          }
+        }
+        left = next
+      }
+      out
+    }
+    let current = fn() -> Option[(ArcModelPrice, ArcMonthlyCost)] {
+      for r in ranked() {
+        if r.0.id == selected.get() {
+          return Some(r)
+        }
+      }
+      let rs = ranked()
+      if rs.length() > 0 { Some(rs[0]) } else { None }
+    }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .gap(view::Live::Is(16.0))
+    .padding(view::Live::Is((24.0, 24.0, 24.0, 24.0)))
+    .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(root).scale.radius_surface }))
+    .ground(view::Live::By(fn() -> Int64 { pal(root).surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(root).border) }))
+    .says(view::Live::Is(Some(view::said(view::Role::Region, label=title))))
+    // Header.
+    let _ = col(root, 2.0, fn(h : view::View) -> Unit {
+      let _ = words(h, fn() -> String { title }, sm, fn() -> Int64 { pal(h).foreground }, weight=500)
+      let _ = words(h, fn() -> String { description }, xs + 0.5, fn() -> Int64 { pal(h).text_secondary })
+      let _ = h.box(fn(big : view::View) -> Unit {
+        let _ = big.padding(view::Live::Is((0.0, 10.0, 0.0, 0.0)))
+        let _ = words(big, fn() -> String {
+          match current() {
+            Some(r) => dollars(r.1.total)
+            None => "—"
+          }
+        }, arc_parts::tokens_now(big).scale.text_2xl, fn() -> Int64 { pal(big).foreground }, tabular=true)
+      })
+      let _ = words(h, fn() -> String {
+        match current() {
+          Some(r) => r.0.name + " per month"
+          None => ""
+        }
+      }, xs + 0.5, fn() -> Int64 { pal(h).text_secondary })
+    })
+    // Presets.
+    if presets.length() > 0 {
+      let items : Array[(String, String)] = []
+      for p in presets {
+        items.push((p.0, p.0))
+      }
+      items.push(("Custom", "Custom"))
+      segmented(root, "Workload", items, fn() -> String {
+        let w = usage.get()
+        for p in presets {
+          if p.1 == w {
+            return p.0
+          }
+        }
+        "Custom"
+      }, fn(id : String) -> Unit {
+        for p in presets {
+          if p.0 == id {
+            set_usage(p.1)
+          }
+        }
+      })
+    }
+    // Sliders.
+    let slider_row = fn(label : String, stops : Array[Double], get : (ArcWorkload) -> Double, put : (ArcWorkload, Double) -> ArcWorkload) -> Unit {
+      let _ = col(root, 0.0, fn(c : view::View) -> Unit {
+        let _ = mid_row(c, 8.0, fn(r : view::View) -> Unit {
+          let _ = words(r, fn() -> String { label }, sm, fn() -> Int64 { pal(r).foreground }, weight=500, grow=true)
+          let _ = words(r, fn() -> String { grouped(get(usage.get()).round().to_int64()) }, sm, fn() -> Int64 { pal(r).text_secondary }, tabular=true)
+        })
+        let _ = headless::slider(c, fn() -> String { label }, fn() -> Double { nearest(stops, get(usage.get())).to_double() }, min=0.0, max=(stops.length() - 1).to_double(), step=1.0, fn(x : Double) -> Unit {
+          set_usage(put(usage.untracked(), stops[x.round().to_int()]))
+        }, fn(sv : view::View, sl : headless::Slider) -> Unit {
+          let _ = sv.height(view::Live::Is(Some(36.0))).fills_across(view::Live::Is(true)).padding(view::Live::Is((11.0, 0.0, 11.0, 0.0))).lies_along(view::Live::Is(view::Lies::Middle))
+          let _ = sv.box(fn(track : view::View) -> Unit {
+            let _ = track.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(4.0))).radius(view::Live::Is(2.0)).ground(view::Live::By(fn() -> Int64 { pal(track).border }))
+            let _ = track.box(fn(f : view::View) -> Unit {
+              let _ = f.width_share(view::Live::By(fn() -> Double { sl.part() })).height(view::Live::Is(Some(4.0))).radius(view::Live::Is(2.0)).ground(view::Live::By(fn() -> Int64 { pal(f).foreground }))
+            })
+            let _ = track.box(fn(th : view::View) -> Unit {
+              let _ = th.size(22.0, 22.0).shrink(view::Live::Is(0.0)).margin(view::Live::Is((-11.0, 0.0, -11.0, 0.0))).radius(view::Live::Is(11.0)).ground(view::Live::By(fn() -> Int64 { pal(th).control_thumb })).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(th).border) })).shadow(view::Live::Is((2.0, 1.0, 0x0000001FL)))
+              arc_parts::focus_outline(th, fn() -> Bool { sl.focus_shown() }, fn() -> Double { 11.0 })
+            })
+          })
+        }, value_text=fn(x : Double) -> String { grouped(stops[x.round().to_int()].round().to_int64()) }, disabled=loading)
+      })
+    }
+    slider_row("Input tokens", input_stops, fn(w : ArcWorkload) -> Double { w.input }, fn(w : ArcWorkload, x : Double) -> ArcWorkload { { ..w, input: x } })
+    slider_row("Output tokens", output_stops, fn(w : ArcWorkload) -> Double { w.output }, fn(w : ArcWorkload, x : Double) -> ArcWorkload { { ..w, output: x } })
+    slider_row("Requests per day", day_stops, fn(w : ArcWorkload) -> Double { w.per_day }, fn(w : ArcWorkload, x : Double) -> ArcWorkload { { ..w, per_day: x } })
+    let _ = mid_row(root, 12.0, fn(r : view::View) -> Unit {
+      let _ = switch_row(r, fn() -> String { "Cached input" }, fn() -> Bool { usage.get().cached }, fn(on : Bool) -> Unit { set_usage({ ..usage.untracked(), cached: on }) }, off=loading)
+      spring(r)
+      let _ = words(r, fn() -> String { fixed(hit_rate * 100.0, 0) + "% of input billed at the cache read rate" }, xs + 0.5, fn() -> Int64 { pal(r).text_secondary }, max_lines=1)
+    })
+    hairline(root, subtle=true)
+    // The ranked list.
+    root.switch_by(fn() -> (Bool, String) { (loading(), error()) }, fn(lst : view::View, k : (Bool, String)) -> Unit {
+      let _ = lst.gap(view::Live::Is(2.0))
+      if k.1 != "" {
+        let _ = mid_row(lst, 10.0, fn(e : view::View) -> Unit {
+          let _ = e.lines_up(view::Live::Is(Some(view::Along::Start)))
+          let ic = glyph(e, "alert-circle", 16.0, fn() -> Int64 { pal(e).danger })
+          let _ = ic.margin(view::Live::Is((0.0, 1.0, 0.0, 0.0)))
+          let _ = grow_col(e, 2.0, fn(c : view::View) -> Unit {
+            let _ = words(c, fn() -> String { "Prices did not load" }, sm, fn() -> Int64 { pal(c).foreground }, weight=500)
+            let _ = words(c, fn() -> String { k.1 }, xs + 0.5, fn() -> Int64 { pal(c).text_secondary }, wrap=true)
+          })
+          match on_retry {
+            Some(f) => { let _ = chip_button(e, fn() -> String { "Try again" }, f, kind=Outline) }
+            None => ()
+          }
+        })
+        return
+      }
+      let _ = mid_row(lst, 8.0, fn(h : view::View) -> Unit {
+        let _ = words(h, fn() -> String { "Model" }, xs + 0.5, fn() -> Int64 { pal(h).text_secondary }, grow=true)
+        let _ = words(h, fn() -> String { "Per month" }, xs + 0.5, fn() -> Int64 { pal(h).text_secondary })
+      })
+      if k.0 {
+        for _i in 0..<models.length() {
+          let _ = lst.box(fn(b : view::View) -> Unit {
+            let _ = b.height(view::Live::Is(Some(56.0))).padding(view::Live::Is((8.0, 12.0, 8.0, 12.0)))
+            let _ = b.box(fn(x : view::View) -> Unit { let _ = x.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(14.0))).radius(view::Live::Is(5.0)).ground(view::Live::By(fn() -> Int64 { pal(x).surface_muted })) })
+          })
+        }
+        return
+      }
+      let rove = headless::RovingFocus::new(axis=headless::GroupAxis::Vertical, roving=true)
+      let _ = lst.on_key(fn(kk : view::Key) -> Bool {
+        // (keys stay with their control)
+        if !signals::untracked(fn() -> Bool { arc_parts::focus_in(lst) }) {
+          return false
+        }
+        match rove.step(kk.code) {
+          Some(v) => {
+            let _ = v.press()
+            true
+          }
+          None => false
+        }
+      })
+      let _ = lst.says(view::Live::Is(Some(view::said(view::Role::RadioGroup, label="Models by monthly cost"))))
+      lst.each(fn() -> Array[(Int, ArcModelPrice, ArcMonthlyCost)] {
+        let out : Array[(Int, ArcModelPrice, ArcMonthlyCost)] = []
+        for i, r in ranked() {
+          out.push((i, r.0, r.1))
+        }
+        out
+      }, fn(r : (Int, ArcModelPrice, ArcMonthlyCost)) -> String { r.1.id }, fn(row : view::View, r : signals::Signal[(Int, ArcModelPrice, ArcMonthlyCost)]) -> Unit {
+        let id = signals::untracked(fn() -> String { r.get().1.id })
+        let on = fn() -> Bool { selected.get() == id }
+        let top = fn() -> Double {
+          let rs = ranked()
+          if rs.length() > 0 { arc_parts::dmax(rs[rs.length() - 1].1.total, 0.0001) } else { 1.0 }
+        }
+        let _ = headless::toggle(row, headless::ToggleKind::Button, fn() -> String { r.get().1.name + ", " + dollars(r.get().2.total) + " a month" }, on, fn(_o : Bool) -> Unit {
+          selected.set(id)
+          on_selected_change(id)
+        }, fn(v : view::View, t : headless::Toggle) -> Unit {
+          let _ = v
+          .gap(view::Live::Is(8.0))
+          .padding(view::Live::Is((8.0, 12.0, 8.0, 12.0)))
+          .radius(view::Live::Is(12.0))
+          .ground(view::Live::By(fn() -> Int64 { if on() { pal(v).surface_muted } else if t.hovered() { arc_tokens::mix(pal(v).surface_muted, 0.5, pal(v).surface) } else { 0L } }))
+          let _ = mid_row(v, 10.0, fn(line : view::View) -> Unit {
+            let _ = line.box(fn(n : view::View) -> Unit {
+              let _ = n.width(view::Live::Is(Some(14.0))).shrink(view::Live::Is(0.0))
+              let _ = words(n, fn() -> String { (r.get().0 + 1).to_string() }, xs + 0.5, fn() -> Int64 { pal(n).text_muted }, tabular=true)
+            })
+            line.switch_by(fn() -> (String, Int64) { (r.get().1.mark, r.get().1.mark_ink) }, fn(g : view::View, mk : (String, Int64)) -> Unit {
+              let _ = glyph(g, mk.0, 16.0, fn() -> Int64 { if mk.1 != 0L { mk.1 } else { pal(g).foreground } })
+            })
+            let _ = words(line, fn() -> String { r.get().1.name }, sm, fn() -> Int64 { pal(line).foreground }, weight=500, grow=true, max_lines=1)
+            let _ = words(line, fn() -> String { dollars(r.get().2.total) }, sm, fn() -> Int64 { pal(line).foreground }, tabular=true)
+          })
+          let share = arc_parts::springs_to(v, fn() -> Double { arc_parts::clamp01(r.get().2.total / top()) })
+          let _ = v.box(fn(track : view::View) -> Unit {
+            let _ = track.row(view::Live::Is(true)).margin(view::Live::Is((24.0, 0.0, 0.0, 0.0))).height(view::Live::Is(Some(4.0))).radius(view::Live::Is(2.0)).clips(view::Live::Is(true)).ground(view::Live::By(fn() -> Int64 { pal(track).border_subtle })).points(view::Live::Is(false))
+            let _ = track.box(fn(f : view::View) -> Unit {
+              let _ = f.width_share(view::Live::By(fn() -> Double { arc_parts::clamp01(share()) })).ground(view::Live::By(fn() -> Int64 { if on() { pal(f).foreground } else { pal(f).border_strong } }))
+            })
+          })
+          arc_parts::focus_outline(v, fn() -> Bool { t.focus_shown() }, fn() -> Double { 12.0 })
+          rove.add(v, preferred=on)
+        })
+      })
+    })
+    hairline(root, subtle=true)
+    // The breakdown.
+    let _ = root.box(fn(bd : view::View) -> Unit {
+      let _ = bd.row(view::Live::Is(true)).wraps(view::Live::Is(Some(10.0)))
+      let cell = fn(label : String, value : () -> String) -> Unit {
+        let _ = bd.box(fn(c : view::View) -> Unit {
+          let _ = c.width_share(view::Live::Is(0.5)).gap(view::Live::Is(2.0))
+          let _ = words(c, fn() -> String { label }, xs + 0.5, fn() -> Int64 { pal(c).text_secondary })
+          let _ = words(c, value, sm, fn() -> Int64 { pal(c).foreground }, tabular=true)
+        })
+      }
+      cell("Input", fn() -> String {
+        match current() {
+          Some(r) => dollars(r.1.input)
+          None => "—"
+        }
+      })
+      cell("Cached", fn() -> String {
+        match current() {
+          Some(r) => dollars(r.1.cached)
+          None => "—"
+        }
+      })
+      cell("Output", fn() -> String {
+        match current() {
+          Some(r) => dollars(r.1.output)
+          None => "—"
+        }
+      })
+      cell("Per request", fn() -> String {
+        match current() {
+          Some(r) => "$" + fixed(r.1.per_request, 3)
+          None => "—"
+        }
+      })
+    })
+    let _ = col(root, 2.0, fn(n : view::View) -> Unit {
+      let _ = n.margin(view::Live::Is((0.0, -6.0, 0.0, 0.0)))
+      let _ = words(n, fn() -> String {
+        match current() {
+          Some(r) =>
+          r.0.name + ": $" + fixed(r.0.input, 2) + " in" + (if r.0.cached >= 0.0 { ", $" + fixed(r.0.cached, 2) + " cached" } else { "" }) + ", $" + fixed(r.0.output, 2) + " out per 1M tokens."
+          None => ""
+        }
+      }, xs + 0.5, fn() -> Int64 { pal(n).text_secondary }, wrap=true)
+      let _ = words(n, fn() -> String { note }, xs + 0.5, fn() -> Int64 { pal(n).text_muted }, wrap=true)
+    })
+  })
+}
+
+/// `<LlmCostCalculator models={[ArcModelPrice::new("m", "Model", 3.0, 15.0, cached=0.3)]} />`
+pub fn LlmCostCalculator(
+  parent : view::View,
+  models~ : Array[ArcModelPrice] = [],
+  default_usage~ : ArcWorkload = ArcWorkload::new(16000.0, 500.0, 5000.0, cached=true),
+  on_usage_change~ : (ArcWorkload) -> Unit = fn(_w : ArcWorkload) -> Unit { () },
+  default_selected~ : String = "",
+  on_selected_change~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  hit_rate~ : Double = 0.6,
+  days~ : Double = 30.0,
+  into loading~ : view::Live[Bool] = .Is(false),
+  loading_by? : () -> Bool,
+  into error~ : view::Live[String] = .Is(""),
+  error_by? : () -> String,
+  on_retry? : () -> Unit,
+  title~ : String = "Estimated monthly cost",
+  description~ : String = "Sample list prices per 1M tokens",
+  note~ : String = "Sample prices for illustration, not a quote.",
+  loc~ : String = "",
+) -> view::View {
+  llm_cost_calculator_node(
+    parent,
+    models,
+    default_usage=default_usage,
+    on_usage_change=on_usage_change,
+    default_selected=default_selected,
+    on_selected_change=on_selected_change,
+    hit_rate=hit_rate,
+    days=days,
+    loading=arc_parts::live_getter(loading, loading_by),
+    error=arc_parts::live_getter(error, error_by),
+    on_retry?=on_retry,
+    title=title,
+    description=description,
+    note=note,
+    loc=loc,
+  )
+}

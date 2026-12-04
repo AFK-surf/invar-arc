@@ -1,0 +1,1031 @@
+// SmartFormFill: a paste-to-fill form card. Pasted text (a signature, an email, rough notes) is read by a model; each
+// field then fills in form order with a short tint and a confidence dot, its source lights up in the pasted text, the
+// guesses under the review threshold ask to be checked (and hold Save until they are), and Undo puts the values from
+// before the fill back. `extract` answers through its reply; the stand-in has hand-checked results for its samples
+// and a small local parser for anything else.
+
+import "arc_parts"
+import "arc_text"
+import "arc_tokens"
+import "headless"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+/// A field of the form: `kind` picks its input (`text`, `email`, `tel`, `company` with a logo slot, `address`);
+/// `span` 2 takes the whole row.
+#derive(Eq)
+pub struct ArcFormField {
+  pub id : String
+  pub label : String
+  pub kind : String
+  pub placeholder : String
+  pub span : Int
+}
+
+/// A field `id` labelled `label`.
+pub fn ArcFormField::new(id : String, label : String, kind~ : String = "text", placeholder~ : String = "", span~ : Int = 1) -> ArcFormField {
+  ArcFormField::{ id, label, kind, placeholder, span }
+}
+
+/// One read value: the value, how sure the reader is (0 to 1), the exact words it came from and why it is unsure.
+#derive(Eq)
+pub struct ArcFill {
+  pub value : String
+  pub confidence : Double
+  pub source : String
+  pub note : String
+}
+
+/// A value read with `confidence`.
+pub fn ArcFill::new(value : String, confidence~ : Double = 1.0, source~ : String = "", note~ : String = "") -> ArcFill {
+  ArcFill::{ value, confidence, source, note }
+}
+
+/// What a read answers through: the values by field id, or a failure.
+pub struct ArcFillReply {
+  on_done : (Array[(String, ArcFill)]) -> Unit
+  on_fail : (String) -> Unit
+}
+
+/// The read is done: these values, by field id.
+pub fn ArcFillReply::done(self : ArcFillReply, result : Array[(String, ArcFill)]) -> Unit {
+  (self.on_done)(result)
+}
+
+/// The read failed.
+pub fn ArcFillReply::fail(self : ArcFillReply, why : String) -> Unit {
+  (self.on_fail)(why)
+}
+
+/// What a save answers through.
+pub struct ArcSaveReply {
+  on_done : () -> Unit
+  on_fail : (String) -> Unit
+}
+
+/// Saved.
+pub fn ArcSaveReply::done(self : ArcSaveReply) -> Unit {
+  (self.on_done)()
+}
+
+/// The save failed.
+pub fn ArcSaveReply::fail(self : ArcSaveReply, why : String) -> Unit {
+  (self.on_fail)(why)
+}
+
+/// The contact form: name, title, company, email, phone and address.
+pub fn contact_fields() -> Array[ArcFormField] {
+  [
+    ArcFormField::new("name", "Full name", placeholder="Ada Lovelace"),
+    ArcFormField::new("title", "Job title", placeholder="Head of partnerships"),
+    ArcFormField::new("company", "Company", kind="company", placeholder="Company name", span=2),
+    ArcFormField::new("email", "Email", kind="email", placeholder="name@example.com"),
+    ArcFormField::new("phone", "Phone", kind="tel", placeholder="+1 (555) 000-0000"),
+    ArcFormField::new("address", "Address", kind="address", placeholder="Street, city, region, postcode", span=2),
+  ]
+}
+
+let sff_signature : String = "Thanks again for the walkthrough on Tuesday. Redlines coming by Friday.\n\nMaya Okafor\nHead of Partnerships, Stripe\nm +1 (415) 555-0142 · o +1 (415) 555-0100\nmaya.okafor@example.com\n354 Oyster Pt Blvd, S. San Francisco 94080"
+
+let sff_note : String = "met jordan lee at the fintech summit, vp eng at Linear. said to email jordan.lee@example.com or call 650-555-0199 after the 12th. office is somewhere in SF?"
+
+/// The texts behind Try sample: a signature and a messy note.
+pub fn smart_fill_samples() -> Array[(String, String)] {
+  [("Signature", sff_signature), ("Messy note", sff_note)]
+}
+
+/// Whether code unit `c` is a digit.
+fn sff_digit(c : Int) -> Bool {
+  c >= 48 && c <= 57
+}
+
+/// Whether `s` holds a digit.
+fn sff_has_digit(s : String) -> Bool {
+  for i in 0..<s.length() {
+    if sff_digit(s.code_unit_at(i)) {
+      return true
+    }
+  }
+  false
+}
+
+/// Whether code unit `c` may sit in a phone number (digits, + ( ) - . and spaces).
+fn sff_phone_unit(c : Int) -> Bool {
+  sff_digit(c) || c == 43 || c == 40 || c == 41 || c == 45 || c == 46 || c == 32
+}
+
+/// The first phone-like run in `s` (digits with + ( ) - . and spaces, seven digits or more).
+fn sff_phone(s : String) -> String {
+  let n = s.length()
+  let mut i = 0
+  while i < n {
+    let c = s.code_unit_at(i)
+    if sff_digit(c) || c == 43 || c == 40 {
+      let mut j = i
+      let mut digits = 0
+      while j < n && sff_phone_unit(s.code_unit_at(j)) {
+        if sff_digit(s.code_unit_at(j)) {
+          digits = digits + 1
+        }
+        j = j + 1
+      }
+      if digits >= 7 {
+        return s.slice(i, j).trim(" .-").to_string()
+      }
+      i = j + 1
+    } else {
+      i = i + 1
+    }
+  }
+  ""
+}
+
+/// Whether `w` starts with a capital letter.
+fn sff_capital(w : String) -> Bool {
+  if w.length() == 0 {
+    return false
+  }
+  let c = w.code_unit_at(0)
+  c >= 65 && c <= 90
+}
+
+/// A contact read from `text` by plain rules: the email and phone as they are, a name line of two to four capitalised
+/// words, the line after it as "title, company", a line opening with a number as the address. Rules guess: anything
+/// but the email asks for review.
+pub fn parse_contact(text : String) -> Array[(String, ArcFill)] {
+  let out : Array[(String, ArcFill)] = []
+  let lines : Array[String] = []
+  for l in text.split("\n") {
+    let t = l.trim(" ").to_string()
+    if t != "" {
+      lines.push(t)
+    }
+  }
+  let mut name_at = -1
+  for i, l in lines {
+    let ws = l.split(" ")
+    let mut all_cap = ws.length() >= 2 && ws.length() <= 4
+    for w in ws {
+      if !sff_capital(w) {
+        all_cap = false
+      }
+    }
+    if all_cap && !sff_has_digit(l) && index_of(l, "@") is None && index_of(l, ",") is None {
+      name_at = i
+      break
+    }
+  }
+  if name_at >= 0 {
+    out.push(("name", ArcFill::new(lines[name_at], confidence=0.86, source=lines[name_at])))
+    if name_at + 1 < lines.length() {
+      let next = lines[name_at + 1]
+      match index_of(next, ", ") {
+        Some(k) if !sff_has_digit(next) => {
+          out.push(("title", ArcFill::new(next.slice(0, k), confidence=0.82, source=next.slice(0, k))))
+          out.push(("company", ArcFill::new(next.slice(k + 2, next.length()), confidence=0.8, source=next.slice(k + 2, next.length()))))
+        }
+        _ => ()
+      }
+    }
+  }
+  for w in text.replace("\n", " ").split(" ") {
+    let t = w.trim(",;:()<>").to_string()
+    if index_of(t, "@") is Some(_) && index_of(t, ".") is Some(_) {
+      let t2 = t.trim(".").to_string()
+      out.push(("email", ArcFill::new(t2, confidence=0.97, source=t2)))
+      break
+    }
+  }
+  let ph = sff_phone(text)
+  if ph != "" {
+    out.push(("phone", ArcFill::new(ph, confidence=0.78, source=ph, note="Read by pattern; check the number")))
+  }
+  for l in lines {
+    let first = l.slice(0, 1)
+    if sff_has_digit(first) && index_of(l, "@") is None && sff_phone(l) != l {
+      out.push(("address", ArcFill::new(l, confidence=0.7, source=l, note="Read by pattern; check the address")))
+      break
+    }
+  }
+  out
+}
+
+/// The hand-checked results of the samples, or None.
+fn sff_known(text : String) -> Option[Array[(String, ArcFill)]] {
+  if text == sff_signature {
+    return Some([
+      ("name", ArcFill::new("Maya Okafor", confidence=0.99, source="Maya Okafor")),
+      ("title", ArcFill::new("Head of Partnerships", confidence=0.97, source="Head of Partnerships")),
+      ("company", ArcFill::new("Stripe", confidence=0.98, source="Stripe")),
+      ("email", ArcFill::new("maya.okafor@example.com", confidence=0.99, source="maya.okafor@example.com")),
+      ("phone", ArcFill::new("+1 (415) 555-0142", confidence=0.72, source="+1 (415) 555-0142", note="Two numbers; took the mobile")),
+      ("address", ArcFill::new("354 Oyster Point Blvd, South San Francisco, CA 94080", confidence=0.68, source="354 Oyster Pt Blvd, S. San Francisco 94080", note="Expanded the abbreviations and inferred the state")),
+    ])
+  }
+  if text == sff_note {
+    return Some([
+      ("name", ArcFill::new("Jordan Lee", confidence=0.93, source="jordan lee")),
+      ("title", ArcFill::new("VP of Engineering", confidence=0.74, source="vp eng", note="Expanded from an abbreviation")),
+      ("company", ArcFill::new("Linear", confidence=0.95, source="Linear")),
+      ("email", ArcFill::new("jordan.lee@example.com", confidence=0.99, source="jordan.lee@example.com")),
+      ("phone", ArcFill::new("+1 (650) 555-0199", confidence=0.88, source="650-555-0199")),
+      ("address", ArcFill::new("San Francisco, CA", confidence=0.41, source="somewhere in SF", note="Only a city was mentioned")),
+    ])
+  }
+  None
+}
+
+/// The value in `vs` for `id`.
+fn sff_get(vs : Array[(String, String)], id : String) -> String {
+  for v in vs {
+    if v.0 == id {
+      return v.1
+    }
+  }
+  ""
+}
+
+/// `vs` with `id` set to `value`.
+fn sff_put(vs : Array[(String, String)], id : String, value : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let mut found = false
+  for v in vs {
+    if v.0 == id {
+      out.push((id, value))
+      found = true
+    } else {
+      out.push(v)
+    }
+  }
+  if !found {
+    out.push((id, value))
+  }
+  out
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn sff_and(xs : Array[String]) -> String {
+  if xs.length() == 0 {
+    return ""
+  }
+  if xs.length() == 1 {
+    return xs[0]
+  }
+  let head : Array[String] = []
+  for i in 0..<(xs.length() - 1) {
+    head.push(xs[i])
+  }
+  head.join(", ") + " and " + xs[xs.length() - 1]
+}
+
+/// What a field read shows: none yet, a fill, a fill checked by hand, edited by hand.
+#derive(Eq)
+enum SffMark {
+  NoMark
+  Read
+  Checked
+  Edited
+}
+
+/// Where the card is.
+#derive(Eq)
+enum SffPhase {
+  Blank
+  ReadingText
+  FillingIn
+  HasFill
+}
+
+/// A smart form fill card in `parent`.
+pub fn smart_form_fill_node(
+  parent : view::View,
+  fields~ : Array[ArcFormField] = contact_fields(),
+  default_values~ : Array[(String, String)] = [],
+  on_values_change~ : (Array[(String, String)]) -> Unit = fn(_v : Array[(String, String)]) -> Unit { () },
+  extract? : (String, ArcFillReply) -> Unit,
+  review_threshold~ : Double = 0.8,
+  samples~ : Array[(String, String)] = smart_fill_samples(),
+  auto_play? : Bool,
+  on_fill~ : (Array[(String, ArcFill)]) -> Unit = fn(_r : Array[(String, ArcFill)]) -> Unit { () },
+  on_undo~ : (Array[(String, String)]) -> Unit = fn(_r : Array[(String, String)]) -> Unit { () },
+  submit? : (Array[(String, String)], ArcSaveReply) -> Unit,
+  model_name~ : String = "Model",
+  model_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  title~ : String = "New contact",
+  description~ : String = "Paste a signature, an email or rough notes. AI fills the fields and flags anything to check.",
+  submit_label~ : String = "Save contact",
+  loc~ : String = "",
+) -> view::View {
+  let simulated = extract is None
+  let autoplay = match auto_play {
+    Some(a) => a
+    None => simulated && samples.length() > 0
+  }
+  let values = signals::signal(default_values)
+  let fills : signals::Signal[Array[(String, ArcFill)]] = signals::signal([])
+  let marks : signals::Signal[Array[(String, SffMark)]] = signals::signal([])
+  let shown : signals::Signal[Array[String]] = signals::signal([])
+  let flashing : signals::Signal[Array[String]] = signals::signal([])
+  let phase = signals::signal(Blank)
+  let pasted = signals::signal("")
+  let editing = signals::signal(true)
+  let status = signals::signal("")
+  let status_kind = signals::signal("") // "", "warn", "ok", "error"
+  let saving = signals::signal(false)
+  let can_undo = signals::signal(false)
+  let active = signals::signal("")
+  let epoch = ui::ref_new(0)
+  let sample_at = ui::ref_new(0)
+  let before : signals::Ref[Array[(String, String)]] = ui::ref_new([])
+  let auto_on = ui::ref_new(autoplay)
+  let quiet = ui::ref_new(false)
+  let paste = ui::Field::new()
+  let inputs : Array[(String, ui::Field)] = []
+  for f in fields {
+    let fl = ui::Field::new(text=sff_get(default_values, f.id))
+    inputs.push((f.id, fl))
+  }
+  let input_of = fn(id : String) -> ui::Field {
+    for x in inputs {
+      if x.0 == id {
+        return x.1
+      }
+    }
+    paste
+  }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let sm = arc_parts::tokens_now(root).scale.text_sm
+    let xs = arc_parts::tokens_now(root).scale.text_xs
+    let dues : signals::Ref[Array[() -> Unit]] = ui::ref_new([])
+    let _ = root.owns(fn() -> Unit {
+      for d in dues.v {
+        d()
+      }
+    })
+    let reduced = fn() -> Bool { reduced_of(root) }
+    let mark_of = fn(id : String) -> SffMark {
+      for m in marks.get() {
+        if m.0 == id {
+          return m.1
+        }
+      }
+      NoMark
+    }
+    let set_mark = fn(id : String, m : SffMark) -> Unit {
+      let out : Array[(String, SffMark)] = []
+      for x in marks.untracked() {
+        if x.0 != id {
+          out.push(x)
+        }
+      }
+      if m != NoMark {
+        out.push((id, m))
+      }
+      marks.set(out)
+    }
+    let fill_of = fn(id : String) -> Option[ArcFill] {
+      for x in fills.get() {
+        if x.0 == id {
+          return Some(x.1)
+        }
+      }
+      None
+    }
+    let label_of = fn(id : String) -> String {
+      for f in fields {
+        if f.id == id {
+          return f.label
+        }
+      }
+      id
+    }
+    // A field asks for review while its read value is under the threshold and nobody checked or edited it.
+    let needs_review = fn(id : String) -> Bool {
+      match fill_of(id) {
+        Some(v) => v.confidence < review_threshold && mark_of(id) == Read
+        None => false
+      }
+    }
+    let pending = fn() -> Array[String] {
+      let out : Array[String] = []
+      for f in fields {
+        if needs_review(f.id) {
+          out.push(f.id)
+        }
+      }
+      out
+    }
+    let set_value = fn(id : String, v : String) -> Unit {
+      let vs = sff_put(values.untracked(), id, v)
+      values.set(vs)
+      on_values_change(vs)
+    }
+    let say = fn(s : String, kind : String) -> Unit {
+      status.set(s)
+      status_kind.set(kind)
+    }
+    let review_words = fn() -> String {
+      let ps : Array[String] = []
+      for id in signals::untracked(pending) {
+        ps.push(lower_ascii(label_of(id)))
+      }
+      if ps.length() == 0 { "" } else { "Check the " + sff_and(ps) + "." }
+    }
+    let after_fill_status = fn() -> Unit {
+      let n = fills.untracked().length()
+      let rw = review_words()
+      if rw == "" {
+        say("Filled " + n.to_string() + " field" + (if n == 1 { "" } else { "s" }) + ".", "ok")
+      } else {
+        say("Filled " + n.to_string() + " field" + (if n == 1 { "" } else { "s" }) + ". " + rw, "warn")
+      }
+    }
+    let stop_auto = fn() -> Unit { auto_on.v = false }
+    let stop = fn() -> Unit {
+      if phase.untracked() == ReadingText {
+        epoch.v = epoch.v + 1
+        phase.set(if fills.untracked().length() > 0 { HasFill } else { Blank })
+        editing.set(true)
+        say("Stopped. Nothing changed.", "")
+      }
+    }
+    // Fill the fields in form order, 140 ms apart (all at once with reduced motion).
+    let fill_in = fn(result : Array[(String, ArcFill)], mine : Int) -> Unit {
+      before.v = values.untracked()
+      phase.set(FillingIn)
+      editing.set(false)
+      let order : Array[(String, ArcFill)] = []
+      for f in fields {
+        for r in result {
+          if r.0 == f.id {
+            order.push(r)
+          }
+        }
+      }
+      fills.set(order)
+      marks.set([])
+      shown.set([])
+      let put = fn(r : (String, ArcFill)) -> Unit {
+        if epoch.v != mine {
+          return
+        }
+        quiet.v = true
+        input_of(r.0).set(r.1.value)
+        quiet.v = false
+        set_value(r.0, r.1.value)
+        set_mark(r.0, Read)
+        let sh : Array[String] = []
+        for x in shown.untracked() {
+          sh.push(x)
+        }
+        sh.push(r.0)
+        shown.set(sh)
+        if !signals::untracked(reduced) {
+          let fl : Array[String] = []
+          for x in flashing.untracked() {
+            fl.push(x)
+          }
+          fl.push(r.0)
+          flashing.set(fl)
+          active.set(r.0)
+          dues.v.push(after(root, 900.0, fn() -> Unit {
+            let rest : Array[String] = []
+            for x in flashing.untracked() {
+              if x != r.0 {
+                rest.push(x)
+              }
+            }
+            flashing.set(rest)
+          }))
+        }
+      }
+      let finish = fn() -> Unit {
+        if epoch.v != mine {
+          return
+        }
+        phase.set(HasFill)
+        active.set("")
+        can_undo.set(true)
+        after_fill_status()
+        on_fill(order)
+      }
+      if signals::untracked(reduced) {
+        for r in order {
+          put(r)
+        }
+        finish()
+      } else {
+        for i, r in order {
+          dues.v.push(after(root, i.to_double() * 140.0, fn() -> Unit { put(r) }))
+        }
+        dues.v.push(after(root, order.length().to_double() * 140.0 + 60.0, finish))
+      }
+    }
+    let read = fn(text : String) -> Unit {
+      let t = text.trim(" \n").to_string()
+      if t == "" {
+        say("Paste text to fill the form", "")
+        return
+      }
+      epoch.v = epoch.v + 1
+      let mine = epoch.v
+      pasted.set(text)
+      phase.set(ReadingText)
+      editing.set(false)
+      let n = t.split("\n").length()
+      say("Reading " + n.to_string() + " line" + (if n == 1 { "" } else { "s" }), "")
+      let reply = ArcFillReply::{
+        on_done: fn(r : Array[(String, ArcFill)]) -> Unit { if epoch.v == mine { fill_in(r, mine) } },
+        on_fail: fn(why : String) -> Unit {
+          if epoch.v == mine {
+            phase.set(if fills.untracked().length() > 0 { HasFill } else { Blank })
+            editing.set(true)
+            say(why, "error")
+          }
+        },
+      }
+      match extract {
+        Some(f) => f(text, reply)
+        None => {
+          let r = match sff_known(text) {
+            Some(k) => k
+            None => parse_contact(text)
+          }
+          dues.v.push(after(root, 650.0, fn() -> Unit { reply.done(r) }))
+        }
+      }
+    }
+    let undo = fn() -> Unit {
+      if !can_undo.untracked() {
+        return
+      }
+      epoch.v = epoch.v + 1
+      let old = before.v
+      quiet.v = true
+      for f in fields {
+        input_of(f.id).set(sff_get(old, f.id))
+      }
+      quiet.v = false
+      values.set(old)
+      on_values_change(old)
+      fills.set([])
+      marks.set([])
+      shown.set([])
+      flashing.set([])
+      can_undo.set(false)
+      phase.set(Blank)
+      editing.set(true)
+      say("Restored the values from before the fill.", "")
+      on_undo(old)
+    }
+    let try_sample = fn() -> Unit {
+      if samples.length() == 0 {
+        return
+      }
+      let s = samples[sample_at.v % samples.length()]
+      sample_at.v = sample_at.v + 1
+      paste.set(s.1)
+      read(s.1)
+    }
+    let save = fn() -> Unit {
+      let ps = signals::untracked(pending)
+      if ps.length() > 0 {
+        input_of(ps[0]).focus()
+        let names : Array[String] = []
+        for id in ps {
+          names.push(lower_ascii(label_of(id)))
+        }
+        say("Check the " + sff_and(names) + " before saving.", "warn")
+        return
+      }
+      saving.set(true)
+      say("Saving", "")
+      let reply = ArcSaveReply::{
+        on_done: fn() -> Unit {
+          saving.set(false)
+          say(if simulated { "Saved. Simulated, nothing was sent." } else { "Saved." }, "ok")
+        },
+        on_fail: fn(why : String) -> Unit {
+          saving.set(false)
+          say(if why == "" { "Could not save. Try again." } else { why }, "error")
+        },
+      }
+      match submit {
+        Some(f) => f(values.untracked(), reply)
+        None => dues.v.push(after(root, 700.0, fn() -> Unit { reply.done() }))
+      }
+    }
+    // The demo loop: paste a sample, fill, hold, undo, next; it ends for good on the first press or key inside.
+    if autoplay && !signals::untracked(reduced) {
+      let lap : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+      lap.v = fn() -> Unit {
+        if !auto_on.v {
+          return
+        }
+        try_sample()
+        dues.v.push(after(root, 5200.0, fn() -> Unit {
+          if auto_on.v {
+            undo()
+            paste.set("")
+            dues.v.push(after(root, 1400.0, fn() -> Unit { (lap.v)() }))
+          }
+        }))
+      }
+      dues.v.push(after(root, 700.0, fn() -> Unit { (lap.v)() }))
+    }
+    let _ = root.on_key_first(fn(k : view::Key) -> Bool {
+      // (keys stay with their control)
+      if !signals::untracked(fn() -> Bool { arc_parts::focus_in(root) }) {
+        return false
+      }
+      stop_auto()
+      if k.code == ui::key_escape && phase.untracked() == ReadingText {
+        stop()
+        return true
+      }
+      if k.code == ui::key_enter && (k.mods & (ui::mod_cmd | ui::mod_ctrl)) != 0 && paste.focused() {
+        read(paste.text())
+        return true
+      }
+      false
+    })
+    let _ = root.on_press(fn() -> Unit { stop_auto() })
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(root).scale.radius_surface }))
+    .ground(view::Live::By(fn() -> Int64 { pal(root).surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(root).border) }))
+    .padding(view::Live::Is((20.0, 17.0, 20.0, 24.0)))
+    .gap(view::Live::Is(16.0))
+    .says(view::Live::By(fn() -> Option[view::Said] {
+      let s = status.get()
+      Some(view::said(view::Role::Status, label=title + (if s == "" { "" } else { ": " + s + (if simulated && phase.get() == HasFill && s != "" && starts(s, "Filled") { " Simulated." } else { "" }) })))
+    }))
+    // Header.
+    let _ = col(root, 2.0, fn(h : view::View) -> Unit {
+      let _ = words(h, fn() -> String { title }, arc_parts::tokens_now(h).scale.text_lg - 1.0, fn() -> Int64 { pal(h).foreground }, weight=500)
+      if description != "" {
+        let _ = words(h, fn() -> String { description }, sm + 0.5, fn() -> Int64 { pal(h).text_secondary }, wrap=true, line=20.0)
+      }
+    })
+    // The well and the form: side by side from 720 pt, the well on top below that.
+    let _ = root.by_room(fn(body : view::View, room : view::Room) -> Unit {
+      let _ = body.fills_across(view::Live::Is(true))
+      body.switch_by(fn() -> Int { if room.width() >= 720.0 { 2 } else if room.width() < 440.0 { 0 } else { 1 } }, fn(lay : view::View, cols : Int) -> Unit {
+        let wide = cols == 2
+        let _ = lay.row(view::Live::Is(wide)).gap(view::Live::Is(if wide { 20.0 } else { 16.0 })).lines_up(view::Live::Is(Some(view::Along::Start)))
+        // The well: the field to paste into, or the text read with its sources lit.
+        let _ = lay.box(fn(well : view::View) -> Unit {
+          // (22: concentric with the bar's 32 pt pills 6 pt in)
+          let _ = well
+          .radius(view::Live::Is(22.0))
+          .ground(view::Live::By(fn() -> Int64 { pal(well).surface_muted }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(well).border) }))
+          if wide {
+            let _ = well.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0)))
+          } else {
+            let _ = well.fills_across(view::Live::Is(true))
+          }
+          let _ = well.box(fn(tb : view::View) -> Unit {
+            let _ = tb.padding(view::Live::Is((17.0, 12.0, 17.0, 16.0))).min_height(view::Live::Is(Some(180.0)))
+            tb.switch_by(fn() -> Bool { editing.get() }, fn(m : view::View, edit : Bool) -> Unit {
+              if edit {
+                let _ = ui::field(m, paste, placeholder="Paste an email signature, a business card or any messy text.\n\nMaya Okafor\nHead of Partnerships, Stripe\nmaya.okafor@example.com", font_size=sm, line=22.0, min_lines=7, max_lines=12, command_sends=true, label="Paste anything", pasted=fn(s : String) -> Unit {
+                  stop_auto()
+                  read(s)
+                }, submitted=fn(s : String) -> Unit { read(s) }, colors_by=fn() -> (Int64, Int64, Int64) {
+                  let p = pal(m)
+                  (p.foreground, p.text_muted, p.accent)
+                })
+              } else {
+                let _ = m.says(view::Live::Is(Some(view::said(view::Role::Group, label="Pasted text")))).focusable(view::Live::Is(true))
+                let _ = m.box(fn(rt : view::View) -> Unit {
+                  let _ = rt
+                  .fills_across(view::Live::Is(true))
+                  .words_runs(view::Live::By(fn() -> Array[text::Run] {
+                    let p = pal(rt)
+                    let txt = pasted.get()
+                    // The sources of the fields filled so far, in text order.
+                    let spans : Array[(Int, Int, String)] = []
+                    for id in shown.get() {
+                      match fill_of(id) {
+                        Some(v) if v.source != "" =>
+                        match index_of(txt, v.source) {
+                          Some(at) => spans.push((at, at + v.source.length(), id))
+                          None => ()
+                        }
+                        _ => ()
+                      }
+                    }
+                    // (in text order: insertion by start)
+                    let sorted : Array[(Int, Int, String)] = []
+                    for sp in spans {
+                      sorted.push(sp)
+                      let mut k = sorted.length() - 1
+                      while k > 0 && sorted[k - 1].0 > sp.0 {
+                        sorted[k] = sorted[k - 1]
+                        k = k - 1
+                      }
+                      sorted[k] = sp
+                    }
+                    let out : Array[text::Run] = []
+                    let mut at = 0
+                    for sp in sorted {
+                      if sp.0 < at {
+                        continue
+                      }
+                      if sp.0 > at {
+                        out.push(text::span(txt.slice(at, sp.0), color=p.text_secondary))
+                      }
+                      let warm = needs_review(sp.2)
+                      let lit = active.get() == sp.2
+                      let base = if warm { arc_tokens::mix(p.warning, 0.2, p.surface_muted) } else { p.border }
+                      let bg = if lit { arc_tokens::mix(if warm { p.warning } else { p.foreground }, 0.2, p.surface) } else { base }
+                      out.push(text::span(txt.slice(sp.0, sp.1), color=p.foreground, bg=bg))
+                      at = sp.1
+                    }
+                    if at < txt.length() {
+                      out.push(text::span(txt.slice(at, txt.length()), color=p.text_secondary))
+                    }
+                    out
+                  }), look=view::WordsLook::of(sm, line=22.0, wrap=true))
+                })
+              }
+            })
+          })
+          hairline(well, subtle=false)
+          // The well's bar: the model and what it is doing; Try sample and Fill, Stop, or Edit text.
+          let _ = mid_row(well, 8.0, fn(bar : view::View) -> Unit {
+            let _ = bar.padding(view::Live::Is((16.0, 0.0, 6.0, 0.0))).min_height(view::Live::Is(Some(44.0)))
+            let _ = glyph(bar, model_mark, 14.0, fn() -> Int64 { if mark_ink != 0L { mark_ink } else { pal(bar).foreground } })
+            bar.switch_by(fn() -> SffPhase { phase.get() }, fn(w : view::View, ph : SffPhase) -> Unit {
+              let _ = w.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0)))
+              match ph {
+                ReadingText => {
+                  let _ = arc_text::text_shimmer_node(w, fn() -> String { "Reading with " + model_name }, size=xs + 0.5, weight=400)
+                }
+                Blank => {
+                  let _ = words(w, fn() -> String { "Paste anything to fill the form" }, xs + 0.5, fn() -> Int64 { pal(w).text_secondary }, max_lines=1)
+                }
+                _ => {
+                  let _ = words(w, fn() -> String { "Read by " + model_name }, xs + 0.5, fn() -> Int64 { pal(w).text_secondary }, max_lines=1)
+                }
+              }
+            })
+            bar.switch_by(fn() -> (SffPhase, Bool) { (phase.get(), editing.get()) }, fn(a : view::View, k : (SffPhase, Bool)) -> Unit {
+              let _ = a.row(view::Live::Is(true)).gap(view::Live::Is(4.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+              let (ph, edit) = k
+              if ph == ReadingText {
+                let _ = chip_button(a, fn() -> String { "Stop" }, said=fn() -> String { "Stop reading" }, fn() -> Unit {
+                  stop_auto()
+                  stop()
+                }, kind=Quiet, height=32.0, pill=true, icon="stop-square", small=true)
+              } else if edit {
+                if samples.length() > 0 {
+                  let _ = chip_button(a, fn() -> String { "Try sample" }, fn() -> Unit {
+                    stop_auto()
+                    try_sample()
+                  }, kind=Quiet, height=32.0, pill=true, small=true)
+                }
+                let _ = chip_button(a, fn() -> String { "Fill" }, fn() -> Unit {
+                  stop_auto()
+                  read(paste.text())
+                }, kind=Solid, height=32.0, pill=true, small=true, off=fn() -> Bool { paste.text().trim(" \n").to_string() == "" })
+              } else {
+                let _ = chip_button(a, fn() -> String { "Edit text" }, fn() -> Unit {
+                  stop_auto()
+                  editing.set(true)
+                  paste.focus()
+                }, kind=Quiet, height=32.0, pill=true, icon="pen", small=true)
+              }
+            })
+          })
+        })
+        // The form.
+        let _ = lay.box(fn(form : view::View) -> Unit {
+          let _ = form.gap(view::Live::Is(11.0)).says(view::Live::Is(Some(view::said(view::Role::Group, label=title))))
+          if wide {
+            let _ = form.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0)))
+          } else {
+            let _ = form.fills_across(view::Live::Is(true))
+          }
+          // Rows: a span-2 field alone, span-1 fields in pairs (every field alone under 440 pt).
+          let rows : Array[Array[ArcFormField]] = []
+          let mut open : Array[ArcFormField] = []
+          for f in fields {
+            if f.span >= 2 || cols == 0 {
+              if open.length() > 0 {
+                rows.push(open)
+                open = []
+              }
+              rows.push([f])
+            } else {
+              open.push(f)
+              if open.length() == 2 {
+                rows.push(open)
+                open = []
+              }
+            }
+          }
+          if open.length() > 0 {
+            rows.push(open)
+          }
+          for row in rows {
+            let _ = form.box(fn(r : view::View) -> Unit {
+              let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(12.0))
+              for f in row {
+                let _ = r.box(fn(cell : view::View) -> Unit {
+                  let _ = cell.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).gap(view::Live::Is(8.0))
+                  sff_cell(cell, f, input_of(f.id), sm, fn() -> Option[ArcFill] { if shown.get().contains(f.id) { fill_of(f.id) } else { None } }, fn() -> SffMark { mark_of(f.id) }, needs_review=fn() -> Bool { needs_review(f.id) },
+                    flash=fn() -> Bool { flashing.get().contains(f.id) }, on_edit=fn(v : String) -> Unit {
+                      if quiet.v {
+                        return
+                      }
+                      stop_auto()
+                      set_value(f.id, v)
+                      if mark_of(f.id) != NoMark {
+                        set_mark(f.id, Edited)
+                      }
+                      if phase.untracked() == HasFill {
+                        after_fill_status()
+                      }
+                    }, on_check=fn() -> Unit {
+                      stop_auto()
+                      set_mark(f.id, Checked)
+                      after_fill_status()
+                    }, on_point=fn(on : Bool) -> Unit {
+                      if on {
+                        active.set(f.id)
+                      } else if active.untracked() == f.id {
+                        active.set("")
+                      }
+                  })
+                })
+              }
+            })
+          }
+        })
+      })
+    })
+    hairline(root, subtle=true)
+    // The footer: the status (an icon with its words), Undo and Save.
+    let _ = root.box(fn(ft : view::View) -> Unit {
+      // (Save 24 pt in from the card's corner: the corner rule of a 14 pt corner in a 24 pt one)
+      let _ = ft.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).margin(view::Live::Is((0.0, -4.0, 4.0, 0.0)))
+      // (the icon on the first line when the words wrap)
+      let _ = ft.box(fn(st : view::View) -> Unit {
+        let _ = st.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::Start))).grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0)))
+        st.switch_by(fn() -> String { status_kind.get() }, fn(ic : view::View, k : String) -> Unit {
+          let _ = ic.margin(view::Live::Is((0.0, 1.0, 0.0, 0.0)))
+          if k == "warn" {
+            let _ = glyph(ic, "alert-circle", 16.0, fn() -> Int64 { pal(ic).warning })
+          } else if k == "ok" {
+            let _ = glyph(ic, "check-circle", 16.0, fn() -> Int64 { pal(ic).success })
+          } else if k == "error" {
+            let _ = glyph(ic, "x-circle", 16.0, fn() -> Int64 { pal(ic).danger })
+          }
+        })
+        let _ = words(st, fn() -> String { if status.get() == "" { "Paste text to fill the form" } else { status.get() } }, xs + 0.5, fn() -> Int64 { if status_kind.get() == "error" { pal(st).danger } else { pal(st).text_secondary } }, wrap=true, grow=true)
+      })
+      let _ = chip_button(ft, fn() -> String { "Undo" }, said=fn() -> String { "Undo the fill" }, fn() -> Unit {
+        stop_auto()
+        undo()
+      }, kind=Quiet, height=36.0, icon="rotate-ccw", pill=true, off=fn() -> Bool { !can_undo.get() })
+      let _ = chip_button(ft, fn() -> String { if saving.get() { "Saving" } else { submit_label } }, fn() -> Unit {
+        stop_auto()
+        save()
+      }, kind=Solid, height=36.0, corner=14.0, off=fn() -> Bool { saving.get() || phase.get() == ReadingText || phase.get() == FillingIn })
+    })
+  })
+}
+
+/// One field of the form: its label with the confidence on the right, and its input (a logo slot for a company, a
+/// check button while it asks for review), tinted for a moment as it fills.
+fn sff_cell(
+  cell : view::View,
+  f : ArcFormField,
+  input : ui::Field,
+  sm : Double,
+  fill : () -> Option[ArcFill],
+  mark : () -> SffMark,
+  needs_review~ : () -> Bool,
+  flash~ : () -> Bool,
+  on_edit~ : (String) -> Unit,
+  on_check~ : () -> Unit,
+  on_point~ : (Bool) -> Unit,
+) -> Unit {
+  let _ = mid_row(cell, 8.0, fn(lr : view::View) -> Unit {
+    let _ = lr.padding(view::Live::Is((2.0, 0.0, 2.0, 0.0)))
+    let _ = words(lr, fn() -> String { f.label }, sm, fn() -> Int64 { pal(lr).text_secondary }, grow=true)
+    lr.show(fn() -> Bool { fill() is Some(_) }, fn(cf : view::View) -> Unit {
+      let came = arc_parts::fades_in(cf, ms=160.0)
+      let _ = cf.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).alpha(view::Live::By(came))
+      let _ = cf.box(fn(d : view::View) -> Unit {
+        let _ = d.size(6.0, 6.0).radius(view::Live::Is(3.0)).ground(view::Live::By(fn() -> Int64 {
+          match fill() {
+            Some(v) if v.confidence < 0.8 => pal(d).warning
+            _ => pal(d).success
+          }
+        }))
+      })
+      let _ = words(cf, fn() -> String {
+        match fill() {
+          Some(v) => {
+            let pct = (v.confidence * 100.0).round().to_int().to_string() + "%"
+            match mark() {
+              Checked => pct + " · Checked"
+              Edited => "Edited"
+              _ => if needs_review() { pct + " · Review" } else { pct }
+            }
+          }
+          None => ""
+        }
+      }, sm, fn() -> Int64 { pal(cf).text_secondary }, tabular=true)
+    })
+  })
+  let _ = cell.box(fn(bx : view::View) -> Unit {
+    let tint = arc_parts::springs_to(bx, fn() -> Double { if flash() { 1.0 } else { 0.0 } })
+    let _ = bx
+    .row(view::Live::Is(true))
+    .gap(view::Live::Is(10.0))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .min_height(view::Live::Is(Some(40.0)))
+    .padding(view::Live::Is((12.0, 0.0, 4.0, 0.0)))
+    .radius(view::Live::Is(12.0))
+    .points(view::Live::Is(true))
+    .ground(view::Live::By(fn() -> Int64 {
+      let p = pal(bx)
+      arc_tokens::mix(p.accent, 0.08 * arc_parts::clamp01(tint()), p.surface)
+    }))
+    .edge(view::Live::By(fn() -> (Double, Int64) {
+      let p = pal(bx)
+      if needs_review() {
+        (1.0, arc_tokens::mix(p.warning, 0.55, p.surface))
+      } else if arc_parts::focus_in(bx) {
+        (1.0, p.border_strong)
+      } else {
+        (1.0, p.border)
+      }
+    }))
+    bx.reacts(fn() -> Bool { bx.pointed_in() || input.focused() }, fn(on : Bool) -> Unit { on_point(on) })
+    if f.kind == "company" {
+      let _ = glyph(bx, "building", 18.0, fn() -> Int64 { pal(bx).text_secondary })
+    }
+    let _ = bx.box(fn(fs : view::View) -> Unit {
+      let _ = fs.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).padding(view::Live::Is((0.0, 0.0, 8.0, 0.0)))
+      let _ = ui::field(fs, input, placeholder=f.placeholder, font_size=sm + 1.0, max_lines=1, label=f.label, edited=on_edit, colors_by=fn() -> (Int64, Int64, Int64) {
+        let p = pal(fs)
+        (p.foreground, p.text_muted, p.accent)
+      })
+    })
+    bx.show(needs_review, fn(ck : view::View) -> Unit {
+      let _ = icon_button(ck, fn() -> String { "check" }, fn() -> String { "Mark " + lower_ascii(f.label) + " as checked" }, on_check, disk=32.0, glyph_size=16.0)
+    })
+  })
+}
+
+/// `<SmartFormFill on_submit={fn(values, reply) { save(values); reply.done() }} />`
+pub fn SmartFormFill(
+  parent : view::View,
+  fields~ : Array[ArcFormField] = contact_fields(),
+  default_values~ : Array[(String, String)] = [],
+  on_values_change~ : (Array[(String, String)]) -> Unit = fn(_v : Array[(String, String)]) -> Unit { () },
+  extract? : (String, ArcFillReply) -> Unit,
+  review_threshold~ : Double = 0.8,
+  samples~ : Array[(String, String)] = smart_fill_samples(),
+  auto_play? : Bool,
+  on_fill~ : (Array[(String, ArcFill)]) -> Unit = fn(_r : Array[(String, ArcFill)]) -> Unit { () },
+  on_undo~ : (Array[(String, String)]) -> Unit = fn(_r : Array[(String, String)]) -> Unit { () },
+  submit? : (Array[(String, String)], ArcSaveReply) -> Unit,
+  model_name~ : String = "Model",
+  model_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  title~ : String = "New contact",
+  description~ : String = "Paste a signature, an email or rough notes. AI fills the fields and flags anything to check.",
+  submit_label~ : String = "Save contact",
+  loc~ : String = "",
+) -> view::View {
+  smart_form_fill_node(
+    parent,
+    fields=fields,
+    default_values=default_values,
+    on_values_change=on_values_change,
+    extract?=extract,
+    review_threshold=review_threshold,
+    samples=samples,
+    auto_play?=auto_play,
+    on_fill=on_fill,
+    on_undo=on_undo,
+    submit?=submit,
+    model_name=model_name,
+    model_mark=model_mark,
+    mark_ink=mark_ink,
+    title=title,
+    description=description,
+    submit_label=submit_label,
+    loc=loc,
+  )
+}

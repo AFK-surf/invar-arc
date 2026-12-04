@@ -1,0 +1,624 @@
+// AiWorkflow: a compact automation builder card with an AI step. Steps are rows on one hairline rail: a trigger, an
+// AI step, a branch whose paths switch with small tabs, and actions. Test run walks the steps in order: the rail
+// fills behind each finished step, each step's status reads Running, then its duration with a check (or the error
+// with Retry), and its output shows under it (an email, a label with its confidence and reason, a posted message, a
+// record, text). Steps can be added from a menu of the catalog and removed (never the trigger). Timeouts drive the
+// run; nothing reads the frame clock outside the running step's spinner.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// What a workflow step is.
+#derive(Eq)
+pub enum ArcStepKind {
+  Trigger
+  AiStep
+  Action
+  Branch
+}
+
+/// What a step gave back, shown under it.
+#derive(Eq)
+pub enum ArcFlowOutput {
+  NoOutput
+  Email(String, String, String, String)
+  Label(String, Double, String)
+  Route(String, String)
+  Message(String, String, String)
+  Record(String, String, String)
+  Note(String)
+}
+
+/// One step: its app (`app` its glyph, `app_name` how it is read), title, detail, what it gives back, how long a test
+/// run takes on it (ms) and an error it fails with (empty: it passes). A branch names its paths (`paths`: id and
+/// label); a step on a path says which (`path`, empty on the top level). The steps are one flat list in order.
+#derive(Eq)
+pub struct ArcFlowStep {
+  pub id : String
+  pub kind : ArcStepKind
+  pub app : String
+  pub app_name : String
+  pub app_ink : Int64
+  pub title : String
+  pub detail : String
+  pub output : ArcFlowOutput
+  pub duration_ms : Double
+  pub error : String
+  pub paths : Array[(String, String)]
+  pub path : String
+}
+
+/// A step `id` of `kind` titled `title`.
+pub fn ArcFlowStep::new(
+  id : String,
+  kind : ArcStepKind,
+  title : String,
+  app~ : String = "zap",
+  app_name~ : String = "",
+  app_ink~ : Int64 = 0L,
+  detail~ : String = "",
+  output~ : ArcFlowOutput = .NoOutput,
+  duration_ms~ : Double = 600.0,
+  error~ : String = "",
+  paths~ : Array[(String, String)] = [],
+  path~ : String = "",
+) -> ArcFlowStep {
+  ArcFlowStep::{ id, kind, app, app_name, app_ink, title, detail, output, duration_ms, error, paths, path }
+}
+
+/// How a test run ended: passed or not, how long it took, the step it failed on.
+#derive(Eq)
+pub struct ArcRunResult {
+  pub passed : Bool
+  pub duration_ms : Double
+  pub failed_step : String
+}
+
+/// The steps a run walks: the top-level ones, then the chosen path's (a branch's `Route` output picks it, else the
+/// path shown).
+pub fn flow_order(steps : Array[ArcFlowStep], shown_path : String) -> Array[ArcFlowStep] {
+  let out : Array[ArcFlowStep] = []
+  for s in steps {
+    if s.path != "" {
+      continue
+    }
+    out.push(s)
+    if s.kind == Branch {
+      let pick = match s.output {
+        Route(id, _) => id
+        _ => if shown_path != "" { shown_path } else if s.paths.length() > 0 { s.paths[0].0 } else { "" }
+      }
+      for x in steps {
+        if x.path == pick && x.path != "" {
+          out.push(x)
+        }
+      }
+    }
+  }
+  out
+}
+
+/// Whether `s` starts with `p`.
+fn starts(s : String, p : String) -> Bool {
+  s.length() >= p.length() && s.slice(0, p.length()) == p
+}
+
+/// The branch the top level ends in, if it ends in one (new steps land on its shown path).
+fn last_branch(steps : Array[ArcFlowStep]) -> Option[ArcFlowStep] {
+  let mut last : Option[ArcFlowStep] = None
+  for x in steps {
+    if x.path == "" {
+      last = Some(x)
+    }
+  }
+  match last {
+    Some(b) => if b.kind == Branch { Some(b) } else { None }
+    None => None
+  }
+}
+
+fn kind_word_step(k : ArcStepKind) -> String {
+  match k {
+    Trigger => "Trigger"
+    AiStep => "AI step"
+    Action => "Action"
+    Branch => "Branch"
+  }
+}
+
+/// An AI workflow card in `parent`.
+pub fn ai_workflow_node(
+  parent : view::View,
+  title : () -> String,
+  description~ : () -> String = fn() -> String { "" },
+  steps_by? : () -> Array[ArcFlowStep],
+  default_steps~ : Array[ArcFlowStep] = [],
+  on_steps_change~ : (Array[ArcFlowStep]) -> Unit = fn(_s : Array[ArcFlowStep]) -> Unit { () },
+  catalog~ : Array[ArcFlowStep] = [],
+  on_run_complete~ : (ArcRunResult) -> Unit = fn(_r : ArcRunResult) -> Unit { () },
+  loading~ : () -> Bool = fn() -> Bool { false },
+  auto_play~ : Bool = false,
+  editable~ : Bool = true,
+  loc~ : String = "",
+) -> view::View {
+  let own = signals::signal(default_steps)
+  let steps = match steps_by {
+    Some(f) => f
+    None => fn() -> Array[ArcFlowStep] { own.get() }
+  }
+  let set_steps = fn(xs : Array[ArcFlowStep]) -> Unit {
+    if steps_by is None {
+      own.set(xs)
+    }
+    on_steps_change(xs)
+  }
+  // The run: each step's state by id, and the path each branch shows.
+  let states : signals::Signal[Array[(String, ArcRunState)]] = signals::signal([])
+  let running = signals::signal(false)
+  let path_of : signals::Signal[Array[(String, String)]] = signals::signal([])
+  let ended : signals::Signal[String] = signals::signal("")
+  let state_of = fn(id : String) -> ArcRunState {
+    for kv in states.get() {
+      if kv.0 == id {
+        return kv.1
+      }
+    }
+    Pending
+  }
+  let set_state = fn(id : String, st : ArcRunState) -> Unit {
+    let out : Array[(String, ArcRunState)] = []
+    for kv in states.untracked() {
+      if kv.0 != id {
+        out.push(kv)
+      }
+    }
+    out.push((id, st))
+    states.set(out)
+  }
+  let shown_path = fn(branch : ArcFlowStep) -> String {
+    for kv in path_of.get() {
+      if kv.0 == branch.id {
+        return kv.1
+      }
+    }
+    if branch.paths.length() > 0 { branch.paths[0].0 } else { "" }
+  }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let sm = arc_parts::tokens_now(root).scale.text_sm
+    let xs = arc_parts::tokens_now(root).scale.text_xs
+    let due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let _ = root.owns(fn() -> Unit { (due.v)() })
+    let stop = fn() -> Unit {
+      (due.v)()
+      due.v = fn() -> Unit { () }
+      running.set(false)
+      let out : Array[(String, ArcRunState)] = []
+      for kv in states.untracked() {
+        out.push((kv.0, if kv.1 == Active { Pending } else { kv.1 }))
+      }
+      states.set(out)
+      ended.set("Stopped")
+    }
+    // Walk the steps from `from`, each its duration, failing where it has an error (unless retried).
+    let walk : signals::Ref[(Int, Double, Bool) -> Unit] = ui::ref_new(fn(_i : Int, _t : Double, _r : Bool) -> Unit { () })
+    walk.v = fn(i : Int, total : Double, retried : Bool) -> Unit {
+      let order = signals::untracked(fn() -> Array[ArcFlowStep] {
+        let top = steps()
+        let mut pick = ""
+        for s in top {
+          if s.kind == Branch {
+            pick = shown_path(s)
+          }
+        }
+        flow_order(top, pick)
+      })
+      if i >= order.length() {
+        running.set(false)
+        ended.set("Passed in " + duration_text(total))
+        on_run_complete(ArcRunResult::{ passed: true, duration_ms: total, failed_step: "" })
+        return
+      }
+      let s = order[i]
+      set_state(s.id, ArcRunState::Active)
+      due.v = after(root, s.duration_ms, fn() -> Unit {
+        if s.error != "" && !retried {
+          set_state(s.id, ArcRunState::Failed)
+          running.set(false)
+          ended.set("Failed at " + s.title)
+          on_run_complete(ArcRunResult::{ passed: false, duration_ms: total + s.duration_ms, failed_step: s.id })
+        } else {
+          set_state(s.id, ArcRunState::Done)
+          (walk.v)(i + 1, total + s.duration_ms, false)
+        }
+      })
+    }
+    let start = fn() -> Unit {
+      (due.v)()
+      states.set([])
+      ended.set("")
+      running.set(true)
+      (walk.v)(0, 0.0, false)
+    }
+    let retry = fn(id : String) -> Unit {
+      let order = signals::untracked(fn() -> Array[ArcFlowStep] { flow_order(steps(), "") })
+      for i, s in order {
+        if s.id == id {
+          running.set(true)
+          ended.set("")
+          (walk.v)(i, 0.0, true)
+        }
+      }
+    }
+    if auto_play && !arc_parts::tokens_now(root).motion.reduced {
+      start()
+    }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(root).scale.radius_surface }))
+    .ground(view::Live::By(fn() -> Int64 { pal(root).surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(root).border) }))
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Region, label=title(), value=if running.get() || loading() { "busy" } else { "" })) }))
+    // Header.
+    let _ = mid_row(root, 12.0, fn(head : view::View) -> Unit {
+      let _ = head.padding(view::Live::Is((16.0, 8.0, 12.0, 8.0)))
+      let _ = grow_col(head, 0.0, fn(c : view::View) -> Unit {
+        let _ = words(c, title, sm, fn() -> Int64 { pal(c).foreground }, weight=500, max_lines=1, line=18.0)
+        let _ = words(c, description, sm, fn() -> Int64 { pal(c).text_secondary }, max_lines=1, line=18.0)
+      })
+      let _ = chip_button(head, fn() -> String { if running.get() { "Stop" } else { "Test run" } }, fn() -> Unit {
+        if signals::untracked(fn() -> Bool { running.get() }) { stop() } else { start() }
+      }, kind=Outline, height=28.0, corner=12.0, icon_by=fn() -> String { if running.get() { "stop-square" } else { "play" } }, off=loading)
+    })
+    hairline(root, subtle=true)
+    // The steps on their rail.
+    let _ = root.box(fn(body : view::View) -> Unit {
+      let _ = body.padding(view::Live::Is((16.0, 12.0, 16.0, 12.0)))
+      body.show(loading, fn(sk : view::View) -> Unit {
+        let _ = sk.gap(view::Live::Is(16.0))
+        for w in [0.6, 0.8, 0.5] {
+          let _ = mid_row(sk, 16.0, fn(r : view::View) -> Unit {
+            let _ = r.box(fn(d : view::View) -> Unit { let _ = d.size(16.0, 16.0).radius(view::Live::Is(8.0)).ground(view::Live::By(fn() -> Int64 { pal(d).surface_muted })) })
+            let _ = r.box(fn(b : view::View) -> Unit { let _ = b.width_share(view::Live::Is(w)).height(view::Live::Is(Some(14.0))).radius(view::Live::Is(5.0)).ground(view::Live::By(fn() -> Int64 { pal(b).surface_muted })) })
+          })
+        }
+      })
+      body.show(fn() -> Bool { !loading() }, fn(list : view::View) -> Unit {
+        let _ = list.says(view::Live::Is(Some(view::said(view::Role::Group, label="Steps"))))
+        flow_list(list, steps, "", state_of, shown_path, fn(branch : String, path : String) -> Unit {
+          let out : Array[(String, String)] = []
+          for kv in path_of.untracked() {
+            if kv.0 != branch {
+              out.push(kv)
+            }
+          }
+          out.push((branch, path))
+          path_of.set(out)
+        }, fn(id : String) -> Unit {
+          // Remove a step (and, with a branch, its paths' steps).
+          let out : Array[ArcFlowStep] = []
+          let gone : Array[String] = []
+          for x in signals::untracked(steps) {
+            if x.id == id {
+              for p in x.paths {
+                gone.push(p.0)
+              }
+            }
+          }
+          for x in signals::untracked(steps) {
+            if x.id != id && !gone.contains(x.path) {
+              out.push(x)
+            }
+          }
+          set_steps(out)
+        }, retry, editable, sm, xs)
+      })
+    })
+    hairline(root, subtle=true)
+    // Footer: the run's status, and Add step.
+    let _ = mid_row(root, 10.0, fn(foot : view::View) -> Unit {
+      let _ = foot.padding(view::Live::Is((16.0, 6.0, 12.0, 6.0))).min_height(view::Live::Is(Some(44.0)))
+      let _ = foot.says(view::Live::By(fn() -> Option[view::Said] {
+        Some(view::said(view::Role::Status, label=if running.get() { "Test run in progress" } else if ended.get() != "" { ended.get() } else { "Ready to test" }))
+      }))
+      let _ = foot.box(fn(d : view::View) -> Unit {
+        let _ = d.size(6.0, 6.0).radius(view::Live::Is(3.0)).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() -> Int64 {
+          let p = pal(d)
+          if running.get() { p.foreground } else if starts(ended.get(), "Passed") { p.success } else if starts(ended.get(), "Failed") { p.danger } else { p.text_muted }
+        }))
+      })
+      let _ = words(foot, fn() -> String { if running.get() { "Test run in progress" } else if ended.get() != "" { ended.get() } else { "Ready to test" } }, sm, fn() -> Int64 { pal(foot).text_secondary }, grow=true, max_lines=1)
+      if editable && catalog.length() > 0 {
+        let target = fn() -> String {
+          match last_branch(steps()) {
+            Some(b) => {
+              let pid = shown_path(b)
+              for p in b.paths {
+                if p.0 == pid {
+                  return "Add to " + p.1
+                }
+              }
+              "Add step"
+            }
+            None => "Add step"
+          }
+        }
+        let _ = select_menu(foot, target, fn() -> Array[Choice] {
+          let out : Array[Choice] = []
+          for i, c in catalog {
+            if c.kind != Trigger {
+              out.push(choice(i.to_string(), c.title, meta=c.app_name, icon=c.app, ink=c.app_ink))
+            }
+          }
+          out
+        }, fn() -> String { "" }, fn(idx : String) -> Unit {
+          let mut k = 0
+          for i in 0..<idx.length() {
+            k = k * 10 + (idx.code_unit_at(i) - 48)
+          }
+          let c = catalog[k]
+          let st = signals::untracked(steps)
+          let pid = match last_branch(st) {
+            Some(b) => signals::untracked(fn() -> String { shown_path(b) })
+            None => ""
+          }
+          let fresh = { ..c, id: c.id + "-" + st.length().to_string() + "-" + k.to_string(), path: pid }
+          let out : Array[ArcFlowStep] = []
+          for x in st {
+            out.push(x)
+          }
+          out.push(fresh)
+          set_steps(out)
+        }, fn(v : view::View, open : () -> Bool, d : headless::Disclosure) -> Unit {
+          let _ = v
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(6.0))
+          .height(view::Live::Is(Some(36.0)))
+          .padding(view::Live::Is((8.0, 0.0, 10.0, 0.0)))
+          .radius(view::Live::Is(10.0))
+          .ground(view::Live::By(fn() -> Int64 { if open() || d.hovered() { pal(v).surface_muted } else { 0L } }))
+          let _ = glyph(v, "plus", 14.0, fn() -> Int64 { pal(v).text_muted })
+          let _ = words(v, target, sm, fn() -> Int64 { if d.hovered() { pal(v).foreground } else { pal(v).text_muted } }, max_lines=1)
+          arc_parts::focus_outline(v, fn() -> Bool { d.focus_shown() }, fn() -> Double { 10.0 })
+        })
+      }
+    })
+  })
+}
+
+/// A list of steps on the rail (the top level, or a branch path's).
+fn flow_list(
+  list : view::View,
+  all : () -> Array[ArcFlowStep],
+  on_path : String,
+  state_of : (String) -> ArcRunState,
+  shown_path : (ArcFlowStep) -> String,
+  pick_path : (String, String) -> Unit,
+  remove : (String) -> Unit,
+  retry : (String) -> Unit,
+  editable : Bool,
+  sm : Double,
+  xs : Double,
+) -> Unit {
+  let steps = fn() -> Array[ArcFlowStep] {
+    let out : Array[ArcFlowStep] = []
+    for x in all() {
+      if x.path == on_path {
+        out.push(x)
+      }
+    }
+    out
+  }
+  list.each(steps, fn(s : ArcFlowStep) -> String { s.id }, fn(row : view::View, s : signals::Signal[ArcFlowStep]) -> Unit {
+    let id = signals::untracked(fn() -> String { s.get().id })
+    let st = fn() -> ArcRunState { state_of(id) }
+    let last = fn() -> Bool {
+      let all = steps()
+      all.length() > 0 && all[all.length() - 1].id == id && s.get().kind != Branch
+    }
+    let _ = row.points(view::Live::Is(true)).padding(view::Live::Is((0.0, 0.0, 0.0, 16.0)))
+    // The rail: from under this step's mark down to the next, filled once the step is done.
+    let _ = row.box(fn(rail : view::View) -> Unit {
+      let _ = rail.over(view::Live::Is(true)).points(view::Live::Is(false)).lines(view::Live::By(fn() -> Array[paint::Line] {
+        if last() {
+          return []
+        }
+        let p = pal(rail)
+        let done = st() == ArcRunState::Done
+        [paint::line([(11.0, 30.0), (11.0, rail.laid_size().1 + 4.0)], width=1.0, color=if done { arc_tokens::mix(p.accent, 0.6, p.border) } else { p.border })]
+      }))
+    })
+    let came = arc_parts::fades_in(row, ms=200.0)
+    let _ = row.alpha(view::Live::By(came)).says(view::Live::By(fn() -> Option[view::Said] {
+      let x = s.get()
+      let word = match st() {
+        Active => "Running"
+        Done => "Done in " + duration_text(x.duration_ms)
+        Failed => "Failed"
+        _ => kind_word_step(x.kind)
+      }
+      Some(view::said(view::Role::Group, label=x.title + ", " + (if x.app_name == "" { kind_word_step(x.kind) } else { x.app_name }) + ", " + word))
+    }))
+    let _ = mid_row(row, 12.0, fn(head : view::View) -> Unit {
+      let _ = head.min_height(view::Live::Is(Some(36.0)))
+      let _ = head.box(fn(m : view::View) -> Unit {
+        let _ = m.size(22.0, 20.0).center().shrink(view::Live::Is(0.0))
+        m.switch_by(fn() -> (String, Int64) { (s.get().app, s.get().app_ink) }, fn(g : view::View, k : (String, Int64)) -> Unit {
+          let _ = glyph(g, k.0, 18.0, fn() -> Int64 { if k.1 != 0L { k.1 } else { pal(g).foreground } })
+        })
+      })
+      let _ = head.box(fn(t : view::View) -> Unit {
+        let _ = t.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+        let _ = words(t, fn() -> String { s.get().title }, sm, fn() -> Int64 { pal(t).foreground }, weight=500)
+        let _ = words(t, fn() -> String { s.get().detail }, sm, fn() -> Int64 { pal(t).text_muted }, grow=true, max_lines=1)
+      })
+      // Status: the kind at rest, a spinner while it runs, the duration with a check once done, Retry if it failed.
+      let _ = head.box(fn(stat : view::View) -> Unit {
+        let _ = stat.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0))
+        stat.switch_by(st, fn(x : view::View, k : ArcRunState) -> Unit {
+          let _ = x.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          match k {
+            Active => {
+              let _ = arc_parts::spinner(x, 12.0, fn() -> Int64 { pal(x).text_muted })
+              let _ = words(x, fn() -> String { "Running" }, xs, fn() -> Int64 { pal(x).text_muted })
+            }
+            Done => {
+              let _ = arc_parts::check_mark(x, 14.0, fn() -> Int64 { pal(x).success }, arc_parts::draws_in(x, fn() -> Bool { true }))
+              let _ = words(x, fn() -> String { duration_text(s.get().duration_ms) }, xs, fn() -> Int64 { pal(x).text_muted }, tabular=true)
+            }
+            Failed => {
+              let _ = glyph(x, "alert-circle", 14.0, fn() -> Int64 { pal(x).danger })
+              let _ = chip_button(x, fn() -> String { "Retry" }, fn() -> Unit { retry(id) }, kind=Outline, height=28.0, corner=10.0, small=true)
+            }
+            _ => {
+              let _ = words(x, fn() -> String { kind_word_step(s.get().kind) }, xs, fn() -> Int64 { pal(x).text_muted })
+              if editable && signals::untracked(fn() -> Bool { s.get().kind != Trigger }) {
+                let rm = icon_button(x, fn() -> String { "x" }, fn() -> String { "Remove " + s.get().title }, fn() -> Unit { remove(id) }, disk=24.0, glyph_size=14.0)
+                let _ = rm.alpha(view::Live::By(fn() -> Double { if row.pointed_in() || arc_parts::focus_in(row) { 1.0 } else { 0.0 } })).margin(view::Live::Is((0.0, 0.0, -6.0, 0.0)))
+              }
+            }
+          }
+        })
+      })
+    })
+    // The error, or the output, under the title.
+    row.show(fn() -> Bool { st() == ArcRunState::Failed && s.get().error != "" }, fn(e : view::View) -> Unit {
+      let _ = e.padding(view::Live::Is((34.0, 0.0, 0.0, 4.0)))
+      let _ = words(e, fn() -> String { s.get().error }, sm, fn() -> Int64 { pal(e).danger }, wrap=true)
+    })
+    row.show(fn() -> Bool { st() == ArcRunState::Done && s.get().output != NoOutput }, fn(o : view::View) -> Unit {
+      let came2 = arc_parts::fades_in(o, ms=200.0)
+      let _ = o.padding(view::Live::Is((34.0, 0.0, 0.0, 4.0))).gap(view::Live::Is(4.0)).alpha(view::Live::By(came2))
+      flow_output(o, fn() -> ArcFlowOutput { s.get().output }, sm, xs)
+    })
+    // A branch: its path tabs and the shown path's steps.
+    row.show(fn() -> Bool { s.get().kind == Branch && s.get().paths.length() > 0 }, fn(b : view::View) -> Unit {
+      let _ = b.padding(view::Live::Is((34.0, 4.0, 0.0, 0.0))).gap(view::Live::Is(8.0))
+      let _ = b.box(fn(tabs : view::View) -> Unit {
+        let _ = tabs.row(view::Live::Is(true)).gap(view::Live::Is(4.0)).says(view::Live::Is(Some(view::said(view::Role::TabList, label="Paths"))))
+        let rove = headless::RovingFocus::new(axis=headless::GroupAxis::Horizontal, roving=true)
+        let _ = tabs.on_key(fn(k : view::Key) -> Bool {
+          // (keys stay with their control)
+          if !signals::untracked(fn() -> Bool { arc_parts::focus_in(tabs) }) {
+            return false
+          }
+          match rove.step(k.code) {
+            Some(v) => {
+              let _ = v.press()
+              true
+            }
+            None => false
+          }
+        })
+        for p in signals::untracked(fn() -> Array[(String, String)] { s.get().paths }) {
+          let on = fn() -> Bool { shown_path(s.get()) == p.0 }
+          let _ = headless::toggle(tabs, headless::ToggleKind::Button, fn() -> String { p.1 }, on, fn(_o : Bool) -> Unit { pick_path(id, p.0) }, fn(v : view::View, t : headless::Toggle) -> Unit {
+            let _ = v
+            .height(view::Live::Is(Some(32.0)))
+            .min_width(view::Live::Is(Some(arc_parts::hit_least)))
+            .padding(view::Live::Is((8.0, 0.0, 8.0, 0.0)))
+            .center()
+            .radius(view::Live::Is(8.0))
+            .ground(view::Live::By(fn() -> Int64 { if on() { pal(v).surface_muted } else { 0L } }))
+            .edge(view::Live::By(fn() -> (Double, Int64) { if on() { (1.0, pal(v).border_subtle) } else { (0.0, 0L) } }))
+            let _ = words(v, fn() -> String { p.1 }, sm, fn() -> Int64 { if on() { pal(v).foreground } else { pal(v).text_muted } })
+            arc_parts::focus_outline(v, fn() -> Bool { t.focus_shown() }, fn() -> Double { 8.0 })
+            rove.add(v, preferred=on)
+          })
+        }
+      })
+    })
+    row.show(fn() -> Bool { s.get().kind == Branch }, fn(sub : view::View) -> Unit {
+      let _ = sub.padding(view::Live::Is((0.0, 8.0, 0.0, 0.0)))
+      sub.switch_by(fn() -> String { shown_path(s.get()) }, fn(pl : view::View, pid : String) -> Unit {
+        flow_list(pl, all, pid, state_of, shown_path, pick_path, remove, retry, editable, sm, xs)
+      })
+
+    })
+  })
+}
+
+/// A step's output, in small muted text under its title.
+fn flow_output(o : view::View, out : () -> ArcFlowOutput, sm : Double, xs : Double) -> Unit {
+  o.switch_by(out, fn(v : view::View, k : ArcFlowOutput) -> Unit {
+    let _ = v.gap(view::Live::Is(2.0))
+    match k {
+      Email(from, address, subject, preview) => {
+        let _ = mid_row(v, 8.0, fn(r : view::View) -> Unit {
+          let _ = words(r, fn() -> String { from }, sm, fn() -> Int64 { pal(r).foreground }, weight=500)
+          let _ = words(r, fn() -> String { address }, sm, fn() -> Int64 { pal(r).text_muted }, mono=true, grow=true, max_lines=1)
+        })
+        let _ = words(v, fn() -> String { subject }, sm, fn() -> Int64 { pal(v).foreground }, max_lines=1, line=20.0)
+        let _ = words(v, fn() -> String { preview }, sm, fn() -> Int64 { pal(v).text_secondary }, max_lines=1, line=20.0)
+      }
+      Label(label, confidence, reason) => {
+        let _ = mid_row(v, 12.0, fn(r : view::View) -> Unit {
+          let _ = mid_row(r, 8.0, fn(chip : view::View) -> Unit {
+            let _ = chip.height(view::Live::Is(Some(28.0))).padding(view::Live::Is((10.0, 0.0, 12.0, 0.0))).radius(view::Live::Is(14.0)).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(chip).border) }))
+            let _ = chip.box(fn(d : view::View) -> Unit { let _ = d.size(6.0, 6.0).radius(view::Live::Is(3.0)).ground(view::Live::By(fn() -> Int64 { pal(d).danger })) })
+            let _ = words(chip, fn() -> String { label }, sm, fn() -> Int64 { pal(chip).foreground })
+          })
+          if confidence > 0.0 {
+            let _ = words(r, fn() -> String { fixed(confidence, 2) + " confidence" }, sm, fn() -> Int64 { pal(r).text_muted }, mono=true)
+          }
+        })
+        if reason != "" {
+          let _ = words(v, fn() -> String { reason }, sm, fn() -> Int64 { pal(v).text_secondary }, wrap=true, line=18.0)
+        }
+      }
+      Route(_, note) => { let _ = words(v, fn() -> String { note }, sm, fn() -> Int64 { pal(v).text_secondary }, wrap=true) }
+      Message(channel, author, text) => {
+        let _ = words(v, fn() -> String { author + " in " + channel }, xs, fn() -> Int64 { pal(v).text_muted })
+        let _ = words(v, fn() -> String { text }, sm, fn() -> Int64 { pal(v).text_secondary }, wrap=true, line=18.0)
+      }
+      Record(key, title, meta) => {
+        let _ = mid_row(v, 8.0, fn(r : view::View) -> Unit {
+          let _ = words(r, fn() -> String { key }, sm, fn() -> Int64 { pal(r).text_muted }, mono=true)
+          let _ = words(r, fn() -> String { title }, sm, fn() -> Int64 { pal(r).foreground }, grow=true, max_lines=1)
+          let _ = words(r, fn() -> String { meta }, xs, fn() -> Int64 { pal(r).text_muted })
+        })
+      }
+      Note(text) => { let _ = words(v, fn() -> String { text }, sm, fn() -> Int64 { pal(v).text_secondary }, wrap=true, line=18.0) }
+      NoOutput => ()
+    }
+  })
+}
+
+/// `<AiWorkflow title="Escalate urgent support email" default_steps={[...]} catalog={[...]} />`
+pub fn AiWorkflow(
+  parent : view::View,
+  into title~ : view::Live[String] = .Is("Workflow"),
+  title_by? : () -> String,
+  into description~ : view::Live[String] = .Is(""),
+  description_by? : () -> String,
+  steps_by? : () -> Array[ArcFlowStep],
+  default_steps~ : Array[ArcFlowStep] = [],
+  on_steps_change~ : (Array[ArcFlowStep]) -> Unit = fn(_s : Array[ArcFlowStep]) -> Unit { () },
+  catalog~ : Array[ArcFlowStep] = [],
+  on_run_complete~ : (ArcRunResult) -> Unit = fn(_r : ArcRunResult) -> Unit { () },
+  into loading~ : view::Live[Bool] = .Is(false),
+  loading_by? : () -> Bool,
+  auto_play~ : Bool = false,
+  editable~ : Bool = true,
+  loc~ : String = "",
+) -> view::View {
+  ai_workflow_node(
+    parent,
+    arc_parts::live_getter(title, title_by),
+    description=arc_parts::live_getter(description, description_by),
+    steps_by?=steps_by,
+    default_steps=default_steps,
+    on_steps_change=on_steps_change,
+    catalog=catalog,
+    on_run_complete=on_run_complete,
+    loading=arc_parts::live_getter(loading, loading_by),
+    auto_play=auto_play,
+    editable=editable,
+    loc=loc,
+  )
+}

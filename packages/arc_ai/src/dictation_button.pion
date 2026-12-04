@@ -1,0 +1,519 @@
+// DictationButton: a composer with voice input: the field, a model label, the dictation pill and send. Pressing the
+// mic starts the recognizer; while it listens the pill grows into Cancel, live level bars, the elapsed time and a
+// check that inserts, words stream into the field (interim guesses muted until they settle) and the toolbar shows
+// the Enter (insert) and Escape (cancel) keys. A refused microphone or an error says so in place. The level bars move
+// as the recognizer reports levels (and a timeout a quarter second counts the time); at rest nothing reads the clock.
+// `DictationControl` is the mic and pill alone for a composer of your own.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// Where dictation stands.
+#derive(Eq)
+pub enum ArcDictation {
+  MicIdle
+  Starting
+  Listening
+  Processing
+  Denied
+  MicError
+}
+
+/// What a recognizer reports while it listens: the text so far (settled and interim), the input level (0..1), that
+/// the speech ended, or that it failed (`denied`: the microphone was refused).
+pub struct ArcHeard {
+  on_text : (String, String) -> Unit
+  on_level : (Double) -> Unit
+  on_end : () -> Unit
+  on_fail : (Bool) -> Unit
+}
+
+/// The text heard so far: what settled and the guess after it.
+pub fn ArcHeard::text(self : ArcHeard, settled : String, interim : String) -> Unit {
+  (self.on_text)(settled, interim)
+}
+
+/// The input level now, 0..1.
+pub fn ArcHeard::level(self : ArcHeard, x : Double) -> Unit {
+  (self.on_level)(x)
+}
+
+/// The speaker stopped: the text heard is final.
+pub fn ArcHeard::ended(self : ArcHeard) -> Unit {
+  (self.on_end)()
+}
+
+/// The recognizer failed (`denied`: the microphone was refused).
+pub fn ArcHeard::failed(self : ArcHeard, denied~ : Bool = false) -> Unit {
+  (self.on_fail)(denied)
+}
+
+/// A speech source: `start` is handed where to report and answers how to stop it (keep what was heard) and how to
+/// cancel it (drop it).
+pub struct ArcRecognizer {
+  start : (ArcHeard) -> (() -> Unit, () -> Unit)
+}
+
+/// A recognizer from its `start`.
+pub fn ArcRecognizer::new(start : (ArcHeard) -> (() -> Unit, () -> Unit)) -> ArcRecognizer {
+  ArcRecognizer::{ start, }
+}
+
+/// A recognizer that never touches the microphone: it "hears" `script` a word at a time on `v`'s timeline, with
+/// levels.
+pub fn simulated_recognizer(v : view::View, script : String, word_ms~ : Double = 260.0) -> ArcRecognizer {
+  ArcRecognizer::new(fn(h : ArcHeard) -> (() -> Unit, () -> Unit) {
+    let ws = script.split(" ")
+    let at = ui::ref_new(0)
+    let due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let step : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    step.v = fn() -> Unit {
+      let i = at.v
+      if i >= ws.length() {
+        h.ended()
+        return
+      }
+      let settled : Array[String] = []
+      for k in 0..<i {
+        settled.push(ws[k])
+      }
+      h.text(settled.join(" "), ws[i])
+      h.level(0.35 + 0.6 * ((i * 37 % 11).to_double() / 10.0))
+      at.v = i + 1
+      due.v = after(v, word_ms, fn() -> Unit { (step.v)() })
+    }
+    due.v = after(v, 200.0, fn() -> Unit { (step.v)() })
+    (fn() -> Unit { (due.v)() }, fn() -> Unit { (due.v)() })
+  })
+}
+
+/// The dictation machine one composer runs: state, the live text, levels and elapsed time.
+struct Dictation {
+  state : signals::Signal[ArcDictation]
+  settled : signals::Signal[String]
+  interim : signals::Signal[String]
+  levels : signals::Signal[Array[Double]]
+  began : signals::Ref[Double]
+  stop : signals::Ref[() -> Unit]
+  cancel : signals::Ref[() -> Unit]
+  epoch : signals::Ref[Int]
+}
+
+fn Dictation::new() -> Dictation {
+  Dictation::{
+    state: signals::signal(MicIdle),
+    settled: signals::signal(""),
+    interim: signals::signal(""),
+    levels: signals::signal([]),
+    began: ui::ref_new(0.0),
+    stop: ui::ref_new(fn() -> Unit { () }),
+    cancel: ui::ref_new(fn() -> Unit { () }),
+    epoch: ui::ref_new(0),
+  }
+}
+
+/// The mic, or while it listens the pill (Cancel, the level bars, the time, Insert), in `parent`. `commit` is handed
+/// the final text; `on_status` each state.
+fn dictation_pill(
+  parent : view::View,
+  d : Dictation,
+  recognizer : () -> ArcRecognizer,
+  commit : (String) -> Unit,
+  on_status : (ArcDictation) -> Unit,
+  on_transcript : (String, String) -> Unit,
+  max_s : Double,
+  off : () -> Bool,
+  clock : () -> Double,
+  label : String,
+  keys_in? : view::View,
+) -> view::View {
+  // `keys_in`: where the focus must be for its keys (the composer around it; the pill itself alone).
+  parent.box(fn(root : view::View) -> Unit {
+    let key_room = match keys_in {
+      Some(v) => v
+      None => root
+    }
+    let set = fn(s : ArcDictation) -> Unit {
+      d.state.set(s)
+      on_status(s)
+    }
+    let limit_due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let _ = root.owns(fn() -> Unit {
+      (limit_due.v)()
+      (d.cancel.v)()
+    })
+    let finish = fn() -> Unit {
+      (limit_due.v)()
+      if d.state.untracked() != Listening && d.state.untracked() != Processing {
+        return
+      }
+      d.epoch.v = d.epoch.v + 1
+      (d.stop.v)()
+      let text = (d.settled.untracked() + (if d.interim.untracked() == "" { "" } else { " " + d.interim.untracked() })).trim(" ").to_string()
+      d.settled.set("")
+      d.interim.set("")
+      d.levels.set([])
+      set(MicIdle)
+      if text != "" {
+        commit(text)
+      }
+    }
+    let cancel = fn() -> Unit {
+      (limit_due.v)()
+      d.epoch.v = d.epoch.v + 1
+      (d.cancel.v)()
+      d.settled.set("")
+      d.interim.set("")
+      d.levels.set([])
+      set(MicIdle)
+    }
+    let start = fn() -> Unit {
+      d.epoch.v = d.epoch.v + 1
+      let mine = d.epoch.v
+      set(Starting)
+      d.began.v = signals::untracked(clock)
+      let (stop, cancel_r) = (signals::untracked(recognizer).start)(ArcHeard::{
+        on_text: fn(s : String, i : String) -> Unit {
+          if d.epoch.v == mine {
+            if d.state.untracked() == Starting {
+              set(Listening)
+            }
+            d.settled.set(s)
+            d.interim.set(i)
+            on_transcript(s, i)
+          }
+        },
+        on_level: fn(x : Double) -> Unit {
+          if d.epoch.v == mine {
+            if d.state.untracked() == Starting {
+              set(Listening)
+            }
+            let cur = d.levels.untracked()
+            let next : Array[Double] = []
+            let from = if cur.length() >= 23 { cur.length() - 23 } else { 0 }
+            for k in from..<cur.length() {
+              next.push(cur[k])
+            }
+            next.push(arc_parts::clamp01(x))
+            d.levels.set(next)
+          }
+        },
+        on_end: fn() -> Unit {
+          if d.epoch.v == mine {
+            set(Processing)
+            finish()
+          }
+        },
+        on_fail: fn(denied : Bool) -> Unit {
+          if d.epoch.v == mine {
+            (limit_due.v)()
+            d.settled.set("")
+            d.interim.set("")
+            set(if denied { ArcDictation::Denied } else { MicError })
+          }
+        },
+      })
+      d.stop.v = stop
+      d.cancel.v = cancel_r
+      if max_s > 0.0 {
+        limit_due.v = after(root, max_s * 1000.0, finish)
+      }
+    }
+    let listening = fn() -> Bool {
+      let s = d.state.get()
+      s == Listening || s == Starting || s == Processing
+    }
+    let now = ticking(root, listening, clock)
+    // (first: while it listens, Escape and Enter are the dictation's, before the field's own)
+    let _ = root.on_key_first(fn(k : view::Key) -> Bool {
+      // (keys stay with their control)
+      if !signals::untracked(fn() -> Bool { arc_parts::focus_in(key_room) }) {
+        return false
+      }
+      if !signals::untracked(listening) {
+        return false
+      }
+      if k.code == ui::key_escape {
+        cancel()
+        true
+      } else if k.code == ui::key_enter && k.mods == 0 {
+        finish()
+        true
+      } else {
+        false
+      }
+    })
+    root.switch_by(listening, fn(p : view::View, on : Bool) -> Unit {
+      if !on {
+        let _ = icon_button(p, fn() -> String {
+          match d.state.get() {
+            ArcDictation::Denied => "mic-off"
+            _ => "mic"
+          }
+        }, fn() -> String { label }, start, disk=36.0, glyph_size=18.0, off=off, ink=fn(v : view::View) -> Int64 {
+          if d.state.get() == ArcDictation::Denied || d.state.get() == MicError { pal(v).danger } else { pal(v).text_secondary }
+        })
+        return
+      }
+      let came = arc_parts::fades_in(p, ms=180.0)
+      let _ = p
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(6.0))
+      .height(view::Live::Is(Some(36.0)))
+      .padding(view::Live::Is((0.0, 0.0, 0.0, 0.0)))
+      .radius(view::Live::Is(18.0))
+      .ground(view::Live::By(fn() -> Int64 { pal(p).surface_muted }))
+      .alpha(view::Live::By(came))
+      .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Status, label="Listening, " + spoken_duration(now() - d.began.v))) }))
+      let _ = icon_button(p, fn() -> String { "x" }, fn() -> String { "Cancel dictation" }, cancel, disk=28.0, glyph_size=16.0)
+      // The level bars: the latest 24 readings, newest at the end.
+      let _ = p.box(fn(bars : view::View) -> Unit {
+        let _ = bars.size(96.0, 20.0).shrink(view::Live::Is(0.0)).points(view::Live::Is(false)).lines(view::Live::By(fn() -> Array[paint::Line] {
+          let lv = d.levels.get()
+          let ink = pal(bars).foreground
+          let out : Array[paint::Line] = []
+          for i in 0..<24 {
+            let k = i - (24 - lv.length())
+            let x = if k >= 0 { lv[k] } else { 0.0 }
+            let h = arc_parts::dmax(2.0, x * 18.0)
+            let cx = 2.0 + i.to_double() * 4.0
+            out.push(paint::line([(cx, 10.0 - h * 0.5), (cx, 10.0 + h * 0.5)], width=2.4, color=ink))
+          }
+          out
+        }))
+      })
+      let _ = words(p, fn() -> String { clock_text(now() - d.began.v) }, arc_parts::tokens_now(p).scale.text_sm, fn() -> Int64 { pal(p).text_secondary }, tabular=true)
+      let _ = headless::button(p, fn() -> String { "Insert dictation" }, fn(_v : view::View) -> Unit { finish() }, fn(v : view::View, b : headless::Button) -> Unit {
+        let _ = v.size(36.0, 36.0).center().shrink(view::Live::Is(0.0))
+        let _ = v.box(fn(face : view::View) -> Unit {
+          let _ = face.size(28.0, 28.0).center().radius(view::Live::Is(14.0)).ground(view::Live::By(fn() -> Int64 { pal(face).foreground })).points(view::Live::Is(false))
+          let _ = arc_parts::check_mark(face, 16.0, fn() -> Int64 { pal(face).background }, fn() -> Double { 1.0 })
+          arc_parts::focus_outline(face, fn() -> Bool { b.focus_shown() }, fn() -> Double { 14.0 })
+        })
+      })
+    })
+  })
+}
+
+/// A dictation composer in `parent`.
+pub fn dictation_button_node(
+  parent : view::View,
+  value_by? : () -> String,
+  default_value~ : String = "",
+  on_value_change~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  placeholder~ : String = "Message",
+  recognizer~ : () -> ArcRecognizer,
+  on_transcript~ : (String, String) -> Unit = fn(_s : String, _i : String) -> Unit { () },
+  on_commit~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  on_send~ : (String, arc_parts::ArcTask) -> Unit = fn(_s : String, t : arc_parts::ArcTask) -> Unit { t.resolve() },
+  on_status_change~ : (ArcDictation) -> Unit = fn(_s : ArcDictation) -> Unit { () },
+  max_duration_s~ : Double = 120.0,
+  model_name~ : String = "",
+  model_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  disabled~ : () -> Bool = fn() -> Bool { false },
+  label~ : String = "Message",
+  clock~ : () -> Double = ui::wall_ms,
+  loc~ : String = "",
+) -> view::View {
+  let field = ui::Field::new(text=match value_by {
+    Some(f) => signals::untracked(f)
+    None => default_value
+  })
+  let d = Dictation::new()
+  let sending = signals::signal(false)
+  let epoch = ui::ref_new(0)
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let sm = arc_parts::tokens_now(root).scale.text_sm
+    let size = sm + 1.5
+    let listening = fn() -> Bool {
+      let s = d.state.get()
+      s == Listening || s == Starting || s == Processing
+    }
+    match value_by {
+      Some(f) => root.reacts(f, fn(v : String) -> Unit { if v != field.text() { field.set(v) } }, at_start=false)
+      None => ()
+    }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .gap(view::Live::Is(8.0))
+    .padding(view::Live::Is((18.0, 16.0, 10.0, 10.0)))
+    .radius(view::Live::Is(28.0))
+    .ground(view::Live::By(fn() -> Int64 { pal(root).surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, if arc_parts::focus_in(root) || listening() { pal(root).border_strong } else { pal(root).border }) }))
+    let _ = root.box(fn(slot : view::View) -> Unit {
+      let _ = slot.min_height(view::Live::Is(Some(48.0))).padding(view::Live::Is((0.0, 0.0, 8.0, 0.0)))
+      let _ = ui::field(slot, field, placeholder=placeholder, font_size=size, line=size * 1.5, min_lines=2, max_lines=6, label=label, edited=fn(s : String) -> Unit {
+        on_value_change(s)
+      }, look=fn(text : String) -> (String, Array[(Int, Int, Int64)]) {
+        // What is being heard, after the words: settled in the ink, the guess muted.
+        let s = d.settled.get()
+        let i = d.interim.get()
+        if s == "" && i == "" {
+          (text, [])
+        } else {
+          let sep = if text == "" || ends_with_space(text) { "" } else { " " }
+          let head = text + sep + s
+          let tail = if i == "" { "" } else { (if s == "" { "" } else { " " }) + i }
+          (head + tail, [(head.length(), head.length() + tail.length(), pal(slot).text_muted)])
+        }
+      }, colors_by=fn() -> (Int64, Int64, Int64) {
+        let p = pal(slot)
+        (p.foreground, p.text_muted, p.foreground)
+      })
+    })
+    let _ = mid_row(root, 8.0, fn(bar : view::View) -> Unit {
+      let _ = bar.min_height(view::Live::Is(Some(36.0)))
+      bar.switch_by(fn() -> ArcDictation { d.state.get() }, fn(t : view::View, st : ArcDictation) -> Unit {
+        let _ = t.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        match st {
+          Listening | Starting | Processing => {
+            kbd(t, "↵")
+            let _ = words(t, fn() -> String { "Insert" }, sm, fn() -> Int64 { pal(t).text_muted })
+            kbd(t, "Esc")
+            let _ = words(t, fn() -> String { "Cancel" }, sm, fn() -> Int64 { pal(t).text_muted })
+          }
+          ArcDictation::Denied => {
+            let _ = glyph(t, "mic-off", 14.0, fn() -> Int64 { pal(t).danger })
+            let _ = words(t, fn() -> String { "Microphone access is blocked" }, sm, fn() -> Int64 { pal(t).text_secondary }, grow=true, max_lines=1)
+          }
+          MicError => {
+            let _ = glyph(t, "alert-circle", 14.0, fn() -> Int64 { pal(t).danger })
+            let _ = words(t, fn() -> String { "Dictation stopped. Try again." }, sm, fn() -> Int64 { pal(t).text_secondary }, grow=true, max_lines=1)
+          }
+          MicIdle =>
+          if model_name != "" {
+            let _ = glyph(t, model_mark, 14.0, fn() -> Int64 { if mark_ink != 0L { mark_ink } else { pal(t).foreground } })
+            let _ = words(t, fn() -> String { model_name }, sm, fn() -> Int64 { pal(t).text_secondary }, max_lines=1)
+          }
+        }
+      })
+      let _ = dictation_pill(bar, d, recognizer, fn(text : String) -> Unit {
+        let cur = field.text()
+        let next = if cur == "" { text } else if ends_with_space(cur) { cur + text } else { cur + " " + text }
+        field.set(next)
+        on_value_change(next)
+        on_commit(text)
+      }, on_status_change, on_transcript, max_duration_s, disabled, clock, "Dictate", keys_in=root)
+      // Send.
+      let _ = headless::button(bar, fn() -> String { "Send" }, fn(_v : view::View) -> Unit {
+        let text = field.text()
+        if text.trim(" ").to_string() == "" || sending.untracked() {
+          return
+        }
+        sending.set(true)
+        on_send(text, arc_parts::task_for(epoch, fn(ok : Bool) -> Unit {
+          sending.set(false)
+          if ok {
+            field.set("")
+            on_value_change("")
+          }
+        }))
+      }, fn(v : view::View, b : headless::Button) -> Unit {
+        let can = fn() -> Bool { field.text().trim(" ").to_string() != "" && !disabled() }
+        arc_parts::press_scale(v, can)
+        let _ = v.size(36.0, 36.0).center().shrink(view::Live::Is(0.0))
+        let _ = v.box(fn(face : view::View) -> Unit {
+          let _ = face
+          .size(36.0, 36.0)
+          .center()
+          .radius(view::Live::Is(18.0))
+          .ground(view::Live::By(fn() -> Int64 { if can() { pal(face).foreground } else { pal(face).surface_muted } }))
+          .points(view::Live::Is(false))
+          face.switch_by(fn() -> Bool { sending.get() }, fn(g : view::View, busy : Bool) -> Unit {
+            if busy {
+              let _ = arc_parts::spinner(g, 16.0, fn() -> Int64 { pal(g).background })
+            } else {
+              let _ = glyph(g, "arrow-up", 18.0, fn() -> Int64 { if can() { pal(g).background } else { pal(g).text_muted } })
+            }
+          })
+          arc_parts::focus_outline(face, fn() -> Bool { b.focus_shown() }, fn() -> Double { 18.0 })
+        })
+      }, disabled=fn() -> Bool { disabled() || field.text().trim(" ").to_string() == "" })
+    })
+  })
+}
+
+/// `<DictationButton recognizer={...} model_name="Model" on_send={...} />`
+pub fn DictationButton(
+  parent : view::View,
+  value_by? : () -> String,
+  default_value~ : String = "",
+  on_value_change~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  placeholder~ : String = "Message",
+  recognizer? : ArcRecognizer,
+  script~ : String = "Draft a reply to Priya saying the cue for pricing moves to Friday",
+  on_transcript~ : (String, String) -> Unit = fn(_s : String, _i : String) -> Unit { () },
+  on_commit~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  on_send~ : (String, arc_parts::ArcTask) -> Unit = fn(_s : String, t : arc_parts::ArcTask) -> Unit { t.resolve() },
+  on_status_change~ : (ArcDictation) -> Unit = fn(_s : ArcDictation) -> Unit { () },
+  max_duration_s~ : Double = 120.0,
+  model_name~ : String = "",
+  model_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  into disabled~ : view::Live[Bool] = .Is(false),
+  disabled_by? : () -> Bool,
+  label~ : String = "Message",
+  clock~ : () -> Double = ui::wall_ms,
+  loc~ : String = "",
+) -> view::View {
+  let held : signals::Ref[Option[ArcRecognizer]] = ui::ref_new(recognizer)
+  let made = ui::ref_new(parent)
+  let rec = fn() -> ArcRecognizer {
+    match held.v {
+      Some(r) => r
+      None => {
+        let r = simulated_recognizer(made.v, script)
+        held.v = Some(r)
+        r
+      }
+    }
+  }
+  let node = dictation_button_node(
+    parent,
+    value_by?=value_by,
+    default_value=default_value,
+    on_value_change=on_value_change,
+    placeholder=placeholder,
+    recognizer=rec,
+    on_transcript=on_transcript,
+    on_commit=on_commit,
+    on_send=on_send,
+    on_status_change=on_status_change,
+    max_duration_s=max_duration_s,
+    model_name=model_name,
+    model_mark=model_mark,
+    mark_ink=mark_ink,
+    disabled=arc_parts::live_getter(disabled, disabled_by),
+    label=label,
+    clock=clock,
+    loc=loc,
+  )
+  made.v = node
+  node
+}
+
+/// `<DictationControl recognizer={...} on_commit={...} />`: the mic and the pill alone.
+pub fn DictationControl(
+  parent : view::View,
+  recognizer~ : ArcRecognizer,
+  on_transcript~ : (String, String) -> Unit = fn(_s : String, _i : String) -> Unit { () },
+  on_commit~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  on_status_change~ : (ArcDictation) -> Unit = fn(_s : ArcDictation) -> Unit { () },
+  max_duration_s~ : Double = 120.0,
+  label~ : String = "Dictate",
+  clock~ : () -> Double = ui::wall_ms,
+) -> view::View {
+  dictation_pill(parent, Dictation::new(), fn() -> ArcRecognizer { recognizer }, on_commit, on_status_change, on_transcript, max_duration_s, fn() -> Bool { false }, clock, label)
+}
+
+/// Whether `s` ends in a space.
+fn ends_with_space(s : String) -> Bool {
+  s.length() > 0 && s.code_unit_at(s.length() - 1) == 32
+}

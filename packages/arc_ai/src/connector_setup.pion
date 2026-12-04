@@ -1,0 +1,429 @@
+// ConnectorSetup: a "Connect your tools" card for an AI assistant. A count of what is connected, a search field
+// (name, description, account and keywords), and a row per app: its mark, name and what it does (or its account and
+// what it synced). Connect runs inline: redirect, authorize, then the first sync with a progress line and Cancel; a
+// failure shows its reason with Try again. A connected app opens to the scopes it granted and Disconnect (confirmed
+// inline). `connect` reports its phases through its reply; the stand-in walks them on timeouts.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+/// An app to connect: its mark, name, description, the account and scopes it grants, and what its first sync counts.
+#derive(Eq)
+pub struct ArcConnector {
+  pub id : String
+  pub name : String
+  pub description : String
+  pub mark : String
+  pub mark_ink : Int64
+  pub account : String
+  pub scopes : Array[String]
+  pub sync_count : Int
+  pub sync_noun : String
+  pub keywords : String
+}
+
+/// An app `id` called `name`.
+pub fn ArcConnector::new(
+  id : String,
+  name : String,
+  description : String,
+  mark~ : String = "link",
+  mark_ink~ : Int64 = 0L,
+  account~ : String = "",
+  scopes~ : Array[String] = [],
+  sync_count~ : Int = 0,
+  sync_noun~ : String = "items",
+  keywords~ : String = "",
+) -> ArcConnector {
+  ArcConnector::{ id, name, description, mark, mark_ink, account, scopes, sync_count, sync_noun, keywords }
+}
+
+/// What a connect flow reports: the phase it reached (`authorizing`, `syncing` with how many synced), done (the
+/// account), or a failure.
+pub struct ArcConnectReply {
+  on_phase : (String, Int) -> Unit
+  on_done : (String) -> Unit
+  on_fail : (String) -> Unit
+}
+
+/// The flow reached `phase` (`authorizing`, `syncing`), `synced` so far.
+pub fn ArcConnectReply::report(self : ArcConnectReply, phase : String, synced~ : Int = 0) -> Unit {
+  (self.on_phase)(phase, synced)
+}
+
+/// Connected, as `account`.
+pub fn ArcConnectReply::done(self : ArcConnectReply, account~ : String = "") -> Unit {
+  (self.on_done)(account)
+}
+
+/// It failed.
+pub fn ArcConnectReply::fail(self : ArcConnectReply, why : String) -> Unit {
+  (self.on_fail)(why)
+}
+
+/// Whether `c` matches `q` (name, description, account, keywords; case aside).
+pub fn connector_matches(c : ArcConnector, q : String) -> Bool {
+  let needle = lower_ascii(q.trim(" ").to_string())
+  if needle == "" {
+    return true
+  }
+  for hay in [c.name, c.description, c.account, c.keywords] {
+    if index_of(lower_ascii(hay), needle) is Some(_) {
+      return true
+    }
+  }
+  false
+}
+
+/// A connector setup card in `parent`.
+pub fn connector_setup_node(
+  parent : view::View,
+  connectors : Array[ArcConnector],
+  default_connected~ : Array[String] = [],
+  on_connected_change~ : (Array[String]) -> Unit = fn(_c : Array[String]) -> Unit { () },
+  connect? : (ArcConnector, ArcConnectReply) -> Unit,
+  on_disconnect~ : (ArcConnector) -> Unit = fn(_c : ArcConnector) -> Unit { () },
+  assistant_name~ : String = "the assistant",
+  title~ : String = "Connect your tools",
+  description~ : String = "",
+  searchable~ : Bool = true,
+  search_placeholder~ : String = "Search apps",
+  footer~ : String = "",
+  loc~ : String = "",
+) -> view::View {
+  let connected = signals::signal(default_connected)
+  // per app: phase ("" none, "redirect", "authorizing", "syncing", "failed:<why>"), synced count, account
+  let flows : signals::Signal[Array[(String, String, Int)]] = signals::signal([])
+  let accounts : signals::Signal[Array[(String, String)]] = signals::signal([])
+  let open_id = signals::signal("")
+  // The apps whose first sync finished here.
+  let synced_now : signals::Signal[Array[String]] = signals::signal([])
+  let confirm_id = signals::signal("")
+  let query = ui::Field::new()
+  let epochs : signals::Ref[Array[(String, Int)]] = ui::ref_new([])
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let sm = arc_parts::tokens_now(root).scale.text_sm
+    let xs = arc_parts::tokens_now(root).scale.text_xs
+    let dues : signals::Ref[Array[() -> Unit]] = ui::ref_new([])
+    let _ = root.owns(fn() -> Unit {
+      for d in dues.v {
+        d()
+      }
+    })
+    let flow_of = fn(id : String) -> (String, Int) {
+      for f in flows.get() {
+        if f.0 == id {
+          return (f.1, f.2)
+        }
+      }
+      ("", 0)
+    }
+    let set_flow = fn(id : String, phase : String, n : Int) -> Unit {
+      let out : Array[(String, String, Int)] = []
+      for f in flows.untracked() {
+        if f.0 != id {
+          out.push(f)
+        }
+      }
+      if phase != "" {
+        out.push((id, phase, n))
+      }
+      flows.set(out)
+    }
+    let epoch_of = fn(id : String) -> Int {
+      for e in epochs.v {
+        if e.0 == id {
+          return e.1
+        }
+      }
+      0
+    }
+    let bump = fn(id : String) -> Int {
+      let next = epoch_of(id) + 1
+      let out : Array[(String, Int)] = []
+      for e in epochs.v {
+        if e.0 != id {
+          out.push(e)
+        }
+      }
+      out.push((id, next))
+      epochs.v = out
+      next
+    }
+    let set_connected = fn(ids : Array[String]) -> Unit {
+      connected.set(ids)
+      on_connected_change(ids)
+    }
+    let start = fn(c : ArcConnector) -> Unit {
+      let mine = bump(c.id)
+      set_flow(c.id, "redirect", 0)
+      let reply = ArcConnectReply::{
+        on_phase: fn(phase : String, n : Int) -> Unit { if epoch_of(c.id) == mine { set_flow(c.id, phase, n) } },
+        on_done: fn(account : String) -> Unit {
+          if epoch_of(c.id) == mine {
+            set_flow(c.id, "", 0)
+            let acc : Array[(String, String)] = []
+            for a in accounts.untracked() {
+              if a.0 != c.id {
+                acc.push(a)
+              }
+            }
+            acc.push((c.id, if account == "" { c.account } else { account }))
+            accounts.set(acc)
+            let ids : Array[String] = []
+            for x in connected.untracked() {
+              ids.push(x)
+            }
+            ids.push(c.id)
+            set_connected(ids)
+            let sn : Array[String] = []
+            for x in synced_now.untracked() {
+              sn.push(x)
+            }
+            sn.push(c.id)
+            synced_now.set(sn)
+          }
+        },
+        on_fail: fn(why : String) -> Unit { if epoch_of(c.id) == mine { set_flow(c.id, "failed:" + why, 0) } },
+      }
+      match connect {
+        Some(f) => f(c, reply)
+        None => {
+          dues.v.push(after(root, 500.0, fn() -> Unit { reply.report("authorizing") }))
+          for k in 1..=4 {
+            dues.v.push(after(root, 900.0 + k.to_double() * 250.0, fn() -> Unit { reply.report("syncing", synced=c.sync_count * k / 4) }))
+          }
+          dues.v.push(after(root, 2100.0, fn() -> Unit { reply.done() }))
+        }
+      }
+    }
+    let cancel = fn(id : String) -> Unit {
+      let _ = bump(id)
+      set_flow(id, "", 0)
+    }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(root).scale.radius_surface }))
+    .ground(view::Live::By(fn() -> Int64 { pal(root).surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(root).border) }))
+    .says(view::Live::Is(Some(view::said(view::Role::Region, label=title))))
+    // Header.
+    let _ = root.box(fn(h : view::View) -> Unit {
+      let _ = h.row(view::Live::Is(true)).gap(view::Live::Is(12.0)).padding(view::Live::Is((20.0, 17.0, 20.0, 16.0)))
+      let _ = grow_col(h, 1.0, fn(c : view::View) -> Unit {
+        let _ = words(c, fn() -> String { title }, arc_parts::tokens_now(c).scale.text_lg - 0.5, fn() -> Int64 { pal(c).foreground }, weight=500)
+        let d = words(c, fn() -> String { if description == "" { "Let " + assistant_name + " search and act in the apps your team uses." } else { description } }, sm + 0.5, fn() -> Int64 { pal(c).text_secondary }, wrap=true)
+        let _ = d.margin(view::Live::Is((0.0, -3.0, 0.0, 0.0)))
+      })
+      let count = words(h, fn() -> String { connected.get().length().to_string() + " of " + connectors.length().to_string() + " connected" }, sm, fn() -> Int64 { pal(h).text_secondary }, tabular=true)
+      let _ = count.margin(view::Live::Is((0.0, 5.0, 0.0, 0.0)))
+    })
+    if searchable {
+      let _ = root.box(fn(sb : view::View) -> Unit {
+        let _ = sb.padding(view::Live::Is((9.0, 0.0, 9.0, 0.0)))
+        let _ = mid_row(sb, 10.0, fn(bx : view::View) -> Unit {
+          let _ = bx.height(view::Live::Is(Some(40.0))).padding(view::Live::Is((12.0, 0.0, 14.0, 0.0))).radius(view::Live::Is(20.0)).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, if arc_parts::focus_in(bx) { pal(bx).border_strong } else { pal(bx).border }) }))
+          let _ = glyph(bx, "search", 18.0, fn() -> Int64 { pal(bx).text_muted })
+          let _ = bx.box(fn(fs : view::View) -> Unit {
+            let _ = fs.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0)))
+            let _ = ui::field(fs, query, placeholder=search_placeholder, font_size=sm + 0.5, max_lines=1, label=search_placeholder, colors_by=fn() -> (Int64, Int64, Int64) {
+              let p = pal(fs)
+              (p.foreground, p.text_muted, p.accent)
+            })
+          })
+        })
+      })
+    }
+    // The apps.
+    let _ = root.box(fn(list : view::View) -> Unit {
+      let _ = list.padding(view::Live::Is((9.0, 9.0, 9.0, 6.0))).says(view::Live::Is(Some(view::said(view::Role::Group, label="Apps"))))
+      list.show(fn() -> Bool {
+        let q = query.text()
+        for c in connectors {
+          if connector_matches(c, q) {
+            return false
+          }
+        }
+        true
+      }, fn(e : view::View) -> Unit {
+        let _ = e.padding(view::Live::Is((12.0, 16.0, 12.0, 16.0)))
+        let _ = words(e, fn() -> String { "No apps match " + query.text() }, sm, fn() -> Int64 { pal(e).text_secondary })
+      })
+      list.each(fn() -> Array[ArcConnector] {
+        let q = query.text()
+        let out : Array[ArcConnector] = []
+        for c in connectors {
+          if connector_matches(c, q) {
+            out.push(c)
+          }
+        }
+        out
+      }, fn(c : ArcConnector) -> String { c.id }, fn(row : view::View, cs : signals::Signal[ArcConnector]) -> Unit {
+        let c = signals::untracked(fn() -> ArcConnector { cs.get() })
+        let is_on = fn() -> Bool { connected.get().contains(c.id) }
+        let flow = fn() -> (String, Int) { flow_of(c.id) }
+        let busy = fn() -> Bool {
+          let p = flow().0
+          p != "" && !starts(p, "failed:")
+        }
+        let account = fn() -> String {
+          for a in accounts.get() {
+            if a.0 == c.id {
+              return a.1
+            }
+          }
+          c.account
+        }
+        let _ = row.radius(view::Live::Is(16.0)).ground(view::Live::By(fn() -> Int64 { if busy() || open_id.get() == c.id && is_on() { arc_tokens::mix(pal(row).surface_muted, 0.72, pal(row).surface) } else { 0L } }))
+        let _ = mid_row(row, 12.0, fn(r : view::View) -> Unit {
+          let _ = r.min_height(view::Live::By(fn() -> Option[Double] { Some(if busy() { 58.0 } else { 62.0 }) })).padding(view::Live::Is((11.0, 0.0, 13.0, 0.0)))
+          // The mark sits on the name's line (a mark beside two lines takes the first one's middle).
+          let _ = grow_col(r, 1.0, fn(t : view::View) -> Unit {
+            let _ = mid_row(t, 12.0, fn(nl : view::View) -> Unit {
+              let _ = glyph(nl, c.mark, 20.0, fn() -> Int64 { if c.mark_ink != 0L { c.mark_ink } else { pal(nl).foreground } })
+              let _ = words(nl, fn() -> String { c.name }, sm + 0.5, fn() -> Int64 { pal(nl).foreground }, weight=500)
+            })
+            // While syncing, the count sits in the room of the total so the words beside it hold still.
+            t.show(fn() -> Bool { flow().0 == "syncing" }, fn(sy : view::View) -> Unit {
+              let _ = sy.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).margin(view::Live::Is((32.0, 0.0, 0.0, 0.0)))
+              let _ = words(sy, fn() -> String { "Syncing " }, sm, fn() -> Int64 { pal(sy).text_secondary })
+              reserved(sy, fn() -> String { grouped(c.sync_count.to_int64()) }, fn() -> String { grouped(flow().1.to_int64()) }, sm, ink=fn(v : view::View) -> Int64 { pal(v).text_secondary })
+              let _ = words(sy, fn() -> String { " " + c.sync_noun }, sm, fn() -> Int64 { pal(sy).text_secondary })
+            })
+            t.show(fn() -> Bool { flow().0 != "syncing" }, fn(ds : view::View) -> Unit {
+              let _ = ds.margin(view::Live::Is((32.0, 0.0, 0.0, 0.0)))
+              let _ = words(ds, fn() -> String {
+                let (p, _n) = flow()
+                if p == "redirect" {
+                  "Opening " + c.name + "…"
+                } else if p == "authorizing" {
+                  "Waiting for you to authorize"
+                } else if starts(p, "failed:") {
+                  p.slice(7, p.length())
+                } else if is_on() {
+                  account() + (if c.sync_count > 0 { " · " + grouped(c.sync_count.to_int64()) + " " + c.sync_noun } else { "" })
+                } else {
+                  c.description
+                }
+              }, sm, fn() -> Int64 { if starts(flow().0, "failed:") { pal(ds).danger } else { pal(ds).text_secondary } }, max_lines=1)
+            })
+          })
+          r.switch_by(fn() -> (Bool, Bool, Bool) { (is_on(), busy(), starts(flow().0, "failed:")) }, fn(a : view::View, k : (Bool, Bool, Bool)) -> Unit {
+            let _ = a.row(view::Live::Is(true)).gap(view::Live::Is(4.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            let (on, b, failed) = k
+            if b {
+              let _ = chip_button(a, fn() -> String { "Cancel" }, said=fn() -> String { "Cancel connecting " + c.name }, fn() -> Unit { cancel(c.id) }, kind=Quiet, height=32.0, pill=true)
+            } else if failed {
+              let _ = chip_button(a, fn() -> String { "Try again" }, said=fn() -> String { "Try connecting " + c.name + " again" }, fn() -> Unit { start(c) }, kind=Outline, height=32.0, pill=true)
+            } else if on {
+              let _ = headless::disclosure(a, fn() -> String { c.name + " connected" }, fn() -> Bool { open_id.get() == c.id }, fn(_v : view::View) -> Unit {
+                open_id.set(if open_id.untracked() == c.id { "" } else { c.id })
+                confirm_id.set("")
+              }, fn(v : view::View, d : headless::Disclosure) -> Unit {
+                let _ = v.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(36.0))).padding(view::Live::Is((8.0, 0.0, 8.0, 0.0))).radius(view::Live::Is(3.0)).ground(view::Live::By(fn() -> Int64 { if d.hovered() { pal(v).surface_muted } else { 0L } }))
+                let _ = arc_parts::check_mark(v, 18.0, fn() -> Int64 { pal(v).success }, fn() -> Double { 1.0 })
+                let _ = words(v, fn() -> String { "Connected" }, sm + 0.5, fn() -> Int64 { pal(v).text_secondary })
+                let ch = glyph(v, "chevron-down", 14.0, fn() -> Int64 { pal(v).text_muted })
+                let _ = ch.turn(view::Live::By(fn() -> Double { if open_id.get() == c.id { 3.141592653589793 } else { 0.0 } }))
+                arc_parts::focus_outline(v, fn() -> Bool { d.focus_shown() }, fn() -> Double { 3.0 })
+              })
+            } else {
+              let _ = chip_button(a, fn() -> String { "Connect" }, said=fn() -> String { "Connect " + c.name }, fn() -> Unit { start(c) }, kind=Soft, height=32.0, pill=true)
+            }
+          })
+        })
+        // The sync progress.
+        row.show(busy, fn(pr : view::View) -> Unit {
+          let _ = pr.padding(view::Live::Is((44.0, 0.0, 12.0, 4.0))).margin(view::Live::Is((0.0, -4.0, 0.0, 0.0)))
+          let _ = pr.box(fn(track : view::View) -> Unit {
+            let _ = track.row(view::Live::Is(true)).height(view::Live::Is(Some(2.0))).radius(view::Live::Is(1.0)).clips(view::Live::Is(true)).ground(view::Live::By(fn() -> Int64 { pal(track).border }))
+            let share = arc_parts::springs_to(track, fn() -> Double {
+              let (p, n) = flow()
+              if p == "redirect" { 0.04 } else if p == "authorizing" { 0.08 } else if c.sync_count > 0 { arc_parts::dmax(0.08, n.to_double() / c.sync_count.to_double()) } else { 0.5 }
+            })
+            let _ = track.box(fn(f : view::View) -> Unit {
+              let _ = f.width_share(view::Live::By(fn() -> Double { arc_parts::clamp01(share()) })).ground(view::Live::By(fn() -> Int64 { pal(f).foreground }))
+            })
+          })
+        })
+        // The scopes and Disconnect.
+        folding(row, fn() -> Bool { open_id.get() == c.id && is_on() }, fn(sc : view::View) -> Unit {
+          let _ = sc.padding(view::Live::Is((44.0, 0.0, 16.0, 14.0)))
+          let _ = words(sc, fn() -> String { (if assistant_name == "the assistant" { "The assistant" } else { assistant_name }) + " can" }, xs + 0.5, fn() -> Int64 { pal(sc).text_muted }, line=24.0)
+          for s in c.scopes {
+            let _ = mid_row(sc, 8.0, fn(r : view::View) -> Unit {
+              let _ = r.min_height(view::Live::Is(Some(24.0)))
+              let _ = arc_parts::check_mark(r, 14.0, fn() -> Int64 { pal(r).success }, fn() -> Double { 1.0 })
+              let _ = words(r, fn() -> String { s }, sm, fn() -> Int64 { pal(r).foreground }, wrap=true, grow=true)
+            })
+          }
+          sc.switch_by(fn() -> Bool { confirm_id.get() == c.id }, fn(d : view::View, confirming : Bool) -> Unit {
+            let _ = d.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).margin(view::Live::Is((0.0, 10.0, 0.0, 0.0)))
+            if confirming {
+              let _ = words(d, fn() -> String { "Disconnect " + c.name + "?" }, sm, fn() -> Int64 { pal(d).foreground }, grow=true)
+              let _ = chip_button(d, fn() -> String { "Keep" }, fn() -> Unit { confirm_id.set("") }, kind=Quiet, height=32.0, pill=true)
+              let _ = chip_button(d, fn() -> String { "Disconnect" }, fn() -> Unit {
+                let ids : Array[String] = []
+                for x in connected.untracked() {
+                  if x != c.id {
+                    ids.push(x)
+                  }
+                }
+                set_connected(ids)
+                confirm_id.set("")
+                open_id.set("")
+                on_disconnect(c)
+              }, kind=Danger, height=32.0, pill=true)
+            } else {
+              let _ = words(d, fn() -> String { if synced_now.get().contains(c.id) { "Synced just now" } else { "" } }, xs + 0.5, fn() -> Int64 { pal(d).text_muted }, grow=true)
+              let _ = chip_button(d, fn() -> String { "Disconnect" }, said=fn() -> String { "Disconnect " + c.name }, fn() -> Unit { confirm_id.set(c.id) }, kind=Outline, height=32.0, pill=true)
+            }
+          })
+        })
+      })
+    })
+    hairline(root, subtle=true, inset=9.0)
+    let _ = mid_row(root, 8.0, fn(f : view::View) -> Unit {
+      let _ = f.padding(view::Live::Is((20.0, 13.0, 20.0, 14.0)))
+      let _ = glyph(f, "lock", 16.0, fn() -> Int64 { pal(f).text_muted })
+      let _ = words(f, fn() -> String { if footer != "" { footer } else if assistant_name == "the assistant" { "The assistant only sees what you grant." } else { assistant_name + " only sees what you grant." } }, sm, fn() -> Int64 { pal(f).text_muted }, grow=true, wrap=true)
+    })
+  })
+}
+
+/// `<ConnectorSetup connectors={[ArcConnector::new("github", "GitHub", "Search code and pull requests")]} />`
+pub fn ConnectorSetup(
+  parent : view::View,
+  connectors~ : Array[ArcConnector] = [],
+  default_connected~ : Array[String] = [],
+  on_connected_change~ : (Array[String]) -> Unit = fn(_c : Array[String]) -> Unit { () },
+  connect? : (ArcConnector, ArcConnectReply) -> Unit,
+  on_disconnect~ : (ArcConnector) -> Unit = fn(_c : ArcConnector) -> Unit { () },
+  assistant_name~ : String = "the assistant",
+  title~ : String = "Connect your tools",
+  description~ : String = "",
+  searchable~ : Bool = true,
+  search_placeholder~ : String = "Search apps",
+  footer~ : String = "",
+  loc~ : String = "",
+) -> view::View {
+  connector_setup_node(
+    parent,
+    connectors,
+    default_connected=default_connected,
+    on_connected_change=on_connected_change,
+    connect?=connect,
+    on_disconnect=on_disconnect,
+    assistant_name=assistant_name,
+    title=title,
+    description=description,
+    searchable=searchable,
+    search_placeholder=search_placeholder,
+    footer=footer,
+    loc=loc,
+  )
+}

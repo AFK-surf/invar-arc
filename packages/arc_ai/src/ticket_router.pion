@@ -1,0 +1,770 @@
+// TicketRouter: a support ticket router. Messages arrive one at a time; a classifier labels each with intent,
+// sentiment and confidence; the ticket lands in a team lane with a round robin assignee, or, under the review
+// threshold, in the review lane with its picked lane as a suggestion that one press confirms. Pause holds the flow;
+// a classifier failure offers Retry and Send to review. `classify` answers through its reply; the stand-in reads
+// each sample's own labels.
+
+import "arc_parts"
+import "arc_text"
+import "arc_tokens"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+/// An incoming message: its channel (`email`, `intercom`, `slack`, `zendesk`), who sent it, the subject and preview.
+#derive(Eq)
+pub struct ArcTicket {
+  pub id : String
+  pub channel : String
+  pub customer : String
+  pub company : String
+  pub subject : String
+  pub preview : String
+  pub received_at : String
+}
+
+/// A ticket `id`.
+pub fn ArcTicket::new(
+  id : String,
+  subject : String,
+  channel~ : String = "email",
+  customer~ : String = "",
+  company~ : String = "",
+  preview~ : String = "",
+  received_at~ : String = "",
+) -> ArcTicket {
+  ArcTicket::{ id, channel, customer, company, subject, preview, received_at }
+}
+
+/// What the classifier read: the intent (`billing`, `refund`, `bug`, `feature`, `question`), the sentiment
+/// (`frustrated`, `neutral`, `positive`) and how sure it is (0 to 1).
+#derive(Eq)
+pub struct ArcTicketLabel {
+  pub intent : String
+  pub sentiment : String
+  pub confidence : Double
+}
+
+/// A classification.
+pub fn ArcTicketLabel::new(intent : String, sentiment~ : String = "neutral", confidence~ : Double = 0.9) -> ArcTicketLabel {
+  ArcTicketLabel::{ intent, sentiment, confidence }
+}
+
+/// A team lane: its id, label, the assignees taken in turn, the tickets routed before, and whether it collects the
+/// ones under the review threshold.
+#derive(Eq)
+pub struct ArcLane {
+  pub id : String
+  pub label : String
+  pub assignees : Array[String]
+  pub count : Int
+  pub review : Bool
+}
+
+/// A lane `id` called `label`.
+pub fn ArcLane::new(id : String, label : String, assignees~ : Array[String] = [], count~ : Int = 0, review~ : Bool = false) -> ArcLane {
+  ArcLane::{ id, label, assignees, count, review }
+}
+
+/// A ticket in a lane: the ticket, its labels, the lane, the assignee and (in review) the suggested lane.
+#derive(Eq)
+pub struct ArcRoutedTicket {
+  pub ticket : ArcTicket
+  pub intent : String
+  pub sentiment : String
+  pub confidence : Double
+  pub lane : String
+  pub assignee : String
+  pub suggested : String
+}
+
+/// A ticket routed to `lane`.
+pub fn ArcRoutedTicket::new(ticket : ArcTicket, label : ArcTicketLabel, lane : String, assignee~ : String = "", suggested~ : String = "") -> ArcRoutedTicket {
+  ArcRoutedTicket::{ ticket, intent: label.intent, sentiment: label.sentiment, confidence: label.confidence, lane, assignee, suggested }
+}
+
+/// What a classifier answers through.
+pub struct ArcClassifyReply {
+  on_done : (ArcTicketLabel) -> Unit
+  on_fail : (String) -> Unit
+}
+
+/// The labels.
+pub fn ArcClassifyReply::done(self : ArcClassifyReply, label : ArcTicketLabel) -> Unit {
+  (self.on_done)(label)
+}
+
+/// It failed.
+pub fn ArcClassifyReply::fail(self : ArcClassifyReply, why : String) -> Unit {
+  (self.on_fail)(why)
+}
+
+/// Billing, Engineering, Success and Needs review.
+pub fn ticket_lanes() -> Array[ArcLane] {
+  [
+    ArcLane::new("billing", "Billing", assignees=["Andre Williams", "Sofia Ramirez"], count=12),
+    ArcLane::new("engineering", "Engineering", assignees=["Daniel Kim", "Olivia Bennett"], count=7),
+    ArcLane::new("success", "Success", assignees=["Jordan Reyes", "Maya Chen"], count=5),
+    ArcLane::new("review", "Needs review", review=true),
+  ]
+}
+
+/// The sample inbox, each with the labels the stand-in reads.
+pub fn ticket_samples() -> Array[(ArcTicket, ArcTicketLabel)] {
+  [
+    (
+      ArcTicket::new("t1", "Charged twice for the October invoice", channel="email", customer="Priya Raman", company="Northwind Logistics", received_at="9:41", preview="Hi team, our Visa ending 4417 was billed $1,240 twice on Oct 24 for the Growth plan. Could you reverse the duplicate charge?"),
+      ArcTicketLabel::new("billing", sentiment="frustrated", confidence=0.97),
+    ),
+    (
+      ArcTicket::new("t2", "CSV export fails above 10,000 rows", channel="intercom", customer="Lukas Meyer", company="Fernhill", received_at="9:42", preview="Exporting the Q3 deals view returns a 504 after about 30 seconds. Smaller views export fine. It started after Tuesday's release."),
+      ArcTicketLabel::new("bug", sentiment="neutral", confidence=0.94),
+    ),
+    (
+      ArcTicket::new("t3", "Refund for the seats we removed", channel="zendesk", customer="Marco Rossi", company="Tidewater", received_at="9:44", preview="We dropped from 40 to 32 seats mid-cycle. Can the unused seats be credited back to our account?"),
+      ArcTicketLabel::new("refund", sentiment="neutral", confidence=0.91),
+    ),
+    (
+      ArcTicket::new("t4", "Could contractors sign in with SSO?", channel="slack", customer="Hana Sato", company="Brightpath", received_at="9:45", preview="Our contractors use a separate identity provider. Is a second SSO connection on the roadmap? Happy to share details."),
+      ArcTicketLabel::new("feature", sentiment="positive", confidence=0.88),
+    ),
+    (
+      ArcTicket::new("t5", "Quick question about the new plan", channel="email", customer="Ama Owusu", company="Kestrel", received_at="9:47", preview="Love the new dashboard. Does the plan we moved to last week still include the audit log, or is that an add-on now?"),
+      ArcTicketLabel::new("question", sentiment="positive", confidence=0.55),
+    ),
+  ]
+}
+
+/// The tickets already in the sample lanes, newest first.
+pub fn ticket_routed_samples() -> Array[ArcRoutedTicket] {
+  [
+    ArcRoutedTicket::new(ArcTicket::new("r1", "Receipt is missing our address", channel="email", customer="Helen Price"), ArcTicketLabel::new("billing", confidence=0.92), "billing", assignee="Andre Williams"),
+    ArcRoutedTicket::new(ArcTicket::new("r2", "Update the card on file", channel="intercom", customer="Ravi Shah"), ArcTicketLabel::new("billing", confidence=0.96), "billing", assignee="Sofia Ramirez"),
+    ArcRoutedTicket::new(ArcTicket::new("r3", "API returns 429 since 14:00 UTC", channel="zendesk", customer="Mia Larsen"), ArcTicketLabel::new("bug", sentiment="frustrated", confidence=0.93), "engineering", assignee="Daniel Kim"),
+    ArcRoutedTicket::new(ArcTicket::new("r4", "SAML login loops on Safari 19", channel="slack", customer="Owen Hart"), ArcTicketLabel::new("bug", confidence=0.95), "engineering", assignee="Olivia Bennett"),
+    ArcRoutedTicket::new(ArcTicket::new("r5", "Dark mode for the mobile app", channel="intercom", customer="Leo Grant"), ArcTicketLabel::new("feature", sentiment="positive", confidence=0.9), "success", assignee="Jordan Reyes"),
+    ArcRoutedTicket::new(ArcTicket::new("r6", "Question about our account", channel="email", customer="Ines Duarte"), ArcTicketLabel::new("question", confidence=0.48), "review", suggested="success"),
+  ]
+}
+
+/// The lane a confident label goes to: billing and refund to billing, bug to engineering, the rest to success.
+pub fn ticket_default_route(label : ArcTicketLabel) -> String {
+  match label.intent {
+    "billing" | "refund" => "billing"
+    "bug" => "engineering"
+    _ => "success"
+  }
+}
+
+/// The glyph of a channel.
+fn ticket_channel_glyph(channel : String) -> String {
+  match channel {
+    "intercom" => "bot"
+    "slack" => "hash"
+    "zendesk" => "headset"
+    _ => "mail"
+  }
+}
+
+/// The glyph and words of an intent.
+fn ticket_intent(intent : String) -> (String, String) {
+  match intent {
+    "billing" => ("credit-card", "Billing")
+    "refund" => ("rotate-ccw", "Refund")
+    "bug" => ("bug", "Bug")
+    "feature" => ("wand", "Feature")
+    "question" => ("help-circle", "Question")
+    _ => ("tag", intent)
+  }
+}
+
+/// The glyph and words of a sentiment.
+fn ticket_sentiment(s : String) -> (String, String) {
+  match s {
+    "frustrated" => ("frown", "Frustrated")
+    "positive" => ("smile", "Positive")
+    _ => ("meh", "Neutral")
+  }
+}
+
+/// The first word of `name`.
+fn first_name(name : String) -> String {
+  match index_of(name, " ") {
+    Some(i) => name.slice(0, i)
+    None => name
+  }
+}
+
+/// Where the ticket in hand is.
+#derive(Eq)
+enum TrStep {
+  /// Nothing in hand (the queue ran out, or before the first).
+  NoTicket
+  Arriving
+  Classifying
+  Labelled
+  Landing
+  ClassifyFailed
+}
+
+/// A ticket router in `parent`.
+pub fn ticket_router_node(
+  parent : view::View,
+  tickets? : Array[ArcTicket],
+  lanes~ : Array[ArcLane] = ticket_lanes(),
+  initial_routed? : Array[ArcRoutedTicket],
+  classify? : (ArcTicket, ArcClassifyReply) -> Unit,
+  route? : (ArcTicket, ArcTicketLabel) -> String,
+  review_threshold~ : Double = 0.7,
+  loop_tickets? : Bool,
+  paused? : () -> Bool,
+  default_paused~ : Bool = false,
+  on_paused_change~ : (Bool) -> Unit = fn(_p : Bool) -> Unit { () },
+  on_route~ : (ArcRoutedTicket) -> Unit = fn(_r : ArcRoutedTicket) -> Unit { () },
+  on_review~ : (ArcRoutedTicket, String) -> Unit = fn(_r : ArcRoutedTicket, _l : String) -> Unit { () },
+  on_error~ : (ArcTicket, String) -> Unit = fn(_t : ArcTicket, _e : String) -> Unit { () },
+  max_visible~ : Int = 3,
+  speed~ : Double = 1.0,
+  title~ : String = "Ticket routing",
+  model_name~ : String = "Model",
+  model_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  loc~ : String = "",
+) -> view::View {
+  let samples = tickets is None
+  let sample_labels = ticket_samples()
+  let queue : Array[ArcTicket] = match tickets {
+    Some(ts) => ts
+    None => {
+      let out : Array[ArcTicket] = []
+      for x in sample_labels {
+        out.push(x.0)
+      }
+      out
+    }
+  }
+  let looping = match loop_tickets {
+    Some(l) => l
+    None => samples
+  }
+  let simulated = classify is None
+  let routed : signals::Signal[Array[ArcRoutedTicket]] = signals::signal(
+    match initial_routed {
+      Some(r) => r
+      None => if samples { ticket_routed_samples() } else { [] }
+    },
+  )
+  let own_paused = signals::signal(default_paused)
+  let is_paused = fn() -> Bool {
+    match paused {
+      Some(f) => f()
+      None => own_paused.get()
+    }
+  }
+  let at = ui::ref_new(0)
+  let current : signals::Signal[Option[ArcTicket]] = signals::signal(None)
+  let label : signals::Signal[Option[ArcTicketLabel]] = signals::signal(None)
+  let target = signals::signal("")
+  let target_who = signals::signal("")
+  let step = signals::signal(NoTicket)
+  let failure = signals::signal("")
+  let landed = signals::signal("")
+  let announce = signals::signal("")
+  let turns : signals::Ref[Array[(String, Int)]] = ui::ref_new([])
+  let epoch = ui::ref_new(0)
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let sm = arc_parts::tokens_now(root).scale.text_sm
+    let xs = arc_parts::tokens_now(root).scale.text_xs
+    let dues : signals::Ref[Array[() -> Unit]] = ui::ref_new([])
+    let _ = root.owns(fn() -> Unit {
+      for d in dues.v {
+        d()
+      }
+    })
+    let ms = fn(x : Double) -> Double { x / (if speed > 0.0 { speed } else { 1.0 }) }
+    let lane_of = fn(id : String) -> ArcLane {
+      for l in lanes {
+        if l.id == id {
+          return l
+        }
+      }
+      for l in lanes {
+        if !l.review {
+          return l
+        }
+      }
+      lanes[0]
+    }
+    let review_lane = fn() -> String {
+      for l in lanes {
+        if l.review {
+          return l.id
+        }
+      }
+      ""
+    }
+    let next_assignee = fn(lane : ArcLane) -> String {
+      if lane.assignees.length() == 0 {
+        return ""
+      }
+      // (round robin from the lane's first assignee)
+      let mut k = 0
+      for e in turns.v {
+        if e.0 == lane.id {
+          k = e.1
+        }
+      }
+      let pick = lane.assignees[k % lane.assignees.length()]
+      let out : Array[(String, Int)] = []
+      for e in turns.v {
+        if e.0 != lane.id {
+          out.push(e)
+        }
+      }
+      out.push((lane.id, k + 1))
+      turns.v = out
+      pick
+    }
+    let land = fn(r : ArcRoutedTicket) -> Unit {
+      let out : Array[ArcRoutedTicket] = [r]
+      for x in routed.untracked() {
+        if out.length() < 80 {
+          out.push(x)
+        }
+      }
+      routed.set(out)
+      landed.set(r.lane)
+      let ln = lane_of(r.lane).label
+      announce.set(r.ticket.subject + " routed to " + ln + (if r.assignee != "" { ", assigned to " + r.assignee } else { "" }) + "." + (if simulated { " Simulated, nothing was sent." } else { "" }))
+      dues.v.push(after(root, ms(700.0), fn() -> Unit { if landed.untracked() == r.lane { landed.set("") } }))
+    }
+    let advance : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    // Take the labels: route, draw the pulse, land, then the next ticket.
+    let labelled = fn(t : ArcTicket, l : ArcTicketLabel, mine : Int) -> Unit {
+      if epoch.v != mine {
+        return
+      }
+      label.set(Some(l))
+      let picked = match route {
+        Some(f) => f(t, l)
+        None => ticket_default_route(l)
+      }
+      let lane = if lane_of(picked).review { lane_of("") } else { lane_of(picked) }
+      let low = l.confidence < review_threshold && review_lane() != ""
+      target.set(if low { review_lane() } else { lane.id })
+      let who = if low { "" } else { next_assignee(lane) }
+      target_who.set(who)
+      step.set(Labelled)
+      dues.v.push(after(root, ms(650.0), fn() -> Unit {
+        if epoch.v != mine {
+          return
+        }
+        step.set(Landing)
+        dues.v.push(after(root, ms(260.0), fn() -> Unit {
+          if epoch.v != mine {
+            return
+          }
+          let r = if low {
+            ArcRoutedTicket::new(t, l, review_lane(), suggested=lane.id)
+          } else {
+            ArcRoutedTicket::new(t, l, lane.id, assignee=who)
+          }
+          land(r)
+          on_route(r)
+          current.set(None)
+          label.set(None)
+          step.set(NoTicket)
+          dues.v.push(after(root, ms(300.0), fn() -> Unit { if epoch.v == mine { (advance.v)() } }))
+        }))
+      }))
+    }
+    let run_classify = fn(t : ArcTicket) -> Unit {
+      epoch.v = epoch.v + 1
+      let mine = epoch.v
+      step.set(Classifying)
+      failure.set("")
+      let reply = ArcClassifyReply::{
+        on_done: fn(l : ArcTicketLabel) -> Unit { labelled(t, l, mine) },
+        on_fail: fn(why : String) -> Unit {
+          if epoch.v == mine {
+            step.set(ClassifyFailed)
+            failure.set(why)
+            announce.set("Could not classify " + t.subject + ".")
+            on_error(t, why)
+          }
+        },
+      }
+      match classify {
+        Some(f) => f(t, reply)
+        None => {
+          let mut l = ArcTicketLabel::new("question", confidence=0.5)
+          for x in sample_labels {
+            if x.0.id == t.id {
+              l = x.1
+            }
+          }
+          dues.v.push(after(root, ms(900.0), fn() -> Unit { reply.done(l) }))
+        }
+      }
+    }
+    advance.v = fn() -> Unit {
+      if signals::untracked(is_paused) {
+        return
+      }
+      if at.v >= queue.length() {
+        if looping && queue.length() > 0 {
+          at.v = 0
+        } else {
+          step.set(NoTicket)
+          announce.set("All caught up.")
+          return
+        }
+      }
+      let t = queue[at.v]
+      at.v = at.v + 1
+      epoch.v = epoch.v + 1
+      let mine = epoch.v
+      current.set(Some(t))
+      label.set(None)
+      step.set(Arriving)
+      dues.v.push(after(root, ms(220.0), fn() -> Unit { if epoch.v == mine { run_classify(t) } }))
+    }
+    let set_paused = fn(p : Bool) -> Unit {
+      own_paused.set(p)
+      on_paused_change(p)
+    }
+    // Pausing holds the ticket in hand where it is; resuming starts it again from its arrival.
+    root.reacts(is_paused, fn(p : Bool) -> Unit {
+      if p {
+        epoch.v = epoch.v + 1
+        announce.set("Paused.")
+      } else {
+        announce.set("Resumed.")
+        match current.untracked() {
+          Some(t) => {
+            at.v = at.v - 1
+            current.set(None)
+            let _ = t
+            (advance.v)()
+          }
+          None => (advance.v)()
+        }
+      }
+    })
+    if !default_paused {
+      dues.v.push(after(root, ms(400.0), fn() -> Unit { if current.untracked() is None { (advance.v)() } }))
+    }
+    let confirm = fn(r : ArcRoutedTicket) -> Unit {
+      let lane = lane_of(r.suggested)
+      let moved = ArcRoutedTicket::{ ..r, lane: lane.id, assignee: next_assignee(lane), suggested: "" }
+      let out : Array[ArcRoutedTicket] = []
+      for x in routed.untracked() {
+        if x.ticket.id == r.ticket.id && x.lane == r.lane {
+          out.push(moved)
+        } else {
+          out.push(x)
+        }
+      }
+      routed.set(out)
+      landed.set(lane.id)
+      announce.set(r.ticket.subject + " confirmed for " + lane.label + ".")
+      on_review(moved, lane.id)
+    }
+    let count_in = fn(l : ArcLane) -> Int {
+      let mut n = l.count
+      for r in routed.get() {
+        if r.lane == l.id {
+          n = n + 1
+        }
+      }
+      n
+    }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(root).scale.radius_surface }))
+    .ground(view::Live::By(fn() -> Int64 { pal(root).surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(root).border) }))
+    .padding(view::Live::Is((8.0, 8.0, 8.0, 8.0)))
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Region, label=title, value=announce.get())) }))
+    // The header: the mark, title and model; Pause / Resume.
+    let _ = mid_row(root, 8.0, fn(h : view::View) -> Unit {
+      // (Pause 15 pt in from the card's corner both ways: the corner rule of its 9 pt corner in the card's 24)
+      let _ = h.padding(view::Live::Is((12.0, 0.0, 7.0, 0.0))).min_height(view::Live::Is(Some(46.0)))
+      let _ = glyph(h, model_mark, 18.0, fn() -> Int64 { if mark_ink != 0L { mark_ink } else { pal(h).foreground } })
+      let _ = words(h, fn() -> String { title }, sm + 1.0, fn() -> Int64 { pal(h).foreground }, weight=500)
+      let _ = words(h, fn() -> String { model_name }, sm, fn() -> Int64 { pal(h).text_muted }, max_lines=1, grow=true)
+      let _ = h.box(fn(slot : view::View) -> Unit {
+        let _ = slot.row(view::Live::Is(true)).min_width(view::Live::Is(Some(arc_parts::text_w("Resume", sm, weight=500) + 50.0)))
+        let _ = chip_button(slot, fn() -> String { if is_paused() { "Resume" } else { "Pause" } }, fn() -> Unit { set_paused(!signals::untracked(is_paused)) }, kind=Outline, height=32.0, corner=9.0, icon_by=fn() -> String { if is_paused() { "play" } else { "pause" } }, grow=true)
+      })
+    })
+    let _ = root.by_room(fn(body : view::View, room : view::Room) -> Unit {
+      let _ = body.fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0))
+      let wide = fn() -> Bool { room.width() >= 600.0 }
+      let tiny = fn() -> Bool { room.width() < 400.0 }
+      // The ticket in hand.
+      let _ = body.box(fn(card : view::View) -> Unit {
+        let _ = card
+        .padding(view::Live::Is((12.0, 12.0, 12.0, 12.0)))
+        .radius(view::Live::Is(16.0))
+        .ground(view::Live::By(fn() -> Int64 { pal(card).surface_raised }))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(card).border) }))
+        .gap(view::Live::Is(6.0))
+        .says(view::Live::Is(Some(view::said(view::Role::Group, label="Incoming ticket"))))
+        card.switch_by(fn() -> String {
+          match current.get() {
+            Some(t) => t.id
+            None => ""
+          }
+        }, fn(tk : view::View, id : String) -> Unit {
+          let came = arc_parts::fades_in(tk, ms=160.0)
+          // (one height for every ticket and for none, so nothing under it moves)
+          let _ = tk.alpha(view::Live::By(came)).height(view::Live::Is(Some(90.0))).clips(view::Live::Is(true))
+          let t = match signals::untracked(fn() -> Option[ArcTicket] { current.get() }) {
+            Some(x) => x
+            None => ArcTicket::new("", "")
+          }
+          if id == "" {
+            // (the same height as a ticket, so the card never changes size)
+            let _ = tk.lies_along(view::Live::Is(view::Lies::Middle)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            let _ = words(tk, fn() -> String { if is_paused() { "Paused" } else if step.get() == NoTicket && !looping && at.v >= queue.length() { "All caught up" } else { "Waiting for the next ticket" } }, sm, fn() -> Int64 { pal(tk).text_muted })
+            return
+          }
+          let _ = mid_row(tk, 8.0, fn(r : view::View) -> Unit {
+            let _ = glyph(r, ticket_channel_glyph(t.channel), 16.0, fn() -> Int64 { pal(r).foreground })
+            let _ = words(r, fn() -> String { t.customer }, sm - 0.5, fn() -> Int64 { pal(r).foreground }, weight=500, max_lines=1)
+            let _ = words(r, fn() -> String { t.company }, sm - 0.5, fn() -> Int64 { pal(r).text_muted }, max_lines=1, grow=true)
+            let _ = words(r, fn() -> String { t.received_at }, xs + 0.5, fn() -> Int64 { pal(r).text_muted }, tabular=true)
+          })
+          let sj = words(tk, fn() -> String { t.subject }, sm, fn() -> Int64 { pal(tk).foreground }, weight=500, max_lines=1)
+          let _ = sj.margin(view::Live::Is((0.0, 10.0, 0.0, 2.0)))
+          let _ = words(tk, fn() -> String { t.preview }, xs + 1.0, fn() -> Int64 { pal(tk).text_secondary }, wrap=true, max_lines=2, line=20.0)
+        })
+        hairline(card, subtle=true)
+        // The labels, the route, or the classifier's state, in a fixed room.
+        let _ = card.box(fn(lb : view::View) -> Unit {
+          // (wide, the chips sit at the card's bottom: 16 pt up, clear of its corner)
+          let _ = lb.padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (0.0, 0.0, 0.0, if wide() { 4.0 } else { 0.0 }) }))
+          let _ = lb.clips(view::Live::Is(false)).height(view::Live::By(fn() -> Option[Double] { Some(if wide() { 34.0 } else { 48.0 }) })).gap(view::Live::Is(6.0)).row(view::Live::By(wide)).lines_up(view::Live::By(fn() -> Option[view::Along] { Some(if wide() { view::Along::Middle } else { view::Along::Start }) }))
+          lb.switch_by(fn() -> TrStep {
+            match step.get() {
+              Landing => Labelled
+              s => s
+            }
+          }, fn(s : view::View, st : TrStep) -> Unit {
+            let came = arc_parts::fades_in(s, ms=160.0)
+            let _ = s.alpha(view::Live::By(came)).grow(view::Live::Is(1.0))
+            match st {
+              Classifying | Arriving => {
+                let _ = s.lies_along(view::Live::Is(view::Lies::End)).min_height(view::Live::By(fn() -> Option[Double] { Some(if wide() { 30.0 } else { 48.0 }) }))
+                let _ = arc_text::text_shimmer_node(s, fn() -> String { if tiny() { "Classifying" } else { "Classifying with " + model_name } }, size=xs + 0.5, weight=400)
+              }
+              ClassifyFailed => {
+                let _ = s.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                let _ = glyph(s, "alert-circle", 14.0, fn() -> Int64 { pal(s).danger })
+                let _ = words(s, fn() -> String { if failure.get() == "" { "Could not classify" } else { failure.get() } }, xs + 0.5, fn() -> Int64 { pal(s).danger }, grow=true, max_lines=1)
+                let _ = chip_button(s, fn() -> String { "Retry" }, fn() -> Unit {
+                  match current.untracked() {
+                    Some(t) => run_classify(t)
+                    None => ()
+                  }
+                }, kind=Quiet, height=28.0, small=true, icon="rotate-ccw")
+                let _ = chip_button(s, fn() -> String { "Send to review" }, fn() -> Unit {
+                  match current.untracked() {
+                    Some(t) => {
+                      epoch.v = epoch.v + 1
+                      let r = ArcRoutedTicket::new(t, ArcTicketLabel::new("question", confidence=0.0), review_lane(), suggested=lane_of("").id)
+                      land(r)
+                      on_route(r)
+                      current.set(None)
+                      step.set(NoTicket)
+                      let mine = epoch.v
+                      dues.v.push(after(root, ms(300.0), fn() -> Unit { if epoch.v == mine { (advance.v)() } }))
+                    }
+                    None => ()
+                  }
+                }, kind=Outline, height=28.0, small=true)
+              }
+              Labelled | Landing => {
+                let _ = s.gap(view::Live::Is(6.0)).row(view::Live::By(wide)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                let l = match signals::untracked(fn() -> Option[ArcTicketLabel] { label.get() }) {
+                  Some(x) => x
+                  None => ArcTicketLabel::new("question")
+                }
+                let _ = mid_row(s, 6.0, fn(chips : view::View) -> Unit {
+                  let (ig, iw) = ticket_intent(l.intent)
+                  let (sg, sw) = ticket_sentiment(l.sentiment)
+                  tr_chip(chips, ig, iw, xs, 0)
+                  tr_chip(chips, sg, sw, xs, 50)
+                  let _ = chips.box(fn(cf : view::View) -> Unit {
+                    let c2 = arc_parts::fades_in(cf, ms=160.0)
+                    let _ = cf.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(24.0))).padding(view::Live::Is((8.0, 0.0, 8.0, 0.0))).radius(view::Live::Is(8.0)).ground(view::Live::By(fn() -> Int64 { pal(cf).surface_muted })).alpha(view::Live::By(c2))
+                    cf.show(fn() -> Bool { !tiny() }, fn(m : view::View) -> Unit {
+                      let _ = m.size(20.0, 3.0).radius(view::Live::Is(1.5)).ground(view::Live::By(fn() -> Int64 { pal(m).border })).row(view::Live::Is(true))
+                      let _ = m.box(fn(f : view::View) -> Unit {
+                        let _ = f.width_share(view::Live::Is(arc_parts::clamp01(l.confidence))).ground(view::Live::By(fn() -> Int64 { if l.confidence < review_threshold { pal(f).warning } else { pal(f).foreground } })).radius(view::Live::Is(1.5))
+                      })
+                    })
+                    let _ = words(cf, fn() -> String { (l.confidence * 100.0).round().to_int().to_string() + "%" }, xs, fn() -> Int64 { pal(cf).text_muted }, tabular=true)
+                  })
+                })
+                // The route: an arrow to the lane and its assignee (or the review lane).
+                let _ = mid_row(s, 6.0, fn(rt : view::View) -> Unit {
+                  let _ = rt.alpha(view::Live::By(fn() -> Double { if step.get() == Landing || step.get() == Labelled { 1.0 } else { 0.0 } }))
+                  let _ = glyph(rt, "arrow-right", 14.0, fn() -> Int64 { pal(rt).text_muted })
+                  let _ = words(rt, fn() -> String { lane_of(target.get()).label }, sm, fn() -> Int64 { pal(rt).foreground }, weight=500)
+                  rt.show(fn() -> Bool { !lane_of(target.get()).review }, fn(asg : view::View) -> Unit {
+                    let _ = asg.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                    let who = signals::untracked(fn() -> String { target_who.get() })
+                    avatar(asg, who, size=16.0)
+                    let _ = words(asg, fn() -> String { who }, sm, fn() -> Int64 { pal(asg).text_secondary }, max_lines=1)
+                  })
+                })
+              }
+              NoTicket => {
+                let _ = s.min_height(view::Live::Is(Some(1.0)))
+              }
+            }
+          })
+        })
+      })
+      // The lanes: four across with room, else two by two.
+      let shown = fn() -> Int { if wide() { max_visible } else if max_visible < 2 { max_visible } else { 2 } }
+      let _ = body.box(fn(grid : view::View) -> Unit {
+        let _ = grid.row(view::Live::Is(true)).wraps(view::Live::Is(Some(8.0))).gap(view::Live::Is(8.0))
+        for ln in lanes {
+          let _ = grid.box(fn(lane : view::View) -> Unit {
+            let lit = arc_parts::springs_to(lane, fn() -> Double { if landed.get() == ln.id { 1.0 } else { 0.0 } })
+            let _ = lane
+            .width(view::Live::By(fn() -> Option[Double] {
+              let n = if wide() { lanes.length().to_double() } else { 2.0 }
+              Some((room.width() - 8.0 * (n - 1.0)) / n)
+            }))
+            .shrink(view::Live::Is(0.0))
+            .padding(view::Live::Is((12.0, 12.0, 12.0, 12.0)))
+            .gap(view::Live::Is(16.0))
+            .radius(view::Live::Is(16.0))
+            .ground(view::Live::By(fn() -> Int64 { arc_tokens::mix(pal(lane).border, 0.6 * arc_parts::clamp01(lit()), arc_tokens::mix(pal(lane).surface_muted, 0.62, pal(lane).surface)) }))
+            .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::mix(pal(lane).border_strong, arc_parts::clamp01(lit()), pal(lane).surface_muted)) }))
+            .min_height(view::Live::By(fn() -> Option[Double] { Some(42.0 + shown().to_double() * 56.0) }))
+            .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Group, label=ln.label + ", " + count_in(ln).to_string() + " ticket" + (if count_in(ln) == 1 { "" } else { "s" }))) }))
+            let _ = mid_row(lane, 8.0, fn(lh : view::View) -> Unit {
+              let _ = words(lh, fn() -> String { ln.label }, sm, fn() -> Int64 { pal(lh).foreground }, weight=500, grow=true, max_lines=1)
+              reserved(lh, fn() -> String { "888" }, fn() -> String { count_in(ln).to_string() }, xs + 0.5, ink=fn(v : view::View) -> Int64 { pal(v).text_muted })
+            })
+            lane.each(fn() -> Array[ArcRoutedTicket] {
+              let out : Array[ArcRoutedTicket] = []
+              for r in routed.get() {
+                if r.lane == ln.id && out.length() < shown() {
+                  out.push(r)
+                }
+              }
+              out
+            }, fn(r : ArcRoutedTicket) -> String { r.ticket.id }, fn(row : view::View, rs : signals::Signal[ArcRoutedTicket]) -> Unit {
+              let r = signals::untracked(fn() -> ArcRoutedTicket { rs.get() })
+              let came = arc_parts::fades_in(row, ms=200.0)
+              let _ = row.alpha(view::Live::By(came))
+              let body_of = fn(v : view::View) -> Unit {
+                let _ = v.gap(view::Live::Is(3.0)).fills_across(view::Live::Is(true))
+                let _ = mid_row(v, 8.0, fn(a : view::View) -> Unit {
+                  let _ = glyph(a, ticket_channel_glyph(r.ticket.channel), 14.0, fn() -> Int64 { pal(a).foreground })
+                  let _ = words(a, fn() -> String { r.ticket.subject }, sm, fn() -> Int64 { pal(a).foreground }, max_lines=1, grow=true)
+                })
+                let _ = mid_row(v, 8.0, fn(b : view::View) -> Unit {
+                  if r.suggested != "" && ln.review {
+                    let _ = glyph(b, "help-circle", 14.0, fn() -> Int64 { pal(b).warning })
+                    let _ = words(b, fn() -> String { lane_of(r.suggested).label + "?" }, xs + 0.5, fn() -> Int64 { pal(b).text_secondary }, grow=true, max_lines=1)
+                  } else {
+                    avatar(b, r.assignee, size=14.0)
+                    let _ = words(b, fn() -> String { first_name(r.assignee) }, xs + 0.5, fn() -> Int64 { pal(b).text_secondary }, grow=true, max_lines=1)
+                  }
+                  let _ = words(b, fn() -> String { (r.confidence * 100.0).round().to_int().to_string() + "%" }, xs + 0.5, fn() -> Int64 { pal(b).text_muted }, tabular=true)
+                })
+              }
+              if ln.review && r.suggested != "" {
+                // A review ticket is a button: one press sends it to the suggested lane.
+                let _ = headless::button(row, fn() -> String { r.ticket.subject + ", from " + r.ticket.customer + ". " + (r.confidence * 100.0).round().to_int().to_string() + "% confidence. Route to " + lane_of(r.suggested).label }, fn(_v : view::View) -> Unit { confirm(r) }, fn(v : view::View, b : headless::Button) -> Unit {
+                  // (no ground of its own: it sits in the lane's corner; hover lifts the suggestion's words)
+                  let _ = v.alpha(view::Live::By(fn() -> Double { if b.hovered() { 0.8 } else { 1.0 } }))
+                  arc_parts::press_scale(v, fn() -> Bool { true })
+                  body_of(v)
+                  arc_parts::focus_outline(v, fn() -> Bool { b.focus_shown() }, fn() -> Double { 6.0 })
+                })
+              } else {
+                let _ = row.says(view::Live::Is(Some(view::said(view::Role::Text, label=r.ticket.subject + ", from " + r.ticket.customer + (if r.assignee != "" { ", assigned to " + r.assignee } else { "" })))))
+                body_of(row)
+              }
+            })
+          })
+        }
+      })
+    })
+  })
+}
+
+/// A label chip: an icon and its words on the muted ground, fading in `delay` ms after the labels arrive.
+fn tr_chip(parent : view::View, g : String, w : String, xs : Double, delay : Int) -> Unit {
+  let _ = parent.box(fn(c : view::View) -> Unit {
+    let way = arc_parts::fades_in(c, ms=160.0 + delay.to_double())
+    let _ = c.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(24.0))).padding(view::Live::Is((8.0, 0.0, 8.0, 0.0))).radius(view::Live::Is(8.0)).ground(view::Live::By(fn() -> Int64 { pal(c).surface_muted })).alpha(view::Live::By(way))
+    let _ = glyph(c, g, 13.0, fn() -> Int64 { pal(c).text_secondary })
+    let _ = words(c, fn() -> String { w }, xs, fn() -> Int64 { pal(c).text_secondary })
+  })
+}
+
+/// `<TicketRouter classify={fn(t, reply) { reply.done(ArcTicketLabel::new("bug", confidence=0.9)) }} />`
+pub fn TicketRouter(
+  parent : view::View,
+  tickets? : Array[ArcTicket],
+  lanes~ : Array[ArcLane] = ticket_lanes(),
+  initial_routed? : Array[ArcRoutedTicket],
+  classify? : (ArcTicket, ArcClassifyReply) -> Unit,
+  route? : (ArcTicket, ArcTicketLabel) -> String,
+  review_threshold~ : Double = 0.7,
+  loop_tickets? : Bool,
+  into paused~ : view::Live[Bool] = .Is(false),
+  paused_by? : () -> Bool,
+  default_paused~ : Bool = false,
+  on_paused_change~ : (Bool) -> Unit = fn(_p : Bool) -> Unit { () },
+  on_route~ : (ArcRoutedTicket) -> Unit = fn(_r : ArcRoutedTicket) -> Unit { () },
+  on_review~ : (ArcRoutedTicket, String) -> Unit = fn(_r : ArcRoutedTicket, _l : String) -> Unit { () },
+  on_error~ : (ArcTicket, String) -> Unit = fn(_t : ArcTicket, _e : String) -> Unit { () },
+  max_visible~ : Int = 3,
+  speed~ : Double = 1.0,
+  title~ : String = "Ticket routing",
+  model_name~ : String = "Model",
+  model_mark~ : String = "mark",
+  mark_ink~ : Int64 = 0L,
+  loc~ : String = "",
+) -> view::View {
+  // (controlled only when a getter is given; a plain `paused` value starts it there)
+  let controlled : Option[() -> Bool] = match paused_by {
+    Some(f) => Some(f)
+    None => None
+  }
+  let start_paused = default_paused || (match paused { view::Live::Is(p) => p; _ => false })
+  ticket_router_node(
+    parent,
+    tickets?=tickets,
+    lanes=lanes,
+    initial_routed?=initial_routed,
+    classify?=classify,
+    route?=route,
+    review_threshold=review_threshold,
+    loop_tickets?=loop_tickets,
+    paused?=controlled,
+    default_paused=start_paused,
+    on_paused_change=on_paused_change,
+    on_route=on_route,
+    on_review=on_review,
+    on_error=on_error,
+    max_visible=max_visible,
+    speed=speed,
+    title=title,
+    model_name=model_name,
+    model_mark=model_mark,
+    mark_ink=mark_ink,
+    loc=loc,
+  )
+}
