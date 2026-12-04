@@ -1,38 +1,50 @@
-// Dot grid: a field of dots that bulge away from the pointer like a lens and ripple out from every press. The lens
-// peaks a third of the way out and fades to nothing at its rim; it trails the pointer on a spring and fades in and
-// out as the pointer comes and goes. Ripples travel at about 620 pt a second and fade over 1.5 s, up to six at once.
-// Dots under the lens and in a ripple grow and take the active colour; the field fades toward its edges. Content
-// placed inside sits over the field and keeps its presses. The field is decoration: no semantics, no focus. Only a
-// running ripple reads the clock (the lens moves on its own springs). Reduced motion: dots never move, the lens only
-// tints the dots near the pointer, presses do not ripple.
+// Dot grid: a field of dots that bulge away from the pointer like a lens and ripple out from every press. Every dot
+// rides a damped spring of its own toward where the lens and the ripples would put it, so a fast pointer leaves a
+// jelly wake that wobbles and settles instead of snapping. The lens peaks a third of the way out and fades to nothing
+// at its rim; it trails the pointer a little and fades in and out as the pointer comes and goes. Ripples travel at
+// about 620 pt a second and fade over 1.5 s, up to six at once. Dots under the lens and in a ripple grow and take the
+// active colour (their heat eased in and out); the field fades toward its edges. Content placed inside sits over the
+// field and keeps its presses. The field is decoration: no semantics, no focus. The dots are stepped frame by frame
+// only while something moves (`SimClock`): once the pointer rests and every dot has settled, no clock is read and the
+// tree goes idle. Reduced motion: dots never move, the lens only tints the dots near the pointer, presses do not
+// ripple.
 
 import "arc_parts"
 import "arc_tokens"
-import "motion"
 import "paint"
 import "signals"
 import "ui"
 import "view"
 
 /// How far the lens pushes a dot `d` points from its centre (radius `r`, peak `strength`): rising to its peak a third
-/// of the way out, nothing at the rim.
+/// of the way out (6.75 u (1 - u)²), nothing at the middle or the rim.
 pub fn lens_push(d : Double, r : Double, strength : Double) -> Double {
   if d >= r || r <= 0.0 {
     return 0.0
   }
   let u = d / r
-  let f = if u < 1.0 / 3.0 { smooth01(u * 3.0) } else { smooth01((1.0 - u) * 1.5) }
-  strength * f
+  6.75 * u * (1.0 - u) * (1.0 - u) * strength
 }
 
-/// How far a ripple `t` ms old pushes a dot `d` points from where it started.
+/// How far a ripple `t` ms old pushes a dot `d` points from where it started: a band 46 points wide travelling 620
+/// points a second, fading over 1.5 s.
 pub fn ripple_push(d : Double, t : Double) -> Double {
   if t < 0.0 || t > 1500.0 {
     return 0.0
   }
-  let front = 620.0 * t / 1000.0
-  let x = (d - front) / 16.0
-  9.0 * (-x * x).exp() * (1.0 - t / 1500.0)
+  let c = (d - 0.62 * t) / 46.0
+  if c < -2.2 || c > 2.2 {
+    return 0.0
+  }
+  let fade = 1.0 - t / 1500.0
+  11.0 * (-c * c).exp() * fade * fade
+}
+
+/// One frame's step `f` (in 60 fps frames) of a dot's spring along one axis from `x` going `v` toward `to`: its place
+/// and speed after (stiffness 0.16 a frame², 26 % of its speed lost each frame).
+pub fn dot_spring(x : Double, v : Double, to : Double, f : Double) -> (Double, Double) {
+  let nv = (v + (to - x) * 0.16 * f) * 0.74.pow(f)
+  (x + nv * f, nv)
 }
 
 /// A dot grid in `parent`.
@@ -49,13 +61,24 @@ pub fn dot_grid_node(
   children~ : (view::View) -> Unit = fn(_v : view::View) -> Unit { () },
   loc~ : String = "",
 ) -> view::View {
-  let lx = motion::NodeWay::new(-1000.0)
-  let ly = motion::NodeWay::new(-1000.0)
-  let lens = motion::NodeWay::new(0.0)
+  let sim = SimClock::new()
+  // the pointer (where the lens goes, and whether it is in), the lens (trailing it) and how strongly it is felt
+  let tx = ui::ref_new(-1000.0)
+  let ty = ui::ref_new(-1000.0)
+  let inside = ui::ref_new(false)
+  let lx = ui::ref_new(-1000.0)
+  let ly = ui::ref_new(-1000.0)
+  let power = ui::ref_new(0.0)
+  // ripples: where and when (on the frame clock)
   let ripples : signals::Ref[Array[(Double, Double, Double)]] = ui::ref_new([])
-  let rippling = signals::signal(false)
+  // each dot's place off its home, its speed and its heat
+  let ox : signals::Ref[FixedArray[Double]] = ui::ref_new(FixedArray::make(0, 0.0))
+  let oy : signals::Ref[FixedArray[Double]] = ui::ref_new(FixedArray::make(0, 0.0))
+  let vx : signals::Ref[FixedArray[Double]] = ui::ref_new(FixedArray::make(0, 0.0))
+  let vy : signals::Ref[FixedArray[Double]] = ui::ref_new(FixedArray::make(0, 0.0))
+  let heat : signals::Ref[FixedArray[Double]] = ui::ref_new(FixedArray::make(0, 0.0))
   parent.box(loc=loc, fn(field : view::View) -> Unit {
-    let m_now = fn() -> arc_tokens::ArcMotion { arc_parts::tokens_now(field).motion }
+    let reduced_now = fn() -> Bool { arc_parts::tokens_now(field).motion.reduced }
     let _ = field.fill().min_height(view::Live::Is(Some(120.0)))
     let _ = field.box(fn(dots : view::View) -> Unit {
       let _ = dots
@@ -79,38 +102,113 @@ pub fn dot_grid_node(
         }
         let cols = (w / gap).floor().to_int()
         let rows = (h / gap).floor().to_int()
+        let n = arc_parts::imax(cols, 0) * arc_parts::imax(rows, 0)
         let x0 = (w - (cols - 1).to_double() * gap) * 0.5
         let y0 = (h - (rows - 1).to_double() * gap) * 0.5
-        let px = lx.shown(dots)
-        let py = ly.shown(dots)
-        let k = arc_parts::clamp01(lens.shown(dots))
-        let now = if rippling.get() { clock_ms(dots) } else { 0.0 }
-        let live = if rippling.get() { ripples.v } else { [] }
+        if ox.v.length() != n {
+          ox.v = FixedArray::make(n, 0.0)
+          oy.v = FixedArray::make(n, 0.0)
+          vx.v = FixedArray::make(n, 0.0)
+          vy.v = FixedArray::make(n, 0.0)
+          heat.v = FixedArray::make(n, 0.0)
+        }
+        // One step of every spring since the frame before (only while awake). Reduced motion steps nothing and
+        // reads no clock, but still follows the pointer's moves (the kick) so the tint stays under it.
+        let dt = if reduced {
+          let _ = sim.kick.get()
+          sim.rest()
+          0.0
+        } else {
+          sim.tick(dots)
+        }
+        if dt > 0.0 {
+          let f = dt / (1000.0 / 60.0)
+          let now = sim.now()
+          let a = 1.0 - 0.72.pow(f)
+          lx.v = lx.v + (tx.v - lx.v) * a
+          ly.v = ly.v + (ty.v - ly.v) * a
+          let want = if inside.v { 1.0 } else { 0.0 }
+          power.v = power.v + (want - power.v) * (1.0 - 0.88.pow(f))
+          if (want - power.v).abs() < 0.002 {
+            power.v = want
+          }
+          ripples.v = kept(ripples.v, fn(r : (Double, Double, Double)) -> Bool { now - r.2 < 1500.0 })
+          let mut moving = (power.v > 0.0 && power.v < 1.0) || (power.v > 0.0 && ((tx.v - lx.v).abs() > 0.05 || (ty.v - ly.v).abs() > 0.05))
+          let warm = 1.0 - 0.75.pow(f)
+          for r in 0..<rows {
+            for c in 0..<cols {
+              let k = r * cols + c
+              let x = x0 + c.to_double() * gap
+              let y = y0 + r.to_double() * gap
+              let mut fx = 0.0
+              let mut fy = 0.0
+              let mut hh = 0.0
+              if power.v > 0.0 {
+                let dx = x - lx.v
+                let dy = y - ly.v
+                let d = (dx * dx + dy * dy).sqrt()
+                if d < radius && d > 0.001 {
+                  let push = lens_push(d, radius, strength) * power.v
+                  fx = fx + dx / d * push
+                  fy = fy + dy / d * push
+                  let u = 1.0 - d / radius
+                  hh = arc_parts::dmax(hh, u * u * power.v)
+                }
+              }
+              for rp in ripples.v {
+                let (rx, ry, rt) = rp
+                let ex = x - rx
+                let ey = y - ry
+                let rd = (ex * ex + ey * ey).sqrt()
+                let push = ripple_push(rd, now - rt)
+                if push > 0.0 && rd > 0.001 {
+                  fx = fx + ex / rd * push
+                  fy = fy + ey / rd * push
+                  hh = arc_parts::dmax(hh, 0.9 * push / 11.0)
+                }
+              }
+              let (nx, nvx) = dot_spring(ox.v[k], vx.v[k], fx, f)
+              let (ny, nvy) = dot_spring(oy.v[k], vy.v[k], fy, f)
+              ox.v[k] = nx
+              oy.v[k] = ny
+              vx.v[k] = nvx
+              vy.v[k] = nvy
+              heat.v[k] = heat.v[k] + (hh - heat.v[k]) * warm
+              if !moving && (nvx.abs() > 0.01 || nvy.abs() > 0.01 || (fx - nx).abs() > 0.05 || (fy - ny).abs() > 0.05 || (hh - heat.v[k]).abs() > 0.01) {
+                moving = true
+              }
+            }
+          }
+          if !moving && ripples.v.length() == 0 {
+            // every dot where its spring puts it: to rest, exactly, and no clock read from the next frame
+            for k in 0..<n {
+              vx.v[k] = 0.0
+              vy.v[k] = 0.0
+            }
+            sim.rest()
+          }
+        }
         let out : Array[paint::Rect] = []
         for r in 0..<rows {
           for c in 0..<cols {
+            let k = r * cols + c
             let x = x0 + c.to_double() * gap
             let y = y0 + r.to_double() * gap
-            let dx = x - px
-            let dy = y - py
-            let d = (dx * dx + dy * dy).sqrt()
-            let push = lens_push(d, radius, strength) * k
-            let mut ox = if d > 0.001 && !reduced { dx / d * push } else { 0.0 }
-            let mut oy = if d > 0.001 && !reduced { dy / d * push } else { 0.0 }
-            let mut heat = if d < radius { (1.0 - d / radius) * k } else { 0.0 }
-            for rp in live {
-              let (rx, ry, rt) = rp
-              let ex = x - rx
-              let ey = y - ry
-              let rd = (ex * ex + ey * ey).sqrt()
-              let a = ripple_push(rd, now - rt)
-              if a > 0.01 && rd > 0.001 {
-                ox = ox + ex / rd * a
-                oy = oy + ey / rd * a
-                heat = heat + a / 9.0
+            let hh = if reduced {
+              // (reduced: the lens only tints, straight from the pointer)
+              if inside.v {
+                let dx = x - tx.v
+                let dy = y - ty.v
+                let d = (dx * dx + dy * dy).sqrt()
+                let u = arc_parts::clamp01(1.0 - d / radius)
+                u * u
+              } else {
+                0.0
               }
+            } else {
+              arc_parts::clamp01(heat.v[k])
             }
-            let hh = arc_parts::clamp01(heat)
+            let (px, py) = if reduced { (0.0, 0.0) } else { (ox.v[k], oy.v[k]) }
             let edge = if fade {
               let fx = arc_parts::dmin(x, w - x) / arc_parts::dmax(w * 0.22, 1.0)
               let fy = arc_parts::dmin(y, h - y) / arc_parts::dmax(h * 0.22, 1.0)
@@ -120,73 +218,60 @@ pub fn dot_grid_node(
             }
             let rr = dot_size * (1.0 + 0.9 * hh)
             let ink = arc_tokens::faded(tint(rest, hh, hot), (0.25 + 0.75 * edge) * (0.75 + 0.25 * hh))
-            out.push(paint::rect(x + ox - rr, y + oy - rr, rr * 2.0, rr * 2.0, color=ink, corners=(rr, rr, rr, rr)))
+            out.push(paint::rect(x + px - rr, y + py - rr, rr * 2.0, rr * 2.0, color=ink, corners=(rr, rr, rr, rr)))
           }
         }
         out
       }))
     })
-    // The lens follows the pointer (trailing on its spring) and fades in and out with it.
-    let follow = fn(x : Double, y : Double, jump : Bool) -> Unit {
-      let m = m_now()
-      if jump || m.reduced {
-        lx.put(x)
-        ly.put(y)
-      } else {
-        lx.go(field, x, motion::spring(ratio=0.8, stiffness=240.0))
-        ly.go(field, y, motion::spring(ratio=0.8, stiffness=240.0))
+    // The pointer: the lens follows it (put there at once as it comes in, so it never sweeps in from afar).
+    let point = fn(x : Double, y : Double) -> Unit {
+      if !inside.v {
+        lx.v = x
+        ly.v = y
       }
+      tx.v = x
+      ty.v = y
+      inside.v = true
+      sim.wake()
+    }
+    let leave = fn() -> Unit {
+      inside.v = false
+      sim.wake()
     }
     let _ = field.on_pointer_moved(fn() -> Unit {
       match field.pointer_here() {
-        Some((x, y)) => {
-          let fresh = lens.target() <= 0.0
-          follow(x, y, fresh)
-          if fresh {
-            lens.go(field, 1.0, motion::tween(220.0, ease=ui::Ease::Out))
-          }
-        }
+        Some((x, y)) => point(x, y)
         None => ()
       }
     })
     field.reacts(fn() -> Bool { field.pointed_in() }, fn(p : Bool) -> Unit {
       if !p {
-        lens.go(field, 0.0, motion::tween(300.0, ease=ui::Ease::Out))
+        leave()
       }
     }, at_start=false)
     // Presses ripple (touch: the lens shows while the finger is down).
     let _ = field.on_drag(fn(d : view::Drag) -> Unit {
       match d.kind {
         .Down => {
-          follow(d.x, d.y, lens.target() <= 0.0)
-          lens.go(field, 1.0, motion::tween(160.0, ease=ui::Ease::Out))
-          if ripple && !m_now().reduced {
-            let now = d.at
-            let alive = kept(ripples.v, fn(r : (Double, Double, Double)) -> Bool { now - r.2 < 1500.0 })
+          point(d.x, d.y)
+          if ripple && !reduced_now() {
+            let live = ripples.v
             // at most six at once: the oldest gives way
-            let live : Array[(Double, Double, Double)] = []
-            for k in 0..<alive.length() {
-              if alive.length() - k <= 5 {
-                live.push(alive[k])
+            let keep : Array[(Double, Double, Double)] = []
+            for k in 0..<live.length() {
+              if live.length() - k <= 5 {
+                keep.push(live[k])
               }
             }
-            live.push((d.x, d.y, now))
-            ripples.v = live
-            rippling.set(true)
-            let _ = field.at_moment(now + 1520.0, fn() -> Unit {
-              let t = field.cause_at()
-              ripples.v = kept(ripples.v, fn(r : (Double, Double, Double)) -> Bool { t - r.2 < 1500.0 })
-              if ripples.v.length() == 0 {
-                rippling.set(false)
-              }
-            })
+            keep.push((d.x, d.y, d.at))
+            ripples.v = keep
           }
         }
-        .Moved => follow(d.x, d.y, false)
-        _ => {
-          if !field.pointed_in() {
-            lens.go(field, 0.0, motion::tween(300.0, ease=ui::Ease::Out))
-          }
+        .Moved => point(d.x, d.y)
+        _ =>
+        if !field.pointed_in() {
+          leave()
         }
       }
     })
