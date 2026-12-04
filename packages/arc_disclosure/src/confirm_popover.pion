@@ -1,0 +1,735 @@
+// ConfirmPopover: a destructive button that asks in place. Pressing it grows the button itself, as one surface, into a
+// small floating card (a non-modal alert dialog named by its title, described by the consequence): its width, height
+// and corner radius spring to the card on the morph spring and back on the smooth one, the edge nearest the button
+// still and the content pinned to it, so the card is revealed in place. The button face fades out as the card's
+// content fades up. An optional phrase must be typed first (case and outer spaces ignored): Confirm fills in the tone
+// colour as the typed prefix matches, and a wrong submit shakes the card. Confirm is also the progress bar: Cancel
+// folds away while it widens, then it fills with the reported progress (a soft sweep where none is reported), its
+// label inverting exactly at the fill edge. Success folds the card back into the button with a check and the success
+// label, then rest; failure keeps it open, shakes once and shows the error with Try again. Escape and a press outside
+// cancel; focus moves into the card (the phrase field, else Cancel) and back to the button once it has folded.
+// Reduced motion makes the size changes instant (only faces crossfade) with no shake.
+
+import "arc_actions"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+/// Where a confirm popover is.
+#derive(Eq)
+pub enum ArcConfirmPhase {
+  Idle
+  Confirming
+  Working
+  Success
+  Error
+}
+
+/// What `on_confirm` is handed: report progress (0..1), then settle once with `resolve` or `reject(message)`. Calls
+/// after the popover has moved on do nothing.
+pub struct ArcConfirmTask {
+  progress : (Double) -> Unit
+  settle : (Bool, String) -> Unit
+}
+
+/// The action has done `share` (0..1) of its work.
+pub fn ArcConfirmTask::set_progress(self : ArcConfirmTask, share : Double) -> Unit {
+  (self.progress)(share)
+}
+
+/// The action succeeded.
+pub fn ArcConfirmTask::resolve(self : ArcConfirmTask) -> Unit {
+  (self.settle)(true, "")
+}
+
+/// The action failed with `message` (shown under the error title).
+pub fn ArcConfirmTask::reject(self : ArcConfirmTask, message : String) -> Unit {
+  (self.settle)(false, message)
+}
+
+/// Which way the card grows.
+#derive(Eq)
+pub enum ArcGrow {
+  Auto
+  Down
+  Up
+}
+
+let cp_h : Double = 40.0
+
+let cp_pad : Double = 16.0
+
+// The open card's corner, and the concentric corner of the buttons in it.
+let cp_card_r : Double = 22.0
+
+/// Whether `typed` matches `phrase` (case and outer spaces ignored), and how much of it matches as a prefix (0..1).
+pub fn phrase_match(typed : String, phrase : String) -> (Bool, Double) {
+  let a = lower_ascii(trim_spaces(typed))
+  let b = lower_ascii(trim_spaces(phrase))
+  if b.length() == 0 {
+    return (true, 1.0)
+  }
+  let mut n = 0
+  while n < a.length() && n < b.length() && a.code_unit_at(n) == b.code_unit_at(n) {
+    n = n + 1
+  }
+  let prefix = if n == a.length() { n.to_double() / b.length().to_double() } else { 0.0 }
+  (a == b, prefix)
+}
+
+/// A confirm popover in `parent`: its trigger called `label`, its card asking `title`.
+pub fn confirm_popover_node(
+  parent : view::View,
+  label : () -> String,
+  title : () -> String,
+  description? : () -> String,
+  icon? : String,
+  confirm_text? : String,
+  confirm_label~ : String = "Delete",
+  cancel_label~ : String = "Cancel",
+  pending_label~ : String = "Deleting",
+  success_label~ : String = "Deleted",
+  error_title~ : String = "That didn't work",
+  retry_label~ : String = "Try again",
+  tone~ : arc_actions::ArcTone = arc_actions::ArcTone::Danger,
+  on_confirm~ : (ArcConfirmTask) -> Unit = fn(t : ArcConfirmTask) -> Unit { t.resolve() },
+  on_cancel~ : () -> Unit = fn() -> Unit { () },
+  on_done~ : () -> Unit = fn() -> Unit { () },
+  on_error~ : (String) -> Unit = fn(_m : String) -> Unit { () },
+  on_phase_change~ : (ArcConfirmPhase) -> Unit = fn(_p : ArcConfirmPhase) -> Unit { () },
+  open_by? : () -> Bool,
+  default_open~ : Bool = false,
+  on_open_change~ : (Bool) -> Unit = fn(_o : Bool) -> Unit { () },
+  align~ : ArcAlign = ArcAlign::Start,
+  side~ : ArcGrow = Auto,
+  width~ : Double = 320.0,
+  result_duration~ : Double = 1600.0,
+  disabled~ : () -> Bool = fn() -> Bool { false },
+  loc~ : String = "",
+) -> view::View {
+  let phase = signals::signal(if default_open { ArcConfirmPhase::Confirming } else { ArcConfirmPhase::Idle })
+  let progress = signals::signal(-1.0)
+  let error_msg = signals::signal("")
+  let typed = signals::signal("")
+  let field = ui::Field::new()
+  let epoch = ui::ref_new(0)
+  let timer : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+  let focus_seen = ui::ref_new(false)
+  let go = fn(p : ArcConfirmPhase) -> Unit {
+    let was = phase.untracked()
+    if was != p {
+      phase.set(p)
+      on_phase_change(p)
+      let open_now = p == Confirming || p == Working || p == Error
+      let open_was = was == Confirming || was == Working || was == Error
+      if open_now != open_was {
+        on_open_change(open_now)
+      }
+    }
+  }
+  let matched = fn() -> (Bool, Double) {
+    match confirm_text {
+      Some(ph) => phrase_match(typed.get(), ph)
+      None => (true, 1.0)
+    }
+  }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let _ = root.shrink(view::Live::Is(0.0))
+    let trigger_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+    let shake = motion::NodeWay::new(1.0)
+    let do_shake = fn() -> Unit {
+      if !now_tokens(root).motion.reduced {
+        shake.put(0.0)
+        shake.go(root, 1.0, motion::tween(420.0, ease=ui::Ease::Linear))
+      }
+    }
+    let open_card = fn() -> Unit {
+      if disabled() {
+        return
+      }
+      (timer.v)()
+      typed.set("")
+      field.set("")
+      error_msg.set("")
+      progress.set(-1.0)
+      go(Confirming)
+    }
+    let to_rest = fn(cancelled : Bool) -> Unit {
+      epoch.v = epoch.v + 1
+      (timer.v)()
+      go(Idle)
+      if cancelled {
+        on_cancel()
+      }
+    }
+    let run = fn() -> Unit {
+      let (ok, _) = signals::untracked(matched)
+      if !ok {
+        do_shake()
+        return
+      }
+      epoch.v = epoch.v + 1
+      let at = epoch.v
+      progress.set(-1.0)
+      error_msg.set("")
+      go(Working)
+      let used = ui::ref_new(false)
+      on_confirm(ArcConfirmTask::{
+        progress: fn(x : Double) -> Unit {
+          if epoch.v == at && !used.v {
+            progress.set(clamp01(x))
+          }
+        },
+        settle: fn(ok2 : Bool, msg : String) -> Unit {
+          if epoch.v == at && !used.v {
+            used.v = true
+            if ok2 {
+              progress.set(1.0)
+              go(Success)
+              timer.v = root.at_moment(root.cause_at() + result_duration, fn() -> Unit {
+                go(Idle)
+                on_done()
+              })
+            } else {
+              error_msg.set(msg)
+              go(Error)
+              do_shake()
+              on_error(msg)
+            }
+          }
+        },
+      })
+    }
+    match open_by {
+      Some(f) =>
+      root.reacts(
+        f,
+        fn(o : Bool) -> Unit {
+          let p = phase.untracked()
+          if o && p == Idle {
+            open_card()
+          } else if !o && (p == Confirming || p == Error) {
+            to_rest(false)
+          }
+        },
+        at_start=true,
+      )
+      None => ()
+    }
+    let _ = root.owns(fn() -> Unit {
+      epoch.v = epoch.v + 1
+      (timer.v)()
+    })
+    let is_open = fn() -> Bool {
+      let p = phase.get()
+      p == Confirming || p == Working || p == Error
+    }
+    let face_w = fn() -> Double {
+      let ts = arc_tokens::tokens(root).scale.text_field
+      let i = match icon {
+        Some(_) => 24.0
+        None => 0.0
+      }
+      cp_pad * 2.0 + i + dmax(tw(label(), ts), tw(success_label, ts) + 24.0 - i)
+    }
+    let ink = fn() -> Int64 {
+      let p = arc_tokens::tokens(root).palette
+      if disabled() {
+        p.text_muted
+      } else {
+        match tone {
+          Danger => p.danger
+          Neutral => p.foreground
+        }
+      }
+    }
+    // The trigger: kept in place, invisible while the card covers it; it takes the focus back once the card folded.
+    let trig = headless::button(
+      root,
+      label,
+      fn(b : view::View) -> Unit {
+        focus_seen.v = b.focus_shown()
+        open_card()
+      },
+      fn(b : view::View, hb : headless::Button) -> Unit {
+        let r = fn() -> Double { dmin(arc_tokens::tokens(b).scale.radius_control, cp_h * 0.5) }
+        arc_actions::press_scale(b, fn() -> Bool { !disabled() })
+        let hidden = follows(b, fn() -> Bool { phase.get() != Idle }, fn(_m : arc_tokens::ArcMotion) -> motion::Spec {
+          motion::tween(100.0, ease=ui::Ease::Out)
+        })
+        let _ = b
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(8.0))
+        .padding(view::Live::Is((cp_pad, 0.0, cp_pad, 0.0)))
+        .height(view::Live::Is(Some(cp_h)))
+        .width(view::Live::By(fn() -> Option[Double] { Some(face_w()) }))
+        .shrink(view::Live::Is(0.0))
+        .radius(view::Live::By(r))
+        .ground(view::Live::By(fn() -> Int64 {
+          let p = arc_tokens::tokens(b).palette
+          if hb.hovered() && !disabled() { p.surface_muted } else { p.surface_raised }
+        }))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(b).palette.border) }))
+        .alpha(view::Live::By(fn() -> Double { 1.0 - hidden() }))
+        .says(view::Live::By(fn() -> Option[view::Said] {
+          Some(view::said(view::Role::Button, label=label(), expanded=is_open()))
+        }))
+        match icon {
+          Some(name) => { let _ = arc_icon(b, name, 16.0, ink) }
+          None => ()
+        }
+        let _ = label_text(b, label, now_tokens(b).scale.text_field, ink)
+        arc_actions::focus_outline(b, fn() -> Bool { hb.focus_shown() && phase.get() == Idle }, r)
+        // Back at rest: the focus returns here once the card has folded into it.
+        b.reacts(
+          fn() -> Bool { phase.get() == Idle },
+          fn(idle : Bool) -> Unit {
+            if idle && signals::untracked(fn() -> Bool { has_focus_in(root) || root.tree.focused_now().0 is None }) {
+              let seen = focus_seen.v
+              let _ = b.at_moment(b.cause_at() + 220.0, fn() -> Unit {
+                if signals::untracked(fn() -> Bool { phase.get() == Idle }) {
+                  let _ = b.ask_focus(visible=seen)
+                }
+              })
+            }
+          },
+          at_start=false,
+        )
+      },
+      disabled=disabled,
+    )
+    trigger_ref.v = Some(trig)
+    // The surface: shown from the moment it opens until it has folded back.
+    let k_way = motion::NodeWay::new(0.0)
+    root.reacts(
+      fn() -> Bool { phase.get() == Confirming || phase.get() == Working || phase.get() == Error },
+      fn(o : Bool) -> Unit {
+        let m = now_tokens(root).motion
+        if m.reduced {
+          k_way.put(if o { 1.0 } else { 0.0 })
+        } else {
+          k_way.go(root, if o { 1.0 } else { 0.0 }, if o { m.morph } else { m.smooth })
+        }
+      },
+      at_start=true,
+    )
+    if default_open {
+      k_way.put(1.0)
+    }
+    let k = fn() -> Double { k_way.shown(root) }
+    let mounted = fn() -> Bool { is_open() || phase.get() == Success || k() > 0.002 }
+    // Outside presses (on neither the button nor the card) cancel the question.
+    let card_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+    root.reacts(
+      fn() -> Int { root.window_downs() },
+      fn(_n : Int) -> Unit {
+        let p = phase.untracked()
+        let inside = signals::untracked(fn() -> Bool {
+          root.pointer_within() ||
+          (match card_ref.v {
+            Some(c) => c.alive() && c.pointer_within()
+            None => false
+          })
+        })
+        if (p == Confirming || p == Error) && !inside {
+          to_rest(true)
+        }
+      },
+      at_start=false,
+    )
+    // Hosted at the root (nothing made after the button covers the card), reading the button's tokens.
+    let tie = top_host(root).show_scoped(mounted, fn(slot : view::View) -> Unit {
+      carry_tokens(slot, root)
+      let card_w = fn() -> Double { dmax(face_w(), dmin(width, slot.window_w() - 32.0)) }
+      // How tall the open card is, worked out from what it says (so its height can spring from the button's).
+      let card_h = fn() -> Double {
+        let sc = arc_tokens::tokens(slot).scale
+        let inner = card_w() - cp_pad * 2.0
+        let words_h = fn(s : String, size : Double, weight : Int) -> Double {
+          if s == "" { 0.0 } else { ui::host_words_measure(s, view::WordsLook::of(size, weight=weight, line=size * 1.45, wrap=true), inner, 1.0).1 }
+        }
+        let err = phase.get() == Error
+        let head = words_h(if err { error_title } else { title() }, sc.text_base, 500)
+        let desc = if err {
+          let m = error_msg.get()
+          if m == "" { "Nothing was changed." } else { m }
+        } else {
+          match description {
+            Some(f) => f()
+            None => ""
+          }
+        }
+        let dh = words_h(desc, sc.text_sm, 400)
+        let texts = head + (if dh > 0.0 { 3.0 + dh } else { 0.0 })
+        let phrase = match confirm_text {
+          Some(ph) => 12.0 + words_h("Type \"\{ph}\" to confirm", sc.text_xs, 500) + 6.0 + 40.0
+          None => 0.0
+        }
+        // (4 pt of slack for rounding between this measure and the laid-out lines; the button row sits at the foot)
+        cp_pad * 2.0 + texts + phrase + 14.0 + 40.0 + 4.0
+      }
+      let _ = slot.float_beside(
+        trigger_ref.v,
+        side=match side {
+          Up => view::Side::Top
+          _ => view::Side::Bottom
+        },
+        along=along_of(align),
+        offset=-cp_h,
+        padding=16.0,
+      )
+      let _ = headless::dialog(
+        slot,
+        title,
+        is_open,
+        fn() -> Unit { to_rest(true) },
+        fn(card : view::View, _d : headless::Dialog) -> Unit {
+          card_ref.v = Some(card)
+          let r = fn() -> Double {
+            let t = arc_tokens::tokens(card).scale
+            let r0 = dmin(t.radius_control, cp_h * 0.5)
+            r0 + (cp_card_r - r0) * clamp01(k())
+          }
+          let _ = card
+          .width(view::Live::By(fn() -> Option[Double] { Some(face_w() + (card_w() - face_w()) * k()) }))
+          .height(view::Live::By(fn() -> Option[Double] { Some(cp_h + (card_h() - cp_h) * k()) }))
+          .radius(view::Live::By(r))
+          .clips(view::Live::Is(true))
+          .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(card).palette.surface_raised }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(card).palette.border) }))
+          .shadow_outside(view::Live::Is(true))
+          .shadow(view::Live::By(fn() -> (Double, Double, Int64) {
+            let a = clamp01(k())
+            if arc_tokens::tokens(card).dark() { (24.0, 10.0, fade_ink(0x00000099L, a)) } else { (24.0, 10.0, fade_ink(0x1018282EL, a)) }
+          }))
+          .offset(view::Live::By(fn() -> (Double, Double) {
+            let s = shake.shown(card)
+            if s >= 1.0 { (0.0, 0.0) } else { ((s * tau * 3.0).sin() * 7.0 * (1.0 - s), 0.0) }
+          }))
+          .on_key(fn(kk : view::Key) -> Bool {
+            if kk.code == ui::key_escape {
+              let p = phase.untracked()
+              if p == Confirming || p == Error {
+                focus_seen.v = true
+                to_rest(true)
+                return true
+              }
+            }
+            false
+          })
+          // The success face: the button's shape with a check and the success label.
+          let _ = card.show(fn() -> Bool { phase.get() == Success }, fn(face : view::View) -> Unit {
+            let shown = arc_actions::fades_in(face, ms=160.0)
+            let _ = face
+            .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(8.0))
+            .height(view::Live::Is(Some(cp_h)))
+            .padding(view::Live::Is((cp_pad, 0.0, cp_pad, 0.0)))
+            .alpha(view::Live::By(shown))
+            .says(view::Live::Is(Some(view::said(view::Role::Status, label=success_label))))
+            let stroke = arc_actions::stroke_drawn(face, arc_actions::fades_in(face, ms=260.0))
+            let _ = arc_actions::check_mark(face, 16.0, fn() -> Int64 { arc_tokens::tokens(face).palette.success }, stroke)
+            let _ = label_text(face, fn() -> String { success_label }, now_tokens(face).scale.text_field, fn() -> Int64 {
+              arc_tokens::tokens(face).palette.foreground
+            })
+          })
+          let content_k = fn() -> Double { if phase.get() == Success { 0.0 } else { clamp01((k() - 0.15) / 0.5) } }
+          let _ = card.box(fn(body : view::View) -> Unit {
+            let _ = body
+            .shrink(view::Live::Is(0.0))
+            .width(view::Live::By(fn() -> Option[Double] { Some(card_w()) }))
+            // As tall as the open card, its buttons kept at its foot (16 pt from both edges whatever the words).
+            .height(view::Live::By(fn() -> Option[Double] { Some(card_h()) }))
+            .padding(view::Live::Is((cp_pad, cp_pad, cp_pad, cp_pad)))
+            .gap(view::Live::Is(14.0))
+            .alpha(view::Live::By(content_k))
+            .offset(view::Live::By(fn() -> (Double, Double) {
+              if arc_tokens::tokens(body).motion.reduced { (0.0, 0.0) } else { (0.0, 6.0 * (1.0 - content_k())) }
+            }))
+            let _ = body.box(fn(texts : view::View) -> Unit {
+              let _ = texts.gap(view::Live::Is(3.0)).fills_across(view::Live::Is(true))
+              let _ = body_text(texts, fn() -> String { if phase.get() == Error { error_title } else { title() } }, now_tokens(texts).scale.text_base, fn() -> Int64 {
+                arc_tokens::tokens(texts).palette.foreground
+              }, weight=500)
+              let desc = fn() -> String {
+                if phase.get() == Error {
+                  let m = error_msg.get()
+                  if m == "" { "Nothing was changed." } else { m }
+                } else {
+                  match description {
+                    Some(f) => f()
+                    None => ""
+                  }
+                }
+              }
+              let _ = texts.show(fn() -> Bool { desc() != "" }, fn(d : view::View) -> Unit {
+                let _ = body_text(d, desc, now_tokens(d).scale.text_sm, fn() -> Int64 {
+                  let p = arc_tokens::tokens(d).palette
+                  if phase.get() == Error { p.danger } else { p.text_secondary }
+                })
+              })
+            })
+            match confirm_text {
+              Some(ph) => {
+                let _ = body.box(fn(group : view::View) -> Unit {
+                  let _ = group.gap(view::Live::Is(6.0)).fills_across(view::Live::Is(true))
+                  let _ = body_text(group, fn() -> String { "Type \"\{ph}\" to confirm" }, now_tokens(group).scale.text_xs, fn() -> Int64 {
+                    arc_tokens::tokens(group).palette.text_secondary
+                  }, weight=500)
+                  let (_, ed) = arc_field(
+                    group,
+                    field,
+                    label="Type \{ph} to confirm",
+                    placeholder=ph,
+                    invalid=fn() -> Bool { typed.get() != "" && signals::untracked(matched).1 <= 0.0 && !matched().0 },
+                    edited=fn(s : String) -> Unit { typed.set(s) },
+                    submitted=fn(_s : String) -> Unit { run() },
+                  )
+                  if phase.untracked() == Confirming {
+                    let seen = focus_seen.v
+                    let _ = ed.at_moment(ed.cause_at(), fn() -> Unit { let _ = ed.ask_focus(visible=seen) })
+                  }
+                })
+              }
+              None => ()
+            }
+            let _ = body.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).margin(view::Live::Is((0.0, -14.0, 0.0, 0.0))) })
+            // Cancel and Confirm: Cancel folds away while Confirm widens to the whole row as the action runs.
+            let _ = body.box(fn(row : view::View) -> Unit {
+              let fold = follows(row, fn() -> Bool { phase.get() == Working }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.smooth })
+              let _ = row.row(view::Live::Is(true)).gap(view::Live::By(fn() -> Double { 8.0 * (1.0 - clamp01(fold())) })).fills_across(view::Live::Is(true))
+              let _ = row.box(fn(cslot : view::View) -> Unit {
+                let _ = cslot
+                .grow(view::Live::By(fn() -> Double { 1.0 - fold() }))
+                .basis(view::Live::Is(Some(0.0)))
+                .shrink(view::Live::Is(1.0))
+                .min_width(view::Live::Is(Some(0.0)))
+                .clips(view::Live::By(fn() -> Bool { fold() > 0.0 }))
+                .laid_nowhere(view::Live::By(fn() -> Bool { fold() >= 0.999 }))
+                .alpha(view::Live::By(fn() -> Double { 1.0 - fold() }))
+                let c = card_button(cslot, fn() -> String { cancel_label }, fn() -> Unit {
+                  focus_seen.v = true
+                  to_rest(true)
+                }, fn() -> Double { 0.0 }, tone, false)
+                if confirm_text is None && phase.untracked() == Confirming {
+                  let seen = focus_seen.v
+                  let _ = c.at_moment(c.cause_at(), fn() -> Unit { let _ = c.ask_focus(visible=seen) })
+                }
+              })
+              let _ = row.box(fn(fslot : view::View) -> Unit {
+                let _ = fslot.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                let target_fill = fn() -> Double {
+                  match phase.get() {
+                    Working => {
+                      let p = progress.get()
+                      if p < 0.0 { 0.0 } else { p }
+                    }
+                    Success => 1.0
+                    _ => matched().1
+                  }
+                }
+                let fill = springs(fslot, target_fill, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+                let sweeping = fn() -> Bool { phase.get() == Working && progress.get() < 0.0 }
+                let word = fn() -> String {
+                  match phase.get() {
+                    Working => {
+                      let p = progress.get()
+                      if p < 0.0 { pending_label } else { "\{pending_label} \{(p * 100.0).round().to_int()}%" }
+                    }
+                    Error => retry_label
+                    _ => confirm_label
+                  }
+                }
+                let b = card_button(fslot, word, fn() -> Unit {
+                  if phase.untracked() == Confirming || phase.untracked() == Error {
+                    run()
+                  }
+                }, fill, tone, true, sweeping=sweeping, locked=fn() -> Bool { !matched().0 })
+                if phase.untracked() == Error {
+                  let _ = b.at_moment(b.cause_at(), fn() -> Unit { let _ = b.ask_focus(visible=true) })
+                }
+              })
+            })
+          })
+        },
+        kind=headless::DialogKind::AlertDialog,
+        description?=description,
+        modal=false,
+        close_on_outside=false,
+        return_focus=trig,
+      )
+    }, leave=0.0)
+    tie(trig)
+  })
+}
+
+/// A full-width 36 pt button in the card. `fill` (0..1) paints the tone from its start; `toned`: the confirm button
+/// (its quiet ground the tone's subtle tint, its label inverting where the fill covers it); `sweeping`: a soft band
+/// sweeps across while no progress is known; `locked`: it stays reachable but says it is disabled.
+fn card_button(
+  parent : view::View,
+  label : () -> String,
+  on_press : () -> Unit,
+  fill : () -> Double,
+  tone : arc_actions::ArcTone,
+  toned : Bool,
+  sweeping~ : () -> Bool = fn() -> Bool { false },
+  locked~ : () -> Bool = fn() -> Bool { false },
+) -> view::View {
+  // A locked press still reaches `on_press` (the card shakes: the phrase does not match yet).
+  headless::button(parent, label, fn(_b : view::View) -> Unit { on_press() }, fn(b : view::View, hb : headless::Button) -> Unit {
+    let h = 40.0
+    // Concentric with the card round it (its corner less the card's padding).
+    let r = fn() -> Double { cp_card_r - cp_pad }
+    let tone_ground = fn() -> Int64 { arc_actions::tone_fill(arc_tokens::tokens(b).palette, tone) }
+    let tone_ink = fn() -> Int64 { arc_actions::tone_ink(arc_tokens::tokens(b).palette, tone) }
+    let quiet_ink = fn() -> Int64 {
+      let p = arc_tokens::tokens(b).palette
+      if toned { tone_ground() } else { p.foreground }
+    }
+    arc_actions::press_scale(b, fn() -> Bool { true })
+    let _ = b
+    .center()
+    .fills_across(view::Live::Is(true))
+    .height(view::Live::Is(Some(h)))
+    .radius(view::Live::By(r))
+    .ground(view::Live::By(fn() -> Int64 {
+      let p = arc_tokens::tokens(b).palette
+      if toned {
+        ui::blend(p.surface_raised, tone_ground(), if hb.hovered() { 0.18 } else { 0.12 })
+      } else if hb.hovered() {
+        p.border_subtle
+      } else {
+        p.surface_muted
+      }
+    }))
+    .says(view::Live::By(fn() -> Option[view::Said] {
+      Some(view::said(view::Role::Button, label=label(), description=if locked() { "Disabled until the phrase matches" } else { "" }))
+    }))
+    let ts = now_tokens(b).scale.text_sm
+    let _ = b.box(fn(t : view::View) -> Unit {
+      let _ = t
+      .words(view::Live::By(label), look=arc_actions::label_look(ts, weight=500))
+      .ink(view::Live::By(quiet_ink))
+      .shrink(view::Live::Is(0.0))
+      // (wholly under the fill: only its inverted copy shows)
+      .alpha(view::Live::By(fn() -> Double { if toned && fill() >= 0.999 { 0.0 } else { 1.0 } }))
+    })
+    if toned {
+      // The fill and a second copy of the label in the fill's ink, clipped to the fill: the text inverts at its edge.
+      let _ = b.box(fn(body : view::View) -> Unit {
+        let _ = body.over(view::Live::Is(true)).radius(view::Live::By(r)).clips(view::Live::Is(true)).points(view::Live::Is(false))
+        let _ = body.by_room(fn(inner : view::View, room : view::Room) -> Unit {
+          let _ = inner.fill()
+          let _ = inner.box(fn(f : view::View) -> Unit {
+            let _ = f
+            .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+            .width(view::Live::By(fn() -> Option[Double] { Some(clamp01(fill()) * room.width()) }))
+            .height(view::Live::Is(Some(h)))
+            .ground(view::Live::By(tone_ground))
+            .clips(view::Live::Is(true))
+            let _ = f.box(fn(row : view::View) -> Unit {
+              let _ = row
+              .center()
+              .width(view::Live::By(fn() -> Option[Double] { Some(room.width()) }))
+              .height(view::Live::Is(Some(h)))
+              .shrink(view::Live::Is(0.0))
+              let _ = row.box(fn(t : view::View) -> Unit {
+                let _ = t.words(view::Live::By(label), look=arc_actions::label_look(ts, weight=500)).ink(view::Live::By(tone_ink)).shrink(view::Live::Is(0.0))
+              })
+            })
+          })
+          // A soft band sweeping across while no progress is known (a static tint where motion is reduced).
+          let _ = inner.show(sweeping, fn(sw : view::View) -> Unit {
+            let _ = sw
+            .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+            .width(view::Live::By(fn() -> Option[Double] { Some(room.width() * 0.35) }))
+            .height(view::Live::Is(Some(h)))
+            .ground(view::Live::By(fn() -> Int64 { fade_ink(tone_ground(), 0.55) }))
+            .offset(view::Live::By(fn() -> (Double, Double) {
+              if arc_tokens::tokens(sw).motion.reduced {
+                (room.width() * 0.325, 0.0)
+              } else {
+                let c = sw.cycle(1200.0)
+                ((c * 1.35 - 0.35) * room.width(), 0.0)
+              }
+            }))
+          })
+        })
+      })
+    }
+    arc_actions::focus_outline(b, fn() -> Bool { hb.focus_shown() }, r, inset=true)
+  })
+}
+
+/// `<ConfirmPopover label="Delete" title="Delete Atlas?" description="…" confirm_text="atlas" icon="trash" on_confirm={…} />`
+pub fn ConfirmPopover(
+  parent : view::View,
+  into label~ : view::Live[String] = .Is(""),
+  label_by? : () -> String,
+  into title~ : view::Live[String] = .Is(""),
+  title_by? : () -> String,
+  description? : String,
+  description_by? : () -> String,
+  icon? : String,
+  confirm_text? : String,
+  confirm_label~ : String = "Delete",
+  cancel_label~ : String = "Cancel",
+  pending_label~ : String = "Deleting",
+  success_label~ : String = "Deleted",
+  error_title~ : String = "That didn't work",
+  retry_label~ : String = "Try again",
+  tone~ : arc_actions::ArcTone = .Danger,
+  on_confirm~ : (ArcConfirmTask) -> Unit = fn(t : ArcConfirmTask) -> Unit { t.resolve() },
+  on_cancel~ : () -> Unit = fn() -> Unit { () },
+  on_done~ : () -> Unit = fn() -> Unit { () },
+  on_error~ : (String) -> Unit = fn(_m : String) -> Unit { () },
+  on_phase_change~ : (ArcConfirmPhase) -> Unit = fn(_p : ArcConfirmPhase) -> Unit { () },
+  open? : Bool,
+  open_by? : () -> Bool,
+  default_open~ : Bool = false,
+  on_open_change~ : (Bool) -> Unit = fn(_o : Bool) -> Unit { () },
+  align~ : ArcAlign = .Start,
+  side~ : ArcGrow = .Auto,
+  width~ : Double = 320.0,
+  result_duration~ : Double = 1600.0,
+  into disabled~ : view::Live[Bool] = .Is(false),
+  disabled_by? : () -> Bool,
+  loc~ : String = "",
+) -> view::View {
+  confirm_popover_node(
+    parent,
+    arc_actions::live_getter(label, label_by),
+    arc_actions::live_getter(title, title_by),
+    description?=opt_text(description, description_by),
+    icon?=icon,
+    confirm_text?=confirm_text,
+    confirm_label=confirm_label,
+    cancel_label=cancel_label,
+    pending_label=pending_label,
+    success_label=success_label,
+    error_title=error_title,
+    retry_label=retry_label,
+    tone=tone,
+    on_confirm=on_confirm,
+    on_cancel=on_cancel,
+    on_done=on_done,
+    on_error=on_error,
+    on_phase_change=on_phase_change,
+    open_by?=opt_getter(open, open_by),
+    default_open=default_open,
+    on_open_change=on_open_change,
+    align=align,
+    side=side,
+    width=width,
+    result_duration=result_duration,
+    disabled=arc_actions::live_getter(disabled, disabled_by),
+    loc=loc,
+  )
+}
