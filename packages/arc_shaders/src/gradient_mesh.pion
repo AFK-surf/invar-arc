@@ -1,0 +1,1343 @@
+// Gradient mesh: a mesh gradient editor. Colour points sit on a GPU canvas (one fragment shader: a base colour and one
+// elliptical radial blend per point with a smoothstep falloff, later points on top, film grain over all) and blend into
+// each other. Drag a point to move it, double press the canvas to add one, scroll on a point to change its reach, and
+// recolour the selected point or the base from the inspector. Randomize builds a whole new design that glides into
+// place; the grain slider adds texture; the animate switch lets every point drift on a Lissajous loop with integer
+// frequencies (one loop is 20 s at speed 1, so it repeats without a seam) while breathing its reach. The design
+// exports as CSS drawing the same model. Keys on a point: arrows move it 1 % (Shift 10 %, Alt a quarter), + / - and
+// ] / [ change its reach, Delete removes it (the focus moves to its neighbour), Escape selects the base. Only the drift
+// and the springs read the clock: with the drift off or paused and every spring at rest nothing runs, and with
+// reduced motion the drift is off and every edit lands at once. Without GPU shaders the mesh is drawn as stacked soft
+// discs and Save PNG is disabled.
+
+import "arc_actions"
+import "arc_fx"
+import "arc_parts"
+import "arc_pickers"
+import "arc_tokens"
+import "headless"
+import "hostapi"
+import "icons"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// A colour point: its colour, where it sits (fractions of the canvas from the top left), how far it reaches
+/// (0.15 to 1.2) and an id ("" gives one).
+#derive(Eq)
+pub struct ArcMeshPoint {
+  pub id : String
+  pub color : Int64
+  pub x : Double
+  pub y : Double
+  pub spread : Double
+}
+
+/// A point of `color` at `x`, `y`.
+pub fn mesh_point(color : Int64, x : Double, y : Double, spread~ : Double = 0.6, id~ : String = "") -> ArcMeshPoint {
+  ArcMeshPoint::{ id, color, x, y, spread }
+}
+
+/// A named colour the inspector offers.
+#derive(Eq)
+pub struct ArcMeshSwatch {
+  pub name : String
+  pub color : Int64
+}
+
+/// A swatch called `name`.
+pub fn mesh_swatch(name : String, color : Int64) -> ArcMeshSwatch {
+  ArcMeshSwatch::{ name, color }
+}
+
+/// The nine swatches from Vermillion to Cream.
+pub fn default_mesh_palette() -> Array[ArcMeshSwatch] {
+  [
+    mesh_swatch("Vermillion", 0xFF5F3AFFL),
+    mesh_swatch("Apricot", 0xFFB259FFL),
+    mesh_swatch("Butter", 0xFFE7A3FFL),
+    mesh_swatch("Rose", 0xF59AC0FFL),
+    mesh_swatch("Lilac", 0xA98BFFFFL),
+    mesh_swatch("Iris", 0x5B6CFFFFL),
+    mesh_swatch("Lagoon", 0x3FB6C8FFL),
+    mesh_swatch("Ink", 0x1B2150FFL),
+    mesh_swatch("Cream", 0xF8EFE4FFL),
+  ]
+}
+
+/// Ink, Iris, Vermillion, Apricot and Rose, bottom to top.
+pub fn default_mesh_points() -> Array[ArcMeshPoint] {
+  [
+    mesh_point(0x1B2150FFL, 0.135, 0.881, spread=0.78, id="ink"),
+    mesh_point(0x5B6CFFFFL, 0.9, 0.134, spread=0.72, id="iris"),
+    mesh_point(0xFF5F3AFFL, 0.241, 0.195, spread=0.62, id="vermillion"),
+    mesh_point(0xFFB259FFL, 0.64, 0.658, spread=0.5, id="apricot"),
+    mesh_point(0xF59AC0FFL, 0.971, 0.934, spread=0.46, id="rose"),
+  ]
+}
+
+/// The base colour by default.
+pub let default_mesh_base : Int64 = 0xF8EFE4FFL
+
+/// One saved point: id, name (its swatch's, or its hex), colour, place and reach.
+#derive(Eq)
+pub struct ArcMeshPointValue {
+  pub id : String
+  pub name : String
+  pub color : Int64
+  pub x : Double
+  pub y : Double
+  pub spread : Double
+}
+
+/// The saved design.
+#derive(Eq)
+pub struct ArcGradientMeshValue {
+  pub base : Int64
+  pub grain : Double
+  pub animate : Bool
+  pub points : Array[ArcMeshPointValue]
+}
+
+/// What an export made.
+#derive(Eq)
+pub enum ArcMeshExport {
+  Css
+  Png
+}
+
+/// An editor, or the mesh alone filling its container behind other content.
+#derive(Eq)
+pub enum ArcGradientMeshMode {
+  Editor
+  Background
+}
+
+/// The most points a mesh shader draws.
+pub let mesh_max_points : Int = 8
+
+/// One loop of the drift at speed 1, in ms.
+pub let mesh_loop_ms : Double = 20000.0
+
+/// How far a point at `spread` reaches, as a share of the canvas: where its falloff ends.
+pub fn mesh_reach(spread : Double) -> Double {
+  arc_parts::clampd(spread, 0.15, 1.2)
+}
+
+/// Where the reach ring is drawn, as a share of the reach: the falloff's half-way point.
+pub let mesh_ring_share : Double = 0.52
+
+/// How much of a point's colour shows `d` (a share of the canvas) from it, reach `r`: 1 - smoothstep(0, r, d).
+pub fn mesh_falloff(d : Double, r : Double) -> Double {
+  if r <= 0.0 {
+    return 0.0
+  }
+  let t = arc_parts::clamp01(d / r)
+  1.0 - t * t * (3.0 - 2.0 * t)
+}
+
+/// Where the drift puts a point `seed` at loop share `t` (0..1): an offset in canvas shares and a reach factor. The
+/// frequencies are whole numbers, so share 1 is share 0.
+pub fn mesh_drift(seed : Int, t : Double) -> (Double, Double, Double) {
+  let fx = 1 + seed % 2
+  let fy = 1 + (seed / 2) % 3
+  let px = arc_fx::noise01(seed, 11) * arc_parts::tau
+  let py = arc_fx::noise01(seed, 23) * arc_parts::tau
+  let a = arc_parts::tau * t
+  // (each less its value at share 0: the loop starts where the design was saved)
+  (
+    0.07 * ((a * fx.to_double() + px).sin() - px.sin()),
+    0.06 * ((a * fy.to_double() + py).sin() - py.sin()),
+    1.0 + 0.06 * (a + px * 0.5).sin() - 0.06 * (px * 0.5).sin(),
+  )
+}
+
+/// The CSS of a design: the base plus one elliptical radial gradient per point (last on top), each fading on a
+/// smoothstep falloff; with `animate`, a keyframed drift that loops in `20 s / speed` and stops for reduced motion.
+pub fn mesh_css(value : ArcGradientMeshValue, speed~ : Double = 1.0) -> String {
+  let layers : Array[String] = []
+  let n = value.points.length()
+  for k in 0..<n {
+    let p = value.points[n - 1 - k]
+    let r = mesh_reach(p.spread) * 100.0
+    let c = hex_of(p.color)
+    // smoothstep sampled at quarters: 1, 0.84, 0.5, 0.16, 0
+    layers.push(
+      "radial-gradient(ellipse \{pct(r)} \{pct(r)} at \{pct(p.x * 100.0)} \{pct(p.y * 100.0)}, \{c} 0%, \{c}d6 25%, \{c}80 50%, \{c}29 75%, \{c}00 100%)",
+    )
+  }
+  let mut css = ".mesh {\n  background-color: \{hex_of(value.base)};\n  background-image:\n    " + layers.join(",\n    ") + ";\n"
+  if value.grain > 0.0 {
+    css = css + "  /* grain \{(value.grain * 100.0).round().to_int()}%: an SVG noise layer, overlay */\n"
+  }
+  if value.animate && speed > 0.0 {
+    let secs = mesh_loop_ms / 1000.0 / speed
+    css = css + "  animation: mesh-drift \{secs}s linear infinite;\n}\n@media (prefers-reduced-motion: reduce) {\n  .mesh { animation: none; }\n}\n"
+  } else {
+    css = css + "}\n"
+  }
+  css
+}
+
+fn pct(x : Double) -> String {
+  let v = (x * 10.0).round() / 10.0
+  "\{v}%"
+}
+
+/// The mesh shader: u0 = (base, grain, points, seed), u1 = (pixels a point, 0, 0, 0), u2.. = (x, y, reach, colour).
+pub let mesh_glsl : String =
+#|vec4 invar_frag(vec2 uv) {
+#|  vec4 head = invar_u(0);
+#|  vec3 col = iv_unpack(head.x);
+#|  for (int i = 0; i < 8; i++) {
+#|    if (float(i) < head.z) {
+#|      vec4 p = invar_u(2 + i);
+#|      float d = length(uv - p.xy);
+#|      float a = 1.0 - smoothstep(0.0, max(p.z, 0.0001), d);
+#|      col = mix(col, iv_unpack(p.w), a);
+#|    }
+#|  }
+#|  vec2 px = floor(uv * invar_res / max(invar_u(1).x * 0.5, 1.0));
+#|  float g = iv_hash(px + vec2(head.w, head.w * 0.37)) - 0.5;
+#|  col = clamp(col + vec3(g, g, g) * head.y * 0.16, 0.0, 1.0);
+#|  return vec4(col, 1.0);
+#|}
+#|
+
+/// A point as the editor holds it: springs for where it is, how far it reaches, how much of it has bloomed and how
+/// much of the drift moves it, and its colour blending from the one before.
+struct MeshPt {
+  id : String
+  color : signals::Signal[Int64]
+  mut from : Int64
+  blend : motion::NodeWay
+  x : motion::NodeWay
+  y : motion::NodeWay
+  spread : motion::NodeWay
+  bloom : motion::NodeWay
+  hold : motion::NodeWay
+  seed : Int
+  mut gone : Bool
+}
+
+fn mesh_pt(p : ArcMeshPoint, id : String, seed : Int, bloom~ : Double = 1.0) -> MeshPt {
+  MeshPt::{
+    id,
+    color: signals::signal(p.color),
+    from: p.color,
+    blend: motion::NodeWay::new(1.0),
+    x: motion::NodeWay::new(arc_parts::clamp01(p.x)),
+    y: motion::NodeWay::new(arc_parts::clamp01(p.y)),
+    spread: motion::NodeWay::new(arc_parts::clampd(p.spread, 0.15, 1.2)),
+    bloom: motion::NodeWay::new(bloom),
+    hold: motion::NodeWay::new(1.0),
+    seed,
+    gone: false,
+  }
+}
+
+/// The colour shown now (blending from the one before).
+fn MeshPt::shown_color(self : MeshPt, v : view::View) -> Int64 {
+  let c = self.color.get()
+  let k = arc_parts::clamp01(self.blend.shown(v))
+  if k >= 1.0 { c } else { arc_tokens::mix(c, k, self.from) }
+}
+
+/// The name of `c` in `palette`, or its hex.
+pub fn mesh_colour_name(palette : Array[ArcMeshSwatch], c : Int64) -> String {
+  for s in palette {
+    if (s.color | 0xFFL) == (c | 0xFFL) {
+      return s.name
+    }
+  }
+  hex_of(c)
+}
+
+/// A gradient mesh editor in `parent` (see the head of this file).
+pub fn gradient_mesh_node(
+  parent : view::View,
+  points~ : Array[ArcMeshPoint] = default_mesh_points(),
+  base~ : Int64 = default_mesh_base,
+  palette~ : Array[ArcMeshSwatch] = default_mesh_palette(),
+  grain~ : Double = 0.3,
+  animate~ : Bool = true,
+  speed~ : () -> Double = fn() -> Double { 1.0 },
+  paused~ : () -> Bool = fn() -> Bool { false },
+  max_points~ : Int = 8,
+  accent? : () -> Int64,
+  hint~ : () -> String = fn() -> String { "Drag a point to move it. Double click to add one." },
+  label~ : () -> String = fn() -> String { "Gradient mesh" },
+  on_change~ : (ArcGradientMeshValue) -> Unit = fn(_v : ArcGradientMeshValue) -> Unit { () },
+  on_export~ : (ArcMeshExport, String) -> Unit = fn(_f : ArcMeshExport, _r : String) -> Unit { () },
+  mode~ : ArcGradientMeshMode = ArcGradientMeshMode::Editor,
+  loc~ : String = "",
+) -> view::View {
+  let most = if max_points < 2 { 2 } else if max_points > mesh_max_points { mesh_max_points } else { max_points }
+  // (an empty palette would leave nothing to pick from: the default one stands in)
+  let palette = if palette.length() == 0 { default_mesh_palette() } else { palette }
+  let next_id = ui::ref_new(0)
+  let fresh_id = fn() -> String {
+    next_id.v = next_id.v + 1
+    "p\{next_id.v}"
+  }
+  let pts : signals::Ref[Array[MeshPt]] = ui::ref_new([])
+  for i, p in points {
+    if i < most {
+      pts.v.push(mesh_pt(p, if p.id == "" { fresh_id() } else { p.id }, i))
+    }
+  }
+  // which point the inspector paints ("" the base), and the list's revision (added, removed, reordered)
+  let selected = signals::signal(if pts.v.length() > 2 { pts.v[2].id } else if pts.v.length() > 0 { pts.v[0].id } else { "" })
+  let ver = signals::signal(0)
+  let base_c = signals::signal(base)
+  let base_from = ui::ref_new(base)
+  let base_blend = motion::NodeWay::new(1.0)
+  let grain_v = signals::signal(arc_parts::clamp01(grain))
+  let animate_v = signals::signal(animate)
+  let edited = signals::signal(false)
+  let dragging = signals::signal("")
+  let said = signals::signal("")
+  let custom_open = signals::signal(false)
+  let live = fn() -> Array[MeshPt] {
+    let _ = ver.get()
+    arc_fx::kept(pts.v, fn(p : MeshPt) -> Bool { !p.gone })
+  }
+  let index_of = fn(id : String) -> Int {
+    let all = signals::untracked(live)
+    for i, p in all {
+      if p.id == id {
+        return i
+      }
+    }
+    -1
+  }
+  let value_now = fn() -> ArcGradientMeshValue {
+    let out : Array[ArcMeshPointValue] = []
+    for p in signals::untracked(live) {
+      let c = p.color.untracked()
+      out.push(ArcMeshPointValue::{ id: p.id, name: mesh_colour_name(palette, c), color: c, x: p.x.target(), y: p.y.target(), spread: p.spread.target() })
+    }
+    ArcGradientMeshValue::{ base: base_c.untracked(), grain: grain_v.untracked(), animate: animate_v.untracked(), points: out }
+  }
+  let changed = fn() -> Unit {
+    edited.set(true)
+    on_change(value_now())
+  }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let m_now = fn() -> arc_tokens::ArcMotion { arc_parts::tokens_now(root).motion }
+    let ring_ink = fn() -> Int64 {
+      match accent {
+        Some(f) => f()
+        None => arc_tokens::tokens(root).palette.accent
+      }
+    }
+    let editor = mode == ArcGradientMeshMode::Editor
+    // the drift's clock: ms of drift run so far, counted while it runs (a pause holds it where it is)
+    let drift_amt = motion::NodeWay::new(if animate { 1.0 } else { 0.0 })
+    let drift_base = ui::ref_new(0.0)
+    let drift_from = ui::ref_new(-1.0)
+    let drifting = fn() -> Bool { animate_v.get() && !paused() && speed() > 0.0 && !arc_tokens::tokens(root).motion.reduced }
+    // a new speed while drifting: the drift so far is counted at the old speed, so the loop goes on from where it is
+    let speed_was = ui::ref_new(signals::untracked(speed))
+    root.reacts(speed, fn(sp : Double) -> Unit {
+      if drift_from.v >= 0.0 {
+        let now = root.cause_at()
+        drift_base.v = drift_base.v + (now - drift_from.v) * speed_was.v
+        drift_from.v = now
+      }
+      speed_was.v = sp
+    }, at_start=false)
+    root.reacts(drifting, fn(on : Bool) -> Unit {
+      let now = root.cause_at()
+      if on {
+        drift_from.v = now
+        drift_amt.go(root, 1.0, motion::tween(900.0, ease=ui::Ease::InOut))
+      } else {
+        if drift_from.v >= 0.0 {
+          drift_base.v = drift_base.v + (now - drift_from.v) * speed_was.v
+        }
+        drift_from.v = -1.0
+        if !animate_v.untracked() || m_now().reduced {
+          if m_now().reduced {
+            drift_amt.put(0.0)
+          } else {
+            drift_amt.go(root, 0.0, motion::tween(700.0, ease=ui::Ease::InOut))
+          }
+        }
+      }
+    })
+    // a spring of a point to `to`, said on `on` (the node it moves, so its motion is known there; the root by default)
+    let glide_on = fn(on : view::View, spec : (arc_tokens::ArcMotion) -> motion::Spec, way : motion::NodeWay, to : Double) -> Unit {
+      let m = m_now()
+      if m.reduced {
+        way.put(to)
+      } else {
+        way.go(on, to, spec(m))
+      }
+    }
+    let glide = fn(spec : (arc_tokens::ArcMotion) -> motion::Spec, way : motion::NodeWay, to : Double) -> Unit { glide_on(root, spec, way, to) }
+    let soft = fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.smooth }
+    let blend_to = fn(p : MeshPt, c : Int64) -> Unit {
+      // (the colour shown at this moment, read untracked as set_base reads the base's)
+      let c0 = p.color.untracked()
+      let k = arc_parts::clamp01(p.blend.value_at(root.cause_at()))
+      p.from = if k >= 1.0 { c0 } else { arc_tokens::mix(c0, k, p.from) }
+      p.color.set(c)
+      if m_now().reduced {
+        p.blend.put(1.0)
+      } else {
+        p.blend.put(0.0)
+        p.blend.go(root, 1.0, motion::tween(260.0, ease=ui::Ease::Out))
+      }
+    }
+    let set_base = fn(c : Int64) -> Unit {
+      base_from.v = arc_tokens::mix(base_c.untracked(), arc_parts::clamp01(base_blend.value_at(root.cause_at())), base_from.v)
+      base_c.set(c)
+      if m_now().reduced {
+        base_blend.put(1.0)
+      } else {
+        base_blend.put(0.0)
+        base_blend.go(root, 1.0, motion::tween(260.0, ease=ui::Ease::Out))
+      }
+    }
+    let add_point = fn(x : Double, y : Double, c : Int64) -> Unit {
+      let all = signals::untracked(live)
+      if all.length() >= most {
+        said.set("At most \{most} points")
+        return
+      }
+      let p = mesh_pt(mesh_point(c, x, y, spread=0.5), fresh_id(), next_id.v + 7, bloom=0.0)
+      pts.v.push(p)
+      ver.set(ver.untracked() + 1)
+      glide(fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.morph }, p.bloom, 1.0)
+      selected.set(p.id)
+      said.set("Added \{mesh_colour_name(palette, c)} point")
+      changed()
+    }
+    let remove_point = fn(id : String) -> Unit {
+      let all = signals::untracked(live)
+      if all.length() <= 2 {
+        said.set("A mesh keeps at least two points")
+        return
+      }
+      let i = index_of(id)
+      if i < 0 {
+        return
+      }
+      let p = all[i]
+      p.gone = true
+      ver.set(ver.untracked() + 1)
+      let rest = signals::untracked(live)
+      let next = rest[if i >= rest.length() { rest.length() - 1 } else { i }]
+      selected.set(next.id)
+      said.set("Removed \{mesh_colour_name(palette, p.color.untracked())} point")
+      // shrinks away, then leaves the list
+      glide(fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.smooth }, p.bloom, 0.0)
+      let _ = root.at_moment(root.cause_at() + 600.0, fn() -> Unit { pts.v = arc_fx::kept(pts.v, fn(q : MeshPt) -> Bool { !q.gone }) })
+      changed()
+    }
+    let recolour = fn(c : Int64) -> Unit {
+      let id = selected.untracked()
+      if id == "" {
+        set_base(c)
+        said.set("Base set to \{mesh_colour_name(palette, c)}")
+      } else {
+        let i = index_of(id)
+        if i >= 0 {
+          blend_to(signals::untracked(live)[i], c)
+          said.set("Point \{i + 1} set to \{mesh_colour_name(palette, c)}")
+        }
+      }
+      changed()
+    }
+    let randomize = fn() -> Unit {
+      let salt = (root.cause_at() * 7.0).to_int() + next_id.v * 131
+      let n = 3 + (arc_fx::noise01(salt, 1) * 3.99).floor().to_int()
+      let count = if n > most { most } else { n }
+      let all = signals::untracked(live)
+      // keep as many points as the new design has, add or drop the rest
+      for i in 0..<count {
+        let r = fn(k : Int) -> Double { arc_fx::noise01(salt + i * 17, k) }
+        let c = palette[(r(2) * palette.length().to_double()).floor().to_int() % palette.length()].color
+        if i < all.length() {
+          let p = all[i]
+          blend_to(p, c)
+          glide(soft, p.x, 0.08 + 0.84 * r(3))
+          glide(soft, p.y, 0.08 + 0.84 * r(4))
+          glide(soft, p.spread, 0.4 + 0.5 * r(5))
+        } else {
+          let p = mesh_pt(mesh_point(c, 0.08 + 0.84 * r(3), 0.08 + 0.84 * r(4), spread=0.4 + 0.5 * r(5)), fresh_id(), next_id.v + 7, bloom=0.0)
+          pts.v.push(p)
+          glide(fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.morph }, p.bloom, 1.0)
+        }
+      }
+      for i in count..<all.length() {
+        all[i].gone = true
+        glide(fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.smooth }, all[i].bloom, 0.0)
+      }
+      // the dropped points shrink away, then leave the list
+      if count < all.length() {
+        let _ = root.at_moment(root.cause_at() + 600.0, fn() -> Unit { pts.v = arc_fx::kept(pts.v, fn(q : MeshPt) -> Bool { !q.gone }) })
+      }
+      ver.set(ver.untracked() + 1)
+      set_base(palette[(arc_fx::noise01(salt, 9) * palette.length().to_double()).floor().to_int() % palette.length()].color)
+      grain_v.set((arc_fx::noise01(salt, 10) * 6.0).floor() / 10.0)
+      let first = signals::untracked(live)
+      selected.set(if first.length() > 0 { first[0].id } else { "" })
+      said.set("New design with \{count} points")
+      changed()
+    }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .min_width(view::Live::Is(Some(0.0)))
+    let room = signals::signal(0.0)
+    root.reacts(fn() -> Double { arc_fx::laid(root).0 }, fn(w : Double) -> Unit { room.set(w) }, at_start=true)
+    let narrow = fn() -> Bool { room.get() < 640.0 }
+    if editor {
+      let _ = root
+      .pad_all(8.0)
+      .gap(view::Live::Is(8.0))
+      .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(root).scale.radius_surface }))
+      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(root).palette.surface }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(root).palette.border) }))
+      .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Group, label=label())) }))
+    } else {
+      let _ = root.fill().says(view::Live::Is(None)).points(view::Live::Is(false))
+    }
+    let _ = root.box(fn(stage : view::View) -> Unit {
+      let sw = fn() -> Double { if editor { arc_parts::dmax(room.get() - 18.0, 1.0) } else { room.get() } }
+      let sh = fn() -> Double { if narrow() { sw() } else { sw() * 9.0 / 16.0 } }
+      if editor {
+        let _ = stage
+        .fills_across(view::Live::Is(true))
+        .height(view::Live::By(fn() -> Option[Double] { Some(sh()) }))
+        .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(stage).scale.radius_surface - 8.0 }))
+        .clips(view::Live::Is(true))
+      } else {
+        let _ = stage.fill()
+      }
+      // Everything one frame draws: per point (x, y, reach, packed colour, bloom) at the drift's moment, after the
+      // stage's size. The drift's clock is read only while it runs.
+      let look : signals::Signal[Array[Double]] = signals::signal([])
+      let pass = gpu_pass(mesh_glsl)
+      let canvas = gpu_canvas(stage)
+      let gpu_on = signals::signal(false)
+      // where the drift's loop is as `v` is drawn (0..1; the clock read only while it runs)
+      let loop_at = fn(v : view::View) -> Double {
+        let now = clock_while(v, drifting)
+        let run_ms = if now >= 0.0 && drift_from.v >= 0.0 { drift_base.v + (now - drift_from.v) * speed() } else { drift_base.v }
+        run_ms / mesh_loop_ms - (run_ms / mesh_loop_ms).floor()
+      }
+      // a point as `v` draws it: (x, y, reach, bloom), its drift in
+      let placed = fn(p : MeshPt, v : view::View, t : Double, k : Double) -> (Double, Double, Double, Double) {
+        let (dx, dy, ds) = mesh_drift(p.seed, t)
+        let kk = k * arc_parts::clamp01(p.hold.shown(v))
+        (p.x.shown(v) + dx * kk, p.y.shown(v) + dy * kk, p.spread.shown(v) * (1.0 + (ds - 1.0) * kk), arc_parts::clamp01(p.bloom.shown(v)))
+      }
+      stage.reacts(fn() -> Array[Double] {
+        let (w, h) = arc_fx::laid(stage)
+        let t = loop_at(stage)
+        let k = arc_parts::clamp01(drift_amt.shown(stage))
+        let out : Array[Double] = [w, h, pack_rgb({
+          let bk = arc_parts::clamp01(base_blend.shown(stage))
+          if bk >= 1.0 { base_c.get() } else { arc_tokens::mix(base_c.get(), bk, base_from.v) }
+        }), grain_v.get()]
+        for p in live() {
+          let (x, y, r, b) = placed(p, stage, t, k)
+          out.push(x)
+          out.push(y)
+          out.push(r)
+          out.push(pack_rgb(p.shown_color(stage)))
+          out.push(b)
+        }
+        // points shrinking away still draw till they are gone
+        for p in pts.v {
+          if p.gone {
+            let b = p.bloom.shown(stage)
+            if b > 0.001 {
+              out.push(p.x.shown(stage))
+              out.push(p.y.shown(stage))
+              out.push(p.spread.shown(stage))
+              out.push(pack_rgb(p.shown_color(stage)))
+              out.push(b)
+            }
+          }
+        }
+        out
+      }, fn(f : Array[Double]) -> Unit {
+        look.set(f)
+        if f.length() < 4 || f[0] < 1.0 || f[1] < 1.0 {
+          return
+        }
+        match pass.get(stage) {
+          Some(sh) => {
+            let u : Array[Double] = [f[2], f[3], 0.0, (f[3] * 97.0).floor(), stage.pixel_scale(), 0.0, 0.0, 0.0]
+            let n = (f.length() - 4) / 5
+            let drawn = if n > mesh_max_points { mesh_max_points } else { n }
+            u[2] = drawn.to_double()
+            for i in 0..<drawn {
+              let b = 4 + i * 5
+              u.push(f[b])
+              u.push(f[b + 1])
+              u.push(mesh_reach(f[b + 2]) * f[b + 4])
+              u.push(f[b + 3])
+            }
+            if canvas.draw(sh, f[0], f[1], u) && !gpu_on.untracked() {
+              gpu_on.set(true)
+            }
+          }
+          None => ()
+        }
+      }, at_start=true)
+      // the picture (GPU), or soft discs where no shader runs
+      let _ = stage.box(fn(pic : view::View) -> Unit {
+        let _ = pic.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
+        let _ = canvas.show_in(pic)
+        let _ = pic.shapes(
+          view::Live::By(fn() -> Array[paint::Shape] {
+            if gpu_on.get() {
+              return []
+            }
+            mesh_fallback(look.get())
+          }),
+        )
+        // (the picture alone is the image: the points over it stay controls of their own)
+        if editor {
+          let _ = pic.says(
+            view::Live::By(fn() -> Option[view::Said] {
+              let names : Array[String] = []
+              for p in live() {
+                names.push(mesh_colour_name(palette, p.color.get()))
+              }
+              Some(
+                view::said(
+                  view::Role::Image,
+                  label="Mesh gradient",
+                  description="\{names.join(", ")} on \{mesh_colour_name(palette, base_c.get())}, grain \{(grain_v.get() * 100.0).round().to_int()}%",
+                ),
+              )
+            }),
+          )
+        }
+      })
+      if !editor {
+        return
+      }
+      // the hairline inside the stage's edge
+      let _ = stage.box(fn(ln : view::View) -> Unit {
+        let _ = ln
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+        .points(view::Live::Is(false))
+        .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(ln).scale.radius_surface - 8.0 }))
+        .edge(view::Live::Is((1.0, 0x00000014L)))
+      })
+      // the stage: the picture and its points, a double press adding one
+      let _ = stage.says(view::Live::Is(Some(view::said(view::Role::Group, label="Mesh canvas"))))
+      // a double press adds a point there
+      let _ = stage.on_double_press(fn() -> Unit {
+        match stage.pointer_here() {
+          Some((x, y)) => {
+            let (w, h) = arc_fx::laid(stage)
+            let used : Array[Int64] = []
+            for p in signals::untracked(live) {
+              used.push(p.color.untracked())
+            }
+            let mut c = palette[0].color
+            for s in palette {
+              if !used.contains(s.color) {
+                c = s.color
+                break
+              }
+            }
+            add_point(arc_parts::clamp01(x / arc_parts::dmax(w, 1.0)), arc_parts::clamp01(y / arc_parts::dmax(h, 1.0)), c)
+          }
+          None => ()
+        }
+      })
+      // the selected point's reach, dashed
+      let _ = stage.box(fn(rg : view::View) -> Unit {
+        let _ = rg
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+        .points(view::Live::Is(false))
+        .shapes(
+          view::Live::By(fn() -> Array[paint::Shape] {
+            let f = look.get()
+            let id = selected.get()
+            if id == "" || f.length() < 4 {
+              return []
+            }
+            let all = live()
+            for i, p in all {
+              if p.id == id {
+                let b = 4 + i * 5
+                if b + 4 >= f.length() {
+                  return []
+                }
+                let r = mesh_reach(f[b + 2]) * f[b + 4] * mesh_ring_share
+                return dashed_ellipse(f[b] * f[0], f[b + 1] * f[1], r * f[0], r * f[1], 0xFFFFFFC0L)
+              }
+            }
+            []
+          }),
+        )
+      })
+      // the hint, until the first edit
+      let _ = stage.box(fn(ht : view::View) -> Unit {
+        let shown = arc_parts::eases_to(ht, fn() -> Bool { !edited.get() && hint() != "" }, ms=200.0)
+        let s = arc_parts::tokens_now(ht).scale
+        let _ = ht
+        .over(view::Live::Is(true), edges=(Some(12.0), Some(12.0), None, None))
+        .points(view::Live::Is(false))
+        .padding(view::Live::Is((12.0, 6.0, 12.0, 6.0)))
+        .radius(view::Live::By(fn() -> Double { if narrow() { arc_parts::dmax(arc_tokens::tokens(ht).scale.radius_surface - 20.0, 4.0) } else { arc_tokens::tokens(ht).scale.radius_pill } }))
+        .ground(view::Live::By(fn() -> Int64 {
+          let p = arc_tokens::tokens(ht).palette
+          arc_parts::fade_ink(p.surface, if arc_tokens::tokens(ht).dark() { 0.62 } else { 0.7 })
+        }))
+        .edge(view::Live::By(fn() -> (Double, Int64) {
+          if arc_tokens::tokens(ht).dark() { (1.0, 0xFFFFFF1AL) } else { (1.0, arc_parts::fade_ink(arc_tokens::tokens(ht).palette.foreground, 0.1)) }
+        }))
+        .alpha(view::Live::By(fn() -> Double { shown() }))
+        .offset(view::Live::By(fn() -> (Double, Double) { (0.0, -4.0 * (1.0 - shown())) }))
+        .says(view::Live::Is(None))
+        let _ = ht.box(fn(t : view::View) -> Unit {
+          let _ = t
+          .words(view::Live::By(hint), look=view::WordsLook::of(s.text_xs, line=s.text_xs * 1.5, wrap=false))
+          .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(t).palette.text_secondary }))
+        })
+      })
+      // the handles: one slot per point index, each following only its own slot's point id (one driver reads the list)
+      let slot_ids : Array[signals::Signal[String]] = []
+      for _k in 0..<most {
+        slot_ids.push(signals::signal(""))
+      }
+      stage.reacts(fn() -> Array[String] {
+        let ids : Array[String] = []
+        for p in live() {
+          ids.push(p.id)
+        }
+        ids
+      }, fn(ids : Array[String]) -> Unit {
+        for k in 0..<most {
+          let id = if k < ids.length() { ids[k] } else { "" }
+          if slot_ids[k].untracked() != id {
+            slot_ids[k].set(id)
+          }
+        }
+      }, at_start=true)
+      for slot in 0..<most {
+        let i = slot
+        let _ = stage.show(fn() -> Bool { slot_ids[i].get() != "" }, at_once=true, fn(hd : view::View) -> Unit {
+          let pt = fn() -> Option[MeshPt] {
+            let id = slot_ids[i].get()
+            for p in pts.v {
+              if p.id == id && !p.gone {
+                return Some(p)
+              }
+            }
+            None
+          }
+          let id_now = fn() -> String {
+            match pt() {
+              Some(p) => p.id
+              None => ""
+            }
+          }
+          let is_sel = fn() -> Bool { selected.get() == id_now() && id_now() != "" }
+          let is_drag = fn() -> Bool { dragging.get() == id_now() && id_now() != "" }
+          // (worked out in its own binding from the springs, so it moves as they do, frame by frame)
+          let at = fn() -> (Double, Double, Double) {
+            match pt() {
+              Some(p) => {
+                let (w, h) = arc_fx::laid(stage)
+                let (x, y, _, b) = placed(p, hd, loop_at(hd), arc_parts::clamp01(drift_amt.shown(hd)))
+                (arc_parts::clampd(x * w, 22.0, arc_parts::dmax(w - 22.0, 22.0)), arc_parts::clampd(y * h, 22.0, arc_parts::dmax(h - 22.0, 22.0)), b)
+              }
+              None => (0.0, 0.0, 0.0)
+            }
+          }
+          let grow = arc_parts::springs(hd, fn() -> Double { if is_drag() { 1.32 } else if is_sel() { 1.14 } else { 1.0 } }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+          let _ = hd
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+          .shakes_while(fn(t : Double) -> Bool {
+            match signals::untracked(pt) {
+              Some(p) => p.x.goes_at(t) || p.y.goes_at(t) || p.hold.goes_at(t) || drift_amt.goes_at(t) || drift_from.v >= 0.0
+              None => false
+            }
+          })
+          .size(44.0, 44.0)
+          .center()
+          .offset(view::Live::By(fn() -> (Double, Double) { let (x, y, _) = at(); (x - 22.0, y - 22.0) }))
+          .focusable(view::Live::Is(true), keys=0)
+          .says(
+            view::Live::By(fn() -> Option[view::Said] {
+              match pt() {
+                Some(p) => {
+                  let c = mesh_colour_name(palette, p.color.get())
+                  let x = (p.x.target() * 100.0).round().to_int()
+                  let y = (p.y.target() * 100.0).round().to_int()
+                  let r = (p.spread.target() * 100.0).round().to_int()
+                  Some(
+                    view::said(
+                      view::Role::Button,
+                      label="Point \{i + 1}, \{c}, \{x}% across, \{y}% down, size \{r}%",
+                      description="Draggable point. Arrow keys move it, plus and minus change its size, Delete removes it.",
+                      pressed=is_sel(),
+                    ),
+                  )
+                }
+                None => None
+              }
+            }),
+          )
+          let _ = hd.box(fn(dot : view::View) -> Unit {
+            let _ = dot
+            .size(20.0, 20.0)
+            .points(view::Live::Is(false))
+            .radius(view::Live::Is(10.0))
+            .scale(view::Live::By(fn() -> Double { let (_, _, b) = at(); grow() * b }))
+            .ground(view::Live::By(fn() -> Int64 {
+              match pt() {
+                Some(p) => p.shown_color(dot)
+                None => 0L
+              }
+            }))
+            .shadow_outside(view::Live::Is(true))
+            .shadow(view::Live::By(fn() -> (Double, Double, Int64) { if is_drag() { (4.0, 2.0, 0x00000052L) } else { (4.0, 2.0, 0x00000038L) } }))
+            // the white ring, and the accent ring outside it when selected
+            let _ = dot.box(fn(rw : view::View) -> Unit {
+              let _ = rw
+              .over(view::Live::Is(true), edges=(Some(-2.5), Some(-2.5), Some(-2.5), Some(-2.5)))
+              .radius(view::Live::Is(12.5))
+              .edge(view::Live::Is((2.5, 0xFFFFFFFFL)))
+            })
+            let _ = dot.show(is_sel, fn(ra : view::View) -> Unit {
+              let _ = ra
+              .over(view::Live::Is(true), edges=(Some(-5.0), Some(-5.0), Some(-5.0), Some(-5.0)))
+              .radius(view::Live::Is(15.0))
+              .edge(view::Live::By(fn() -> (Double, Int64) { (2.5, ring_ink()) }))
+            })
+          })
+          arc_parts::focus_outline(hd, fn() -> Bool { hd.focus_shown() }, fn() -> Double { 22.0 }, inset=true)
+          let _ = hd.on_drag(fn(d : view::Drag) -> Unit {
+            match pt() {
+              Some(p) => {
+                let (w, h) = arc_fx::laid(stage)
+                let (ox, oy, _) = signals::untracked(at)
+                let nx = arc_parts::clamp01((ox - 22.0 + d.x) / arc_parts::dmax(w, 1.0))
+                let ny = arc_parts::clamp01((oy - 22.0 + d.y) / arc_parts::dmax(h, 1.0))
+                match d.kind {
+                  .Down => {
+                    selected.set(p.id)
+                    dragging.set(p.id)
+                    glide_on(hd, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy }, p.hold, 0.0)
+                  }
+                  .Moved => {
+                    // (held, it is where the pointer is: nothing is left to catch up once let go)
+                    p.x.put(nx)
+                    p.y.put(ny)
+                  }
+                  _ => {
+                    dragging.set("")
+                    p.hold.go(hd, 1.0, motion::tween(1000.0, ease=ui::Ease::InOut))
+                    said.set("Point \{i + 1} moved to \{(p.x.target() * 100.0).round().to_int()}% across, \{(p.y.target() * 100.0).round().to_int()}% down")
+                    changed()
+                  }
+                }
+              }
+              None => ()
+            }
+          })
+          let _ = hd.on_press(fn() -> Unit { selected.set(id_now()) })
+          let _ = hd.on_wheel(fn(w : view::Wheel) -> Unit {
+            match pt() {
+              Some(p) => {
+                glide(soft, p.spread, arc_parts::clampd(p.spread.target() - w.dy * 0.002, 0.15, 1.2))
+                changed()
+              }
+              None => ()
+            }
+          })
+          let _ = hd.on_key(fn(k : view::Key) -> Bool {
+            if !arc_parts::focus_in(hd) {
+              return false
+            }
+            // (a shortcut with Ctrl or Cmd, zooming with Cmd + / Cmd -, is not the point's)
+            if (k.mods & (ui::mod_ctrl | ui::mod_cmd)) != 0 {
+              return false
+            }
+            let alt = (k.mods & ui::mod_alt) != 0
+            match pt() {
+              Some(p) => {
+                let step = if (k.mods & ui::mod_shift_key) != 0 { 0.1 } else if (k.mods & ui::mod_alt) != 0 { 0.0025 } else { 0.01 }
+                let nudge = fn(way : motion::NodeWay, by : Double) -> Unit {
+                  selected.set(p.id)
+                  glide_on(hd, soft, way, arc_parts::clamp01(way.target() + by))
+                  changed()
+                }
+                let reach = fn(by : Double) -> Unit {
+                  selected.set(p.id)
+                  glide(soft, p.spread, arc_parts::clampd(p.spread.target() + by, 0.15, 1.2))
+                  said.set("Point \{i + 1} size \{(p.spread.target() * 100.0).round().to_int()}%")
+                  changed()
+                }
+                let ch = k.code - 1000
+                if k.code == ui::key_code_left {
+                  nudge(p.x, -step)
+                } else if k.code == ui::key_code_right {
+                  nudge(p.x, step)
+                } else if k.code == ui::key_code_up {
+                  nudge(p.y, -step)
+                } else if k.code == ui::key_code_down {
+                  nudge(p.y, step)
+                } else if alt {
+                  // (Alt only refines the arrows' step)
+                  return false
+                } else if ch == 43 || ch == 61 || ch == 93 {
+                  reach(0.05)
+                } else if ch == 45 || ch == 95 || ch == 91 {
+                  reach(-0.05)
+                } else if k.code == ui::key_code_delete || k.code == ui::key_code_backspace {
+                  remove_point(p.id)
+                } else if k.code == ui::key_escape {
+                  selected.set("")
+                  said.set("Base selected")
+                } else {
+                  return false
+                }
+                true
+              }
+              None => false
+            }
+          })
+          // the removed point's neighbour takes the focus
+          hd.reacts(fn() -> String { selected.get() }, fn(id : String) -> Unit {
+            if id == signals::untracked(id_now) && id != "" && !hd.focused() {
+              for p in pts.v {
+                if p.gone {
+                  // a point just left: its neighbour (this slot now holds the selection) keeps the keyboard there
+                  let _ = hd.ask_focus(visible=true)
+                  break
+                }
+              }
+            }
+          }, at_start=false)
+        })
+      }
+    })
+    if !editor {
+      return
+    }
+    mesh_inspector(root, palette, narrow, selected, live, base_c, recolour, remove_point, custom_open, ring_ink)
+    // grain, animate, and the actions
+    let _ = root.box(fn(ft : view::View) -> Unit {
+      let _ = ft
+      .fills_across(view::Live::Is(true))
+      .padding(view::Live::By(fn() -> (Double, Double, Double, Double) { if narrow() { (8.0, 8.0, 8.0, 8.0) } else { (16.0, 8.0, 12.0, 8.0) } }))
+      .gap(view::Live::Is(12.0))
+      let _ = ft.box(fn(gr : view::View) -> Unit {
+        let _ = gr.fills_across(view::Live::Is(true))
+        let _ = arc_pickers::slider_node(
+          gr,
+          fn() -> String { "Grain" },
+          value=fn() -> Double { (grain_v.get() * 100.0).round() },
+          on_value_change=fn(v : Double) -> Unit {
+            grain_v.set(arc_parts::clamp01(v / 100.0))
+            changed()
+          },
+          min=0.0,
+          max=100.0,
+          step=1.0,
+          large_step=10.0,
+          format=fn(v : Double) -> String { "\{v.round().to_int()}%" },
+        )
+      })
+      let _ = ft.box(fn(an : view::View) -> Unit {
+        let _ = an.fills_across(view::Live::Is(true))
+        let _ = arc_pickers::switch_node(
+          an,
+          label=fn() -> String { "Animate" },
+          checked=fn() -> Bool { animate_v.get() && !arc_tokens::tokens(an).motion.reduced },
+          on_checked_change=fn(b : Bool) -> Unit {
+            animate_v.set(b)
+            said.set(if b { "Drift on" } else { "Drift off" })
+            changed()
+          },
+          disabled=fn() -> Bool { arc_tokens::tokens(an).motion.reduced },
+        )
+      })
+      let _ = ft.box(fn(ac : view::View) -> Unit {
+        let _ = ac.fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0))
+        let pair = fn(make : (view::View, view::View) -> Unit) -> Unit {
+          let _ = ac.box(fn(row : view::View) -> Unit {
+            let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0))
+            let mut a = row
+            let mut b = row
+            let _ = row.box(fn(c : view::View) -> Unit {
+              let _ = c.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+              a = c
+            })
+            let _ = row.box(fn(c : view::View) -> Unit {
+              let _ = c.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+              b = c
+            })
+            make(a, b)
+          })
+        }
+        let copied = signals::signal(false)
+        pair(fn(a : view::View, b : view::View) -> Unit {
+          let _ = wide_button(a, fn() -> String { "Randomize" }, "refresh", randomize, radius=8.0)
+          let _ = wide_button(b, fn() -> String { "Add point" }, "plus", fn() -> Unit {
+            let used : Array[Int64] = []
+            for p in signals::untracked(live) {
+              used.push(p.color.untracked())
+            }
+            let mut c = palette[0].color
+            for s in palette {
+              if !used.contains(s.color) {
+                c = s.color
+                break
+              }
+            }
+            let n = signals::untracked(live).length()
+            add_point(0.3 + 0.4 * arc_fx::noise01(n, 3), 0.3 + 0.4 * arc_fx::noise01(n, 5), c)
+          }, disabled=fn() -> Bool { live().length() >= most }, radius=8.0)
+        })
+        pair(fn(a : view::View, b : view::View) -> Unit {
+          let _ = wide_button(a, fn() -> String { if copied.get() { "Copied" } else { "Copy CSS" } }, "copy", fn() -> Unit {
+            let css = mesh_css(value_now(), speed=signals::untracked(speed))
+            hostapi::clip_set_text(css, "Gradient CSS")
+            copied.set(true)
+            said.set("CSS copied")
+            let _ = ac.at_moment(ac.cause_at() + 1600.0, fn() -> Unit { copied.set(false) })
+            on_export(ArcMeshExport::Css, css)
+          }, radius=8.0)
+          // a PNG needs the picture read back from the GPU, which this canvas does not offer: shown, disabled
+          let _ = wide_button(b, fn() -> String { "Save PNG" }, "download", fn() -> Unit { () }, variant=.Primary, disabled=fn() -> Bool { true }, radius=8.0)
+        })
+      })
+    })
+    arc_fx::status_line(root, fn() -> String { said.get() })
+  })
+}
+
+/// The base and swatch inspector: the base button, the custom colour and remove buttons, and the swatches of the
+/// selected target as a radio group.
+fn mesh_inspector(
+  root : view::View,
+  palette : Array[ArcMeshSwatch],
+  narrow : () -> Bool,
+  selected : signals::Signal[String],
+  live : () -> Array[MeshPt],
+  base_c : signals::Signal[Int64],
+  recolour : (Int64) -> Unit,
+  remove_point : (String) -> Unit,
+  custom_open : signals::Signal[Bool],
+  ring_ink : () -> Int64,
+) -> Unit {
+  let target_colour_now = fn() -> Int64 {
+    let id = selected.get()
+    if id == "" {
+      return base_c.get()
+    }
+    for p in live() {
+      if p.id == id {
+        return p.color.get()
+      }
+    }
+    base_c.get()
+  }
+  let target_name_now = fn() -> String {
+    let id = selected.get()
+    if id == "" {
+      return "the base"
+    }
+    for i, p in live() {
+      if p.id == id {
+        return "point \{i + 1}"
+      }
+    }
+    "the base"
+  }
+  // (followed once here: every swatch reads these, not the list)
+  let target_c = signals::signal(0L)
+  let target_n = signals::signal("")
+  root.reacts(target_colour_now, fn(c : Int64) -> Unit { target_c.set(c) }, at_start=true)
+  root.reacts(target_name_now, fn(n : String) -> Unit { target_n.set(n) }, at_start=true)
+  let target_colour = fn() -> Int64 { target_c.get() }
+  let target_name = fn() -> String { target_n.get() }
+  let _ = root.box(fn(bar : view::View) -> Unit {
+    let _ = bar
+    .fills_across(view::Live::Is(true))
+    .pad_all(4.0)
+    .gap(view::Live::Is(4.0))
+    // (concentric with the round 40 pt buttons 4 pt inside its corners)
+    .radius(view::Live::Is(24.0))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(bar).palette.surface_muted }))
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Toolbar, label="Colors")) }))
+    let _ = bar.box(fn(top : view::View) -> Unit {
+      let _ = top.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      // the base button
+      let _ = headless::button(top, fn() -> String { "Base" }, fn(_v : view::View) -> Unit { selected.set("") }, fn(b : view::View, st : headless::Button) -> Unit {
+        let s = arc_parts::tokens_now(b).scale
+        let on = fn() -> Bool { selected.get() == "" }
+        let _ = b
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(8.0))
+        .height(view::Live::Is(Some(40.0)))
+        .padding(view::Live::Is((11.0, 0.0, 12.0, 0.0)))
+        .radius(view::Live::Is(17.0))
+        .ground(view::Live::By(fn() -> Int64 { if on() { arc_parts::fade_ink(arc_tokens::tokens(b).palette.foreground, 0.08) } else { 0L } }))
+        .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Button, label="Base, \{mesh_colour_name(palette, base_c.get())}", pressed=on())) }))
+        let _ = b.box(fn(d : view::View) -> Unit {
+          let _ = d
+          .size(18.0, 18.0)
+          .radius(view::Live::Is(6.0))
+          .ground(view::Live::By(fn() -> Int64 { base_c.get() }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, if arc_tokens::tokens(d).dark() { 0xFFFFFF29L } else { 0x0000001FL }) }))
+        })
+        let _ = b.box(fn(t : view::View) -> Unit {
+          let _ = t
+          .words(view::Live::Is("Base"), look=view::WordsLook::of(s.text_sm, line=s.text_sm * 1.3, wrap=false))
+          .ink(view::Live::By(fn() -> Int64 { if on() || st.hovered() { arc_tokens::tokens(t).palette.foreground } else { arc_tokens::tokens(t).palette.text_secondary } }))
+        })
+        arc_parts::focus_outline(b, fn() -> Bool { st.focus_shown() }, fn() -> Double { 17.0 })
+      })
+      <ui::Spacer in={top} />
+      mesh_icon_button(top, "palette", fn() -> String { "Custom color for " + target_name() }, fn() -> Unit { custom_open.set(!custom_open.untracked()) }, on=fn() -> Bool { custom_open.get() }, accent=ring_ink)
+      mesh_icon_button(top, "trash", fn() -> String { "Remove " + target_name() }, fn() -> Unit { remove_point(selected.untracked()) }, disabled=fn() -> Bool { selected.get() == "" || live().length() <= 2 })
+    })
+    // the swatches: a radio group named for its target, roving focus
+    let _ = bar.box(fn(row : view::View) -> Unit {
+      // the one swatch Tab stops on: the checked one (where none is, the last one the keys moved to)
+      let checked_at = fn() -> Int {
+        let c = target_colour() | 0xFFL
+        for j, w in palette {
+          if (w.color | 0xFFL) == c {
+            return j
+          }
+        }
+        -1
+      }
+      let at = signals::signal(arc_parts::imax(signals::untracked(checked_at), 0))
+      row.reacts(checked_at, fn(j : Int) -> Unit {
+        if j >= 0 {
+          at.set(j)
+        }
+      }, at_start=false)
+      // (40 pt cells spread across: the first and last ring sit concentric in the bar's corners)
+      let _ = row
+      .row(view::Live::Is(true))
+      .lies_along(view::Live::Is(view::Lies::Between))
+      .fills_across(view::Live::Is(true))
+      .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::RadioGroup, label="Color of " + target_name())) }))
+      for idx, sw in palette {
+        let i = idx
+        let s = sw
+        // a radio: its own node (a headless button would say Button), roving focus (only the checked one in the tab order)
+        let _ = row.box(fn(b : view::View) -> Unit {
+          let on = fn() -> Bool { (target_colour() | 0xFFL) == (s.color | 0xFFL) }
+          let pick = fn() -> Unit {
+            at.set(i)
+            recolour(s.color)
+          }
+          let _ = b
+          .size(40.0, 40.0)
+          .center()
+          .focusable(view::Live::Is(true), keys=0)
+          .tab_stop(view::Live::By(fn() -> Bool { at.get() == i }))
+          .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Radio, label=s.name, selected=on())) }))
+          .on_press(pick)
+          let sc = arc_parts::springs(b, fn() -> Double { if b.pressed() { 0.92 } else if b.pointed_in() { 1.12 } else { 1.0 } }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+          let _ = b.box(fn(f : view::View) -> Unit {
+            let _ = f
+            .size(20.0, 20.0)
+            .radius(view::Live::Is(10.0))
+            .scale(view::Live::By(sc))
+            .ground(view::Live::Is(s.color))
+            .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, if arc_tokens::tokens(f).dark() { 0xFFFFFF29L } else { 0x0000001FL }) }))
+          })
+          let _ = b.show(on, fn(r : view::View) -> Unit {
+            let _ = r
+            .over(view::Live::Is(true))
+            .size(28.0, 28.0)
+            .points(view::Live::Is(false))
+            .offset(view::Live::By(fn() -> (Double, Double) {
+              let (w, h) = arc_fx::laid(b)
+              ((w - 28.0) * 0.5, (h - 28.0) * 0.5)
+            }))
+            .radius(view::Live::Is(14.0))
+            .edge(view::Live::By(fn() -> (Double, Int64) { (2.0, ring_ink()) }))
+          })
+          arc_parts::focus_outline(b, fn() -> Bool { b.focus_shown() }, fn() -> Double { 18.0 }, inset=true)
+          let _ = b.on_key(fn(k : view::Key) -> Bool {
+            if !arc_parts::focus_in(b) || (k.mods & (ui::mod_ctrl | ui::mod_cmd | ui::mod_alt)) != 0 {
+              return false
+            }
+            let n = palette.length()
+            let go = fn(j : Int) -> Bool {
+              let jj = (j + n) % n
+              at.set(jj)
+              recolour(palette[jj].color)
+              let kids = row.kids()
+              if jj < kids.length() {
+                let _ = kids[jj].ask_focus(visible=true)
+              }
+              true
+            }
+            if arc_fx::key_activates(k) {
+              pick()
+              true
+            } else if k.code == ui::key_code_right || k.code == ui::key_code_down {
+              go(i + 1)
+            } else if k.code == ui::key_code_left || k.code == ui::key_code_up {
+              go(i - 1)
+            } else if k.code == ui::key_code_home {
+              go(0)
+            } else if k.code == ui::key_code_end {
+              go(n - 1)
+            } else {
+              false
+            }
+          })
+        })
+      }
+    })
+    // the custom colour: a hex field for the selected target
+    let _ = bar.show(fn() -> Bool { custom_open.get() }, fn(cu : view::View) -> Unit {
+      let _ = cu.fills_across(view::Live::Is(true)).padding(view::Live::Is((8.0, 4.0, 8.0, 8.0)))
+      let _ = arc_pickers::color_picker_node(
+        cu,
+        fn() -> String { "Custom color for " + target_name() },
+        value=fn() -> String { hex_of(target_colour()) },
+        on_value_change=fn(h : String) -> Unit {
+          match colour_of_hex(h) {
+            Some(c) => recolour(c)
+            None => ()
+          }
+        },
+      )
+    })
+  })
+}
+
+/// A round 40 pt icon button of the inspector.
+fn mesh_icon_button(
+  parent : view::View,
+  icon : String,
+  label : () -> String,
+  press : () -> Unit,
+  on~ : () -> Bool = fn() -> Bool { false },
+  disabled~ : () -> Bool = fn() -> Bool { false },
+  accent~ : () -> Int64 = fn() -> Int64 { 0L },
+) -> Unit {
+  let _ = headless::button(parent, label, fn(_v : view::View) -> Unit { press() }, fn(b : view::View, st : headless::Button) -> Unit {
+    let _ = b
+    .size(40.0, 40.0)
+    .center()
+    .radius(view::Live::Is(20.0))
+    .alpha(view::Live::By(fn() -> Double { if disabled() { 0.4 } else { 1.0 } }))
+    .ground(view::Live::By(fn() -> Int64 { if st.hovered() && !disabled() { arc_parts::fade_ink(arc_tokens::tokens(b).palette.foreground, 0.07) } else { 0L } }))
+    let _ = arc_fx::fx_icon(b, icon, 18.0, fn() -> Int64 {
+      let p = arc_tokens::tokens(b).palette
+      if on() { accent() } else if st.hovered() && !disabled() { p.foreground } else { p.text_secondary }
+    })
+    arc_parts::focus_outline(b, fn() -> Bool { st.focus_shown() }, fn() -> Double { 20.0 })
+  }, disabled=disabled)
+}
+
+/// Soft discs standing in for the shader (no GPU here): the base, then each point as stacked discs fading out to
+/// its reach.
+pub fn mesh_fallback(f : Array[Double]) -> Array[paint::Shape] {
+  if f.length() < 4 || f[0] < 1.0 {
+    return []
+  }
+  let w = f[0]
+  let h = f[1]
+  let out : Array[paint::Shape] = [arc_fx::fill_of([0.0, 0.0, w, 0.0, w, h, 0.0, h], unpack_rgb(f[2]))]
+  let n = (f.length() - 4) / 5
+  for i in 0..<n {
+    let b = 4 + i * 5
+    let r = mesh_reach(f[b + 2]) * f[b + 4]
+    let c = unpack_rgb(f[b + 3])
+    for k in 0..<6 {
+      let t = (6 - k).to_double() / 6.0
+      out.push(arc_fx::fill_of(arc_fx::ellipse_pts(f[b] * w, f[b + 1] * h, r * w * t, r * h * t, n=40), arc_parts::fade_ink(c, 0.26)))
+    }
+  }
+  out
+}
+
+/// The colour packed by `pack_rgb`, opaque.
+pub fn unpack_rgb(p : Double) -> Int64 {
+  let v = p.to_int()
+  ((v.to_int64() & 0xFFFFFFL) << 8) | 0xFFL
+}
+
+/// A dashed ellipse (3 on, 5 off) round (`cx`, `cy`).
+pub fn dashed_ellipse(cx : Double, cy : Double, rx : Double, ry : Double, c : Int64) -> Array[paint::Shape] {
+  if rx < 1.0 || ry < 1.0 {
+    return []
+  }
+  let circ = arc_parts::tau * ((rx * rx + ry * ry) * 0.5).sqrt()
+  let dashes = (circ / 8.0).floor().to_int()
+  if dashes < 1 {
+    return []
+  }
+  let outlines : Array[(Array[Double], Bool)] = []
+  for i in 0..<dashes {
+    let a0 = arc_parts::tau * i.to_double() / dashes.to_double()
+    let a1 = a0 + arc_parts::tau * 3.0 / 8.0 / dashes.to_double()
+    outlines.push(([cx + rx * a0.cos(), cy + ry * a0.sin(), cx + rx * ((a0 + a1) * 0.5).cos(), cy + ry * ((a0 + a1) * 0.5).sin(), cx + rx * a1.cos(), cy + ry * a1.sin()], false))
+  }
+  [paint::shape_of(outlines, stroke=c, width=1.0)]
+}
+
+/// `<GradientMesh label="Hero background" on_change={save} />`
+pub fn GradientMesh(
+  parent : view::View,
+  points~ : Array[ArcMeshPoint] = default_mesh_points(),
+  base~ : Int64 = default_mesh_base,
+  palette~ : Array[ArcMeshSwatch] = default_mesh_palette(),
+  grain~ : Double = 0.3,
+  animate~ : Bool = true,
+  into speed~ : view::Live[Double] = .Is(1.0),
+  speed_by? : () -> Double,
+  into paused~ : view::Live[Bool] = .Is(false),
+  paused_by? : () -> Bool,
+  max_points~ : Int = 8,
+  accent? : Int64,
+  into hint~ : view::Live[String] = .Is("Drag a point to move it. Double click to add one."),
+  hint_by? : () -> String,
+  into label~ : view::Live[String] = .Is("Gradient mesh"),
+  label_by? : () -> String,
+  on_change~ : (ArcGradientMeshValue) -> Unit = fn(_v : ArcGradientMeshValue) -> Unit { () },
+  on_export~ : (ArcMeshExport, String) -> Unit = fn(_f : ArcMeshExport, _r : String) -> Unit { () },
+  mode~ : ArcGradientMeshMode = .Editor,
+  loc~ : String = "",
+) -> view::View {
+  gradient_mesh_node(
+    parent,
+    points~,
+    base~,
+    palette~,
+    grain~,
+    animate~,
+    speed=arc_parts::live_getter(speed, speed_by),
+    paused=arc_parts::live_getter(paused, paused_by),
+    max_points~,
+    accent?=match accent {
+      Some(c) => Some(fn() -> Int64 { c })
+      None => None
+    },
+    hint=arc_parts::live_getter(hint, hint_by),
+    label=arc_parts::live_getter(label, label_by),
+    on_change~,
+    on_export~,
+    mode~,
+    loc~,
+  )
+}

@@ -1,0 +1,491 @@
+// Ink fluid: a real time stable fluids simulation behind content. The pointer stirs soft ink tinted with the accent,
+// which settles to neutral as it spreads; left alone, a slow stir keeps it alive (`ambient`, from 1.2 s after the last
+// move). Each frame runs on the GPU in float targets: the velocity field is carried along itself (semi-Lagrangian),
+// pushed by the pointer and given back its small swirls (vorticity confinement); twenty Jacobi passes solve the
+// pressure and its gradient is taken off (no divergence); the ink is carried by the field, fading over a couple of
+// seconds as the accent share hands itself to the neutral one; and one pass draws it, upscaled linearly with a soft
+// light from the ink's gradient, at a capped opacity so text over it keeps its contrast. Faster moves leave more ink.
+// The clock runs only while ink or motion is left, or while the ambient stir is on; with reduced motion one composed
+// still frame is drawn and nothing runs. Without GPU shaders it is the plain background. The canvas is hidden from
+// assistive technology and takes no presses: content inside stays fully interactive.
+
+import "arc_fx"
+import "arc_parts"
+import "arc_tokens"
+import "signals"
+import "ui"
+import "view"
+
+/// How fine the simulation is.
+#derive(Eq)
+pub enum ArcInkQuality {
+  Low
+  Medium
+  High
+}
+
+/// The simulation grid's cells on the short side.
+pub fn ink_grid(q : ArcInkQuality) -> Int {
+  match q {
+    Low => 96
+    Medium => 128
+    High => 192
+  }
+}
+
+/// The ink texture's cells on the short side.
+pub fn ink_texture(q : ArcInkQuality) -> Int {
+  match q {
+    Low => 256
+    Medium => 512
+    High => 640
+  }
+}
+
+/// The Jacobi passes solving the pressure each frame.
+pub let ink_pressure_passes : Int = 20
+
+/// The most the ink covers (alpha), at intensity 1.
+pub let ink_alpha_cap : Double = 0.7
+
+/// How long ink takes to fade to a tenth, in ms.
+pub let ink_fade_ms : Double = 2600.0
+
+/// A grid `short` cells on its short side for a `w` × `h` box: (columns, rows).
+pub fn ink_cells(w : Double, h : Double, short : Int) -> (Int, Int) {
+  if w <= 0.0 || h <= 0.0 {
+    return (1, 1)
+  }
+  if w >= h {
+    ((short.to_double() * w / h).round().to_int(), short)
+  } else {
+    (short, (short.to_double() * h / w).round().to_int())
+  }
+}
+
+/// How much ink is left after `ms` of fading from `amount`.
+pub fn ink_left(amount : Double, ms : Double) -> Double {
+  amount * (-2.302585 * ms / ink_fade_ms).exp()
+}
+
+// Velocity: carried along itself, pushed by the stir, its swirls given back. u0 = (dt s, texel x, texel y, keep),
+// u1 = (stir x, stir y, push x, push y) in canvas shares and cells a second, u2 = (radius², aspect, curl, 0).
+let ink_velocity_glsl : String =
+#|float fl_curl(vec2 p, vec2 t) {
+#|  float r = invar_tex0(p + vec2(t.x, 0.0)).y;
+#|  float l = invar_tex0(p - vec2(t.x, 0.0)).y;
+#|  float b = invar_tex0(p + vec2(0.0, t.y)).x;
+#|  float a = invar_tex0(p - vec2(0.0, t.y)).x;
+#|  return 0.5 * ((r - l) - (b - a));
+#|}
+#|vec4 invar_frag(vec2 uv) {
+#|  vec4 h = invar_u(0);
+#|  vec4 s = invar_u(1);
+#|  vec4 k = invar_u(2);
+#|  vec2 t = h.yz;
+#|  vec4 here = invar_tex0(uv);
+#|  vec2 back = uv - h.x * here.xy * t;
+#|  vec2 v = invar_tex0(back).xy * h.w;
+#|  float c = fl_curl(uv, t);
+#|  float cl = abs(fl_curl(uv - vec2(t.x, 0.0), t));
+#|  float cr = abs(fl_curl(uv + vec2(t.x, 0.0), t));
+#|  float ca = abs(fl_curl(uv - vec2(0.0, t.y), t));
+#|  float cb = abs(fl_curl(uv + vec2(0.0, t.y), t));
+#|  vec2 n = vec2(cr - cl, cb - ca);
+#|  n = n / (length(n) + 0.0001);
+#|  v = v + h.x * k.z * c * vec2(n.y, -n.x);
+#|  vec2 d = (uv - s.xy) * vec2(k.y, 1.0);
+#|  v = v + s.zw * exp(-dot(d, d) / max(k.x, 0.000001));
+#|  vec2 edge = min(uv, 1.0 - uv) / t;
+#|  float wall = clamp(min(edge.x, edge.y) - 0.5, 0.0, 1.0);
+#|  return vec4(v * wall, here.z, 1.0);
+#|}
+#|
+
+// Pressure: one Jacobi pass of the Poisson equation against the field's divergence (velocity kept as it is).
+// u0 = (0, texel x, texel y, 0).
+let ink_pressure_glsl : String =
+#|vec4 invar_frag(vec2 uv) {
+#|  vec2 t = invar_u(0).yz;
+#|  vec4 c = invar_tex0(uv);
+#|  vec4 l = invar_tex0(uv - vec2(t.x, 0.0));
+#|  vec4 r = invar_tex0(uv + vec2(t.x, 0.0));
+#|  vec4 a = invar_tex0(uv - vec2(0.0, t.y));
+#|  vec4 b = invar_tex0(uv + vec2(0.0, t.y));
+#|  float div = 0.5 * ((r.x - l.x) + (b.y - a.y));
+#|  float p = (l.z + r.z + a.z + b.z - div) * 0.25;
+#|  return vec4(c.xy, p, 1.0);
+#|}
+#|
+
+// Projection: the pressure's gradient taken off the field. u0 = (0, texel x, texel y, 0).
+let ink_project_glsl : String =
+#|vec4 invar_frag(vec2 uv) {
+#|  vec2 t = invar_u(0).yz;
+#|  vec4 c = invar_tex0(uv);
+#|  float l = invar_tex0(uv - vec2(t.x, 0.0)).z;
+#|  float r = invar_tex0(uv + vec2(t.x, 0.0)).z;
+#|  float a = invar_tex0(uv - vec2(0.0, t.y)).z;
+#|  float b = invar_tex0(uv + vec2(0.0, t.y)).z;
+#|  return vec4(c.xy - 0.5 * vec2(r - l, b - a), c.z, 1.0);
+#|}
+#|
+
+// Ink: carried by the field (tex1), faded, the accent share (g) handing itself to the neutral (r), and fresh ink
+// where the stir is. u0 = (dt s, grid texel x, grid texel y, keep), u1 = (stir x, stir y, amount, tint),
+// u2 = (radius², aspect, hand over, 0).
+let ink_dye_glsl : String =
+#|vec4 invar_frag(vec2 uv) {
+#|  vec4 h = invar_u(0);
+#|  vec4 s = invar_u(1);
+#|  vec4 k = invar_u(2);
+#|  vec2 v = invar_tex1(uv).xy;
+#|  vec4 d = invar_tex0(uv - h.x * v * h.yz) * h.w;
+#|  float moved = clamp(h.x * k.z, 0.0, 1.0) * d.y;
+#|  float n = d.x + moved;
+#|  float a = d.y - moved;
+#|  vec2 q = (uv - s.xy) * vec2(k.y, 1.0);
+#|  float g = s.z * exp(-dot(q, q) / max(k.x, 0.000001));
+#|  n = n + g * (1.0 - s.w);
+#|  a = a + g * s.w;
+#|  return vec4(min(n, 4.0), min(a, 4.0), 0.0, 1.0);
+#|}
+#|
+
+// The picture: the ink (tex0) upscaled linearly, its colour from the neutral and accent shares, a soft light from its
+// gradient, premultiplied at a capped alpha. u0 = (ink rgb, accent rgb, cap, 0), u1 = (texel x, texel y, light, 0).
+let ink_show_glsl : String =
+#|vec4 invar_frag(vec2 uv) {
+#|  vec4 h = invar_u(0);
+#|  vec4 k = invar_u(1);
+#|  vec4 d = invar_tex0(uv);
+#|  float amt = d.x + d.y;
+#|  float a = h.z * (1.0 - exp(-1.6 * amt));
+#|  float gx = (invar_tex0(uv + vec2(k.x, 0.0)).x + invar_tex0(uv + vec2(k.x, 0.0)).y) - (invar_tex0(uv - vec2(k.x, 0.0)).x + invar_tex0(uv - vec2(k.x, 0.0)).y);
+#|  float gy = (invar_tex0(uv + vec2(0.0, k.y)).x + invar_tex0(uv + vec2(0.0, k.y)).y) - (invar_tex0(uv - vec2(0.0, k.y)).x + invar_tex0(uv - vec2(0.0, k.y)).y);
+#|  float light = clamp((gy - gx) * k.z, -1.0, 1.0);
+#|  vec3 ink = mix(iv_unpack(h.x), iv_unpack(h.y), clamp(d.y / max(amt, 0.0001), 0.0, 1.0));
+#|  ink = clamp(ink + vec3(light, light, light) * 0.18, 0.0, 1.0);
+#|  return vec4(ink * a, a);
+#|}
+#|
+
+// Clear: a new target starts as zeros (a GPU's new texture holds whatever was there).
+let ink_clear_glsl : String =
+#|vec4 invar_frag(vec2 uv) {
+#|  return vec4(0.0, 0.0, 0.0, 0.0);
+#|}
+#|
+
+/// The passes of the simulation.
+struct InkPasses {
+  clear : GpuPass
+  velocity : GpuPass
+  pressure : GpuPass
+  project : GpuPass
+  dye : GpuPass
+  show : GpuPass
+}
+
+fn ink_passes() -> InkPasses {
+  InkPasses::{
+    clear: gpu_pass(ink_clear_glsl),
+    velocity: gpu_pass(ink_velocity_glsl),
+    pressure: gpu_pass(ink_pressure_glsl),
+    project: gpu_pass(ink_project_glsl),
+    dye: gpu_pass(ink_dye_glsl),
+    show: gpu_pass(ink_show_glsl),
+  }
+}
+
+/// The simulation's targets at one size.
+struct InkTargets {
+  cols : Int
+  rows : Int
+  vel : ui::PingPongTarget
+  dye : ui::PingPongTarget
+}
+
+/// An ink fluid behind `children` in `parent` (see the head of this file).
+pub fn ink_fluid_node(
+  parent : view::View,
+  children~ : (view::View) -> Unit = fn(_v : view::View) -> Unit { () },
+  intensity~ : () -> Double = fn() -> Double { 0.5 },
+  tint~ : () -> Double = fn() -> Double { 0.8 },
+  force~ : () -> Double = fn() -> Double { 0.5 },
+  ambient~ : () -> Bool = fn() -> Bool { true },
+  interactive~ : () -> Bool = fn() -> Bool { true },
+  quality~ : () -> ArcInkQuality = fn() -> ArcInkQuality { .Medium },
+  loc~ : String = "",
+) -> view::View {
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let passes = ink_passes()
+    let canvas = gpu_canvas(root, cap=1.5)
+    let sim : signals::Ref[Option[InkTargets]] = ui::ref_new(None)
+    let drop_sim = fn() -> Unit {
+      match sim.v {
+        Some(s) => {
+          s.vel.destroy()
+          s.dye.destroy()
+        }
+        None => ()
+      }
+      sim.v = None
+    }
+    let _ = root.owns(drop_sim)
+    // the stir: where the pointer was, how fast it went, and when it last moved
+    let px = ui::ref_new(-1.0)
+    let py = ui::ref_new(-1.0)
+    let pvx = ui::ref_new(0.0)
+    let pvy = ui::ref_new(0.0)
+    let moved_at = ui::ref_new(-1.0e9)
+    let last_tick = ui::ref_new(-1.0)
+    let ink = ui::ref_new(0.0)
+    let alive = signals::signal(false)
+    // the still frame's look (reduced motion): composed again when its size, colours or intensity change
+    let still_done = ui::ref_new((-1.0, -1.0, 0L, 0L, -1.0))
+    let gpu_ok = signals::signal(true)
+    let reduced = fn() -> Bool { arc_tokens::tokens(root).motion.reduced }
+    let running = fn() -> Bool { gpu_ok.get() && !reduced() && (alive.get() || ambient()) }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    // the canvas under the content: no presses, nothing said
+    let _ = root.box(fn(c : view::View) -> Unit {
+      let _ = c
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      .points(view::Live::Is(false))
+      .says(view::Live::Is(None))
+      let _ = canvas.show_in(c)
+    })
+    let _ = root.box(fn(body : view::View) -> Unit {
+      // (as tall as what it holds, or as the root where the root is given a size)
+      let _ = body.grow(view::Live::Is(1.0)).fills_across(view::Live::Is(true))
+      children(body)
+    })
+    // One step of the simulation `dt` seconds long, with a stir at (sx, sy) pushing (vx, vy) points a second.
+    let step = fn(s : InkTargets, w : Double, h : Double, dt : Double, sx : Double, sy : Double, vx : Double, vy : Double, amount : Double) -> Unit {
+      let tx = 1.0 / s.cols.to_double()
+      let ty = 1.0 / s.rows.to_double()
+      let aspect = w / arc_parts::dmax(h, 1.0)
+      let radius = 0.004 * (0.5 + force())
+      let cells_x = vx / arc_parts::dmax(w, 1.0) * s.cols.to_double()
+      let cells_y = vy / arc_parts::dmax(h, 1.0) * s.rows.to_double()
+      let push = 0.06 + 0.36 * arc_parts::clamp01(force())
+      let keep = (-dt * 0.9).exp()
+      match (passes.velocity.get(root), passes.pressure.get(root), passes.project.get(root), passes.dye.get(root)) {
+        (Some(pv), Some(pp), Some(pj), Some(pd)) => {
+          let _ = s.vel.step(pv, uniforms=[dt, tx, ty, keep, sx, sy, cells_x * push, cells_y * push, radius, aspect, 30.0, 0.0])
+          for _i in 0..<ink_pressure_passes {
+            let _ = s.vel.step(pp, uniforms=[0.0, tx, ty, 0.0])
+          }
+          let _ = s.vel.step(pj, uniforms=[0.0, tx, ty, 0.0])
+          let fade = (-2.302585 * dt * 1000.0 / ink_fade_ms).exp()
+          let _ = s.dye.step(pd, uniforms=[dt, tx, ty, fade, sx, sy, amount, arc_parts::clamp01(tint()), radius * 0.3, aspect, 0.9, 0.0], extra_inputs=[
+            s.vel.texture_id(),
+          ])
+        }
+        _ => gpu_ok.set(false)
+      }
+    }
+    let ensure = fn(w : Double, h : Double) -> Option[InkTargets] {
+      let q = signals::untracked(quality)
+      let (gc, gr) = ink_cells(w, h, ink_grid(q))
+      let (dc, dr) = ink_cells(w, h, ink_texture(q))
+      match sim.v {
+        Some(s) if s.cols == gc && s.rows == gr && s.vel.is_alive() => Some(s)
+        _ => {
+          drop_sim()
+          let s = InkTargets::{ cols: gc, rows: gr, vel: ui::PingPongTarget::new(gc, gr), dye: ui::PingPongTarget::new(dc, dr) }
+          if !s.vel.is_alive() || !s.dye.is_alive() {
+            s.vel.destroy()
+            s.dye.destroy()
+            return None
+          }
+          match passes.clear.get(root) {
+            Some(c) => {
+              for _i in 0..<2 {
+                let _ = s.vel.step(c)
+                let _ = s.dye.step(c)
+              }
+            }
+            None => ()
+          }
+          sim.v = Some(s)
+          Some(s)
+        }
+      }
+    }
+    let show = fn(s : InkTargets, w : Double, h : Double) -> Unit {
+      match passes.show.get(root) {
+        Some(sh) => {
+          let p = arc_parts::tokens_now(root).palette
+          let cap = ink_alpha_cap * arc_parts::clamp01(signals::untracked(intensity))
+          let _ = canvas.draw(sh, w, h, [pack_rgb(p.foreground), pack_rgb(p.accent), cap, 0.0, 1.0 / s.cols.to_double(), 1.0 / s.rows.to_double(), 0.9, 0.0], inputs=[
+            s.dye.texture_id(),
+          ])
+        }
+        None => gpu_ok.set(false)
+      }
+    }
+    // the slow stir while nobody interacts: a point on a slow loop
+    let ambient_at = fn(now : Double, w : Double, h : Double) -> (Double, Double, Double, Double) {
+      let t = now / 1000.0
+      let x = 0.5 + 0.32 * (t * 0.37).sin() + 0.06 * (t * 1.1).sin()
+      let y = 0.5 + 0.26 * (t * 0.53 + 1.3).sin()
+      let vx = (0.32 * 0.37 * (t * 0.37).cos() + 0.06 * 1.1 * (t * 1.1).cos()) * w
+      let vy = 0.26 * 0.53 * (t * 0.53 + 1.3).cos() * h
+      (x, y, vx, vy)
+    }
+    // One composed still frame (reduced motion): a few strokes stirred in and settled, drawn once.
+    let compose_still = fn(w : Double, h : Double) -> Unit {
+      match ensure(w, h) {
+        Some(s) => {
+          for i in 0..<48 {
+            let (x, y, vx, vy) = ambient_at(i.to_double() * 90.0 + 4000.0, w, h)
+            step(s, w, h, 1.0 / 60.0, x, y, vx * 3.0, vy * 3.0, if i < 30 { 0.06 } else { 0.0 })
+          }
+          show(s, w, h)
+        }
+        None => ()
+      }
+    }
+    root.reacts(fn() -> (Double, Double, Double, Int64, Int64, Double) {
+      let (w, h) = arc_fx::laid(root)
+      let _ = quality()
+      // (the still frame follows the theme and intensity; a running one reads them each frame anyway)
+      let (fg, ac, it) = if reduced() {
+        let p = arc_tokens::tokens(root).palette
+        (p.foreground, p.accent, intensity())
+      } else {
+        (0L, 0L, 0.0)
+      }
+      (w, h, clock_while(root, running), fg, ac, it)
+    }, fn(f : (Double, Double, Double, Int64, Int64, Double)) -> Unit {
+      let (w, h, now, fg, ac, it) = f
+      if w < 2.0 || h < 2.0 || !gpu_ok.untracked() {
+        return
+      }
+      if signals::untracked(reduced) {
+        let key = (w, h, fg, ac, it)
+        if still_done.v != key {
+          still_done.v = key
+          compose_still(w, h)
+        }
+        return
+      }
+      if now < 0.0 {
+        last_tick.v = -1.0
+        return
+      }
+      let s = match ensure(w, h) {
+        Some(s) => s
+        None => {
+          gpu_ok.set(false)
+          return
+        }
+      }
+      // (the ambient stir starts 1.2 s after the scene first runs, as after a last move)
+      if moved_at.v < -1.0e8 {
+        moved_at.v = now
+      }
+      let dt = if last_tick.v < 0.0 { 1.0 / 60.0 } else { arc_parts::clampd((now - last_tick.v) / 1000.0, 0.001, 1.0 / 30.0) }
+      last_tick.v = now
+      // the stir this frame: the pointer's, else the ambient one 1.2 s after the last move
+      let mut sx = -10.0
+      let mut sy = -10.0
+      let mut vx = 0.0
+      let mut vy = 0.0
+      let mut amount = 0.0
+      if now - moved_at.v < 120.0 && px.v >= 0.0 {
+        sx = px.v / w
+        sy = py.v / h
+        vx = pvx.v
+        vy = pvy.v
+        let speed = (vx * vx + vy * vy).sqrt()
+        amount = arc_parts::clampd(speed / 1200.0, 0.01, 0.35) * (0.5 + force())
+        pvx.v = pvx.v * 0.6
+        pvy.v = pvy.v * 0.6
+      } else if signals::untracked(ambient) && now - moved_at.v > 1200.0 {
+        let (ax, ay, avx, avy) = ambient_at(now, w, h)
+        sx = ax
+        sy = ay
+        vx = avx * 1.4
+        vy = avy * 1.4
+        amount = 0.03
+      }
+      step(s, w, h, dt, sx, sy, vx, vy, amount)
+      show(s, w, h)
+      ink.v = ink_left(ink.v, dt * 1000.0) + amount
+      // asleep once the ink has faded and the field has calmed (the ambient stir keeps it awake)
+      if ink.v < 0.05 && now - moved_at.v > 3000.0 && alive.untracked() {
+        alive.set(false)
+      }
+    }, at_start=true)
+    let stir = fn(x : Double, y : Double) -> Unit {
+      if !signals::untracked(interactive) {
+        return
+      }
+      let now = root.cause_at()
+      // (a move told twice, as a pointer move and as a drag, counts once)
+      if x == px.v && y == py.v {
+        return
+      }
+      if px.v >= 0.0 && now - moved_at.v < 200.0 {
+        let gap = arc_parts::dmax(now - moved_at.v, 8.0) / 1000.0
+        pvx.v = (x - px.v) / gap
+        pvy.v = (y - py.v) / gap
+      } else {
+        pvx.v = 0.0
+        pvy.v = 0.0
+      }
+      px.v = x
+      py.v = y
+      moved_at.v = now
+      if !alive.untracked() {
+        alive.set(true)
+      }
+    }
+    let _ = root.on_pointer_moved(fn() -> Unit {
+      match root.pointer_here() {
+        Some((x, y)) => stir(x, y)
+        None => ()
+      }
+    })
+    let _ = root.on_drag(fn(d : view::Drag) -> Unit {
+      match d.kind {
+        .Down | .Moved => stir(d.x, d.y)
+        _ => ()
+      }
+    })
+  })
+}
+
+/// `<InkFluid><ui::Text text="Ship interfaces that feel alive" /></InkFluid>`
+pub fn InkFluid(
+  parent : view::View,
+  into intensity~ : view::Live[Double] = .Is(0.5),
+  intensity_by? : () -> Double,
+  into tint~ : view::Live[Double] = .Is(0.8),
+  tint_by? : () -> Double,
+  into force~ : view::Live[Double] = .Is(0.5),
+  force_by? : () -> Double,
+  into ambient~ : view::Live[Bool] = .Is(true),
+  ambient_by? : () -> Bool,
+  into interactive~ : view::Live[Bool] = .Is(true),
+  interactive_by? : () -> Bool,
+  quality~ : ArcInkQuality = .Medium,
+  loc~ : String = "",
+  children~ : (view::View) -> Unit = fn(_v : view::View) -> Unit { () },
+) -> view::View {
+  ink_fluid_node(
+    parent,
+    children~,
+    intensity=arc_parts::live_getter(intensity, intensity_by),
+    tint=arc_parts::live_getter(tint, tint_by),
+    force=arc_parts::live_getter(force, force_by),
+    ambient=arc_parts::live_getter(ambient, ambient_by),
+    interactive=arc_parts::live_getter(interactive, interactive_by),
+    quality=fn() -> ArcInkQuality { quality },
+    loc~,
+  )
+}

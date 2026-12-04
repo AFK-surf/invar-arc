@@ -1,0 +1,471 @@
+// Sand text: a headline made of sand. Grains pour in from the top and pack into the letters bottom first, like jars;
+// the pointer digs through them and throws grains that tumble and pile; at rest the letters heal (missing grains pour
+// back in) while the loose sand outside them drifts away. Changing the text turns the old letters loose, so the old
+// word collapses while the new one pours in. The sand is a falling-sand cellular automaton on the GPU: one cell per
+// grain in a float ping-pong target, stepped on 2 × 2 blocks (Margolus neighbourhoods, alternating offsets, so every
+// move keeps its grain), the letters' shape taken from the words drawn once, faintly, and captured to a texture
+// (`ui::capture_frame_snapshot`). A second pass carries dug grains with the pointer's velocity; a third draws the cells
+// as grains in the text colour (or `palette`), each varied slightly. The real text stays in the tree as a heading for
+// assistive technology; the canvas says nothing. The clock runs only while sand pours, falls or is dug; with reduced
+// motion, or without GPU shaders, the letters are shown formed and digging is off.
+
+import "arc_fx"
+import "arc_parts"
+import "arc_tokens"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+/// How long a pour runs (ms), and how long the sand is stepped after the last thing that moved it.
+pub let sand_pour_ms : Double = 1700.0
+
+pub let sand_settle_ms : Double = 2600.0
+
+// The automaton. tex0 = the cells (r grain, g shade, b loose, a 1), tex1 = the captured words.
+// u0 = (offset, seed, pour chance, drift chance), u1 = (cols, rows, cell px in the capture, collapse),
+// u2 = (box x, y px in the capture, capture w, h px), u3 = (ground, threshold, heal chance, 0): once the pour is done,
+// letter cells the pour could not reach (under an overhang) heal in place.
+let sand_step_glsl : String =
+#|float sd_mask(vec2 c) {
+#|  vec4 u1 = invar_u(1);
+#|  vec4 u2 = invar_u(2);
+#|  if (c.x < 0.0 || c.y < 0.0 || c.x >= u1.x || c.y >= u1.y) {
+#|    return 0.0;
+#|  }
+#|  vec2 px = u2.xy + (c + 0.5) * u1.z;
+#|  vec3 k = invar_tex1(px / u2.zw).rgb;
+#|  vec3 g = iv_unpack(invar_u(3).x);
+#|  vec3 d = abs(k - g);
+#|  return step(invar_u(3).y, max(d.x, max(d.y, d.z)));
+#|}
+#|vec4 sd_cell(vec2 c) {
+#|  vec4 u1 = invar_u(1);
+#|  if (c.x < 0.0 || c.y < 0.0 || c.x >= u1.x || c.y >= u1.y) {
+#|    return vec4(1.0, 0.5, 0.0, 1.0);
+#|  }
+#|  return invar_tex0((c + 0.5) / u1.xy);
+#|}
+#|float sd_may(vec4 g, vec2 from, vec2 to) {
+#|  if (g.z > 0.5) {
+#|    return 1.0;
+#|  }
+#|  return 1.0 - sd_mask(from) * (1.0 - sd_mask(to));
+#|}
+#|vec4 invar_frag(vec2 uv) {
+#|  vec4 u0 = invar_u(0);
+#|  vec4 u1 = invar_u(1);
+#|  vec2 c = floor(uv * u1.xy);
+#|  vec2 b0 = floor((c - u0.x) / 2.0) * 2.0 + u0.x;
+#|  vec2 ia = b0;
+#|  vec2 ib = b0 + vec2(1.0, 0.0);
+#|  vec2 ic = b0 + vec2(0.0, 1.0);
+#|  vec2 id = b0 + vec2(1.0, 1.0);
+#|  vec4 a = sd_cell(ia);
+#|  vec4 b = sd_cell(ib);
+#|  vec4 cc = sd_cell(ic);
+#|  vec4 d = sd_cell(id);
+#|  bool inside = ia.x >= 0.0 && ia.y >= 0.0 && id.x < u1.x && id.y < u1.y;
+#|  if (u1.w > 0.5) {
+#|    a.z = a.x; b.z = b.x; cc.z = cc.x; d.z = d.x;
+#|  }
+#|  if (inside) {
+#|    float rnd = iv_hash(b0 + vec2(u0.y, u0.y * 1.7));
+#|    bool af = a.x > 0.5 && cc.x < 0.5 && sd_may(a, ia, ic) > 0.5;
+#|    bool bf = b.x > 0.5 && d.x < 0.5 && sd_may(b, ib, id) > 0.5;
+#|    if (af) { cc = a; a = vec4(0.0, 0.0, 0.0, 1.0); }
+#|    if (bf) { d = b; b = vec4(0.0, 0.0, 0.0, 1.0); }
+#|    if (!af && !bf) {
+#|      if (rnd < 0.5) {
+#|        if (a.x > 0.5 && cc.x > 0.5 && d.x < 0.5 && b.x < 0.5 && sd_may(a, ia, id) > 0.5) { d = a; a = vec4(0.0, 0.0, 0.0, 1.0); }
+#|        else if (b.x > 0.5 && d.x > 0.5 && cc.x < 0.5 && a.x < 0.5 && sd_may(b, ib, ic) > 0.5) { cc = b; b = vec4(0.0, 0.0, 0.0, 1.0); }
+#|      } else {
+#|        if (b.x > 0.5 && d.x > 0.5 && cc.x < 0.5 && a.x < 0.5 && sd_may(b, ib, ic) > 0.5) { cc = b; b = vec4(0.0, 0.0, 0.0, 1.0); }
+#|        else if (a.x > 0.5 && cc.x > 0.5 && d.x < 0.5 && b.x < 0.5 && sd_may(a, ia, id) > 0.5) { d = a; a = vec4(0.0, 0.0, 0.0, 1.0); }
+#|      }
+#|    }
+#|  }
+#|  vec2 w = c - b0;
+#|  vec4 me = w.y < 0.5 ? (w.x < 0.5 ? a : b) : (w.x < 0.5 ? cc : d);
+#|  float r = iv_hash(c + vec2(u0.y * 3.1, u0.y));
+#|  if (me.x < 0.5 && c.y < 0.5 && u0.z > 0.0) {
+#|    float col = 0.0;
+#|    for (int j = 0; j < 16; j++) {
+#|      col = max(col, sd_mask(vec2(c.x, floor(u1.y * (float(j) + 0.5) / 16.0))));
+#|    }
+#|    if (col > 0.5 && r < u0.z) {
+#|      me = vec4(1.0, iv_hash(c + vec2(u0.y, 7.0)), 0.0, 1.0);
+#|    }
+#|  }
+#|  if (me.x < 0.5 && invar_u(3).z > 0.0 && u1.w < 0.5 && sd_mask(c) > 0.5 && r < invar_u(3).z) {
+#|    me = vec4(1.0, iv_hash(c + vec2(u0.y, 3.0)), 0.0, 1.0);
+#|  }
+#|  if (me.x > 0.5 && sd_mask(c) < 0.5 && r < u0.w) {
+#|    vec4 below = sd_cell(c + vec2(0.0, 1.0));
+#|    if (below.x > 0.5) {
+#|      me = vec4(0.0, 0.0, 0.0, 1.0);
+#|    }
+#|  }
+#|  if (me.x > 0.5 && me.z > 0.5 && sd_mask(c) > 0.5 && u1.w < 0.5) {
+#|    vec4 below = sd_cell(c + vec2(0.0, 1.0));
+#|    if (below.x > 0.5 && below.z < 0.5) {
+#|      me.z = 0.0;
+#|    }
+#|  }
+#|  return me;
+#|}
+#|
+
+// Digging: grains within the pointer's reach are carried along its velocity and turn loose. u0 = (x, y cells,
+// dx, dy cells), u1 = (cols, rows, reach cells, 0).
+let sand_dig_glsl : String =
+#|vec4 invar_frag(vec2 uv) {
+#|  vec4 u0 = invar_u(0);
+#|  vec4 u1 = invar_u(1);
+#|  vec2 c = floor(uv * u1.xy);
+#|  vec2 src = floor(c - u0.zw + 0.5);
+#|  vec4 me = invar_tex0((c + 0.5) / u1.xy);
+#|  vec4 s = invar_tex0((src + 0.5) / u1.xy);
+#|  float rs = length(src + 0.5 - u0.xy);
+#|  float rc = length(c + 0.5 - u0.xy);
+#|  if (rs < u1.z && s.x > 0.5 && src.x >= 0.0 && src.y >= 0.0 && src.x < u1.x && src.y < u1.y) {
+#|    return vec4(1.0, s.y, 1.0, 1.0);
+#|  }
+#|  if (rc < u1.z) {
+#|    return vec4(0.0, 0.0, 0.0, 1.0);
+#|  }
+#|  return me;
+#|}
+#|
+
+// The picture: each grain cell filled in its shade of the ink (palette colours packed in u1..u2, count u0.w).
+// u0 = (cols, rows, alpha, colours).
+let sand_show_glsl : String =
+#|vec4 invar_frag(vec2 uv) {
+#|  vec4 u0 = invar_u(0);
+#|  vec2 c = floor(uv * u0.xy);
+#|  vec4 g = invar_tex0((c + 0.5) / u0.xy);
+#|  if (g.x < 0.5) {
+#|    return vec4(0.0, 0.0, 0.0, 0.0);
+#|  }
+#|  float n = max(u0.w, 1.0);
+#|  float pick = floor(g.y * n * 0.999);
+#|  vec4 pc = invar_u(1 + int(pick / 4.0));
+#|  float q = pick - floor(pick / 4.0) * 4.0;
+#|  float packed = q < 0.5 ? pc.x : (q < 1.5 ? pc.y : (q < 2.5 ? pc.z : pc.w));
+#|  vec3 col = iv_unpack(packed) * (0.82 + 0.36 * fract(g.y * 37.0));
+#|  float a = u0.z * (g.z > 0.5 ? 0.9 : 1.0);
+#|  return vec4(clamp(col, 0.0, 1.0) * a, a);
+#|}
+#|
+
+let sand_clear_glsl : String =
+#|vec4 invar_frag(vec2 uv) {
+#|  return vec4(0.0, 0.0, 0.0, 1.0);
+#|}
+#|
+
+/// A sand headline of `text` in `parent`: `size` its type size, `grain` its grain in points, `radius` how far the
+/// pointer digs, `palette` its grain colours (the text colour when empty), `heading` what it says as (h1..h3 or p).
+pub fn sand_text_node(
+  parent : view::View,
+  text : () -> String,
+  size~ : Double = 96.0,
+  weight~ : Int = 500,
+  grain~ : Double = 2.0,
+  radius~ : Double = 14.0,
+  palette~ : Array[Int64] = [],
+  ink? : () -> Int64,
+  loc~ : String = "",
+) -> view::View {
+  // (a grain under half a point would ask for more cells than pixels, and none divides by zero)
+  let grain = arc_parts::dmax(grain, 0.5)
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let step_pass = gpu_pass(sand_step_glsl)
+    let dig_pass = gpu_pass(sand_dig_glsl)
+    let show_pass = gpu_pass(sand_show_glsl)
+    let clear_pass = gpu_pass(sand_clear_glsl)
+    let canvas = gpu_canvas(root)
+    let cells : signals::Ref[Option[ui::PingPongTarget]] = ui::ref_new(None)
+    let dims = ui::ref_new((0, 0))
+    let mask : signals::Ref[Option[ui::FrameSnapshot]] = ui::ref_new(None)
+    let mask_at = ui::ref_new((0.0, 0.0, 1.0, 1.0, 2.0))
+    // the box size the letters' shape was taken at (a new size takes it again)
+    let shape_size = ui::ref_new((-1.0, -1.0))
+    // the latest ask for the letters' shape (an older ask still waiting gives way to it) and for a collapse
+    let shape_ask = ui::ref_new(0)
+    let word_ask = ui::ref_new(0)
+    let live_until = signals::signal(-1.0)
+    let pour_until = ui::ref_new(-1.0)
+    let collapse = ui::ref_new(false)
+    let steps = ui::ref_new(0)
+    let gpu_on = signals::signal(false)
+    let capturing = signals::signal(false)
+    let dig = ui::ref_new((-1000.0, -1000.0, 0.0, 0.0))
+    let dug_at = ui::ref_new(-1.0e9)
+    let reduced = fn() -> Bool { arc_tokens::tokens(root).motion.reduced }
+    let ink_now = fn() -> Int64 {
+      match ink {
+        Some(f) => f()
+        None => arc_tokens::tokens(root).palette.foreground
+      }
+    }
+    let _ = root.owns(fn() -> Unit {
+      match cells.v {
+        Some(c) => c.destroy()
+        None => ()
+      }
+      match mask.v {
+        Some(m) => m.release()
+        None => ()
+      }
+    })
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .height(view::Live::Is(Some(size * 1.55)))
+    .center()
+    .clips(view::Live::Is(true))
+    // the words: shown formed where no sand runs, faint for the one frame the letters' shape is captured, else hidden
+    // (still said: the heading assistive technology reads)
+    let _ = root.box(fn(t : view::View) -> Unit {
+      let _ = t
+      .words(view::Live::By(text), look=view::WordsLook::of(size, weight=weight, line=size, wrap=false, tracking=view::Spacing::Ems(-0.02)))
+      .ink(
+        view::Live::By(fn() -> Int64 {
+          let c = ink_now()
+          if capturing.get() {
+            arc_parts::fade_ink(c, 0.06)
+          } else if gpu_on.get() {
+            arc_parts::fade_ink(c, 0.0)
+          } else {
+            c
+          }
+        }),
+      )
+      .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Heading, label=text())) }))
+    })
+    let _ = root.box(fn(cv : view::View) -> Unit {
+      let _ = cv
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      .points(view::Live::Is(false))
+      .says(view::Live::Is(None))
+      let _ = canvas.show_in(cv)
+    })
+    let keep_live = fn(ms : Double) -> Unit {
+      let until = root.cause_at() + ms
+      if until > live_until.untracked() {
+        live_until.set(until)
+        let _ = root.at_moment(until, fn() -> Unit {
+          if live_until.untracked() <= until {
+            live_until.set(-1.0)
+          }
+        })
+      }
+    }
+    // the cells for a box `w` × `h` points
+    let ensure = fn(w : Double, h : Double) -> Option[ui::PingPongTarget] {
+      let cols = arc_parts::imax(1, (w / grain).floor().to_int())
+      let rows = arc_parts::imax(1, (h / grain).floor().to_int())
+      match cells.v {
+        Some(c) if dims.v == (cols, rows) && c.is_alive() => Some(c)
+        _ => {
+          match cells.v {
+            Some(c) => c.destroy()
+            None => ()
+          }
+          let c = ui::PingPongTarget::new(cols, rows)
+          if !c.is_alive() {
+            return None
+          }
+          match clear_pass.get(root) {
+            Some(cl) => {
+              let _ = c.step(cl)
+              let _ = c.step(cl)
+            }
+            None => ()
+          }
+          cells.v = Some(c)
+          dims.v = (cols, rows)
+          Some(c)
+        }
+      }
+    }
+    // the letters' shape: the words drawn faintly for a frame (a draw asks for the whole window), then captured
+    let take_shape = fn() -> Unit {
+      match show_pass.get(root) {
+        Some(sh) => {
+          shape_ask.v = shape_ask.v + 1
+          let ask = shape_ask.v
+          capturing.set(true)
+          let (w, h) = arc_fx::laid(root)
+          shape_size.v = (w, h)
+          // the canvas emptied: the capture must hold the words alone, never sand still drawn over them
+          let _ = canvas.draw(sh, w, h, [1.0, 1.0, 0.0, 1.0])
+          let _ = root.at_moment(root.cause_at() + 34.0, fn() -> Unit {
+            if ask != shape_ask.v {
+              return
+            }
+            match ui::capture_frame_snapshot() {
+              Some(s) => {
+                match mask.v {
+                  Some(m) => m.release()
+                  None => ()
+                }
+                mask.v = Some(s)
+                let k = s.scale()
+                let (x, y, _, _) = root.laid_window_now()
+                mask_at.v = (x * k, y * k, s.width() * k, s.height() * k, k)
+                pour_until.v = root.cause_at() + sand_pour_ms
+                keep_live(sand_pour_ms + sand_settle_ms)
+              }
+              None => gpu_on.set(false)
+            }
+            capturing.set(false)
+          })
+        }
+        None => ()
+      }
+    }
+    // a new word (and the first): the old letters turn loose, the new shape is taken and poured
+    root.reacts(text, fn(_s : String) -> Unit {
+      if signals::untracked(reduced) || show_pass.get(root).is_none() {
+        return
+      }
+      collapse.v = true
+      word_ask.v = word_ask.v + 1
+      let ask = word_ask.v
+      let _ = root.at_moment(root.cause_at() + 60.0, fn() -> Unit {
+        if ask != word_ask.v {
+          return
+        }
+        collapse.v = false
+        take_shape()
+      })
+      keep_live(400.0)
+    }, at_start=true)
+    let running = fn() -> Bool { !reduced() && live_until.get() > 0.0 }
+    root.reacts(fn() -> (Double, Double, Double) {
+      let (w, h) = arc_fx::laid(root)
+      (w, h, clock_while(root, running))
+    }, fn(f : (Double, Double, Double)) -> Unit {
+      let (w, h, now) = f
+      if w < 2.0 || h < 2.0 {
+        return
+      }
+      // while the letters' shape is taken nothing is drawn over the words (the capture would take the sand in)
+      if capturing.untracked() {
+        return
+      }
+      // a new box size (running or not): the words sit elsewhere in the window and in the cells, so their shape is
+      // taken again and the sand pours anew
+      if mask.v is Some(_) && shape_size.v != (w, h) {
+        take_shape()
+        return
+      }
+      if now < 0.0 {
+        return
+      }
+      let c = match ensure(w, h) {
+        Some(c) => c
+        None => return
+      }
+      let (cols, rows) = dims.v
+      let snap_tex = match mask.v {
+        Some(m) if m.is_live() => hostapi::layer_tex_base + m.layer_id()
+        _ => 0
+      }
+      // (nothing steps before the letters' shape is known: without it every cell would read as a letter)
+      if snap_tex == 0 {
+        return
+      }
+      let (mx, my, mw, mh, k) = mask_at.v
+      let ground = arc_parts::tokens_now(root).palette
+      match (step_pass.get(root), dig_pass.get(root), show_pass.get(root)) {
+        (Some(st), Some(dg), Some(sh)) => {
+          // digging: the pointer's last move, carried once
+          let (dx, dy, vx, vy) = dig.v
+          if now - dug_at.v < 40.0 {
+            let _ = c.step(dg, uniforms=[dx / grain, dy / grain, vx / grain, vy / grain, cols.to_double(), rows.to_double(), radius / grain, 0.0])
+            dig.v = (dx, dy, 0.0, 0.0)
+          }
+          let pour = if now < pour_until.v { 0.35 } else { 0.0 }
+          for _i in 0..<2 {
+            steps.v = steps.v + 1
+            let _ = c.step(
+              st,
+              uniforms=[
+                (steps.v % 2).to_double(),
+                (steps.v % 997).to_double(),
+                pour,
+                0.03,
+                cols.to_double(),
+                rows.to_double(),
+                grain * k,
+                if collapse.v { 1.0 } else { 0.0 },
+                mx,
+                my,
+                mw,
+                mh,
+                pack_rgb(ground.surface),
+                0.012,
+                if pour_until.v > 0.0 && now >= pour_until.v && now < pour_until.v + sand_settle_ms { 0.02 } else { 0.0 },
+                0.0,
+              ],
+              extra_inputs=[snap_tex],
+            )
+          }
+          let colours : Array[Double] = []
+          if palette.length() == 0 {
+            colours.push(pack_rgb(ink_now()))
+          } else {
+            for p in palette {
+              colours.push(pack_rgb(p))
+            }
+          }
+          let u : Array[Double] = [cols.to_double(), rows.to_double(), 1.0, colours.length().to_double()]
+          for x in colours {
+            u.push(x)
+          }
+          if canvas.draw(sh, w, h, u, inputs=[c.texture_id()]) && !gpu_on.untracked() {
+            gpu_on.set(true)
+          }
+        }
+        _ => ()
+      }
+    }, at_start=true)
+    // digging, and healing once the pointer rests
+    let _ = root.on_pointer_moved(fn() -> Unit {
+      if signals::untracked(reduced) || !gpu_on.untracked() {
+        return
+      }
+      match root.pointer_here() {
+        Some((x, y)) => {
+          let now = root.cause_at()
+          let (px, py, _, _) = dig.v
+          let dt = arc_parts::dmax(now - dug_at.v, 8.0)
+          let (vx, vy) = if now - dug_at.v < 200.0 { ((x - px) * 16.0 / dt, (y - py) * 16.0 / dt) } else { (0.0, 0.0) }
+          dig.v = (x, y, arc_parts::clampd(vx, -12.0, 12.0), arc_parts::clampd(vy, -12.0, 12.0))
+          dug_at.v = now
+          pour_until.v = now + 600.0 + sand_pour_ms * 0.7
+          keep_live(600.0 + sand_pour_ms + sand_settle_ms)
+        }
+        None => ()
+      }
+    })
+  })
+}
+
+/// `<SandText text="Dunes" />`
+pub fn SandText(
+  parent : view::View,
+  into text~ : view::Live[String] = .Is(""),
+  text_by? : () -> String,
+  size~ : Double = 96.0,
+  weight~ : Int = 500,
+  grain~ : Double = 2.0,
+  radius~ : Double = 14.0,
+  palette~ : Array[Int64] = [],
+  loc~ : String = "",
+) -> view::View {
+  sand_text_node(parent, arc_parts::live_getter(text, text_by), size~, weight~, grain~, radius~, palette~, loc~)
+}

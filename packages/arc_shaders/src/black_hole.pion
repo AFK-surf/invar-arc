@@ -1,0 +1,486 @@
+// Black hole: a delete transition. It wraps a list or grid; its handle's `swallow` pulls the chosen items into a tiny
+// singularity while the rest of the content is gravitationally lensed round it, then the hole collapses with one soft
+// shockwave; `release` plays it backwards, the items spiralling out into their (new) places. The content is captured
+// to a GPU texture (`ui::capture_frame_snapshot`, no read back) at the start of a run, and one fragment shader draws
+// each frame over the wrapper: the rest lensed by the Einstein ring relation (near the hole text bends and briefly
+// mirrors round it), the items falling along a logarithmic spiral (points nearer the hole start earlier, so rows
+// stretch into arms), the hole opening with a slight overshoot, growing as it eats, collapsing. Calls queue. The
+// items stay hidden after a swallow (remove them from the data when it is done); a release finds them hidden and
+// shows them as they land. With reduced motion, or without GPU shaders, items fade out in 200 ms and back in on
+// release. The canvas is hidden from assistive technology and only covers the content while a run plays.
+
+import "arc_fx"
+import "arc_parts"
+import "arc_tokens"
+import "hostapi"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+/// Where a hole opens (in the window's terms) and how long a run takes (ms; the reverse runs a little faster).
+pub struct ArcBlackHoleOptions {
+  origin : Option[(Double, Double)]
+  duration : Double
+}
+
+/// Options for a run: `origin` (window points, default the targets' centre) and `duration` in seconds (1.3).
+pub fn black_hole_options(origin? : (Double, Double), duration~ : Double = 1.3) -> ArcBlackHoleOptions {
+  ArcBlackHoleOptions::{ origin, duration: duration * 1000.0 }
+}
+
+/// The most items one run moves along the spiral (more fade out).
+pub let hole_max_items : Int = 6
+
+/// A queued run.
+struct HoleRun {
+  swallow : Bool
+  targets : Array[view::View]
+  opts : ArcBlackHoleOptions
+  done : () -> Unit
+}
+
+/// What a black hole is driven by: `swallow` and `release` (calls queue: one waits for the one before).
+pub struct BlackHoleHandle {
+  queue : Array[HoleRun]
+  mut start : (HoleRun) -> Unit
+  busy : signals::Signal[Bool]
+}
+
+/// A handle to give a `BlackHole`. Until one is mounted with it (and after it goes), a run ends at once.
+pub fn black_hole_handle() -> BlackHoleHandle {
+  let h = BlackHoleHandle::{ queue: [], start: fn(_r : HoleRun) -> Unit { () }, busy: signals::signal(false) }
+  h.unmounted()
+  h
+}
+
+/// No hole drives the handle: each run ends at once (its `done` told) and the queue moves on.
+fn BlackHoleHandle::unmounted(self : BlackHoleHandle) -> Unit {
+  self.start = fn(r : HoleRun) -> Unit {
+    (r.done)()
+    self.next()
+  }
+}
+
+/// Pull `targets` in; `done` once they are gone (remove them from the data then).
+pub fn BlackHoleHandle::swallow(self : BlackHoleHandle, targets : Array[view::View], opts~ : ArcBlackHoleOptions = black_hole_options(), done~ : () -> Unit = fn() -> Unit { () }) -> Unit {
+  self.queue.push(HoleRun::{ swallow: true, targets, opts, done })
+  if !self.busy.untracked() {
+    self.next()
+  }
+}
+
+/// Spiral `targets` back out into place (call it once they are back in the layout); `done` once they have landed.
+pub fn BlackHoleHandle::release(self : BlackHoleHandle, targets : Array[view::View], opts~ : ArcBlackHoleOptions = black_hole_options(), done~ : () -> Unit = fn() -> Unit { () }) -> Unit {
+  self.queue.push(HoleRun::{ swallow: false, targets, opts, done })
+  if !self.busy.untracked() {
+    self.next()
+  }
+}
+
+/// Whether a run is playing (followed).
+pub fn BlackHoleHandle::running(self : BlackHoleHandle) -> Bool {
+  self.busy.get()
+}
+
+fn BlackHoleHandle::next(self : BlackHoleHandle) -> Unit {
+  if self.queue.length() == 0 {
+    self.busy.set(false)
+    return
+  }
+  let r = self.queue[0]
+  let rest : Array[HoleRun] = []
+  for i in 1..<self.queue.length() {
+    rest.push(self.queue[i])
+  }
+  self.queue.clear()
+  for x in rest {
+    self.queue.push(x)
+  }
+  self.busy.set(true)
+  (self.start)(r)
+}
+
+/// How far into a run a point `d` px from the hole is at run share `t`: inner points start earlier (0 → 1).
+pub fn hole_fall(t : Double, d : Double, reach : Double) -> Double {
+  let delay = 0.45 * arc_parts::clamp01(d / arc_parts::dmax(reach, 1.0))
+  arc_parts::clamp01((t - 0.08 - delay) / 0.42)
+}
+
+/// The hole's radius at run share `t` (of its full `r`): opens with an overshoot, grows a little as it eats, and
+/// collapses at the end.
+pub fn hole_radius(t : Double, r : Double) -> Double {
+  if t < 0.12 {
+    let u = t / 0.12
+    r * (1.0 + 0.18 * (u * 3.14159).sin()) * arc_fx::ease_out_cubic(u)
+  } else if t < 0.82 {
+    r * (1.0 + 0.25 * (t - 0.12) / 0.7)
+  } else {
+    r * 1.25 * (1.0 - arc_fx::smooth01((t - 0.82) / 0.1))
+  }
+}
+
+/// The lens shader. u0 = (share, hole px, ring px, swallow), u1 = (hole x, y px, wrapper x, y in the frame px),
+/// u2 = (frame w, h px, ground, items), u3.. = items (x, y, w, h px) where they were, u9.. = (dx, dy) to where they land
+/// (release); tex0 = the content now, tex1 = the content with the items (release: the earlier capture).
+pub let hole_glsl : String =
+#|vec2 hl_src(vec2 p) {
+#|  return (p + invar_u(1).zw) / invar_u(2).xy;
+#|}
+#|vec4 invar_frag(vec2 uv) {
+#|  vec4 a0 = invar_u(0);
+#|  vec4 a1 = invar_u(1);
+#|  vec4 a2 = invar_u(2);
+#|  vec2 p = uv * invar_res;
+#|  vec2 o = a1.xy;
+#|  vec2 dp = p - o;
+#|  float r = length(dp) + 0.0001;
+#|  float t = a0.x;
+#|  float hr = a0.y;
+#|  float re = a0.z;
+#|  float k = 1.0 - re * re / (r * r + re * re * 0.15);
+#|  vec2 s = o + dp * k;
+#|  float shock = 0.0;
+#|  if (t > 0.86) {
+#|    float front = (t - 0.86) / 0.14 * 260.0 * (hr / 9.0 + 1.0);
+#|    float x = (r - front) / 22.0;
+#|    shock = exp(-x * x) * (1.0 - (t - 0.86) / 0.14);
+#|    s = s - dp / r * shock * 6.0;
+#|  }
+#|  vec4 col = invar_tex0(hl_src(s));
+#|  if (a0.w > 0.5) {
+#|    for (int i = 0; i < 6; i++) {
+#|      if (float(i) < a2.w) {
+#|        vec4 b = invar_u(3 + i);
+#|        if (s.x >= b.x && s.y >= b.y && s.x <= b.x + b.z && s.y <= b.y + b.w) {
+#|          col = vec4(iv_unpack(a2.z), 1.0);
+#|        }
+#|      }
+#|    }
+#|  }
+#|  float reach = length(invar_res);
+#|  for (int i = 0; i < 6; i++) {
+#|    if (float(i) < a2.w) {
+#|      vec4 b = invar_u(3 + i);
+#|      vec2 sh = invar_u(9 + i).xy;
+#|      float d0 = r;
+#|      float an = atan(dp.y, dp.x);
+#|      float a0r = an;
+#|      float u = 0.0;
+#|      for (int j = 0; j < 5; j++) {
+#|        float dl = 0.45 * clamp(d0 / reach, 0.0, 1.0);
+#|        u = clamp((t - 0.08 - dl) / 0.42, 0.0, 1.0);
+#|        float sc = exp(-3.2 * u) * (1.0 - u) + 0.0001;
+#|        d0 = r / sc;
+#|        a0r = an - 5.5 * u * u;
+#|      }
+#|      vec2 q = o + vec2(cos(a0r), sin(a0r)) * d0;
+#|      if (u < 1.0 && q.x >= b.x + sh.x && q.y >= b.y + sh.y && q.x <= b.x + b.z + sh.x && q.y <= b.y + b.w + sh.y) {
+#|        vec4 it = a0.w > 0.5 ? invar_tex0(hl_src(q - sh)) : invar_tex1(hl_src(q - sh));
+#|        float fa = (1.0 - u * u) * clamp(r / max(hr, 1.0) - 0.6, 0.0, 1.0);
+#|        col = mix(col, it, fa);
+#|      }
+#|    }
+#|  }
+#|  float disc = 1.0 - smoothstep(hr * 0.86, hr, r);
+#|  float rz = (r - hr * 1.35) / max(hr * 0.35, 1.0);
+#|  float ring = exp(-rz * rz) * clamp(hr / 6.0, 0.0, 1.0);
+#|  col = vec4(col.rgb * (1.0 - disc) + vec3(1.0, 0.86, 0.62) * ring * 0.55 * (1.0 - disc), 1.0);
+#|  col = vec4(col.rgb + vec3(shock, shock, shock) * 0.06, 1.0);
+#|  return col;
+#|}
+#|
+
+/// A black hole round `children` in `parent`, driven by `handle`.
+pub fn black_hole_node(parent : view::View, handle : BlackHoleHandle, children~ : (view::View) -> Unit = fn(_v : view::View) -> Unit { () }, loc~ : String = "") -> view::View {
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let pass = gpu_pass(hole_glsl)
+    let canvas = gpu_canvas(root)
+    let playing = signals::signal(false)
+    let started = ui::ref_new(0.0)
+    let length = ui::ref_new(1300.0)
+    let swallowing = ui::ref_new(true)
+    let snap_now : signals::Ref[Option[ui::FrameSnapshot]] = ui::ref_new(None)
+    // the last swallow's capture (the items' pixels a release spirals back out), and where the items were in it
+    let snap_items : signals::Ref[Option[ui::FrameSnapshot]] = ui::ref_new(None)
+    let swallow_rects : signals::Ref[Array[(view::View, (Double, Double, Double, Double))]] = ui::ref_new([])
+    // the run's items: where each starts from (a swallow: where it is; a release: where it was swallowed)
+    let item_rects : signals::Ref[Array[(Double, Double, Double, Double)]] = ui::ref_new([])
+    let shifts : signals::Ref[Array[(Double, Double)]] = ui::ref_new([])
+    let origin = ui::ref_new((0.0, 0.0))
+    let frame_at = ui::ref_new((0.0, 0.0, 1.0, 1.0))
+    let hidden : Array[(view::View, motion::NodeWay)] = []
+    let _ = root.owns(fn() -> Unit {
+      match snap_now.v {
+        Some(s) => s.release()
+        None => ()
+      }
+      match snap_items.v {
+        Some(s) => s.release()
+        None => ()
+      }
+      // a run cut short by the hole going: nothing waits on it any more
+      playing.set(false)
+      handle.queue.clear()
+      handle.unmounted()
+      handle.busy.set(false)
+    })
+    let _ = root.fills_across(view::Live::Is(true))
+    let _ = root.box(fn(c : view::View) -> Unit {
+      let _ = c.fills_across(view::Live::Is(true))
+      children(c)
+    })
+    // a target's look: its share shown (0 hidden), as a run sets it
+    let way_of = fn(v : view::View) -> motion::NodeWay {
+      // (targets that have gone are let go: the list only holds live ones)
+      let live : Array[(view::View, motion::NodeWay)] = []
+      for h in hidden {
+        if h.0.alive() {
+          live.push(h)
+        }
+      }
+      if live.length() != hidden.length() {
+        hidden.clear()
+        for h in live {
+          hidden.push(h)
+        }
+      }
+      for h in hidden {
+        if physical_equal(h.0, v) {
+          return h.1
+        }
+      }
+      let w = motion::NodeWay::new(1.0)
+      hidden.push((v, w))
+      let _ = v.alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(w.shown(v)) }))
+      w
+    }
+    let finish = fn(r : HoleRun) -> Unit {
+      playing.set(false)
+      match snap_now.v {
+        Some(s) => {
+          // a swallow's capture is kept for the release that may follow
+          if r.swallow {
+            match snap_items.v {
+              Some(old) => old.release()
+              None => ()
+            }
+            snap_items.v = Some(s)
+          } else {
+            s.release()
+          }
+        }
+        None => ()
+      }
+      snap_now.v = None
+      if !r.swallow {
+        match snap_items.v {
+          Some(s) => s.release()
+          None => ()
+        }
+        snap_items.v = None
+      }
+      (r.done)()
+      handle.next()
+    }
+    let plain = fn(r : HoleRun) -> Unit {
+      // reduced motion or no shaders: a 200 ms fade
+      for t in r.targets {
+        let w = way_of(t)
+        if arc_parts::tokens_now(root).motion.reduced {
+          w.put(if r.swallow { 0.0 } else { 1.0 })
+        } else {
+          w.go(root, if r.swallow { 0.0 } else { 1.0 }, motion::tween(200.0, ease=ui::Ease::Out))
+        }
+      }
+      let _ = root.at_moment(root.cause_at() + 200.0, fn() -> Unit { finish(r) })
+    }
+    let begin = fn(r : HoleRun) -> Unit {
+      let snap = match ui::capture_frame_snapshot() {
+        Some(s) => s
+        None => {
+          plain(r)
+          return
+        }
+      }
+      let k = snap.scale()
+      let (wx, wy, ww, wh) = root.laid_window_now()
+      frame_at.v = (wx * k, wy * k, snap.width() * k, snap.height() * k)
+      let rects : Array[(Double, Double, Double, Double)] = []
+      let swallowed : Array[(view::View, (Double, Double, Double, Double))] = []
+      let moved : Array[(Double, Double)] = []
+      let mut cx = 0.0
+      let mut cy = 0.0
+      for i, t in r.targets {
+        let (tx, ty, tw, th) = t.laid_window_now()
+        cx = cx + tx + tw * 0.5
+        cy = cy + ty + th * 0.5
+        if i < hole_max_items {
+          let now = ((tx - wx) * k, (ty - wy) * k, tw * k, th * k)
+          if r.swallow {
+            rects.push(now)
+            swallowed.push((t, now))
+            moved.push((0.0, 0.0))
+          } else {
+            // where it was in the swallow's capture (the same item's place there), and how far it lands from there
+            let mut old = now
+            for e in swallow_rects.v {
+              if physical_equal(e.0, t) {
+                old = e.1
+              }
+            }
+            rects.push(old)
+            moved.push(((tx - wx) * k - old.0, (ty - wy) * k - old.1))
+          }
+        }
+      }
+      let n = arc_parts::imax(r.targets.length(), 1).to_double()
+      let (ox, oy) = match r.opts.origin {
+        Some((x, y)) => (x, y)
+        None => (cx / n, cy / n)
+      }
+      origin.v = ((ox - wx) * k, (oy - wy) * k)
+      if r.swallow {
+        swallow_rects.v = swallowed
+      }
+      item_rects.v = rects
+      shifts.v = moved
+      swallowing.v = r.swallow
+      snap_now.v = Some(snap)
+      length.v = if r.swallow { r.opts.duration } else { r.opts.duration * 0.85 }
+      started.v = root.cause_at()
+      // the items: hidden under the canvas now, for good after a swallow, shown once a release has landed
+      for t in r.targets {
+        way_of(t).put(0.0)
+      }
+      playing.set(true)
+      let _ = ww
+      let _ = wh
+      let _ = root.at_moment(root.cause_at() + length.v, fn() -> Unit {
+        if !r.swallow {
+          for t in r.targets {
+            way_of(t).put(1.0)
+          }
+        }
+        finish(r)
+      })
+    }
+    handle.start = fn(r : HoleRun) -> Unit {
+      let sh = match pass.get(root) {
+        Some(sh) => sh
+        None => {
+          plain(r)
+          return
+        }
+      }
+      if arc_parts::tokens_now(root).motion.reduced {
+        plain(r)
+        return
+      }
+      // a release's items stay hidden until they land: the capture must not hold them already in place
+      if !r.swallow {
+        for t in r.targets {
+          way_of(t).put(0.0)
+        }
+      }
+      // a draw asks for the whole window to be drawn again; the capture is taken of that frame, whole (the canvas is
+      // not shown yet: drawn with an empty frame's uniforms, a 1 × 1 frame so nothing divides by zero)
+      let (w, h) = arc_fx::laid(root)
+      let _ = canvas.draw(sh, w, h, hole_idle_uniforms())
+      let _ = root.at_moment(root.cause_at() + 34.0, fn() -> Unit { begin(r) })
+    }
+    // the canvas over the content while a run plays
+    let _ = root.show(fn() -> Bool { playing.get() }, at_once=true, fn(cv : view::View) -> Unit {
+      let _ = cv
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      .points(view::Live::Is(false))
+      .says(view::Live::Is(None))
+      let _ = canvas.show_in(cv)
+      cv.reacts(fn() -> Double { clock_while(cv, fn() -> Bool { playing.get() }) }, fn(now : Double) -> Unit {
+        if now < 0.0 {
+          return
+        }
+        let (w, h) = arc_fx::laid(root)
+        let snap = match snap_now.v {
+          Some(s) => s
+          None => return
+        }
+        let raw = arc_parts::clamp01((now - started.v) / arc_parts::dmax(length.v, 1.0))
+        let t = if swallowing.v { raw } else { 1.0 - raw }
+        let k = snap.scale()
+        let full = 9.0 * k
+        let hr = hole_radius(t, full)
+        let ring = if t < 0.86 { 34.0 * k * arc_parts::clamp01(hr / full) } else { 0.0 }
+        let (fx, fy, fw, fh) = frame_at.v
+        let ground = arc_parts::tokens_now(root).palette.surface
+        let u : Array[Double] = [
+          t,
+          hr,
+          ring,
+          if swallowing.v { 1.0 } else { 0.0 },
+          origin.v.0,
+          origin.v.1,
+          fx,
+          fy,
+          fw,
+          fh,
+          pack_rgb(ground),
+          item_rects.v.length().to_double(),
+        ]
+        for i in 0..<hole_max_items {
+          if i < item_rects.v.length() {
+            let (x, y, rw, rh) = item_rects.v[i]
+            u.push(x)
+            u.push(y)
+            u.push(rw)
+            u.push(rh)
+          } else {
+            u.push(0.0)
+            u.push(0.0)
+            u.push(0.0)
+            u.push(0.0)
+          }
+        }
+        for i in 0..<hole_max_items {
+          if i < shifts.v.length() {
+            u.push(shifts.v[i].0)
+            u.push(shifts.v[i].1)
+            u.push(0.0)
+            u.push(0.0)
+          }
+        }
+        let tex0 = hostapi_layer_tex(snap.layer_id())
+        let tex1 = match snap_items.v {
+          Some(s) if !swallowing.v => hostapi_layer_tex(s.layer_id())
+          _ => tex0
+        }
+        match pass.get(cv) {
+          Some(sh) => {
+            let _ = canvas.draw(sh, w, h, u, inputs=[tex0, tex1])
+          }
+          None => ()
+        }
+      }, at_start=true)
+    })
+  })
+}
+
+/// The lens's uniforms for no run: share 0, no hole, no items, a 1 × 1 frame.
+fn hole_idle_uniforms() -> Array[Double] {
+  [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]
+}
+
+/// The GPU texture id of retained layer `id`.
+fn hostapi_layer_tex(id : Int) -> Int {
+  hostapi::layer_tex_base + id
+}
+
+/// `<BlackHole handle={hole}>` … `</BlackHole>`
+pub fn BlackHole(
+  parent : view::View,
+  handle~ : BlackHoleHandle = black_hole_handle(),
+  loc~ : String = "",
+  children~ : (view::View) -> Unit = fn(_v : view::View) -> Unit { () },
+) -> view::View {
+  black_hole_node(parent, handle, children~, loc~)
+}

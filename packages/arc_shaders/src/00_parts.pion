@@ -1,0 +1,311 @@
+// Parts the shader components share and no other package needs: a fragment shader compiled on first use and bound to
+// the node it draws for, a canvas (a GPU target the size of a node in pixels, shown in it and let go with it), the
+// colours a shader is told (packed RGB in one exact float), the GLSL every shader here starts from (hash, value noise,
+// unpacking), and the drive that asks for frames only while a scene moves.
+//
+// Each shader is portable GLSL ES 3.00 (`ui::ShaderSource::portable`): Metal, GLES3 / WebGL2 and Direct3D 11 get it
+// from one body. Where no GPU shader runs (a host without the hooks, a headless test) `GpuPass::get` is None and each
+// component draws its plain fallback.
+
+import "arc_actions"
+import "arc_fx"
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "icons"
+import "signals"
+import "ui"
+import "view"
+
+/// A fragment shader compiled the first time it is asked for in `v`'s tree and destroyed when `v` goes.
+pub struct GpuPass {
+  src : ui::ShaderSource
+  mut shader : Option[ui::CustomShader]
+  mut tried : Bool
+}
+
+/// A pass of the portable GLSL `body` (defining `vec4 invar_frag(vec2 uv)`), after the shared helpers.
+pub fn gpu_pass(body : String) -> GpuPass {
+  GpuPass::{ src: ui::ShaderSource::portable(glsl_common + body), shader: None, tried: false }
+}
+
+/// The compiled shader, compiled at the first ask and bound to `v` (None where shaders do not run here).
+pub fn GpuPass::get(self : GpuPass, v : view::View) -> Option[ui::CustomShader] {
+  if !self.tried {
+    self.tried = true
+    match ui::CustomShader::compile(self.src) {
+      Some(s) => {
+        s.bind(v)
+        self.shader = Some(s)
+      }
+      None => ()
+    }
+  }
+  match self.shader {
+    Some(s) if s.is_alive() => Some(s)
+    _ => None
+  }
+}
+
+/// The source the pass compiles (for tests of the translation).
+pub fn GpuPass::source(self : GpuPass) -> ui::ShaderSource {
+  self.src
+}
+
+/// Whether a pass compiled (false before the first ask and where shaders do not run).
+pub fn GpuPass::ready(self : GpuPass) -> Bool {
+  match self.shader {
+    Some(s) => s.is_alive()
+    None => false
+  }
+}
+
+/// A GPU picture the size of a node in pixels (at most `cap` pixels a point): made at the first draw, remade at a new
+/// size, destroyed with the node it was made for.
+pub struct GpuCanvas {
+  owner : view::View
+  cap : Double
+  float16 : Bool
+  mut target : Option[ui::ShaderTarget]
+  mut shown_t : Option[ui::ShaderTarget]
+  shown : signals::Signal[Int]
+}
+
+/// A canvas owned by `owner`.
+pub fn gpu_canvas(owner : view::View, cap~ : Double = 2.0, float16~ : Bool = false) -> GpuCanvas {
+  let c = GpuCanvas::{ owner, cap, float16, target: None, shown_t: None, shown: signals::signal(0) }
+  let _ = owner.owns(fn() -> Unit { c.drop() })
+  c
+}
+
+/// The pixel size a node `w` × `h` points is drawn at here.
+pub fn GpuCanvas::pixels(self : GpuCanvas, w : Double, h : Double) -> (Int, Int) {
+  let k = arc_parts::dmin(arc_parts::dmax(self.owner.pixel_scale(), 1.0), self.cap)
+  (arc_parts::imax(1, (w * k).round().to_int()), arc_parts::imax(1, (h * k).round().to_int()))
+}
+
+/// The target for a node `w` × `h` points (made or resized as needed).
+pub fn GpuCanvas::fit(self : GpuCanvas, w : Double, h : Double) -> Option[ui::ShaderTarget] {
+  if w < 1.0 || h < 1.0 {
+    return None
+  }
+  let (pw, ph) = self.pixels(w, h)
+  match self.target {
+    Some(t) if t.is_alive() => {
+      t.resize(pw, ph)
+      Some(t)
+    }
+    _ => {
+      let t = ui::ShaderTarget::new(pw, ph, float16=self.float16)
+      if !t.is_alive() {
+        return None
+      }
+      self.target = Some(t)
+      Some(t)
+    }
+  }
+}
+
+/// Draw `pass` into the canvas at `w` × `h` points with `uniforms` and `inputs`; whether it drew. The first picture
+/// drawn is shown from then on (`GpuCanvas::show_in`).
+pub fn GpuCanvas::draw(
+  self : GpuCanvas,
+  shader : ui::CustomShader,
+  w : Double,
+  h : Double,
+  uniforms : Array[Double],
+  inputs~ : Array[Int] = [],
+) -> Bool {
+  match self.fit(w, h) {
+    Some(t) => {
+      let ok = shader.run(t, uniforms=uniforms, inputs=inputs)
+      let same = match self.shown_t {
+        Some(s) => physical_equal(s, t)
+        None => false
+      }
+      if ok && !same {
+        self.shown_t = Some(t)
+        self.shown.set(self.shown.untracked() + 1)
+      }
+      ok
+    }
+    None => false
+  }
+}
+
+/// Whether a picture has been drawn (followed).
+pub fn GpuCanvas::drawn(self : GpuCanvas) -> Bool {
+  let _ = self.shown.get()
+  self.shown_t is Some(_)
+}
+
+/// Show the canvas's picture in `v` (filling it), followed as each draw changes it.
+pub fn GpuCanvas::show_in(self : GpuCanvas, v : view::View) -> view::View {
+  v.image(
+    view::Live::By(fn() -> Option[(String, String, Int)] {
+      let _ = self.shown.get()
+      match self.shown_t {
+        Some(t) => {
+          let s = t.src()
+          if s == "" { None } else { Some((s, "", 0)) }
+        }
+        None => None
+      }
+    }),
+  )
+}
+
+/// Let the target go now (idempotent).
+pub fn GpuCanvas::drop(self : GpuCanvas) -> Unit {
+  match self.target {
+    Some(t) => t.destroy()
+    None => ()
+  }
+  self.target = None
+  if self.shown_t is Some(_) {
+    self.shown_t = None
+    self.shown.set(self.shown.untracked() + 1)
+  }
+}
+
+/// Whether the canvas holds a live target.
+pub fn GpuCanvas::live(self : GpuCanvas) -> Bool {
+  match self.target {
+    Some(t) => t.is_alive()
+    None => false
+  }
+}
+
+/// A colour as one float a shader unpacks exactly: r · 65536 + g · 256 + b (alpha dropped).
+pub fn pack_rgb(c : Int64) -> Double {
+  let r = ((c >> 24) & 0xFFL).to_int()
+  let g = ((c >> 16) & 0xFFL).to_int()
+  let b = ((c >> 8) & 0xFFL).to_int()
+  (r * 65536 + g * 256 + b).to_double()
+}
+
+/// A colour's channels 0..1 (r, g, b, a).
+pub fn rgba01(c : Int64) -> (Double, Double, Double, Double) {
+  (
+    ((c >> 24) & 0xFFL).to_double() / 255.0,
+    ((c >> 16) & 0xFFL).to_double() / 255.0,
+    ((c >> 8) & 0xFFL).to_double() / 255.0,
+    (c & 0xFFL).to_double() / 255.0,
+  )
+}
+
+/// A colour's channels as six hex digits, "#rrggbb".
+pub fn hex_of(c : Int64) -> String {
+  let digits = "0123456789abcdef"
+  let mut s = "#"
+  for sh in [28, 24, 20, 16, 12, 8] {
+    let d = ((c >> sh) & 0xFL).to_int()
+    s = s + digits.slice(d, d + 1)
+  }
+  s
+}
+
+/// The colour of "#rrggbb" (or "rrggbb"), opaque; None for anything else.
+pub fn colour_of_hex(s : String) -> Option[Int64] {
+  let start = if s.length() > 0 && s.code_unit_at(0) == 35 { 1 } else { 0 }
+  if s.length() - start != 6 {
+    return None
+  }
+  let mut v = 0L
+  for i in start..<s.length() {
+    let c = s.code_unit_at(i)
+    let d = if c >= 48 && c <= 57 {
+      c - 48
+    } else if c >= 97 && c <= 102 {
+      c - 87
+    } else if c >= 65 && c <= 70 {
+      c - 55
+    } else {
+      return None
+    }
+    v = v * 16L + d.to_int64()
+  }
+  Some((v << 8) | 0xFFL)
+}
+
+/// The moment `v` is drawn at in ms while `running` (followed: a running scene asks for the next frame), else -1 and
+/// no clock is read, so a still scene leaves the tree idle.
+pub fn clock_while(v : view::View, running : () -> Bool) -> Double {
+  if running() {
+    arc_fx::clock_ms(v)
+  } else {
+    -1.0
+  }
+}
+
+/// A seeded number 0..1 for `i` (no state, no clock).
+pub fn hash01(i : Int, salt : Int) -> Double {
+  arc_fx::noise01(i, salt)
+}
+
+/// The GLSL every shader here begins with: a hash of a cell, value noise, and the packed colour unpacking.
+pub let glsl_common : String =
+#|float iv_hash(vec2 p) {
+#|  vec3 q = fract(vec3(p.x, p.y, p.x) * 0.1031);
+#|  q = q + dot(q, vec3(q.y, q.z, q.x) + 33.33);
+#|  return fract((q.x + q.y) * q.z);
+#|}
+#|float iv_noise(vec2 p) {
+#|  vec2 i = floor(p);
+#|  vec2 f = fract(p);
+#|  vec2 s = f * f * (3.0 - 2.0 * f);
+#|  float a = iv_hash(i);
+#|  float b = iv_hash(i + vec2(1.0, 0.0));
+#|  float c = iv_hash(i + vec2(0.0, 1.0));
+#|  float d = iv_hash(i + vec2(1.0, 1.0));
+#|  return mix(mix(a, b, s.x), mix(c, d, s.x), s.y);
+#|}
+#|vec3 iv_unpack(float c) {
+#|  float r = floor(c / 65536.0);
+#|  float g = floor((c - r * 65536.0) / 256.0);
+#|  float b = c - r * 65536.0 - g * 256.0;
+#|  return vec3(r, g, b) / 255.0;
+#|}
+#|
+
+/// A button filling the width it is given (Arc's button sizes to its words): Arc's small button metrics and paint,
+/// its icon and words centred, a press scaling on the snappy spring, the focus outline for the keyboard only.
+pub fn wide_button(
+  parent : view::View,
+  label : () -> String,
+  icon : String,
+  press : () -> Unit,
+  variant~ : arc_actions::ArcButtonVariant = arc_actions::ArcButtonVariant::Secondary,
+  disabled~ : () -> Bool = fn() -> Bool { false },
+  radius? : Double,
+) -> view::View {
+  headless::button(parent, label, fn(_v : view::View) -> Unit { press() }, fn(b : view::View, st : headless::Button) -> Unit {
+    let m0 = arc_actions::button_metrics(arc_parts::tokens_now(b), arc_actions::ArcButtonSize::Sm)
+    let m = match radius {
+      Some(r) => { ..m0, radius: r }
+      None => m0
+    }
+    let look = fn() -> arc_actions::ButtonPaint { arc_actions::button_paint(arc_tokens::tokens(b).palette, variant, st.hovered(), disabled()) }
+    let _ = b
+    .fills_across(view::Live::Is(true))
+    .row(view::Live::Is(true))
+    .center()
+    .gap(view::Live::Is(m.gap))
+    .height(view::Live::Is(Some(m.height)))
+    .padding(view::Live::Is((m.pad, 0.0, m.pad, 0.0)))
+    .radius(view::Live::Is(m.radius))
+    .ground(view::Live::By(fn() -> Int64 { look().ground }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { look().edge }))
+    arc_parts::press_scale(b, fn() -> Bool { st.pressed() && !disabled() })
+    if icon != "" {
+      let _ = icons::icon_node(b, icon, size=m.icon, ink=fn() -> Int64 { look().ink })
+    }
+    let _ = b.box(fn(t : view::View) -> Unit {
+      let _ = t
+      .words(view::Live::By(label), look=arc_parts::label_look(m.text))
+      .ink(view::Live::By(fn() -> Int64 { look().ink }))
+      .shrink(view::Live::Is(0.0))
+    })
+    arc_parts::focus_outline(b, fn() -> Bool { st.focus_shown() }, fn() -> Double { m.radius })
+  }, disabled=disabled)
+}
