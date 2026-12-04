@@ -1,0 +1,269 @@
+// TextMorph: one short label morphing into the next in place. Letters are matched by character and occurrence, so a
+// shared letter glides from where it was drawn to its new place on the morph spring; removed letters shrink and fade
+// away while new letters stagger in, growing from a little smaller as they sharpen; and the frame's width springs
+// to the new label (invar's TextMorph::cells_width over the glyph cells). It is one node of words throughout: while
+// letters go, they are set after the new label and drawn back where they were, so no words are ever drawn over others.
+// Changing it mid-morph starts from where every letter is drawn then. Reduced motion swaps the label and the width at
+// once. Always one line.
+
+import "arc_tokens"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+/// How long removed letters take to go (ms).
+pub let morph_out_ms : Double = 150.0
+
+/// The gap between new letters' starts (ms).
+pub let morph_letter_stagger_ms : Double = 40.0
+
+/// When the first new letter starts (ms) and how long each takes to arrive (ms): from 0.8 of its size and 0.14 em
+/// low, sharpening as it comes (uiarc.dev's letters measure so).
+pub let morph_in_delay_ms : Double = 60.0
+
+pub let morph_in_ms : Double = 330.0
+
+/// What a change was worked out to: for each glyph of the new label, how far it starts from its place (dx, points)
+/// and whether it was there before (matched), its turn among the new ones; for each glyph of the old label whether it
+/// goes (no match).
+#derive(Eq)
+pub struct MorphPlan {
+  pub from_dx : Array[Double]
+  pub matched : Array[Bool]
+  pub turn : Array[Int]
+  pub gone : Array[Bool]
+  /// The letters that go, in order, and how far each is drawn from where it is set after the new label (back to
+  /// where it was).
+  pub going : String
+  pub going_dx : Array[Double]
+}
+
+/// No change under way: every glyph in place.
+fn MorphPlan::still(n : Int) -> MorphPlan {
+  let from_dx : Array[Double] = []
+  let matched : Array[Bool] = []
+  let turn : Array[Int] = []
+  for _ in 0..<n {
+    from_dx.push(0.0)
+    matched.push(true)
+    turn.push(0)
+  }
+  MorphPlan::{ from_dx, matched, turn, gone: [], going: "", going_dx: [] }
+}
+
+/// Match `now` glyphs to `was` glyphs by character and occurrence (the second "o" of one with the second "o" of the
+/// other). `was_x` is where each old glyph's middle is drawn now, `now_x` where each new one's goes. Glyph lists whose
+/// cells do not line up with their characters (a ligature) match nothing: every letter crossfades.
+pub fn morph_plan(was : Array[String], was_x : Array[Double], now : Array[String], now_x : Array[Double]) -> MorphPlan {
+  let usable = was.length() == was_x.length() && now.length() == now_x.length()
+  let from_dx : Array[Double] = []
+  let matched : Array[Bool] = []
+  let turn : Array[Int] = []
+  let gone : Array[Bool] = []
+  for _ in 0..<was.length() {
+    gone.push(true)
+  }
+  let mut fresh = 0
+  for j in 0..<now.length() {
+    let mut hit = -1
+    if usable {
+      // the occurrence of this character in `now` up to j
+      let mut occ = 0
+      for q in 0..<j {
+        if now[q] == now[j] {
+          occ = occ + 1
+        }
+      }
+      let mut seen = 0
+      for i in 0..<was.length() {
+        if was[i] == now[j] {
+          if seen == occ {
+            hit = i
+            break
+          }
+          seen = seen + 1
+        }
+      }
+    }
+    if hit >= 0 {
+      gone[hit] = false
+      from_dx.push(was_x[hit] - now_x[j])
+      matched.push(true)
+      turn.push(0)
+    } else {
+      from_dx.push(0.0)
+      matched.push(false)
+      turn.push(fresh)
+      fresh = fresh + 1
+    }
+  }
+  MorphPlan::{ from_dx, matched, turn, gone, going: "", going_dx: [] }
+}
+
+/// How new glyph `j` is drawn with `plan` at glide progress `k` and `t` ms into the change.
+fn morph_in_look(plan : MorphPlan, j : Int, k : Double, t : Double, size : Double) -> view::GlyphLook {
+  let still = view::GlyphLook::{ alpha: 1.0, dx: 0.0, dy: 0.0, scale: 1.0, sx: 1.0 }
+  if j >= plan.matched.length() {
+    return still
+  }
+  if plan.matched[j] {
+    view::GlyphLook::{ ..still, dx: plan.from_dx[j] * (1.0 - k) }
+  } else {
+    let q = clamp01((t - morph_in_delay_ms - morph_letter_stagger_ms * plan.turn[j].to_double()) / morph_in_ms)
+    let e = (arc_tokens::ease_enter)(q)
+    view::GlyphLook::{ ..still, alpha: e, dy: size * 0.14 * (1.0 - e), scale: 0.8 + 0.2 * e }
+  }
+}
+
+/// How going letter `g` is drawn with `plan` `t` ms into the change: back where it was, shrinking and fading.
+fn morph_out_look(plan : MorphPlan, g : Int, t : Double) -> view::GlyphLook {
+  if g >= plan.going_dx.length() {
+    return view::GlyphLook::{ alpha: 0.0, dx: 0.0, dy: 0.0, scale: 1.0, sx: 1.0 }
+  }
+  let q = ui::Ease::Leave.at(clamp01(t / morph_out_ms))
+  view::GlyphLook::{ alpha: 1.0 - q, dx: plan.going_dx[g], dy: 0.0, scale: 1.0 - 0.12 * q, sx: 1.0 }
+}
+
+/// A morphing label in `parent` saying `text()`, set as `as_`.
+pub fn text_morph_node(
+  parent : view::View,
+  text : () -> String,
+  as_~ : ArcTextAs = Span,
+  size? : Double,
+  weight? : Int,
+  loc~ : String = "",
+) -> view::View {
+  let _ = loc
+  parent.box(fn(v : view::View) -> Unit {
+    let face = fn() -> TextFace { face_of(arc_tokens::tokens(v), as_, size, weight) }
+    let first = signals::untracked(text)
+    let now_text = signals::signal(first)
+    let plan = ui::ref_new(MorphPlan::still(glyph_chars(first).length()))
+    let version = signals::signal(0)
+    let glide = motion::NodeWay::new(1.0)
+    let run = RunClock::new()
+    let cells = fn(s : String) -> Array[(Double, Double)] {
+      ui::glyph_cells(s, face_look(signals::untracked(face)), v.words_scale())
+    }
+    v.reacts(
+      text,
+      fn(next : String) -> Unit {
+        let old = now_text.untracked()
+        if next == old {
+          return
+        }
+        let m = tokens_now(v).motion
+        // Where each glyph of the label on screen is drawn now (mid-morph: part way along its glide).
+        let old_cells = cells(old)
+        let k_now = clamp01(glide.value_at(v.cause_at()))
+        let p = plan.v
+        let was_x : Array[Double] = []
+        for i in 0..<old_cells.length() {
+          let off = if i < p.from_dx.length() && p.matched[i] { p.from_dx[i] * (1.0 - k_now) } else { 0.0 }
+          was_x.push(old_cells[i].0 + off)
+        }
+        let new_cells = cells(next)
+        let now_x : Array[Double] = []
+        for c in new_cells {
+          now_x.push(c.0)
+        }
+        let old_chars = glyph_chars(old)
+        let base = morph_plan(old_chars, was_x, glyph_chars(next), now_x)
+        // The letters that go, set after the new label: each drawn back where it was.
+        let going = StringBuilder()
+        let going_x : Array[Double] = []
+        for i in 0..<old_chars.length() {
+          if i < base.gone.length() && base.gone[i] && i < was_x.length() {
+            going.write_string(old_chars[i])
+            going_x.push(was_x[i])
+          }
+        }
+        let going_s = going.to_string()
+        let going_dx : Array[Double] = []
+        if going_s != "" {
+          let both = cells(next + going_s)
+          if both.length() == now_x.length() + going_x.length() {
+            for g in 0..<going_x.length() {
+              going_dx.push(going_x[g] - both[now_x.length() + g].0)
+            }
+          }
+        }
+        plan.v = MorphPlan::{ ..base, going: if going_dx.length() > 0 { going_s } else { "" }, going_dx }
+        now_text.set(next)
+        version.set(version.untracked() + 1)
+        if m.reduced {
+          glide.put(1.0)
+          run.finish()
+        } else {
+          glide.go_from(v, 0.0, 1.0, m.morph)
+          let mut fresh = 0
+          for b in plan.v.matched {
+            if !b {
+              fresh = fresh + 1
+            }
+          }
+          let arrive = morph_in_delay_ms + morph_in_ms + morph_letter_stagger_ms * (imax(fresh - 1, 0)).to_double()
+          run.start(v, dmax(arrive, morph_out_ms))
+        }
+      },
+      at_start=false,
+    )
+    let target_w = fn() -> Double {
+      let s = now_text.get()
+      let f = face()
+      dmax(motion::TextMorph::cells_width(ui::glyph_cells(s, face_look(f), v.words_scale())), face_w(s, f))
+    }
+    let width = springs_to(v, target_w)
+    let _ = v
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(said_as(as_, now_text.get())) }))
+    .width(view::Live::By(fn() -> Option[Double] { Some(width().ceil()) }))
+    .height(view::Live::By(fn() -> Option[Double] { Some(face_line(face())) }))
+    .shrink(view::Live::Is(0.0))
+    let ink = fn() -> Int64 { arc_tokens::tokens(v).palette.foreground }
+    // One node of words: the new label, and while letters go, those letters set after it.
+    let _ = v.box(fn(n : view::View) -> Unit {
+      let shown = fn() -> String {
+        let s = now_text.get()
+        let _ = version.get()
+        if run.runs(n) { s + plan.v.going } else { s }
+      }
+      // (as wide as all it sets, whatever the frame's spring is at: one line is never cut short with an ellipsis)
+      let _ = n
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+      .width(view::Live::By(fn() -> Option[Double] { Some(dmax(face_w(shown(), face()), width()).ceil() + 2.0) }))
+      .hides(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .words(view::Live::By(shown))
+      .words_look(view::Live::By(fn() -> view::WordsLook { face_look(face()) }))
+      .ink(view::Live::By(ink))
+      .glyphs_by(
+        view::Live::By(fn() -> (Int, Double, Double, Double) { (version.get(), clamp01(glide.shown(n)), run.ms(n), face().size) }),
+        fn(s : (Int, Double, Double, Double), at : view::GlyphAt) -> view::GlyphLook {
+          let p = plan.v
+          let kept = p.matched.length()
+          if at.index < kept {
+            morph_in_look(p, at.index, s.1, s.2, s.3)
+          } else {
+            morph_out_look(p, at.index - kept, s.2)
+          }
+        },
+      )
+    })
+  })
+}
+
+/// `<TextMorph text_by=>{ if saved.get() { "Saved" } else { "Save" } } />`
+pub fn TextMorph(
+  parent : view::View,
+  into text~ : view::Live[String] = .Is(""),
+  text_by? : () -> String,
+  as_~ : ArcTextAs = .Span,
+  size? : Double,
+  weight? : Int,
+  loc~ : String = "",
+) -> view::View {
+  text_morph_node(parent, live_getter(text, text_by), as_=as_,
+    size?=size,
+    weight?=weight, loc=loc)
+}

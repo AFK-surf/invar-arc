@@ -6,14 +6,15 @@ A multi-style component library for [Invar](https://github.com/AFK-surf/invar), 
 renderer. Nothing is ported from web sources: each component is rebuilt from its published interaction, keyboard,
 accessibility and motion specification.
 
-**Status: Wave 0.** The design-token foundation and 5 action components are done; the other 254 are tracked in
-[`catalog/components.json`](catalog/components.json) (summary in [`catalog.json`](catalog.json) and
+**Status: Wave 1.** The design-token foundation, 5 action components and 6 text effects are done; the other 248 are
+tracked in [`catalog/components.json`](catalog/components.json) (summary in [`catalog.json`](catalog.json) and
 [`llms.txt`](llms.txt)).
 
 | Light | Dark |
 | --- | --- |
 | ![Wave 0, light](shots/w0-light.png) | ![Wave 0, dark](shots/w0-dark.png) |
 | ![Keyboard focus, light](shots/w0-focus-light.png) | ![Keyboard focus, dark](shots/w0-focus-dark.png) |
+| ![Text effects, light](shots/w1b-light.png) | ![Text effects, dark](shots/w1b-dark.png) |
 
 ## Packages
 
@@ -21,6 +22,7 @@ accessibility and motion specification.
 | --- | --- |
 | [`arc_tokens`](packages/arc_tokens) | Theme mode, 8 accents, density, the semantic palette (light and dark × 8 accents), type / space / radius scale, motion presets (`motion::Spec`), and the `theme_ctx` (`ui::Context[ArcTokens]`) with `<ArcProvider>` |
 | [`arc_actions`](packages/arc_actions) | `Button`, `ActionButton`, `CopyButton`, `ConfirmMorph`, `HoldToConfirm` |
+| [`arc_text`](packages/arc_text) | `TextReveal`, `InViewTitle`, `TextMorph`, `TextShimmer`, `WaveText`, `SlotText` |
 | [`arc`](packages/arc) | The facade: every tag behind one import |
 | [`arc_shots`](packages/arc_shots) | Offscreen evidence pictures drawn by Invar's native renderer (outside the workspace: it links the native host) |
 
@@ -64,7 +66,7 @@ $PIONC fmt --check && $PIONC check && $PIONC test                         # the 
 python3 scripts/gen_catalog.py --check                                    # catalogue and llms.txt in step
 python3 scripts/gen_palette.py --check                                    # generated palette in step
 python3 scripts/check_hygiene.py                                          # nothing machine-local committed
-ARC_SHOTS_OUT=shots $PIONC run packages/arc_shots                         # shots/w0{,-focus}-{light,dark}.png (macOS / Linux)
+ARC_SHOTS_OUT=shots $PIONC run packages/arc_shots                         # shots/{w0,w0-focus,w1b}-{light,dark}.png (macOS / Linux)
 ```
 
 See [`AGENTS.md`](AGENTS.md) for the rules every component follows.
