@@ -15,8 +15,8 @@ difference left is one we keep on purpose and none is one we missed.
   Inter, the reference's typeface, so type does not hide geometry (see *Decided* below).
 - **Compare:** `python3 scripts/parity_report.py --wave w0 --cand <dir> [--accent violet]` runs
   [`scripts/pixel_compare.py`](../../scripts/pixel_compare.py) on every cell and writes the sheets
-  [`shots/parity/w0-parity-light.png`](../../shots/parity/w0-parity-light.png) and
-  [`shots/parity/w0-parity-dark.png`](../../shots/parity/w0-parity-dark.png) (violet: `…-violet.png`): per case the
+  `shots/parity/w0-parity-light.png` and `shots/parity/w0-parity-dark.png` (violet: `…-violet.png`; regenerated for
+  review, never committed): per case the
   reference, the Invar picture and a heat map of the difference over the dimmed reference (red: channel delta > 16,
   amber: > 2, amplified × 4).
 

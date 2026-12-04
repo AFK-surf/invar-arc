@@ -1,8 +1,9 @@
 # Wave 2A parity: disclosure
 
-Sheets: [`shots/parity/w2a-parity-light-1.png`](../../shots/parity/w2a-parity-light-1.png),
-[`-light-2`](../../shots/parity/w2a-parity-light-2.png), [`-dark-1`](../../shots/parity/w2a-parity-dark-1.png),
-[`-dark-2`](../../shots/parity/w2a-parity-dark-2.png) (reference | Invar Arc | ×3 heat map, one row a component).
+Sheets (reference | Invar Arc | heat map, one per component and theme) are regenerated, never committed:
+`python3 scripts/parity_px.py --wave w2a --ref <captures> --cand <dir>` after `node scripts/capture_uiarc_ref.mjs
+--slug <slug> --out <captures>/<slug>` (the references) and `ARC_SHOTS_SET=w2a-px ARC_SHOTS_OUT=<dir> $PIONC run
+packages/arc_shots` (the frames). The original sheets drew the heat map ×3; the shared command draws it ×4.
 
 ## Method
 

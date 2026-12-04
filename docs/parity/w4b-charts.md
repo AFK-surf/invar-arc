@@ -11,7 +11,7 @@ below and were reviewed row by row.
    `node scripts/capture_uiarc_scene.mjs <slug> ...` keeps the preview's scene: where the demo card, its words,
    segmented switches and switches sit, where the chart's figure is, and the demo's data as the chart's own screen
    reader table (or its labels) publishes it.
-2. **Ours.** `python3 scripts/gen_w4b_px.py` turns the scenes into `packages/arc_shots/src/w4b_px.pion`: each chart in a
+2. **Ours.** `python3 scripts/parity_px.py frames --wave w4b` turns the scenes into `packages/arc_shots/src/w4b_px.pion`: each chart in a
    frame the size of its preview, the demo card and words placed where the reference has them, the chart where the
    reference's figure is, fed the same data. `ARC_SHOTS_SET=w4b-px ARC_SHOTS_OUT=<dir> $PIONC run packages/arc_shots`
    draws them (Metal, 2×).
@@ -61,6 +61,7 @@ Overview: `shots/w4b-light.png`, `shots/w4b-dark.png` (every chart in its frame,
 | Funnel | long step names on one line (they ran into the next step) | wrapped onto two lines above the count; pinned |
 | Compact numbers | one decimal under 10 (32K) | one decimal under 100 (31.6K, 61.2K), as the reference's headings |
 | Tooltips | faded in through half-opacity | whole or gone with a 0.96 → 1 scale (half-seen, its words showed through over the plot's: Invar's words-over-words gate) |
+| Series hues (fixed after the wave) | the third and fourth hues up to 20 per channel off (up to 72 on other accents) | `scripts/gen_palette.py` now clips the reference's own `oklch(from var(--accent) ...)` series rules to sRGB channel by channel, as the browser draws them: all four hues of every accent, light and dark, equal the live preview's pixels (63 of 64 exactly, one off by 1); the neutral ones are the reference's own sRGB fallbacks, pinned in `tokens_test.pion` |
 
 ## Kept on purpose
 
@@ -68,7 +69,6 @@ Overview: `shots/w4b-light.png`, `shots/w4b-dark.png` (every chart in its frame,
 | --- | --- | --- |
 | Glyph shapes and advances | most of what is left in every row | Invar draws with the platform UI face; the reference with its web font. Sizes, weights and line heights match. |
 | Demo data the reference does not publish | brush (the history before the table's 90 days), ridgeline (raw values: only the five-number summary is published), realtime (the 40 readings before the table's 20) | Synthesised from what is published (the weekly rhythm; values spread by the quartiles; the spike the preview shows); shapes differ by that, not by drawing. Ridgeline's 13.6 % and the brush strip are mostly this. |
-| Series hues | Δ up to 20 per channel on the third and fourth hues | `arc_tokens`' generated series palette (shared by every wave) rotates the accent's hue a little differently from the reference's `oklch(from ...)` expressions; changing it belongs to `scripts/gen_palette.py`, not this wave. |
 | Captured mid-motion | race (the reference was caught a quarter into its autoplay), realtime (its stream scrolls), sankey and funnel (particles / dots) | Ours are drawn at rest (frame 0, flow off) so the picture is deterministic. |
 | Streamgraph wiggle | layer centre lines within ~6 pt | Byron–Wattenberg wiggle with our own centring; the reference's baseline constant differs. Same ordering, separators and labels. |
 | Treemap / sunburst tile geometry | within ~4 pt | Squarified layout ties broken in data order; small tiles shift a few points. |

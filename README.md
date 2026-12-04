@@ -6,9 +6,23 @@ A multi-style component library for [Invar](https://github.com/AFK-surf/invar), 
 renderer. Nothing is ported from web sources: each component is rebuilt from its published interaction, keyboard,
 accessibility and motion specification.
 
-**Status: Wave 2B.** The design-token foundation, all 20 action components, 6 text effects and all 12 feedback
-components are done; the other 221 are tracked in [`catalog/components.json`](catalog/components.json) (summary in [`catalog.json`](catalog.json) and
-[`llms.txt`](llms.txt)).
+**Status: 142 / 259 components (54.8 %).** The six regular categories are complete: Actions 20 / 20, Text 5 / 5,
+Feedback 12 / 12, Disclosure 17 / 17, Inputs 43 / 43 (inputs, pickers and the rich text editor) and Data 44 / 44
+(data display and charts); of the Special category, 1 / 118 (`SlotText`). Every component is tracked in
+[`catalog/components.json`](catalog/components.json) (summary in [`catalog.json`](catalog.json) and
+[`llms.txt`](llms.txt)). The workspace is twelve micro-packages with 458 `ui::Tester` unit tests (keyboard, pointer,
+state, disabled paths and Invar's craft audit, light and dark), plus the offscreen evidence package `arc_shots`.
+
+| Category | Done | Packages |
+| --- | --- | --- |
+| Actions | 20 / 20 | `arc_actions` |
+| Text | 5 / 5 | `arc_text` |
+| Feedback | 12 / 12 | `arc_feedback` |
+| Disclosure | 17 / 17 | `arc_disclosure` |
+| Inputs | 43 / 43 | `arc_inputs` (21), `arc_pickers` (21), `arc_richtext` (1) |
+| Data | 44 / 44 | `arc_data` (24), `arc_charts` (20) |
+| Special | 1 / 118 | `arc_text` (`SlotText`) |
+| **All** | **142 / 259 (54.8 %)** | |
 
 | Light | Dark |
 | --- | --- |
@@ -16,7 +30,13 @@ components are done; the other 221 are tracked in [`catalog/components.json`](ca
 | ![Keyboard focus, light](shots/w0-focus-light.png) | ![Keyboard focus, dark](shots/w0-focus-dark.png) |
 | ![Text effects, light](shots/w1b-light.png) | ![Text effects, dark](shots/w1b-dark.png) |
 | ![Actions, menus and groups, light](shots/w1a-light.png) | ![Actions, menus and groups, dark](shots/w1a-dark.png) |
-| ![Wave 2B feedback, light](shots/w2b-light.png) | ![Wave 2B feedback, dark](shots/w2b-dark.png) |
+| ![Feedback, light](shots/w2b-light.png) | ![Feedback, dark](shots/w2b-dark.png) |
+| ![Disclosure, light](shots/w2a-light.png) | ![Disclosure, dark](shots/w2a-dark.png) |
+| ![Inputs, light](shots/w3a-light.png) | ![Inputs, dark](shots/w3a-dark.png) |
+| ![Pickers, light](shots/w3b-light.png) | ![Pickers, dark](shots/w3b-dark.png) |
+| ![Data display, light](shots/w4a-light.png) | ![Data display, dark](shots/w4a-dark.png) |
+| ![Charts, light](shots/w4b-light.png) | ![Charts, dark](shots/w4b-dark.png) |
+| ![Rich text editor, light](shots/w5-light.png) | ![Rich text editor, dark](shots/w5-dark.png) |
 
 ## Packages
 
@@ -28,6 +48,11 @@ components are done; the other 221 are tracked in [`catalog/components.json`](ca
 | [`arc_text`](packages/arc_text) | `TextReveal`, `InViewTitle`, `TextMorph`, `TextShimmer`, `WaveText`, `SlotText` |
 | [`arc_feedback`](packages/arc_feedback) | `Alert`, `Toast`, `ToastStack` (+ `ToastStackProvider`, `ArcToaster`), `AnnouncementBar`, `CookieConsent`, `UndoToast` (+ `UndoToastRow`, `UndoToastRowAction`), `Progress`, `Skeleton`, `Stepper`, `Countdown`, `UsageMeter`, `OnboardingChecklist` |
 | [`arc_pickers`](packages/arc_pickers) | `Checkbox`, `RadioGroup`, `Switch`, `SegmentedControl`, `Rating`, `ToggleGroup`, `Slider`, `ElasticSlider`, `RangeHistogramSlider`, `RulerSlider`, `WindowRange`, `LensRange`, `Calendar`, `DatePicker`, `DateRangePicker`, `TimePicker`, `ColorPicker`, `EmojiPicker`, `SignaturePad`, `FileDropzone`, `AvatarUpload` (dates are `headless_core::CalDate`) |
+| [`arc_disclosure`](packages/arc_disclosure) | `Tabs`, `Breadcrumb`, `MegaMenuMorph`, `TocProgress`, `ScrollArea`, `Accordion`, `ExpandableCard`, `ResizablePanels`, `ExpandableText`, `Dialog`, `Drawer`, `BottomSheet`, `Popover`, `HoverCard`, `Tooltip`, `ShareAccess`, `ConfirmPopover` |
+| [`arc_inputs`](packages/arc_inputs) | `Input`, `Textarea`, `PasswordField`, `PasswordStrength`, `SearchField`, `ExpandingSearch`, `InlineEdit`, `NumberField`, `MoneyInput`, `PhoneInput`, `ScrubInput`, `TagInput`, `MentionInput`, `ShortcutRecorder`, `Select`, `Combobox`, `MultiSelect`, `MorphSelect`, `ChipGroup`, `RadioCards`, `BillingToggle` |
+| [`arc_richtext`](packages/arc_richtext) | `RichTextEditor` |
+| [`arc_data`](packages/arc_data) | `Pagination`, `Avatar`, `AvatarGroup`, `Badge`, `PresenceStack`, `Card`, `MetricCard`, `EmptyState`, `MetricTicker`, `AnimatedCounter`, `DataGrid`, `SortableDataTable`, `TreeTable`, `TreeView`, `ReorderableList`, `FilterToolbar`, `CodeBlock`, `JsonViewer`, `Timeline`, `CommentThread`, `ChatThread`, `ImageCompare`, `Carousel`, `CardStack` |
+| [`arc_charts`](packages/arc_charts) | `LineChart`, `BarChart`, `DonutChart`, `Streamgraph`, `BrushChart`, `WaffleChart`, `SlopeChart`, `Sparkline`, `Gauge`, `ActivityHeatmap`, `Ridgeline`, `Treemap`, `SplitBar`, `Beeswarm`, `Sunburst`, `SankeyFlow`, `FunnelChart`, `RadarChart`, `RealtimeStream`, `RaceBarChart` |
 | [`arc`](packages/arc) | The facade: every tag behind one import |
 | [`arc_shots`](packages/arc_shots) | Offscreen evidence pictures drawn by Invar's native renderer (outside the workspace: it links the native host) |
 
@@ -71,7 +96,7 @@ $PIONC fmt --check && $PIONC check && $PIONC test                         # the 
 python3 scripts/gen_catalog.py --check                                    # catalogue and llms.txt in step
 python3 scripts/gen_palette.py --check                                    # generated palette in step
 python3 scripts/check_hygiene.py                                          # nothing machine-local committed
-ARC_SHOTS_OUT=shots $PIONC run packages/arc_shots                         # shots/{w0,w0-focus,w1b,w1a,w1a-more,w1a-menus,w2b}-{light,dark}.png (macOS / Linux)
+ARC_SHOTS_OUT=shots $PIONC run packages/arc_shots                         # every wave's overview, shots/*-{light,dark}.png (macOS / Linux)
 ARC_SHOTS_SET=w2b-stages ARC_SHOTS_OUT=/tmp/stages $PIONC run packages/arc_shots  # each feedback stage alone, at uiarc.dev's preview size
 ARC_SHOTS_SET=w1a-audit ARC_SHOTS_OUT=/tmp/audit $PIONC run packages/arc_shots   # each wave 1A component alone, for the pixel audit
 ```
