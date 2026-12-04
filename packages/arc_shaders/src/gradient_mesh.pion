@@ -7,8 +7,9 @@
 // exports as CSS drawing the same model. Keys on a point: arrows move it 1 % (Shift 10 %, Alt a quarter), + / - and
 // ] / [ change its reach, Delete removes it (the focus moves to its neighbour), Escape selects the base. Only the drift
 // and the springs read the clock: with the drift off or paused and every spring at rest nothing runs, and with
-// reduced motion the drift is off and every edit lands at once. Without GPU shaders the mesh is drawn as stacked soft
-// discs and Save PNG is disabled.
+// reduced motion the drift is off and every edit lands at once. Save PNG draws the design once more, 2400 pixels wide,
+// into a texture of its own and reads it back as a PNG (`ui::ShaderTarget::encode_png`), put with the downloads. Without
+// GPU shaders the mesh is drawn as stacked soft discs and Save PNG is disabled.
 
 import "arc_actions"
 import "arc_fx"
@@ -206,6 +207,26 @@ pub let mesh_glsl : String =
 #|}
 #|
 
+/// How wide a saved PNG is (pixels).
+pub let mesh_png_width : Int = 2400
+
+/// The mesh shader's uniforms for a frame `f` (stage width, height, packed base, grain, then per point x, y, spread,
+/// packed colour, bloom), at `px` pixels a point (the grain's cell follows it).
+pub fn mesh_uniforms(f : Array[Double], px : Double) -> Array[Double] {
+  let u : Array[Double] = [f[2], f[3], 0.0, (f[3] * 97.0).floor(), px, 0.0, 0.0, 0.0]
+  let n = (f.length() - 4) / 5
+  let drawn = if n > mesh_max_points { mesh_max_points } else { n }
+  u[2] = drawn.to_double()
+  for i in 0..<drawn {
+    let b = 4 + i * 5
+    u.push(f[b])
+    u.push(f[b + 1])
+    u.push(mesh_reach(f[b + 2]) * f[b + 4])
+    u.push(f[b + 3])
+  }
+  u
+}
+
 /// A point as the editor holds it: springs for where it is, how far it reaches, how much of it has bloomed and how
 /// much of the drift moves it, and its colour blending from the one before.
 struct MeshPt {
@@ -271,6 +292,7 @@ pub fn gradient_mesh_node(
   label~ : () -> String = fn() -> String { "Gradient mesh" },
   on_change~ : (ArcGradientMeshValue) -> Unit = fn(_v : ArcGradientMeshValue) -> Unit { () },
   on_export~ : (ArcMeshExport, String) -> Unit = fn(_f : ArcMeshExport, _r : String) -> Unit { () },
+  on_png~ : (Bytes) -> Unit = fn(_b : Bytes) -> Unit { () },
   mode~ : ArcGradientMeshMode = ArcGradientMeshMode::Editor,
   loc~ : String = "",
 ) -> view::View {
@@ -300,6 +322,9 @@ pub fn gradient_mesh_node(
   let dragging = signals::signal("")
   let said = signals::signal("")
   let custom_open = signals::signal(false)
+  // whether the mesh is drawn on the GPU (Save PNG works only then), and the PNG of the design as it is now
+  let gpu_on = signals::signal(false)
+  let make_png : signals::Ref[() -> Option[Bytes]] = ui::ref_new(fn() -> Option[Bytes] { None })
   let live = fn() -> Array[MeshPt] {
     let _ = ver.get()
     arc_fx::kept(pts.v, fn(p : MeshPt) -> Bool { !p.gone })
@@ -523,7 +548,6 @@ pub fn gradient_mesh_node(
       let look : signals::Signal[Array[Double]] = signals::signal([])
       let pass = gpu_pass(mesh_glsl)
       let canvas = gpu_canvas(stage)
-      let gpu_on = signals::signal(false)
       // where the drift's loop is as `v` is drawn (0..1; the clock read only while it runs)
       let loop_at = fn(v : view::View) -> Double {
         let now = clock_while(v, drifting)
@@ -573,24 +597,33 @@ pub fn gradient_mesh_node(
         }
         match pass.get(stage) {
           Some(sh) => {
-            let u : Array[Double] = [f[2], f[3], 0.0, (f[3] * 97.0).floor(), stage.pixel_scale(), 0.0, 0.0, 0.0]
-            let n = (f.length() - 4) / 5
-            let drawn = if n > mesh_max_points { mesh_max_points } else { n }
-            u[2] = drawn.to_double()
-            for i in 0..<drawn {
-              let b = 4 + i * 5
-              u.push(f[b])
-              u.push(f[b + 1])
-              u.push(mesh_reach(f[b + 2]) * f[b + 4])
-              u.push(f[b + 3])
-            }
-            if canvas.draw(sh, f[0], f[1], u) && !gpu_on.untracked() {
+            if canvas.draw(sh, f[0], f[1], mesh_uniforms(f, stage.pixel_scale())) && !gpu_on.untracked() {
               gpu_on.set(true)
             }
           }
           None => ()
         }
       }, at_start=true)
+      // The PNG: the frame as drawn now, again, 2400 pixels wide in a texture of its own, read back once and let go.
+      make_png.v = fn() -> Option[Bytes] {
+        let f = look.untracked()
+        if f.length() < 4 || f[0] < 1.0 || f[1] < 1.0 {
+          return None
+        }
+        match pass.get(stage) {
+          Some(sh) => {
+            let k = mesh_png_width.to_double() / f[0]
+            let target = ui::ShaderTarget::new(mesh_png_width, arc_parts::imax(1, (f[1] * k).round().to_int()))
+            if !target.is_alive() {
+              return None
+            }
+            let png = if sh.run(target, uniforms=mesh_uniforms(f, k)) { target.encode_png() } else { None }
+            target.destroy()
+            png
+          }
+          None => None
+        }
+      }
       // the picture (GPU), or soft discs where no shader runs
       let _ = stage.box(fn(pic : view::View) -> Unit {
         let _ = pic.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
@@ -1014,8 +1047,18 @@ pub fn gradient_mesh_node(
             let _ = ac.at_moment(ac.cause_at() + 1600.0, fn() -> Unit { copied.set(false) })
             on_export(ArcMeshExport::Css, css)
           }, radius=8.0)
-          // a PNG needs the picture read back from the GPU, which this canvas does not offer: shown, disabled
-          let _ = wide_button(b, fn() -> String { "Save PNG" }, "download", fn() -> Unit { () }, variant=.Primary, disabled=fn() -> Bool { true }, radius=8.0)
+          // (only where the mesh is drawn on the GPU: the PNG is read back from it)
+          let _ = wide_button(b, fn() -> String { "Save PNG" }, "download", fn() -> Unit {
+            match (make_png.v)() {
+              Some(png) => {
+                let name = "gradient-mesh.png"
+                said.set(if hostapi::save_file(name, png) { "PNG saved" } else { "PNG made" })
+                on_png(png)
+                on_export(ArcMeshExport::Png, name)
+              }
+              None => said.set("The PNG could not be made")
+            }
+          }, variant=.Primary, disabled=fn() -> Bool { !gpu_on.get() }, radius=8.0)
         })
       })
     })
@@ -1316,6 +1359,7 @@ pub fn GradientMesh(
   label_by? : () -> String,
   on_change~ : (ArcGradientMeshValue) -> Unit = fn(_v : ArcGradientMeshValue) -> Unit { () },
   on_export~ : (ArcMeshExport, String) -> Unit = fn(_f : ArcMeshExport, _r : String) -> Unit { () },
+  on_png~ : (Bytes) -> Unit = fn(_b : Bytes) -> Unit { () },
   mode~ : ArcGradientMeshMode = .Editor,
   loc~ : String = "",
 ) -> view::View {
@@ -1337,6 +1381,7 @@ pub fn GradientMesh(
     label=arc_parts::live_getter(label, label_by),
     on_change~,
     on_export~,
+    on_png~,
     mode~,
     loc~,
   )
