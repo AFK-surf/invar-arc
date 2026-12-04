@@ -239,6 +239,27 @@ export const CASES = {
   'ticket-router': { rules: ['ticket-router_'], cases: [{ id: 'rest', find: { within: 'body', sel: '#preview-canvas' }, steps: [{ wait: 1800 }] }] },
   'ask-your-data': { rules: ['ask-your-data_'], cases: [{ id: 'rest', find: { within: 'body', sel: '#preview-canvas' }, steps: [{ wait: 9000 }] }] },
   'agent-cursor': { rules: ['agent-cursor_'], cases: [{ id: 'rest', find: { within: 'body', sel: '#preview-canvas' }, steps: [{ wait: 1800 }] }] },
+  // Wave 7C-3 (microphone): the whole live preview in each state (a session live, a take recording, a take in
+  // review); headless Chrome has no microphone, so the live preview runs its simulated level, as a refused one does.
+  // The audit frames are packages/arc_shots/src/w7c3.pion (ARC_SHOTS_SET=w7c3-px). Capture with --cell 640x560.
+  'voice-orb': {
+    rules: ['voice-orb_'],
+    cases: [
+      { id: 'rest', find: { within: 'body', sel: '#preview-canvas' }, steps: [{ wait: 1200 }] },
+      { id: 'live', find: { within: 'body', sel: '#preview-canvas' }, steps: [{ click: { sel: 'button[class*="voice-orb_start"]' } }, { wait: 2600 }] },
+    ],
+  },
+  'voice-recorder': {
+    rules: ['voice-recorder_'],
+    cases: [
+      { id: 'rest', find: { within: 'body', sel: '#preview-canvas' }, steps: [{ wait: 1200 }] },
+      { id: 'recording', find: { within: 'body', sel: '#preview-canvas' }, steps: [{ click: { sel: 'button[class*="voice-recorder_mic"]' } }, { wait: 2400 }] },
+      {
+        id: 'review', find: { within: 'body', sel: '#preview-canvas' },
+        steps: [{ click: { sel: 'button[class*="voice-recorder_mic"]' } }, { wait: 3200 }, { click: { sel: 'button[class*="voice-recorder_stop"]' } }, { wait: 1200 }],
+      },
+    ],
+  },
   // Wave 7C-1 (3D perspective showcase): the whole live preview of each (preview.png) is the reference; the audit
   // frames are packages/arc_shots/src/w7c1.pion (ARC_SHOTS_SET=w7c1-px).
   'holo-card': { rules: ['holo-card_'], cases: [] },

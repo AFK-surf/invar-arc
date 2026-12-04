@@ -1,0 +1,451 @@
+// VoiceOrb: a voice mode orb that listens, thinks and speaks. A lit sphere in the foreground ink (its inner light
+// in the accent) that springs between four states: idle rests still, listening swells with the microphone and sends
+// two ripple rings out, thinking contracts and runs a band of light round its rim, speaking brightens with the voice.
+// The level comes from a `ui::MicStream` (`mic`: its RMS, peak and bands; the bands shape the wobble), from the
+// caller (`input_level_by`, `output_level_by`), or from a simulated voice where neither is given or the microphone is
+// refused or missing. Every shape parameter springs, so a change of state blends mid-motion. Reduced motion draws one
+// still frame per state. Only a live state (or a spring still settling) reads the frame clock; at rest nothing does.
+//
+// `VoiceTranscript` is one line of live captions (two lines kept, words settling in, a new turn crossfading in);
+// `VoiceControls` the call controls in one pill (start, then mute, a running clock and end); `VoiceMode` the whole
+// voice mode put together: the status, the orb, the captions, the controls and the note, the microphone opened while
+// a session is live and unmuted (and released as it ends or the view goes), a scripted conversation for the words.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "paint"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+/// Where a voice session is.
+#derive(Eq)
+pub enum ArcVoiceState {
+  Idle
+  Listening
+  Thinking
+  Speaking
+}
+
+/// The state as it is read out.
+pub fn ArcVoiceState::name(self : ArcVoiceState) -> String {
+  match self {
+    ArcVoiceState::Idle => "Ready"
+    ArcVoiceState::Listening => "Listening"
+    ArcVoiceState::Thinking => "Thinking"
+    ArcVoiceState::Speaking => "Speaking"
+  }
+}
+
+/// Who a transcript line is from.
+#derive(Eq)
+pub enum ArcVoiceSpeaker {
+  Assistant
+  User
+  System
+}
+
+/// The orb's look at a moment: every shape parameter, each springing toward its state's value.
+struct OrbLook {
+  listen : () -> Double
+  think : () -> Double
+  speak : () -> Double
+  calm : () -> Double
+  level : () -> Double
+  bands : () -> (Double, Double, Double)
+  t : () -> Double
+}
+
+/// The level the orb shows while listening: the caller's, else the microphone's while it is live, else a simulated
+/// voice. `0` while muted.
+fn listen_level(v : view::View, given : Option[() -> Double], mic : Option[ui::MicStream], muted : () -> Bool, clock : () -> Double) -> Double {
+  if muted() {
+    return 0.0
+  }
+  match given {
+    Some(f) => return arc_parts::clamp01(f())
+    None => ()
+  }
+  match mic {
+    Some(m) =>
+    if m.is_active() {
+      return arc_parts::mic_level(m)
+    }
+    None => ()
+  }
+  let _ = v
+  simulated_level(clock(), seed=5)
+}
+
+/// The orb in `parent`, `size` across: the sphere fills about 61 % of it, its light and ripples the rest.
+pub fn voice_orb_node(
+  parent : view::View,
+  state : () -> ArcVoiceState,
+  input_level? : () -> Double,
+  output_level? : () -> Double,
+  mic? : ui::MicStream,
+  muted~ : () -> Bool = fn() -> Bool { false },
+  size~ : Double = 208.0,
+  label~ : () -> String = fn() -> String { "" },
+  on_press? : () -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  let said = fn() -> String {
+    let l = label()
+    if l != "" {
+      return l
+    }
+    let s = state()
+    let blocked = match mic {
+      Some(m) => {
+        let r = arc_parts::mic_reach(m)
+        r == arc_parts::MicBlocked || r == arc_parts::MicMissing || r == arc_parts::MicFailed
+      }
+      None => false
+    }
+    if s == ArcVoiceState::Listening && muted() {
+      "Muted"
+    } else if s == ArcVoiceState::Listening && blocked {
+      "Listening, microphone unavailable"
+    } else {
+      s.name()
+    }
+  }
+  let art = fn(host : view::View) -> Unit {
+    // (idle, and listening muted, rest still: nothing then moves but springs settling)
+    let live = fn() -> Bool { state() != ArcVoiceState::Idle && !(state() == ArcVoiceState::Listening && muted()) && !reduced_of(host) }
+    // The frame clock, read only while the orb is live (its ripples, swirl and simulated voice move).
+    let clock = fn() -> Double { if live() { host.cycle(48000.0) * 48000.0 } else { 0.0 } }
+    let listening = eases(host, fn() -> Bool { state() == ArcVoiceState::Listening && !muted() })
+    let calm = eases(host, fn() -> Bool { state() == ArcVoiceState::Listening && muted() })
+    let thinking = eases(host, fn() -> Bool { state() == ArcVoiceState::Thinking })
+    let speaking = eases(host, fn() -> Bool { state() == ArcVoiceState::Speaking })
+    let raw = fn() -> Double {
+      match state() {
+        ArcVoiceState::Listening => listen_level(host, input_level, mic, muted, clock)
+        ArcVoiceState::Speaking =>
+        match output_level {
+          Some(f) => arc_parts::clamp01(f())
+          None => if reduced_of(host) { 0.5 } else { simulated_level(clock(), seed=9) }
+        }
+        _ => 0.0
+      }
+    }
+    let level = smoothed(host, raw)
+    let look = OrbLook::{
+      listen: listening,
+      think: thinking,
+      speak: speaking,
+      calm,
+      level,
+      bands: fn() -> (Double, Double, Double) {
+        match mic {
+          Some(m) =>
+          if m.is_active() && state() == ArcVoiceState::Listening {
+            let b = m.bands()
+            let n = b.length()
+            if n >= 3 {
+              let third = n / 3
+              let avg = fn(from : Int, to : Int) -> Double {
+                let mut s = 0.0
+                for i in from..<to {
+                  s = s + b[i]
+                }
+                s / arc_parts::imax(1, to - from).to_double()
+              }
+              return (0.4 + avg(0, third), 0.3 + avg(third, third * 2), 0.2 + avg(third * 2, n))
+            }
+          }
+          None => ()
+        }
+        (1.0, 0.7, 0.5)
+      },
+      t: fn() -> Double { if reduced_of(host) { 1400.0 } else { clock() } },
+    }
+    let _ = host.box(fn(g : view::View) -> Unit {
+      let _ = g.size(size, size).points(view::Live::Is(false)).shapes(view::Live::By(fn() -> Array[paint::Shape] { orb_shapes(g, look, size) }))
+    })
+    // The band of light that runs round the rim while thinking.
+    let _ = host.box(fn(g : view::View) -> Unit {
+      let _ = g
+      .over(view::Live::Is(true))
+      .size(size, size)
+      .points(view::Live::Is(false))
+      .lines(view::Live::By(fn() -> Array[paint::Line] {
+        let k = look.think()
+        if k < 0.01 {
+          return []
+        }
+        let r = orb_radius(look, size)
+        let c = size * 0.5
+        let a = look.t() / 1600.0 * arc_parts::tau
+        let glow = arc_tokens::mix(pal(g).accent, 0.6, 0xFFFFFFFFL)
+        [
+          paint::line(paint::arc(c, c, r * 0.84, from=a, sweep=1.3), width=r * 0.14, color=fade(glow, 0.20 * k)),
+          paint::line(paint::arc(c, c, r * 0.84, from=a + 0.25, sweep=0.8), width=r * 0.07, color=fade(0xFFFFFFFFL, 0.28 * k)),
+        ]
+      }))
+    })
+  }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let _ = root.size(size, size).shrink(view::Live::Is(0.0))
+    match on_press {
+      Some(press) => {
+        let _ = headless::button(root, said, fn(_v : view::View) -> Unit { press() }, fn(b : view::View, h : headless::Button) -> Unit {
+          let _ = b.size(size, size).radius(view::Live::Is(size * 0.5))
+          // (presses scale the whole orb a touch, as the reference's 0.97)
+          let way = arc_parts::eases_to(b, fn() -> Bool { b.pressed() }, ms=120.0)
+          let _ = b.scale(view::Live::By(fn() -> Double { 1.0 - 0.03 * way() }))
+          art(b)
+          let _ = b.box(fn(ring_host : view::View) -> Unit {
+            let _ = ring_host.over(view::Live::Is(true)).size(size, size).points(view::Live::Is(false))
+            let r = size * 0.306 + 6.0
+            let _ = ring_host.box(fn(ringv : view::View) -> Unit {
+              let _ = ringv.size(r * 2.0, r * 2.0).margin(view::Live::Is((size * 0.5 - r, size * 0.5 - r, 0.0, 0.0))).points(view::Live::Is(false))
+              arc_parts::focus_outline(ringv, fn() -> Bool { h.focus_shown() }, fn() -> Double { r })
+            })
+          })
+        })
+      }
+      None => {
+        let _ = root.says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Image, label=said())) }))
+        art(root)
+      }
+    }
+  })
+}
+
+/// The sphere's radius now: 30.6 % of `size` (the reference's 61.25 pt in 200), swelling with the voice and
+/// contracting while it thinks.
+fn orb_radius(look : OrbLook, size : Double) -> Double {
+  let lv = look.level()
+  let k = 1.0 + 0.06 * look.listen() * lv + 0.08 * look.speak() * lv - 0.05 * look.think() - 0.03 * look.calm()
+  size * 0.306 * k
+}
+
+/// The orb's filled layers: the halo, the ripples, the body (its outline wobbling with the voice), its shading and its
+/// light.
+fn orb_shapes(g : view::View, look : OrbLook, size : Double) -> Array[paint::Shape] {
+  let t = arc_tokens::tokens(g)
+  let p = t.palette
+  let dark = t.dark()
+  let c = size * 0.5
+  let r = orb_radius(look, size)
+  let lv = look.level()
+  let tm = look.t()
+  let listen = look.listen()
+  let speak = look.speak()
+  let calm = look.calm()
+  let out : Array[paint::Shape] = []
+  // The halo: discs of the ink, faint, growing out to 1.65 r.
+  let halo_a = 0.0052 + 0.006 * (listen + speak) * lv
+  for i in 0..<24 {
+    let k = 24 - i
+    out.push(disc(c, c, r * (1.0 + 0.65 * k.to_double() / 24.0), fade(p.foreground, halo_a * 14.0 / 24.0)))
+  }
+  // Two ripple rings going out while it listens, stronger as the level rises.
+  if listen > 0.01 {
+    for j in 0..<2 {
+      let ph0 = tm / 1700.0 + j.to_double() * 0.5
+      let ph = ph0 - ph0.floor()
+      let a = (1.0 - ph) * (0.22 + 0.55 * lv) * listen * (1.0 - calm)
+      if a > 0.005 {
+        out.push(ring(c, c, r * (1.06 + 0.3 * ph), fade(p.foreground, a * (if dark { 0.4 } else { 0.25 })), 1.5))
+      }
+    }
+  }
+  // The body: the foreground ink lifted a fifth toward the ground, its outline wobbling with the voice (the bands
+  // weigh its lobes), desaturated toward the muted ink while muted.
+  let body_ink = arc_tokens::mix(arc_tokens::mix(p.foreground, 0.8, p.background), 1.0 - 0.3 * calm, p.text_muted)
+  let (b1, b2, b3) = look.bands()
+  let wob = (0.022 * listen + 0.018 * speak) * lv + 0.01 * look.think()
+  let ph = tm / 1000.0
+  let pts : Array[Double] = []
+  for i in 0..<96 {
+    let a = i.to_double() * arc_parts::tau / 96.0
+    let w = 1.0 + wob * (b1 * (2.0 * a + ph * 1.7).sin() + b2 * (3.0 * a - ph * 2.3).sin() + b3 * (5.0 * a + ph * 3.1).sin())
+    pts.push(c + r * w * a.cos())
+    pts.push(c + r * w * a.sin())
+  }
+  out.push(paint::shape_of([(pts, true)], fill=body_ink))
+  // The shading: the middle and the lit side a touch lighter than the rim.
+  let shade = if dark { 0.006 } else { 0.015 }
+  for i in 0..<14 {
+    let k = 1.0 - i.to_double() / 14.0
+    out.push(disc(c - r * 0.08, c - r * 0.12, r * (0.3 + 0.55 * k), fade(0xFFFFFFFFL, shade)))
+  }
+  // The light: soft discs up and to the left, in white (the inner light takes the accent where the accent has a hue),
+  // brighter as it speaks.
+  let light_ink = if t.accent == arc_tokens::ArcAccent::Neutral { 0xFFFFFFFFL } else { arc_tokens::mix(0xFFFFFFFFL, 0.4, p.accent) }
+  let la = (0.031 + 0.013 * speak * lv) * (1.0 - 0.4 * calm)
+  for i in 0..<28 {
+    let k = 1.0 - i.to_double() / 28.0
+    out.push(disc(c - r * 0.3, c - r * 0.34, r * 0.48 * k + 1.0, fade(light_ink, la)))
+  }
+  out
+}
+
+/// `<VoiceOrb state={.Listening} mic={stream} />`
+pub fn VoiceOrb(
+  parent : view::View,
+  state~ : ArcVoiceState = ArcVoiceState::Idle,
+  state_by? : () -> ArcVoiceState,
+  input_level_by? : () -> Double,
+  output_level_by? : () -> Double,
+  mic? : ui::MicStream,
+  into muted~ : view::Live[Bool] = .Is(false),
+  muted_by? : () -> Bool,
+  size~ : Double = 208.0,
+  into label~ : view::Live[String] = .Is(""),
+  label_by? : () -> String,
+  on_press? : () -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  voice_orb_node(
+    parent,
+    match state_by {
+      Some(f) => f
+      None => fn() -> ArcVoiceState { state }
+    },
+    input_level?=input_level_by,
+    output_level?=output_level_by,
+    mic?=mic,
+    muted=arc_parts::live_getter(muted, muted_by),
+    size=size,
+    label=arc_parts::live_getter(label, label_by),
+    on_press?=on_press,
+    loc=loc,
+  )
+}
+
+/// The words of `text` that fit in two lines `w` wide at `size` (the last ones: older words lift away).
+fn last_two_lines(text : String, size : Double, w : Double) -> String {
+  let ws : Array[String] = []
+  for x in text.split(" ") {
+    if x != "" {
+      ws.push(x)
+    }
+  }
+  let space = arc_parts::text_w("a a", size, weight=400, tracking=-0.15) - arc_parts::text_w("aa", size, weight=400, tracking=-0.15)
+  // Lines laid from the end backwards (greedy): keep the words of the last two.
+  let mut lines = 1
+  let mut used = 0.0
+  let mut first = ws.length()
+  let mut i = ws.length() - 1
+  while i >= 0 {
+    let ww = arc_parts::text_w(ws[i], size, weight=400, tracking=-0.15)
+    let need = if used == 0.0 { ww } else { used + space + ww }
+    if need > w && used > 0.0 {
+      lines = lines + 1
+      if lines > 2 {
+        break
+      }
+      used = ww
+    } else {
+      used = need
+    }
+    first = i
+    i = i - 1
+  }
+  let kept : Array[String] = []
+  for k in first..<ws.length() {
+    kept.push(ws[k])
+  }
+  kept.join(" ")
+}
+
+/// One line of live transcript in `parent`: the newest word settles in from the muted ink, two lines are kept, a new
+/// `turn` crossfades in, and a `complete` turn is told to screen readers.
+pub fn voice_transcript_node(
+  parent : view::View,
+  text : () -> String,
+  turn~ : () -> String = fn() -> String { "" },
+  speaker~ : () -> ArcVoiceSpeaker = fn() -> ArcVoiceSpeaker { ArcVoiceSpeaker::Assistant },
+  complete~ : () -> Bool = fn() -> Bool { false },
+  width~ : Double = 480.0,
+  loc~ : String = "",
+) -> view::View {
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let base = arc_parts::tokens_now(root).scale.text_base
+    let sm = arc_parts::tokens_now(root).scale.text_sm
+    let line_h = base * 1.4
+    let _ = root
+    .width(view::Live::Is(Some(width)))
+    .max_width(view::Live::Is(Some(width)))
+    .shrink(view::Live::Is(1.0))
+    .height(view::Live::Is(Some(line_h * 2.0)))
+    .clips(view::Live::Is(true))
+    .lies_along(view::Live::Is(view::Lies::End))
+    .points(view::Live::Is(false))
+    // The polite region: the finished turn alone is announced.
+    let _ = root.box(fn(st : view::View) -> Unit {
+      let _ = st.over(view::Live::Is(true)).size(1.0, 1.0).points(view::Live::Is(false))
+      .says(view::Live::By(fn() -> Option[view::Said] { if complete() && text() != "" { Some(view::said(view::Role::Status, label=text())) } else { None } }))
+    })
+    root.switch_by(turn, fn(line : view::View, _turn : String) -> Unit {
+      let came = arc_parts::fades_in(line, ms=220.0)
+      // The newest word's arrival: from the muted ink to the line's own.
+      let way = motion::NodeWay::new(1.0)
+      line.reacts(fn() -> Int { word_count(text()) }, fn(_n : Int) -> Unit {
+        if arc_parts::tokens_now(line).motion.reduced {
+          way.put(1.0)
+        } else {
+          way.put(0.0)
+          way.go(line, 1.0, motion::tween(260.0, ease=ui::Ease::Out))
+        }
+      }, at_start=false)
+      let _ = line.fills_across(view::Live::Is(true)).alpha(view::Live::By(came))
+      let size = if signals::untracked(speaker) == ArcVoiceSpeaker::System { sm } else { base }
+      let _ = line.box(fn(w : view::View) -> Unit {
+        let _ = w
+        .words_runs(
+          view::Live::By(fn() -> Array[text::Run] {
+            let shown = last_two_lines(text(), size, width)
+            let p = pal(w)
+            let ink = match speaker() {
+              ArcVoiceSpeaker::Assistant => p.foreground
+              ArcVoiceSpeaker::User => p.text_secondary
+              ArcVoiceSpeaker::System => p.text_muted
+            }
+            let cut = last_space(shown)
+            let k = arc_parts::clamp01(way.shown(w))
+            if cut < 0 || k >= 0.999 {
+              [text::span(shown, color=ink)]
+            } else {
+              [text::span(shown.slice(0, cut + 1).to_string(), color=ink), text::span(shown.slice(cut + 1, shown.length()).to_string(), color=arc_tokens::mix(ink, k, p.text_muted))]
+            }
+          }),
+          look=view::WordsLook::of(size, weight=400, wrap=true, line=line_h, tracking=view::Spacing::Points(-0.15), balance=true),
+        )
+        .fills_across(view::Live::Is(true))
+        .words_centered(view::Live::Is(true))
+      })
+    })
+  })
+}
+
+/// How many words `s` holds.
+fn word_count(s : String) -> Int {
+  let mut n = 0
+  for x in s.split(" ") {
+    if x != "" {
+      n = n + 1
+    }
+  }
+  n
+}
+
+/// Where the last space of `s` is (-1: none).
+fn last_space(s : String) -> Int {
+  let mut i = s.length() - 1
+  while i >= 0 {
+    if s.code_unit_at(i) == 32 {
+      return i
+    }
+    i = i - 1
+  }
+  -1
+}
