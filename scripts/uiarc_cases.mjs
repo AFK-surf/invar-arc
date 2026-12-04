@@ -161,6 +161,29 @@ export const CASES = {
       },
     ],
   },
+  // Wave 3B (pickers): the whole live preview of each (preview.png) is the reference; the audit frames are
+  // packages/arc_shots/src/w3b_px.pion (ARC_SHOTS_SET=w3b-px).
+  'checkbox': { rules: ['checkbox_'], cases: [] },
+  'radio-group': { rules: ['radio-group_'], cases: [] },
+  'switch': { rules: ['switch_'], cases: [] },
+  'segmented-control': { rules: ['segmented-control_'], cases: [] },
+  'rating': { rules: ['rating_'], cases: [] },
+  'toggle-group': { rules: ['toggle-group_'], cases: [] },
+  'slider': { rules: ['slider_'], cases: [] },
+  'elastic-slider': { rules: ['elastic-slider_'], cases: [] },
+  'range-histogram-slider': { rules: ['range-histogram-slider_'], cases: [] },
+  'ruler-slider': { rules: ['ruler-slider_'], cases: [] },
+  'window-range': { rules: ['window-range_'], cases: [] },
+  'lens-range': { rules: ['lens-range_'], cases: [] },
+  'calendar': { rules: ['calendar_'], cases: [] },
+  'date-picker': { rules: ['date-picker_'], cases: [] },
+  'date-range-picker': { rules: ['date-range-picker_'], cases: [] },
+  'time-picker': { rules: ['time-picker_'], cases: [] },
+  'color-picker': { rules: ['color-picker_'], cases: [] },
+  'emoji-picker': { rules: ['emoji-picker_'], cases: [] },
+  'signature-pad': { rules: ['signature-pad_'], cases: [] },
+  'file-dropzone': { rules: ['file-dropzone_'], cases: [] },
+  'avatar-upload': { rules: ['avatar-upload_'], cases: [] },
 };
 
 export { FIT };

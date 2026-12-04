@@ -27,6 +27,7 @@ components are done; the other 221 are tracked in [`catalog/components.json`](ca
 | [`arc_actions`](packages/arc_actions) | `Button`, `ActionButton`, `SplitButton`, `ButtonGroup`, `FloatingButtonGroup`, `ExpandingButtonGroup`, `CopyButton`, `ActionSwap`, `IconMorph`, `ConfirmMorph`, `HoldToConfirm`, `SwipeActions`, `Reactions`, `DropdownMenu`, `ContextMenu`, `UserMenu`, `ThemeSwitch` (+ `Eclipse`, `Split`, `Rise`, `ThemeTransition`) |
 | [`arc_text`](packages/arc_text) | `TextReveal`, `InViewTitle`, `TextMorph`, `TextShimmer`, `WaveText`, `SlotText` |
 | [`arc_feedback`](packages/arc_feedback) | `Alert`, `Toast`, `ToastStack` (+ `ToastStackProvider`, `ArcToaster`), `AnnouncementBar`, `CookieConsent`, `UndoToast` (+ `UndoToastRow`, `UndoToastRowAction`), `Progress`, `Skeleton`, `Stepper`, `Countdown`, `UsageMeter`, `OnboardingChecklist` |
+| [`arc_pickers`](packages/arc_pickers) | `Checkbox`, `RadioGroup`, `Switch`, `SegmentedControl`, `Rating`, `ToggleGroup`, `Slider`, `ElasticSlider`, `RangeHistogramSlider`, `RulerSlider`, `WindowRange`, `LensRange`, `Calendar`, `DatePicker`, `DateRangePicker`, `TimePicker`, `ColorPicker`, `EmojiPicker`, `SignaturePad`, `FileDropzone`, `AvatarUpload` (dates are `headless_core::CalDate`) |
 | [`arc`](packages/arc) | The facade: every tag behind one import |
 | [`arc_shots`](packages/arc_shots) | Offscreen evidence pictures drawn by Invar's native renderer (outside the workspace: it links the native host) |
 

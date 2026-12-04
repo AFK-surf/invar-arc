@@ -1,0 +1,663 @@
+// Avatar upload: a profile photo control. Press (or drop a photo on) the avatar and it grows into a 184 pt circular
+// crop stage (a 248 pt muted stage, the rest of the photo dimmed around the mask): drag to reposition, zoom with the
+// slider, its buttons, the wheel or + / -, then save: the circle shrinks back with the photo inset under a dim scrim
+// inside a progress ring (turning until the upload reports progress, filling as it does), and when the upload resolves
+// the ring closes and the photo settles to full size. Wrong type, too large and failed uploads are explained in place
+// (a failed one with Try again). Initials show when there is no photo. Keys in the crop area: arrows move the photo by
+// 2% of the circle (Shift 10%), + / - zoom, 0 resets, Enter saves, Escape cancels. Reduced motion resizes at once and
+// turns the waiting ring slowly.
+//
+// The crop is handed over as what to cut (`ArcAvatarCrop`: the original bytes and the square to take, in shares of
+// the photo) for the caller's storage to cut and encode.
+
+import "arc_actions"
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "headless_core"
+import "hostapi"
+import "icons"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// What to upload: the original file and the square to cut from it (centre and side, as shares of the photo's shorter
+/// side, the zoom it was chosen at).
+pub struct ArcAvatarCrop {
+  pub name : String
+  pub bytes : Bytes
+  pub cx : Double
+  pub cy : Double
+  pub zoom : Double
+}
+
+/// An avatar upload under way: `report` progress (0..1), then `resolve` with the stored photo's source ("" keeps the
+/// local one) or `reject` with what happened.
+pub struct ArcAvatarTask {
+  priv on_report : (Double) -> Unit
+  priv settle : (Bool, String) -> Unit
+}
+
+/// Reports `share` (0..1) of the photo sent.
+pub fn ArcAvatarTask::report(self : ArcAvatarTask, share : Double) -> Unit {
+  (self.on_report)(share)
+}
+
+/// The upload is stored at `src` ("": keep showing the local crop).
+pub fn ArcAvatarTask::resolve(self : ArcAvatarTask, src~ : String = "") -> Unit {
+  (self.settle)(true, src)
+}
+
+/// The upload failed: `message` says what happened and what is unchanged.
+pub fn ArcAvatarTask::reject(self : ArcAvatarTask, message : String) -> Unit {
+  (self.settle)(false, message)
+}
+
+/// What an avatar upload is doing.
+#derive(Eq)
+enum AvatarPhase {
+  Rest
+  Crop
+  Busy
+  Failed
+}
+
+/// The initials of a name: "Maya Chen" -> "MC".
+pub fn name_initials(name : String) -> String {
+  let sb = StringBuilder::new()
+  let mut n = 0
+  let mut at_start = true
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    if c == 32 || c == 45 || c == 95 {
+      at_start = true
+    } else if at_start {
+      if n < 2 && c < 128 {
+        sb.write_byte((if c >= 97 && c <= 122 { c - 32 } else { c }) as Byte)
+        n = n + 1
+      }
+      at_start = false
+    }
+  }
+  sb.to_string()
+}
+
+fn mime_of(name : String) -> String {
+  let e = ext_of(name)
+  if e == ".png" {
+    "image/png"
+  } else if e == ".jpg" || e == ".jpeg" {
+    "image/jpeg"
+  } else if e == ".webp" {
+    "image/webp"
+  } else if e == ".gif" {
+    "image/gif"
+  } else {
+    ""
+  }
+}
+
+/// The accepted kinds as people read them: "PNG, JPG or WebP".
+fn accept_names(accept : Array[String]) -> String {
+  let names : Array[String] = []
+  for a in accept {
+    names.push(
+      match a {
+        "image/png" => "PNG"
+        "image/jpeg" => "JPG"
+        "image/webp" => "WebP"
+        "image/gif" => "GIF"
+        _ => a
+      },
+    )
+  }
+  let sb = StringBuilder::new()
+  for i in 0..<names.length() {
+    if i > 0 {
+      sb.write_string(if i == names.length() - 1 { " or " } else { ", " })
+    }
+    sb.write_string(names[i])
+  }
+  sb.to_string()
+}
+
+fn accept_hint(accept : Array[String], max_size : Double) -> String {
+  accept_names(accept) + ", up to " + format_file_size(max_size)
+}
+
+let stage_side : Double = 248.0
+
+let crop_side : Double = 184.0
+
+/// An avatar upload in `parent` for `name`.
+pub fn avatar_upload_node(
+  parent : view::View,
+  name : String,
+  on_upload : (ArcAvatarCrop, ArcAvatarTask) -> Unit,
+  src? : () -> String,
+  on_remove? : () -> Unit,
+  on_error~ : (String, String) -> Unit = fn(_c : String, _m : String) -> Unit { () },
+  accept~ : Array[String] = ["image/png", "image/jpeg", "image/webp"],
+  max_size~ : Double = 5242880.0,
+  size~ : Double = 88.0,
+  label~ : String = "Profile photo",
+  hint~ : String = "",
+  disabled~ : Bool = false,
+  loc~ : String = "",
+) -> view::View {
+  let shown_src = signals::signal(
+    match src {
+      Some(f) => signals::untracked(f)
+      None => ""
+    },
+  )
+  let phase = signals::signal(AvatarPhase::Rest)
+  let message = signals::signal("")
+  let tone = signals::signal(0)
+  let pending : signals::Ref[Option[hostapi::Picked]] = ui::ref_new(None)
+  let pending_key = signals::signal("")
+  let zoom = signals::signal(1.0)
+  let pan = signals::signal((0.0, 0.0))
+  let progress = signals::signal(-1.0)
+  let held = signals::signal(false)
+  let n = ui::ref_new(0)
+  let say = fn(text : String, t : Int) -> Unit {
+    message.set(text)
+    tone.set(t)
+  }
+  let take = fn(f : hostapi::Picked) -> Unit {
+    let m = mime_of(f.name)
+    if !accept.contains(m) {
+      let text = "That file type isn't supported. Choose a " + accept_names(accept) + " image."
+      say(text, 2)
+      on_error("type", text)
+      return
+    }
+    if f.size > max_size {
+      let text = "That photo is \{format_file_size(f.size)}. Choose one up to \{format_file_size(max_size)}."
+      say(text, 2)
+      on_error("size", text)
+      return
+    }
+    n.v = n.v + 1
+    let key = "avatar-upload-\{n.v}"
+    ui::add_image(key, f.bytes)
+    pending.v = Some(f)
+    pending_key.set(key)
+    zoom.set(1.0)
+    pan.set((0.0, 0.0))
+    say("", 0)
+    phase.set(AvatarPhase::Crop)
+  }
+  let pick = fn() -> Unit {
+    if !disabled {
+      let _ = ui::pick(hostapi::PickKind::Photos, on_got=fn(fs : Array[hostapi::Picked]) -> Unit {
+        if fs.length() > 0 {
+          take(fs[0])
+        }
+      })
+    }
+  }
+  let upload = fn() -> Unit {
+    match pending.v {
+      Some(f) => {
+        phase.set(AvatarPhase::Busy)
+        progress.set(-1.0)
+        say("Uploading photo", 0)
+        let (px, py) = pan.untracked()
+        let crop = ArcAvatarCrop::{ name: f.name, bytes: f.bytes, cx: 0.5 - px / (crop_side * zoom.untracked()), cy: 0.5 - py / (crop_side * zoom.untracked()), zoom: zoom.untracked() }
+        let done = ui::ref_new(false)
+        on_upload(crop, ArcAvatarTask::{
+          on_report: fn(p : Double) -> Unit {
+            if !done.v {
+              progress.set(arc_parts::clamp01(p))
+            }
+          },
+          settle: fn(ok : Bool, text : String) -> Unit {
+            if done.v {
+              return
+            }
+            done.v = true
+            if ok {
+              shown_src.set(if text == "" { pending_key.untracked() } else { text })
+              progress.set(1.0)
+              phase.set(AvatarPhase::Rest)
+              say("Photo updated", 1)
+            } else {
+              phase.set(AvatarPhase::Failed)
+              say(if text == "" { "The upload failed. Your current photo is unchanged." } else { text }, 2)
+              on_error("upload", text)
+            }
+          },
+        })
+      }
+      None => ()
+    }
+  }
+  let cancel = fn() -> Unit {
+    phase.set(AvatarPhase::Rest)
+    pending.v = None
+    say("", 0)
+  }
+  // The photo stays inside the circle: after a drag, a key or any zoom (buttons, slider, wheel, keys).
+  let settle = fn() -> Unit {
+    let lim = crop_side * (zoom.untracked() - 1.0) * 0.5
+    let (px, py) = pan.untracked()
+    pan.set((arc_parts::clampd(px, -lim, lim), arc_parts::clampd(py, -lim, lim)))
+  }
+  let set_zoom = fn(z : Double) -> Unit {
+    zoom.set(arc_parts::clampd(z, 1.0, 3.0))
+    settle()
+  }
+  // Files let go on it, read once: the latest drop's pick, consumed as it is read.
+  let dropped : signals::Signal[Option[ui::Pick]] = signals::signal_ref(None)
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    root.reacts(
+      fn() -> Option[Array[hostapi::Picked]] {
+        match dropped.get() {
+          Some(p) => p.files()
+          None => None
+        }
+      },
+      fn(got : Option[Array[hostapi::Picked]]) -> Unit {
+        match got {
+          Some(fs) => {
+            dropped.set(None)
+            if fs.length() > 0 {
+              take(fs[0])
+            }
+          }
+          None => ()
+        }
+      },
+      at_start=false,
+    )
+    match src {
+      Some(f) => root.reacts(f, fn(s : String) -> Unit { shown_src.set(s) }, at_start=false)
+      None => ()
+    }
+    let s = arc_parts::tokens_now(root).scale
+    let cropping = fn() -> Bool { phase.get() == AvatarPhase::Crop }
+    let grow = arc_parts::follows(root, cropping, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.smooth })
+    let _ = root
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::By(fn() -> Double { if cropping() { 24.0 } else { 20.0 } }))
+    .fills_across(view::Live::Is(true))
+    .says(view::Live::Is(Some(view::said(view::Role::Group, label=label))))
+    let _ = ui::files_onto(root, held=fn(at : Option[(Double, Double)]) -> Unit { held.set(at is Some(_)) }, take=fn(_x : Double, _y : Double) -> Option[(ui::Pick) -> Unit] {
+      held.set(false)
+      if disabled || cropping() {
+        None
+      } else {
+        Some(fn(p : ui::Pick) -> Unit { dropped.set(Some(p)) })
+      }
+    })
+    // The stage: 248 pt while cropping (the muted backdrop fading in), the avatar's own size at rest.
+    let _ = root.box(fn(stage : view::View) -> Unit {
+      let side = fn() -> Double { size + (stage_side - size) * arc_parts::clampd(grow(), 0.0, 1.0) }
+      let circle = fn() -> Double { size + (crop_side - size) * arc_parts::clampd(grow(), 0.0, 1.0) }
+      let _ = stage
+      .center()
+      .shrink(view::Live::Is(0.0))
+      .width(view::Live::By(fn() -> Option[Double] { Some(side()) }))
+      .height(view::Live::By(fn() -> Option[Double] { Some(side()) }))
+      .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(stage).scale.radius_panel }))
+      .ground(view::Live::By(fn() -> Int64 { arc_parts::fade_ink(arc_tokens::tokens(stage).palette.surface_muted, arc_parts::clamp01(grow())) }))
+      .clips(view::Live::By(fn() -> Bool { grow() > 0.001 }))
+      // The dimmed photo around the mask, while cropping.
+      let photo_box = fn(p : view::View, alpha : () -> Double) -> Unit {
+        let _ = p
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+        .points(view::Live::Is(false))
+        .width(view::Live::By(fn() -> Option[Double] { Some(crop_side * zoom.get()) }))
+        .height(view::Live::By(fn() -> Option[Double] { Some(crop_side * zoom.get()) }))
+        .offset(
+          view::Live::By(fn() -> (Double, Double) {
+            let (px, py) = pan.get()
+            let half = crop_side * zoom.get() * 0.5
+            (side() * 0.5 - half + px, side() * 0.5 - half + py)
+          }),
+        )
+        .image(view::Live::By(fn() -> Option[(String, String, Int)] { if pending_key.get() == "" { None } else { Some((pending_key.get(), "", 512)) } }))
+        .image_covers(view::Live::Is(true))
+        .alpha(view::Live::By(alpha))
+      }
+      let _ = stage.show(cropping, fn(dim : view::View) -> Unit {
+        photo_box(dim, fn() -> Double { 0.35 * arc_parts::clamp01(grow()) })
+      })
+      // The circle: the photo (or the crop's), initials, the press target and its overlays.
+      let _ = stage.box(fn(c : view::View) -> Unit {
+        let _ = c
+        .width(view::Live::By(fn() -> Option[Double] { Some(circle()) }))
+        .height(view::Live::By(fn() -> Option[Double] { Some(circle()) }))
+        .shrink(view::Live::Is(0.0))
+        let _ = c.box(fn(clip : view::View) -> Unit {
+          let inset = arc_parts::follows(clip, fn() -> Bool { phase.get() == AvatarPhase::Busy || phase.get() == AvatarPhase::Failed }, fn(m : arc_tokens::ArcMotion) -> motion::Spec {
+            m.snappy
+          })
+          let _ = clip
+          .over(view::Live::Is(true))
+          .radius(view::Live::Is(9999.0))
+          .clips(view::Live::Is(true))
+          .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(clip).palette.surface_muted }))
+          .scale(view::Live::By(fn() -> Double { 1.0 - 0.1 * arc_parts::clampd(inset(), 0.0, 1.0) }))
+          let _ = clip.box(fn(ini : view::View) -> Unit {
+            let _ = ini
+            .over(view::Live::Is(true))
+            .center()
+            .laid_nowhere(view::Live::By(fn() -> Bool { shown_src.get() != "" || cropping() }))
+            let _ = arc_parts::label_text(ini, fn() -> String { name_initials(name) }, size * 0.34, fn() -> Int64 { arc_tokens::tokens(ini).palette.text_secondary })
+          })
+          let _ = clip.box(fn(ph : view::View) -> Unit {
+            let _ = ph
+            .over(view::Live::Is(true))
+            .image(
+              view::Live::By(fn() -> Option[(String, String, Int)] {
+                let key = if phase.get() == AvatarPhase::Rest { shown_src.get() } else { "" }
+                if key == "" { None } else { Some((key, "", 512)) }
+              }),
+            )
+            .image_covers(view::Live::Is(true))
+            .laid_nowhere(view::Live::By(fn() -> Bool { phase.get() != AvatarPhase::Rest || shown_src.get() == "" }))
+          })
+          let _ = clip.show(fn() -> Bool { phase.get() != AvatarPhase::Rest }, fn(cp : view::View) -> Unit {
+            // The crop inside the mask (the busy photo too, under its scrim).
+            let _ = cp.over(view::Live::Is(true)).points(view::Live::Is(false))
+            let _ = cp.box(fn(p : view::View) -> Unit {
+              let _ = p
+              .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+              .width(view::Live::By(fn() -> Option[Double] { Some(circle() * zoom.get()) }))
+              .height(view::Live::By(fn() -> Option[Double] { Some(circle() * zoom.get()) }))
+              .offset(
+                view::Live::By(fn() -> (Double, Double) {
+                  let (px, py) = pan.get()
+                  let k = circle() / crop_side
+                  let half = circle() * zoom.get() * 0.5
+                  (circle() * 0.5 - half + px * k, circle() * 0.5 - half + py * k)
+                }),
+              )
+              .image(view::Live::By(fn() -> Option[(String, String, Int)] { if pending_key.get() == "" { None } else { Some((pending_key.get(), "", 512)) } }))
+              .image_covers(view::Live::Is(true))
+            })
+            let _ = cp.box(fn(scrim : view::View) -> Unit {
+              let _ = scrim.over(view::Live::Is(true)).ground(view::Live::Is(0x0000004DL)).laid_nowhere(view::Live::By(fn() -> Bool { cropping() }))
+            })
+          })
+        })
+        // The press target over it: "Upload / Change profile photo", the camera on hover, focus or drag.
+        let _ = headless::button(c, fn() -> String { if shown_src.get() == "" { "Upload profile photo" } else { "Change profile photo" } }, fn(_b : view::View) -> Unit {
+          if !cropping() && phase.get() != AvatarPhase::Busy {
+            pick()
+          }
+        }, fn(b : view::View, hb : headless::Button) -> Unit {
+          let on = fn() -> Bool { (hb.hovered() || hb.focus_shown() || held.get()) && phase.get() == AvatarPhase::Rest && !disabled }
+          let k = arc_parts::eases_to(b, on, ms=150.0)
+          let _ = b
+          .over(view::Live::Is(true))
+          .center()
+          .radius(view::Live::Is(9999.0))
+          .ground(view::Live::By(fn() -> Int64 { arc_parts::fade_ink(0x00000061L, arc_parts::clamp01(k()) * 1.0) }))
+          .laid_nowhere(view::Live::By(fn() -> Bool { cropping() }))
+          let ic = icons::icon_node(b, "camera", size=22.0, ink=fn() -> Int64 { 0xFFFFFFFFL })
+          let _ = ic.alpha(view::Live::By(k)).scale(view::Live::By(fn() -> Double { 0.85 + 0.15 * k() }))
+          arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 9999.0 })
+        }, disabled=fn() -> Bool { disabled })
+        // The dashed ring while files are held over it.
+        let _ = c.box(fn(dash : view::View) -> Unit {
+          let _ = dash
+          .over(view::Live::Is(true))
+          .points(view::Live::Is(false))
+          .margin(view::Live::Is((-6.0, -6.0, -6.0, -6.0)))
+          .radius(view::Live::Is(9999.0))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.5, arc_tokens::tokens(dash).palette.accent) }))
+          .edge_dashed(view::Live::Is(true))
+          .laid_nowhere(view::Live::By(fn() -> Bool { !held.get() }))
+        })
+        // The progress ring: turning while waiting, filling with progress, the danger colour on failure.
+        let _ = c.box(fn(ring : view::View) -> Unit {
+          let fill = arc_parts::springs(ring, fn() -> Double { if progress.get() < 0.0 { 0.25 } else { progress.get() } }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.smooth })
+          let _ = ring
+          .over(view::Live::Is(true))
+          .points(view::Live::Is(false))
+          .margin(view::Live::Is((-6.0, -6.0, -6.0, -6.0)))
+          .laid_nowhere(view::Live::By(fn() -> Bool { !(phase.get() == AvatarPhase::Busy || phase.get() == AvatarPhase::Failed) }))
+          .lines(
+            view::Live::By(fn() -> Array[paint::Line] {
+              let d = circle() + 12.0
+              let r = d * 0.5 - 1.0
+              let p = arc_tokens::tokens(ring).palette
+              let ink = if phase.get() == AvatarPhase::Failed { p.danger } else { p.accent }
+              [
+                paint::line(paint::arc(d * 0.5, d * 0.5, r, from=0.0, sweep=arc_parts::tau), width=2.0, color=p.border),
+                paint::line(paint::arc(d * 0.5, d * 0.5, r, from=-arc_parts::tau / 4.0, sweep=arc_parts::tau * arc_parts::clamp01(fill())), width=2.0, color=ink),
+              ]
+            }),
+          )
+          .turn(
+            view::Live::By(fn() -> Double {
+              if phase.get() == AvatarPhase::Busy && progress.get() < 0.0 {
+                ring.cycle(if arc_tokens::tokens(ring).motion.reduced { 3000.0 } else { 1000.0 }) * arc_parts::tau
+              } else {
+                0.0
+              }
+            }),
+          )
+        })
+      })
+      // The crop area's keys and drag (the stage is the focusable crop area while cropping).
+      let grab = ui::ref_new((0.0, 0.0, 0.0, 0.0))
+      let fit = fn(px : Double, py : Double) -> (Double, Double) {
+        let lim = crop_side * (zoom.untracked() - 1.0) * 0.5 + crop_side * 0.25
+        (arc_parts::clampd(px, -lim, lim), arc_parts::clampd(py, -lim, lim))
+      }
+      let _ = stage
+      .focusable(view::Live::By(cropping))
+      .says(
+        view::Live::By(fn() -> Option[view::Said] {
+          if cropping() {
+            Some(view::said(view::Role::Group, label="Crop area, zoom \{(zoom.get() * 100.0).round().to_int()}%. Arrows move, plus and minus zoom, 0 resets, Enter saves, Escape cancels."))
+          } else {
+            None
+          }
+        }),
+      )
+      .on_drag(
+        fn(d : view::Drag) -> Unit {
+          if !cropping() {
+            return
+          }
+          match d.kind {
+            .Down => {
+              let (px, py) = pan.untracked()
+              grab.v = (d.x, d.y, px, py)
+              let _ = stage.ask_focus()
+            }
+            .Moved => {
+              let (x0, y0, px, py) = grab.v
+              pan.set(fit(px + d.x - x0, py + d.y - y0))
+            }
+            _ => settle()
+          }
+        },
+        captures=true,
+      )
+      .on_wheel(fn(w : view::Wheel) -> Unit { if cropping() { set_zoom(zoom.untracked() - w.dy * 0.005) } })
+      .on_key(fn(k : view::Key) -> Bool {
+        if !cropping() || !stage.focused() {
+          return false
+        }
+        let step = crop_side * (if (k.mods & ui::mod_shift_key) != 0 { 0.1 } else { 0.02 })
+        let (px, py) = pan.untracked()
+        if k.code == ui::key_code_left {
+          pan.set(fit(px - step, py))
+          settle()
+        } else if k.code == ui::key_code_right {
+          pan.set(fit(px + step, py))
+          settle()
+        } else if k.code == ui::key_code_up {
+          pan.set(fit(px, py - step))
+          settle()
+        } else if k.code == ui::key_code_down {
+          pan.set(fit(px, py + step))
+          settle()
+        } else if k.code == ui::key_of_char('+') || k.code == ui::key_of_char('=') {
+          set_zoom(zoom.untracked() + 0.1)
+        } else if k.code == ui::key_of_char('-') {
+          set_zoom(zoom.untracked() - 0.1)
+        } else if k.code == ui::key_of_char('0') {
+          zoom.set(1.0)
+          pan.set((0.0, 0.0))
+        } else if k.code == ui::key_code_enter {
+          upload()
+        } else if k.code == headless_core::key_escape {
+          cancel()
+        } else {
+          return false
+        }
+        true
+      })
+      arc_parts::focus_outline(stage, fn() -> Bool { stage.focus_shown() && cropping() }, fn() -> Double { arc_tokens::tokens(stage).scale.radius_panel })
+    })
+    // The side: title, hint, message and actions (or, cropping, the zoom and Save / Cancel).
+    let _ = root.box(fn(side : view::View) -> Unit {
+      let _ = side.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = side.box(fn(t : view::View) -> Unit {
+        let _ = t.words(view::Live::Is(label), look=arc_parts::label_look(s.text_sm)).ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(t).palette.foreground }))
+      })
+      let _ = side.box(fn(t : view::View) -> Unit {
+        let _ = t
+        .words(view::Live::Is(if hint == "" { accept_hint(accept, max_size) } else { hint }), look=view::WordsLook::of(s.text_xs, line=s.text_xs * s.leading_body, wrap=true))
+        .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(t).palette.text_muted }))
+        .margin(view::Live::Is((0.0, 4.0, 0.0, 0.0)))
+      })
+      let _ = side.box(fn(m : view::View) -> Unit {
+        let _ = m
+        .row(view::Live::Is(true))
+        .gap(view::Live::Is(4.0))
+        .min_height(view::Live::Is(Some(s.text_xs * 1.4)))
+        .margin(view::Live::Is((0.0, 4.0, 0.0, 0.0)))
+        .laid_nowhere(view::Live::By(fn() -> Bool { message.get() == "" }))
+        .says(view::Live::By(fn() -> Option[view::Said] { if message.get() == "" { None } else { Some(view::said(view::Role::Status, label=message.get())) } }))
+        let _ = m.box(fn(t : view::View) -> Unit {
+          let _ = t
+          .words(view::Live::By(fn() -> String { message.get() }), look=view::WordsLook::of(s.text_xs, line=s.text_xs * 1.4, wrap=true))
+          .ink(
+            view::Live::By(fn() -> Int64 {
+              let p = arc_tokens::tokens(t).palette
+              match tone.get() {
+                1 => p.success
+                2 => p.danger
+                _ => p.text_muted
+              }
+            }),
+          )
+          .says(view::Live::Is(None))
+        })
+      })
+      let _ = side.box(fn(acts : view::View) -> Unit {
+        let _ = acts.margin(view::Live::Is((0.0, 12.0, 0.0, 0.0)))
+        // At rest.
+        let _ = acts.show(fn() -> Bool { phase.get() == AvatarPhase::Rest }, fn(r : view::View) -> Unit {
+          let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(8.0))
+          let _ = arc_actions::button_node(r, fn() -> String { if shown_src.get() == "" { "Upload photo" } else { "Replace photo" } }, pick, variant=fn() -> arc_actions::ArcButtonVariant {
+            .Secondary
+          }, size=.Sm, disabled=fn() -> Bool { disabled })
+          match on_remove {
+            Some(rm) => {
+              let _ = r.show(fn() -> Bool { shown_src.get() != "" }, fn(x : view::View) -> Unit {
+                let _ = arc_actions::button_node(x, fn() -> String { "Remove" }, fn() -> Unit {
+                  shown_src.set("")
+                  say("Photo removed", 0)
+                  rm()
+                }, variant=fn() -> arc_actions::ArcButtonVariant { .Ghost }, size=.Sm, disabled=fn() -> Bool { disabled })
+              })
+            }
+            None => ()
+          }
+        })
+        // Cropping: zoom out, the zoom slider, zoom in; Save photo, Cancel.
+        let _ = acts.show(cropping, fn(r : view::View) -> Unit {
+          let _ = r.gap(view::Live::Is(12.0)).fills_across(view::Live::Is(true))
+          let _ = r.box(fn(z : view::View) -> Unit {
+            let _ = z.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0)).fills_across(view::Live::Is(true))
+            let zoom_button = fn(text : String, icon : String, by : Double) -> Unit {
+              let _ = headless::button(z, fn() -> String { text }, fn(_b : view::View) -> Unit { set_zoom(zoom.untracked() + by) }, fn(b : view::View, hb : headless::Button) -> Unit {
+                let _ = b.center().size(36.0, 36.0).radius(view::Live::Is(18.0)).ground(view::Live::By(fn() -> Int64 { if hb.hovered() { arc_tokens::tokens(b).palette.surface_muted } else { 0x00000000L } }))
+                let _ = icons::icon_node(b, icon, size=16.0, ink=fn() -> Int64 { arc_tokens::tokens(b).palette.text_secondary })
+                arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 18.0 })
+              })
+            }
+            zoom_button("Zoom out", "minus", -0.1)
+            let _ = headless::slider(
+              z,
+              fn() -> String { "Zoom" },
+              fn() -> Double { (zoom.get() * 100.0).round() },
+              min=100.0,
+              max=300.0,
+              step=1.0,
+              fn(v : Double) -> Unit { set_zoom(v / 100.0) },
+              fn(c : view::View, sl : headless::Slider) -> Unit {
+                let _ = c.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(60.0))).height(view::Live::Is(Some(36.0)))
+                slider_track_layer(c, fn() -> Double { 0.0 }, fn() -> Double { sl.part() }, [])
+                let _ = c.box(fn(t : view::View) -> Unit {
+                  slider_thumb_look(t, c, fn() -> Double { sl.part() }, fn() -> Bool { sl.focus_shown() }, fn() -> Bool { false }, fn() -> String { "" })
+                })
+              },
+              thumb_room=slider_thumb,
+              value_text=fn(v : Double) -> String { "\{v.round().to_int()}%" },
+            )
+            zoom_button("Zoom in", "plus", 0.1)
+          })
+          let _ = r.box(fn(b : view::View) -> Unit {
+            let _ = b.row(view::Live::Is(true)).gap(view::Live::Is(8.0))
+            let _ = arc_actions::button_node(b, fn() -> String { "Save photo" }, upload, size=.Sm)
+            let _ = arc_actions::button_node(b, fn() -> String { "Cancel" }, cancel, variant=fn() -> arc_actions::ArcButtonVariant { .Ghost }, size=.Sm)
+          })
+        })
+        // Failed: try again or discard.
+        let _ = acts.show(fn() -> Bool { phase.get() == AvatarPhase::Failed }, fn(r : view::View) -> Unit {
+          let _ = r.row(view::Live::Is(true)).gap(view::Live::Is(8.0))
+          let _ = arc_actions::button_node(r, fn() -> String { "Try again" }, upload, variant=fn() -> arc_actions::ArcButtonVariant { .Secondary }, size=.Sm, leading="refresh")
+          let _ = arc_actions::button_node(r, fn() -> String { "Discard" }, cancel, variant=fn() -> arc_actions::ArcButtonVariant { .Ghost }, size=.Sm)
+        })
+      })
+    })
+  })
+}
+
+/// `<AvatarUpload name="Maya Chen" on_upload={fn(crop, task) { ... }} />`
+pub fn AvatarUpload(
+  parent : view::View,
+  name~ : String = "",
+  on_upload~ : (ArcAvatarCrop, ArcAvatarTask) -> Unit = fn(_c : ArcAvatarCrop, t : ArcAvatarTask) -> Unit { t.resolve() },
+  src? : String,
+  src_by? : () -> String,
+  on_remove? : () -> Unit,
+  on_error~ : (String, String) -> Unit = fn(_c : String, _m : String) -> Unit { () },
+  accept~ : Array[String] = ["image/png", "image/jpeg", "image/webp"],
+  max_size~ : Double = 5242880.0,
+  size~ : Double = 88.0,
+  label~ : String = "Profile photo",
+  hint~ : String = "",
+  disabled~ : Bool = false,
+  loc~ : String = "",
+) -> view::View {
+  avatar_upload_node(
+    parent,
+    name,
+    on_upload,
+    src?=arc_parts::opt_getter(src, src_by),
+    on_remove?=on_remove,
+    on_error=on_error,
+    accept=accept,
+    max_size=max_size,
+    size=size,
+    label=label,
+    hint=hint,
+    disabled=disabled,
+    loc=loc,
+  )
+}

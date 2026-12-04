@@ -1,0 +1,645 @@
+// File dropzone: a drop target and file picker with a file list that can run uploads with progress, retry and
+// removal. The target (a dashed 24 pt card) is one button that opens the system's file picker (Enter / Space too);
+// files dragged over it lift its stack of sheets, turn its edge solid and tint it; let go on it they are taken. Files
+// are checked against `accept` (".pdf", "image/*") and `max_size` (rejected with a reason under the target) and the list
+// holds `max_files` at most. Each row: a type icon, the name, the size and the state (uploading with a progress bar,
+// uploaded, failed with its reason and a Retry button where it can), and a remove button. With `on_upload` each added
+// file is handed an `ArcUploadTask` to report progress and settle; removing a row cancels it. In the list ↑ / ↓ move to
+// the same action on the next row, Delete / Backspace removes the focused row. Rows enter and collapse on the smooth
+// spring; reduced motion fades them.
+
+import "arc_actions"
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "hostapi"
+import "icons"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// Where a file of the list is.
+#derive(Eq)
+pub enum ArcFileStatus {
+  Queued
+  Uploading
+  Uploaded
+  Failed
+}
+
+/// One row of a file dropzone.
+#derive(Eq)
+pub struct ArcFileItem {
+  pub id : String
+  pub name : String
+  pub size : Double
+  pub status : ArcFileStatus
+  pub progress : Double
+  pub error : String
+  pub retryable : Bool
+}
+
+/// A row for an earlier file (no entrance): `status` Uploaded by default.
+pub fn ArcFileItem::new(id : String, name : String, size : Double, status~ : ArcFileStatus = ArcFileStatus::Uploaded, progress~ : Double = 0.0, error~ : String = "", retryable~ : Bool = false) -> ArcFileItem {
+  ArcFileItem::{ id, name, size, status, progress, error, retryable }
+}
+
+/// An upload under way: report its `progress` (0..100), then `resolve` it or `reject` it with a reason. Once settled,
+/// or after its row was removed (`cancelled`), what it says is not heard.
+pub struct ArcUploadTask {
+  priv on_progress : (Double) -> Unit
+  priv settle : (Bool, String) -> Unit
+  priv gone : () -> Bool
+}
+
+/// Reports `percent` of the file sent.
+pub fn ArcUploadTask::progress(self : ArcUploadTask, percent : Double) -> Unit {
+  (self.on_progress)(percent)
+}
+
+/// The upload succeeded.
+pub fn ArcUploadTask::resolve(self : ArcUploadTask) -> Unit {
+  (self.settle)(true, "")
+}
+
+/// The upload failed; `reason` is shown on the row.
+pub fn ArcUploadTask::reject(self : ArcUploadTask, reason : String) -> Unit {
+  (self.settle)(false, reason)
+}
+
+/// Whether the row was removed (the upload should stop).
+pub fn ArcUploadTask::cancelled(self : ArcUploadTask) -> Bool {
+  (self.gone)()
+}
+
+/// `bytes` as people read it: "512 B", "1.8 MB".
+pub fn format_file_size(bytes : Double) -> String {
+  if bytes < 1024.0 {
+    "\{bytes.round().to_int()} B"
+  } else if bytes < 1024.0 * 1024.0 {
+    num_text((bytes / 1024.0 * 10.0).round() / 10.0) + " KB"
+  } else if bytes < 1024.0 * 1024.0 * 1024.0 {
+    num_text((bytes / 1024.0 / 1024.0 * 10.0).round() / 10.0) + " MB"
+  } else {
+    num_text((bytes / 1024.0 / 1024.0 / 1024.0 * 10.0).round() / 10.0) + " GB"
+  }
+}
+
+fn ext_of(name : String) -> String {
+  let mut at = -1
+  for i in 0..<name.length() {
+    if name.code_unit_at(i) == 46 {
+      at = i
+    }
+  }
+  if at < 0 { "" } else { lower(name.view(at, name.length()).to_string()) }
+}
+
+fn kind_of(name : String) -> String {
+  let e = ext_of(name)
+  if e == ".png" || e == ".jpg" || e == ".jpeg" || e == ".gif" || e == ".webp" || e == ".svg" || e == ".heic" {
+    "image"
+  } else if e == ".mov" || e == ".mp4" || e == ".webm" || e == ".m4v" {
+    "video"
+  } else if e == ".mp3" || e == ".wav" || e == ".m4a" {
+    "audio"
+  } else if e == ".pdf" || e == ".txt" || e == ".md" || e == ".doc" || e == ".docx" {
+    "text"
+  } else {
+    "file"
+  }
+}
+
+/// Whether `name` is one of `accept` (comma-separated extensions and kinds: ".pdf, image/*"); everything where empty.
+pub fn accepts(accept : String, name : String) -> Bool {
+  if accept.trim(" ").to_string() == "" {
+    return true
+  }
+  let e = ext_of(name)
+  let k = kind_of(name)
+  for part in accept.split(",") {
+    let p = lower(part.to_string().trim(" ").to_string())
+    if p == e || p == k + "/*" || (p == "application/pdf" && e == ".pdf") {
+      return true
+    }
+  }
+  false
+}
+
+fn icon_for(name : String) -> String {
+  match kind_of(name) {
+    "image" => "image"
+    "video" => "video"
+    "text" => "file-text"
+    _ => "file"
+  }
+}
+
+/// A file dropzone in `parent`.
+pub fn file_dropzone_node(
+  parent : view::View,
+  accept~ : String = "",
+  multiple~ : Bool = true,
+  max_files~ : Int = 5,
+  on_files_change~ : (Array[ArcFileItem]) -> Unit = fn(_f : Array[ArcFileItem]) -> Unit { () },
+  label~ : String = "Add files",
+  description~ : String = "Drop files here or choose from your device",
+  default_items~ : Array[ArcFileItem] = [],
+  on_upload? : (ArcFileItem, ArcUploadTask) -> Unit,
+  max_size? : Double,
+  note~ : String = "",
+  drop_label~ : String = "",
+  loc~ : String = "",
+) -> view::View {
+  let items : signals::Signal[Array[ArcFileItem]] = signals::signal(default_items)
+  let held = signals::signal(false)
+  let rejection = signals::signal("")
+  let next = ui::ref_new(0)
+  let removed : Array[String] = []
+  let changed = fn(list : Array[ArcFileItem]) -> Unit {
+    items.set(list)
+    on_files_change(list)
+  }
+  let update = fn(id : String, f : (ArcFileItem) -> ArcFileItem) -> Unit {
+    let out : Array[ArcFileItem] = []
+    for it in items.untracked() {
+      out.push(if it.id == id { f(it) } else { it })
+    }
+    changed(out)
+  }
+  let start_upload = fn(it : ArcFileItem) -> Unit {
+    match on_upload {
+      Some(up) => {
+        update(it.id, fn(x : ArcFileItem) -> ArcFileItem { { ..x, status: ArcFileStatus::Uploading, progress: 0.0, error: "" } })
+        let done = ui::ref_new(false)
+        let gone = fn() -> Bool { removed.contains(it.id) }
+        up(it, ArcUploadTask::{
+          on_progress: fn(p : Double) -> Unit {
+            if !done.v && !gone() {
+              update(it.id, fn(x : ArcFileItem) -> ArcFileItem { { ..x, progress: arc_parts::clampd(p, 0.0, 100.0) } })
+            }
+          },
+          settle: fn(ok : Bool, reason : String) -> Unit {
+            if !done.v && !gone() {
+              done.v = true
+              update(it.id, fn(x : ArcFileItem) -> ArcFileItem {
+                if ok {
+                  { ..x, status: ArcFileStatus::Uploaded, progress: 100.0 }
+                } else {
+                  { ..x, status: ArcFileStatus::Failed, error: if reason == "" { "Upload failed" } else { reason }, retryable: true }
+                }
+              })
+            }
+          },
+          gone,
+        })
+      }
+      None => ()
+    }
+  }
+  let add = fn(files : Array[hostapi::Picked]) -> Unit {
+    let list = items.untracked().copy()
+    let mut reason = ""
+    let taken : Array[ArcFileItem] = []
+    for f in files {
+      if f.name.length() > 0 && f.name.code_unit_at(f.name.length() - 1) == 47 {
+        continue
+      }
+      if !accepts(accept, f.name) {
+        reason = "\{f.name} is not an accepted type."
+        continue
+      }
+      match max_size {
+        Some(m) if f.size > m => {
+          reason = "\{f.name} is larger than \{format_file_size(m)}."
+          continue
+        }
+        _ => ()
+      }
+      if list.length() >= (if multiple { max_files } else { 1 }) {
+        reason = "Up to \{if multiple { max_files } else { 1 }} file\{if multiple && max_files != 1 { "s" } else { "" }}."
+        break
+      }
+      next.v = next.v + 1
+      let it = ArcFileItem::{
+        id: "file-\{next.v}",
+        name: f.name,
+        size: f.size,
+        status: if on_upload is Some(_) { ArcFileStatus::Queued } else { ArcFileStatus::Uploaded },
+        progress: 0.0,
+        error: "",
+        retryable: false,
+      }
+      list.push(it)
+      taken.push(it)
+    }
+    rejection.set(reason)
+    if taken.length() > 0 {
+      changed(list)
+      for it in taken {
+        start_upload(it)
+      }
+    }
+  }
+  let remove = fn(id : String) -> Unit {
+    removed.push(id)
+    let out : Array[ArcFileItem] = []
+    for it in items.untracked() {
+      if it.id != id {
+        out.push(it)
+      }
+    }
+    changed(out)
+  }
+  let dropped : signals::Signal[Option[ui::Pick]] = signals::signal_ref(None)
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let _ = root.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+    // Files let go on it: read, then added.
+    root.reacts(
+      fn() -> Option[Array[hostapi::Picked]] {
+        match dropped.get() {
+          Some(p) => p.files()
+          None => None
+        }
+      },
+      fn(got : Option[Array[hostapi::Picked]]) -> Unit {
+        match got {
+          Some(fs) => {
+            dropped.set(None)
+            add(fs)
+          }
+          None => ()
+        }
+      },
+      at_start=false,
+    )
+    let s = arc_parts::tokens_now(root).scale
+    let zone = root.box(fn(z : view::View) -> Unit {
+      let lift = arc_parts::follows(z, fn() -> Bool { held.get() }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+      let _ = ui::files_onto(z, held=fn(at : Option[(Double, Double)]) -> Unit { held.set(at is Some(_)) }, take=fn(_x : Double, _y : Double) -> Option[(ui::Pick) -> Unit] {
+        held.set(false)
+        Some(fn(p : ui::Pick) -> Unit { dropped.set(Some(p)) })
+      })
+      let _ = headless::button(z, fn() -> String { label + ", " + description }, fn(_b : view::View) -> Unit {
+        let _ = ui::pick(hostapi::PickKind::Files, on_got=fn(fs : Array[hostapi::Picked]) -> Unit { add(fs) })
+      }, fn(b : view::View, hb : headless::Button) -> Unit {
+        let r = fn() -> Double { arc_tokens::tokens(b).scale.radius_surface }
+        let _ = b
+        .center()
+        .fills_across(view::Live::Is(true))
+        .padding(view::Live::Is((20.0, 34.0, 20.0, 34.0)))
+        .radius(view::Live::By(r))
+        .ground(
+          view::Live::By(fn() -> Int64 {
+            let p = arc_tokens::tokens(b).palette
+            if held.get() { ui::blend(p.surface, p.accent, 0.025) } else if hb.pressed() { p.surface_muted } else { p.surface }
+          }),
+        )
+        .edge(
+          view::Live::By(fn() -> (Double, Int64) {
+            let p = arc_tokens::tokens(b).palette
+            (1.0, if held.get() { ui::blend(p.border, p.accent, 0.4) } else { p.border_strong })
+          }),
+        )
+        .edge_dashed(view::Live::By(fn() -> Bool { !held.get() }))
+        // The stack of sheets: back, side and front; fanned out and lifted while files are held over it.
+        let _ = b.box(fn(st : view::View) -> Unit {
+          let _ = st.size(36.0, 44.0).margin(view::Live::Is((0.0, 10.0, 0.0, 14.0))).points(view::Live::Is(false))
+          for k in 0..<3 {
+            let which = k
+            let _ = st.box(fn(sh : view::View) -> Unit {
+              let rest = match which {
+                0 => (-10.0, -9.0, 2.0)
+                1 => (10.0, 9.0, 2.0)
+                _ => (0.0, 0.0, 0.0)
+              }
+              let up = match which {
+                0 => (-22.0, -20.0, -2.0)
+                1 => (22.0, 20.0, -2.0)
+                _ => (0.0, 0.0, -8.0)
+              }
+              let mix = fn(a : Double, c : Double) -> Double { a + (c - a) * arc_parts::clampd(lift(), 0.0, 1.1) }
+              let _ = sh
+              .over(view::Live::Is(true))
+              .radius(view::Live::Is(7.0))
+              .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(sh).palette.surface }))
+              .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, if held.get() { arc_tokens::tokens(sh).palette.border_strong } else { arc_tokens::tokens(sh).palette.border }) }))
+              .turn(view::Live::By(fn() -> Double { mix(rest.0, up.0) * arc_parts::tau / 360.0 }))
+              .offset(view::Live::By(fn() -> (Double, Double) { (mix(rest.1, up.1), mix(rest.2, up.2)) }))
+              .shadow_outside(view::Live::Is(true))
+              .shadow(view::Live::By(fn() -> (Double, Double, Int64) { arc_tokens::tokens(sh).shadow_resting() }))
+              // Two lines of writing, and on the front sheet the arrow.
+              let _ = sh.box(fn(lines : view::View) -> Unit {
+                let _ = lines
+                .over(view::Live::Is(true))
+                .rects(
+                  view::Live::By(fn() -> Array[paint::Rect] {
+                    let c = arc_parts::fade_ink(arc_tokens::tokens(lines).palette.text_secondary, 0.3)
+                    [paint::rect(7.0, 8.0, 16.0, 2.0, color=c, corners=(1.0, 1.0, 1.0, 1.0)), paint::rect(7.0, 13.0, 11.0, 2.0, color=c, corners=(1.0, 1.0, 1.0, 1.0))]
+                  }),
+                )
+              })
+              if which == 2 {
+                let _ = sh.box(fn(ar : view::View) -> Unit {
+                  let _ = ar.over(view::Live::Is(true), edges=(Some(10.0), Some(22.0), None, None)).size(16.0, 16.0).offset(view::Live::By(fn() -> (Double, Double) { (0.0, -3.0 * arc_parts::clamp01(lift())) }))
+                  let _ = icons::icon_node(ar, "arrow-up", size=16.0, ink=fn() -> Int64 { arc_tokens::tokens(ar).palette.text_secondary })
+                })
+              }
+            })
+          }
+        })
+        let _ = b.box(fn(t : view::View) -> Unit {
+          let _ = t
+          .words(view::Live::By(fn() -> String { if held.get() && drop_label != "" { drop_label } else { label } }), look=arc_parts::label_look(s.text_sm))
+          .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(t).palette.foreground }))
+          .says(view::Live::Is(None))
+        })
+        let _ = b.box(fn(t : view::View) -> Unit {
+          let _ = t
+          .words(view::Live::Is(description), look=view::WordsLook::of(s.text_sm, line=s.text_sm * s.leading_body, wrap=true))
+          .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(t).palette.text_secondary }))
+          .margin(view::Live::Is((0.0, 6.0, 0.0, 0.0)))
+          .says(view::Live::Is(None))
+        })
+        let note_text = if note != "" {
+          note
+        } else if accept != "" {
+          "Accepts " + accept
+        } else {
+          "Up to \{max_files} files"
+        }
+        let _ = b.box(fn(t : view::View) -> Unit {
+          let _ = t
+          .words(view::Live::Is(note_text), look=view::WordsLook::of(s.text_xs, line=s.text_xs * s.leading_body, wrap=true))
+          .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(t).palette.text_muted }))
+          .margin(view::Live::Is((0.0, 6.0, 0.0, 0.0)))
+          .says(view::Live::Is(None))
+        })
+        arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, r)
+      })
+    })
+    let _ = zone
+    // A rejection, under the target: opening and closing on the smooth spring (the list below never jumps), the
+    // last reason kept while it closes.
+    let last_reason = ui::ref_new("")
+    let shut = arc_parts::follows(root, fn() -> Bool { rejection.get() != "" }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.smooth })
+    let _ = arc_parts::opening(root, shut, fn(er : view::View) -> Unit {
+      let _ = er
+      .row(view::Live::Is(true))
+      .gap(view::Live::Is(6.0))
+      .padding(view::Live::Is((0.0, 12.0, 0.0, 0.0)))
+      .says(view::Live::By(fn() -> Option[view::Said] { if rejection.get() == "" { None } else { Some(view::said(view::Role::Status, label=rejection.get())) } }))
+      let _ = icons::icon_node(er, "alert-circle", size=14.0, ink=fn() -> Int64 { arc_tokens::tokens(er).palette.danger })
+      let _ = er.box(fn(t : view::View) -> Unit {
+        let _ = t
+        .words(
+          view::Live::By(fn() -> String {
+            let r = rejection.get()
+            if r != "" {
+              last_reason.v = r
+            }
+            last_reason.v
+          }),
+          look=view::WordsLook::of(s.text_sm, wrap=true),
+        )
+        .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(t).palette.danger }))
+        .says(view::Live::Is(None))
+      })
+    })
+    // The list.
+    let row_nodes : Map[String, (view::View, view::View)] = Map::new()
+    let _ = root.box(fn(list : view::View) -> Unit {
+      let _ = list.fills_across(view::Live::Is(true))
+      list.each(
+        fn() -> Array[ArcFileItem] { items.get() },
+        fn(it : ArcFileItem) -> String { it.id },
+        fn(rv : view::View, item : signals::Signal[ArcFileItem]) -> Unit {
+          let it0 = item.untracked()
+          let came = arc_parts::presence(rv, enter=fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.smooth }, exit_ms=200.0)
+          // Along the top: the type icon on the name's line (the craft rule: a mark beside two lines sits on the
+          // first), the actions centred on their own.
+          let _ = rv
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(12.0))
+          .min_height(view::Live::Is(Some(58.0)))
+          .margin(view::Live::Is((0.0, 8.0, 0.0, 0.0)))
+          .padding(view::Live::Is((9.0, 8.0, 9.0, 8.0)))
+          .fills_across(view::Live::Is(true))
+          .radius(view::Live::Is(20.0))
+          .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(rv).palette.surface }))
+          .edge(
+            view::Live::By(fn() -> (Double, Int64) {
+              let p = arc_tokens::tokens(rv).palette
+              (1.0, if item.get().status == ArcFileStatus::Failed { ui::blend(p.border, p.danger, 0.26) } else { p.border })
+            }),
+          )
+          .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(came()) }))
+          .offset(view::Live::By(fn() -> (Double, Double) { if arc_tokens::tokens(rv).motion.reduced { (0.0, 0.0) } else { (0.0, 6.0 * (1.0 - arc_parts::clamp01(came()))) } }))
+          let _ = rv.box(fn(ic : view::View) -> Unit {
+            // 40 pt wide, as tall as the name's line, held to the top of the words beside it.
+            let _ = ic
+            .center()
+            .size(40.0, s.text_sm * s.leading_body)
+            .shrink(view::Live::Is(0.0))
+            .margin(view::Live::By(fn() -> (Double, Double, Double, Double) {
+              (0.0, 0.0, 0.0, if item.get().status == ArcFileStatus::Uploading { 8.0 + 3.0 } else { 0.0 } + s.text_xs * 1.2 + 1.0)
+            }))
+            let _ = icons::icon_node(ic, icon_for(it0.name), size=20.0, ink=fn() -> Int64 { arc_tokens::tokens(ic).palette.text_secondary })
+          })
+          let _ = rv.box(fn(copy : view::View) -> Unit {
+            let _ = copy.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(1.0))
+            let _ = copy.box(fn(n : view::View) -> Unit {
+              let _ = n
+              .words(view::Live::Is(it0.name), look=arc_parts::label_look(s.text_sm))
+              .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(n).palette.foreground }))
+              .min_width(view::Live::Is(Some(0.0)))
+            })
+            let _ = copy.box(fn(meta : view::View) -> Unit {
+              let _ = meta.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(5.0))
+              let muted = fn(v : view::View) -> Int64 { arc_tokens::tokens(v).palette.text_muted }
+              let _ = meta.box(fn(t : view::View) -> Unit {
+                let _ = t.words(view::Live::Is(format_file_size(it0.size) + "  ·"), look=view::WordsLook::of(s.text_xs, wrap=false)).words_tabular(view::Live::Is(Some(true))).ink(view::Live::By(fn() -> Int64 { muted(t) }))
+              })
+              let _ = meta.box(fn(st : view::View) -> Unit {
+                let _ = st.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(5.0))
+                let tone = fn() -> Int64 {
+                  let p = arc_tokens::tokens(st).palette
+                  match item.get().status {
+                    Failed => p.danger
+                    Uploaded => p.text_secondary
+                    _ => p.text_muted
+                  }
+                }
+                let _ = st.box(fn(ib : view::View) -> Unit {
+                  let _ = ib.size(14.0, 14.0).laid_nowhere(view::Live::By(fn() -> Bool { item.get().status != ArcFileStatus::Uploaded }))
+                  let _ = icons::icon_node(ib, "check-circle", size=14.0, ink=fn() -> Int64 { arc_tokens::tokens(ib).palette.success })
+                })
+                let _ = st.box(fn(ib : view::View) -> Unit {
+                  let _ = ib.size(14.0, 14.0).laid_nowhere(view::Live::By(fn() -> Bool { item.get().status != ArcFileStatus::Failed }))
+                  let _ = icons::icon_node(ib, "alert-circle", size=14.0, ink=fn() -> Int64 { arc_tokens::tokens(ib).palette.danger })
+                })
+                let _ = st.box(fn(t : view::View) -> Unit {
+                  let _ = t
+                  .words(
+                    view::Live::By(fn() -> String {
+                      let x = item.get()
+                      match x.status {
+                        Queued => "Waiting"
+                        Uploading => "Uploading \{x.progress.round().to_int()}%"
+                        Uploaded => "Uploaded"
+                        Failed => x.error
+                      }
+                    }),
+                    look=view::WordsLook::of(s.text_xs, wrap=false),
+                  )
+                  .words_tabular(view::Live::Is(Some(true)))
+                  .ink(view::Live::By(tone))
+                })
+              })
+            })
+            // The progress bar while uploading.
+            let _ = copy.box(fn(bar : view::View) -> Unit {
+              let k = arc_parts::springs(bar, fn() -> Double { item.get().progress / 100.0 }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.smooth })
+              let _ = bar
+              .height(view::Live::Is(Some(3.0)))
+              .fills_across(view::Live::Is(true))
+              .margin(view::Live::Is((0.0, 5.0, 0.0, 0.0)))
+              .radius(view::Live::Is(1.5))
+              .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(bar).palette.control_track }))
+              .laid_nowhere(view::Live::By(fn() -> Bool { item.get().status != ArcFileStatus::Uploading }))
+              .says(view::Live::By(fn() -> Option[view::Said] {
+                let x = item.get()
+                if x.status == ArcFileStatus::Uploading { Some(view::said(view::Role::ProgressBar, label=x.name, range=(0.0, x.progress, 100.0))) } else { None }
+              }))
+              let _ = bar.box(fn(f : view::View) -> Unit {
+                let _ = f
+                .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+                .width(view::Live::By(fn() -> Option[Double] {
+                  match bar.laid_size_told() {
+                    Some((w, _)) => Some(w * arc_parts::clamp01(k()))
+                    None => Some(0.0)
+                  }
+                }))
+                .radius(view::Live::Is(1.5))
+                .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(f).palette.control_fill }))
+              })
+            })
+          })
+          // The Retry button itself (what takes the focus), in a slot laid out only while the row can retry.
+          let retry_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+          let _ = rv.box(fn(slot : view::View) -> Unit {
+            let _ = slot.shrink(view::Live::Is(0.0)).laid_nowhere(view::Live::By(fn() -> Bool { !(item.get().status == ArcFileStatus::Failed && item.get().retryable) }))
+            retry_ref.v = Some(
+              arc_actions::button_node(slot, fn() -> String { "Retry" }, fn() -> Unit { start_upload(item.untracked()) }, variant=fn() -> arc_actions::ArcButtonVariant {
+                .Secondary
+              }, size=.Sm, leading="refresh"),
+            )
+          })
+          let retry = match retry_ref.v {
+            Some(b) => b
+            None => rv
+          }
+          let rm = headless::button(rv, fn() -> String { "Remove " + it0.name }, fn(_b : view::View) -> Unit { remove(it0.id) }, fn(b : view::View, hb : headless::Button) -> Unit {
+            let _ = b.center().size(36.0, 36.0).shrink(view::Live::Is(0.0)).radius(view::Live::Is(18.0)).ground(view::Live::By(fn() -> Int64 { if hb.hovered() { arc_tokens::tokens(b).palette.surface_muted } else { 0x00000000L } }))
+            let _ = icons::icon_node(b, "close", size=16.0, ink=fn() -> Int64 { arc_tokens::tokens(b).palette.text_secondary })
+            arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 18.0 })
+          })
+          row_nodes[it0.id] = (retry, rm)
+          // Forgotten as the row goes (a row of the same id made again replaces it first).
+          let _ = rv.owns(fn() -> Unit {
+            match row_nodes.get(it0.id) {
+              Some((_, b)) if b.id() == rm.id() => row_nodes.remove(it0.id)
+              _ => ()
+            }
+          })
+          // ↑ / ↓: the same action on the row before / after; Delete / Backspace remove the focused row.
+          let _ = rv.on_key(fn(k : view::Key) -> Bool {
+            if !arc_parts::focus_in(rv) || k.mods != 0 {
+              return false
+            }
+            if k.code == ui::key_code_delete || k.code == ui::key_code_backspace {
+              let all = items.untracked()
+              let mut at = -1
+              for i in 0..<all.length() {
+                if all[i].id == it0.id {
+                  at = i
+                }
+              }
+              remove(it0.id)
+              // The focus to a neighbour, not dropped.
+              let rest = items.untracked()
+              if rest.length() > 0 {
+                let to = rest[arc_parts::imax(0, if at < rest.length() { at } else { rest.length() - 1 })].id
+                match row_nodes.get(to) {
+                  Some((_, b)) => {
+                    let _ = root.at_moment(root.cause_at(), fn() -> Unit { let _ = b.ask_focus(visible=true) }, later=true)
+                  }
+                  None => ()
+                }
+              }
+              return true
+            }
+            if k.code == ui::key_code_up || k.code == ui::key_code_down {
+              let all = items.untracked()
+              let mut at = -1
+              for i in 0..<all.length() {
+                if all[i].id == it0.id {
+                  at = i
+                }
+              }
+              let to = if k.code == ui::key_code_up { at - 1 } else { at + 1 }
+              if to >= 0 && to < all.length() {
+                let on_retry = arc_parts::focus_in(retry)
+                match row_nodes.get(all[to].id) {
+                  Some((r2, b2)) => {
+                    let _ = if on_retry && signals::untracked(fn() -> Bool { all[to].status == ArcFileStatus::Failed }) { r2.ask_focus(visible=true) } else { b2.ask_focus(visible=true) }
+                  }
+                  None => ()
+                }
+              }
+              return true
+            }
+            false
+          })
+        },
+        leave=200.0,
+      )
+    })
+  })
+}
+
+/// `<FileDropzone label="Add launch assets" accept=".pdf,image/*" max_size={10485760.0} on_upload={fn(item, task) { ... }} />`
+pub fn FileDropzone(
+  parent : view::View,
+  accept~ : String = "",
+  multiple~ : Bool = true,
+  max_files~ : Int = 5,
+  on_files_change~ : (Array[ArcFileItem]) -> Unit = fn(_f : Array[ArcFileItem]) -> Unit { () },
+  label~ : String = "Add files",
+  description~ : String = "Drop files here or choose from your device",
+  default_items~ : Array[ArcFileItem] = [],
+  on_upload? : (ArcFileItem, ArcUploadTask) -> Unit,
+  max_size? : Double,
+  note~ : String = "",
+  drop_label~ : String = "",
+  loc~ : String = "",
+) -> view::View {
+  file_dropzone_node(
+    parent,
+    accept=accept,
+    multiple=multiple,
+    max_files=max_files,
+    on_files_change=on_files_change,
+    label=label,
+    description=description,
+    default_items=default_items,
+    on_upload?=on_upload,
+    max_size?=max_size,
+    note=note,
+    drop_label=drop_label,
+    loc=loc,
+  )
+}
