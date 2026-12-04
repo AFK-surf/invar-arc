@@ -1,0 +1,829 @@
+// Comment thread: a threaded discussion. Comments nest (replies past `max_depth` attach to the deepest allowed
+// parent) under a "Hide replies" / "Show 2 replies" toggle whose room springs open and shut; each shows its author's
+// avatar, name and time ("edited" after a change), its body with "@Full Name" mentions of known people drawn bold, its
+// reaction chips (toggle buttons: "👍 3, including you"; counts roll), a reaction picker that slides in, Reply, and
+// for the current user's own comments Edit (in place) and Delete (a confirm row; a deleted comment with replies stays
+// as a quiet placeholder). The composer sends with ⌘ / Ctrl + Enter; typing "@" opens the people who can be mentioned
+// (↑ ↓ through them, Enter or Tab insert, Escape closes, then cancels a reply). Resolve folds the thread into a chip
+// with Reopen. Every change hands back the whole next tree and what changed.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+/// Who wrote a comment.
+#derive(Eq)
+pub struct ArcCommentAuthor {
+  pub id : String
+  pub name : String
+  pub avatar : String
+}
+
+/// An author.
+pub fn ArcCommentAuthor::new(id : String, name : String, avatar~ : String = "") -> ArcCommentAuthor {
+  ArcCommentAuthor::{ id, name, avatar }
+}
+
+/// A comment of a thread, and its replies.
+pub struct ArcComment {
+  pub id : String
+  pub author : ArcCommentAuthor
+  pub body : String
+  pub created_at : String
+  pub edited : Bool
+  pub deleted : Bool
+  pub reactions : Array[(String, Array[String])]
+  pub replies : Array[ArcComment]
+}
+
+pub impl Eq for ArcComment {
+  fn equal(self : ArcComment, o : ArcComment) -> Bool {
+    if self.id != o.id || self.author != o.author || self.body != o.body || self.created_at != o.created_at || self.edited != o.edited || self.deleted != o.deleted || self.reactions != o.reactions || self.replies.length() != o.replies.length() {
+      return false
+    }
+    for i in 0..<self.replies.length() {
+      if self.replies[i] != o.replies[i] {
+        return false
+      }
+    }
+    true
+  }
+}
+
+/// A comment.
+pub fn ArcComment::new(
+  id : String,
+  author : ArcCommentAuthor,
+  body : String,
+  created_at : String,
+  edited~ : Bool = false,
+  deleted~ : Bool = false,
+  reactions~ : Array[(String, Array[String])] = [],
+  replies~ : Array[ArcComment] = [],
+) -> ArcComment {
+  ArcComment::{ id, author, body, created_at, edited, deleted, reactions, replies }
+}
+
+/// What changed in a thread.
+#derive(Eq)
+pub enum ArcCommentEvent {
+  CommentReply(String)
+  CommentEdit(String)
+  CommentDelete(String)
+  CommentReact(String, String)
+}
+
+/// How many comments `cs` holds (deleted placeholders not counted).
+pub fn comment_count(cs : Array[ArcComment]) -> Int {
+  let mut n = 0
+  for c in cs {
+    if !c.deleted {
+      n = n + 1
+    }
+    n = n + comment_count(c.replies)
+  }
+  n
+}
+
+fn comment_map(cs : Array[ArcComment], f : (ArcComment) -> Option[ArcComment]) -> Array[ArcComment] {
+  let out : Array[ArcComment] = []
+  for c in cs {
+    let kids = comment_map(c.replies, f)
+    match f(ArcComment::{ ..c, replies: kids }) {
+      Some(x) => out.push(x)
+      None => ()
+    }
+  }
+  out
+}
+
+/// The depth of comment `id` (1 at the top, 0 where it is not found).
+pub fn comment_depth(cs : Array[ArcComment], id : String, at~ : Int = 1) -> Int {
+  for c in cs {
+    if c.id == id {
+      return at
+    }
+    let d = comment_depth(c.replies, id, at=at + 1)
+    if d > 0 {
+      return d
+    }
+  }
+  0
+}
+
+fn comment_parent(cs : Array[ArcComment], id : String, parent : String) -> String {
+  for c in cs {
+    if c.id == id {
+      return parent
+    }
+    let p = comment_parent(c.replies, id, c.id)
+    if p != "\u{0}" {
+      return p
+    }
+  }
+  "\u{0}"
+}
+
+/// `cs` with `c` added: at the top where `parent` is "", else under `parent` (or, past `max_depth`, under the deepest
+/// allowed one above it).
+pub fn comment_reply(cs : Array[ArcComment], parent : String, c : ArcComment, max_depth~ : Int = 2) -> Array[ArcComment] {
+  if parent == "" {
+    let out = cs.copy()
+    out.push(c)
+    return out
+  }
+  // (a reply sits one deeper than what it answers: past `max_depth`, under the deepest allowed one above)
+  let mut target = parent
+  while comment_depth(cs, target) >= max_depth {
+    let up = comment_parent(cs, target, "")
+    if up == "" || up == "\u{0}" {
+      break
+    }
+    target = up
+  }
+  let t = target
+  comment_map(cs, fn(x : ArcComment) -> Option[ArcComment] {
+    if x.id == t {
+      let rs = x.replies.copy()
+      rs.push(c)
+      Some(ArcComment::{ ..x, replies: rs })
+    } else {
+      Some(x)
+    }
+  })
+}
+
+/// `cs` with comment `id`'s body set to `body`, marked edited.
+pub fn comment_edit(cs : Array[ArcComment], id : String, body : String) -> Array[ArcComment] {
+  comment_map(cs, fn(x : ArcComment) -> Option[ArcComment] { if x.id == id { Some(ArcComment::{ ..x, body, edited: true }) } else { Some(x) } })
+}
+
+/// `cs` without comment `id`; one with replies stays as a deleted placeholder.
+pub fn comment_delete(cs : Array[ArcComment], id : String) -> Array[ArcComment] {
+  comment_map(cs, fn(x : ArcComment) -> Option[ArcComment] {
+    if x.id != id {
+      Some(x)
+    } else if x.replies.length() > 0 {
+      Some(ArcComment::{ ..x, body: "", deleted: true, reactions: [] })
+    } else {
+      None
+    }
+  })
+}
+
+/// `cs` with `user`'s `emoji` on comment `id` turned on or off.
+pub fn comment_react(cs : Array[ArcComment], id : String, emoji : String, user : String) -> Array[ArcComment] {
+  comment_map(cs, fn(x : ArcComment) -> Option[ArcComment] {
+    if x.id != id {
+      return Some(x)
+    }
+    let out : Array[(String, Array[String])] = []
+    let mut found = false
+    for r in x.reactions {
+      if r.0 == emoji {
+        found = true
+        let us = if has_str(r.1, user) { without_str(r.1, user) } else { with_str(r.1, user) }
+        if us.length() > 0 {
+          out.push((emoji, us))
+        }
+      } else {
+        out.push(r)
+      }
+    }
+    if !found {
+      out.push((emoji, [user]))
+    }
+    Some(ArcComment::{ ..x, reactions: out })
+  })
+}
+
+/// The runs of `body`, each "@Full Name" of `people` emphasised.
+pub fn comment_runs(body : String, people : Array[String], ink : Int64, strong : Int64) -> Array[text::Run] {
+  let out : Array[text::Run] = []
+  let mut i = 0
+  let mut plain_from = 0
+  while i < body.length() {
+    let mut hit = ""
+    if body.code_unit_at(i) == 64 {
+      for p in people {
+        let m = "@" + p
+        if i + m.length() <= body.length() && body.slice(i, i + m.length()) == m && m.length() > hit.length() {
+          hit = m
+        }
+      }
+    }
+    if hit != "" {
+      if i > plain_from {
+        out.push(text::span(body.slice(plain_from, i), color=ink))
+      }
+      out.push(text::span(hit, weight=500, color=strong))
+      i = i + hit.length()
+      plain_from = i
+    } else {
+      i = i + 1
+    }
+  }
+  if plain_from < body.length() {
+    out.push(text::span(body.slice(plain_from, body.length()), color=ink))
+  }
+  out
+}
+
+/// The "@" query being typed at the end of `t` ("" where none): the words after the last "@" with no line break.
+pub fn mention_query(t : String) -> Option[String] {
+  let mut i = t.length() - 1
+  while i >= 0 {
+    let c = t.code_unit_at(i)
+    if c == 64 {
+      if i == 0 || t.code_unit_at(i - 1) == 32 || t.code_unit_at(i - 1) == 10 {
+        return Some(t.slice(i + 1, t.length()))
+      }
+      return None
+    }
+    if c == 10 {
+      return None
+    }
+    i = i - 1
+  }
+  None
+}
+
+fn all_authors(cs : Array[ArcComment], out : Array[ArcCommentAuthor]) -> Unit {
+  for c in cs {
+    let mut seen = false
+    for a in out {
+      if a.id == c.author.id {
+        seen = true
+      }
+    }
+    if !seen {
+      out.push(c.author)
+    }
+    all_authors(c.replies, out)
+  }
+}
+
+pub let comment_emoji : Array[String] = ["👍", "❤️", "🎉", "👀", "🚀", "✅"]
+
+/// A comment thread in `parent`, written as `current_user`.
+pub fn comment_thread_node(
+  parent : view::View,
+  current_user : ArcCommentAuthor,
+  comments? : () -> Array[ArcComment],
+  default_comments~ : Array[ArcComment] = [],
+  on_comments_change~ : (Array[ArcComment], ArcCommentEvent) -> Unit = fn(_c : Array[ArcComment], _e : ArcCommentEvent) -> Unit { () },
+  people? : () -> Array[ArcCommentAuthor],
+  resolved? : () -> Bool,
+  default_resolved~ : Bool = false,
+  on_resolved_change~ : (Bool) -> Unit = fn(_r : Bool) -> Unit { () },
+  title~ : () -> String = fn() -> String { "" },
+  reactions~ : Array[String] = comment_emoji,
+  placeholder~ : String = "Reply, or @mention someone",
+  max_depth~ : Int = 2,
+  now_label~ : String = "now",
+  loc~ : String = "",
+) -> view::View {
+  let own : signals::Signal[Array[ArcComment]] = signals::signal(default_comments)
+  let tree = match comments {
+    Some(f) => f
+    None => fn() -> Array[ArcComment] { own.get() }
+  }
+  let set_tree = fn(next : Array[ArcComment], ev : ArcCommentEvent) -> Unit {
+    if comments is None {
+      own.set(next)
+    }
+    on_comments_change(next, ev)
+  }
+  let (is_resolved, set_resolved) = arc_parts::owned_state(resolved, default_resolved, on_resolved_change)
+  let who = fn() -> Array[ArcCommentAuthor] {
+    match people {
+      Some(f) => f()
+      None => {
+        let out : Array[ArcCommentAuthor] = []
+        all_authors(tree(), out)
+        out
+      }
+    }
+  }
+  let names = fn() -> Array[String] {
+    let out : Array[String] = []
+    for p in who() {
+      out.push(p.name)
+    }
+    out
+  }
+  let made = ui::ref_new(0)
+  let new_id = fn() -> String {
+    made.v = made.v + 1
+    "c-" + current_user.id + "-" + made.v.to_string() + "-" + comment_count(signals::untracked(tree)).to_string()
+  }
+  // The comment a reply goes under ("" a new top comment), one being edited, one asking to be deleted, and the open
+  // picker and replies.
+  let reply_to : signals::Signal[String] = signals::signal("")
+  let editing : signals::Signal[String] = signals::signal("")
+  let deleting : signals::Signal[String] = signals::signal("")
+  let picking : signals::Signal[String] = signals::signal("")
+  let hidden : signals::Signal[Array[String]] = signals::signal([])
+  let field = ui::Field::new()
+  let edit_field = ui::Field::new()
+  let field_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  let author_of = fn(id : String) -> String {
+    let found : signals::Ref[String] = ui::ref_new("")
+    let go : signals::Ref[(Array[ArcComment]) -> Unit] = ui::ref_new(fn(_x : Array[ArcComment]) -> Unit { () })
+    go.v = fn(cs : Array[ArcComment]) -> Unit {
+      for c in cs {
+        if c.id == id {
+          found.v = c.author.name
+        }
+        (go.v)(c.replies)
+      }
+    }
+    (go.v)(signals::untracked(tree))
+    found.v
+  }
+  let send = fn() -> Unit {
+    let body = field.text()
+    if body.trim(" \n") == "" {
+      return
+    }
+    let c = ArcComment::new(new_id(), current_user, body, now_label)
+    let p = reply_to.untracked()
+    set_tree(comment_reply(signals::untracked(tree), p, c, max_depth~), ArcCommentEvent::CommentReply(c.id))
+    if p != "" {
+      hidden.set(without_str(hidden.untracked(), p))
+    }
+    field.set("")
+    reply_to.set("")
+  }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let s = arc_parts::tokens_now(root).scale
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .min_width(view::Live::Is(Some(0.0)))
+    .clips(view::Live::Is(true))
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Region, label=(if title() != "" { title() + ", " } else { "" }) + "thread")) }))
+    arc_parts::card_surface(root, fn() -> Double { arc_tokens::tokens(root).scale.radius_panel })
+    // The header.
+    let _ = root.box(fn(head : view::View) -> Unit {
+      // (Resolve sits as far in from the corner as the card's own radius: nothing to be concentric with)
+      let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0)).fills_across(view::Live::Is(true)).padding(view::Live::Is((20.0, 20.0, 20.0, 8.0)))
+      let _ = head.box(fn(t : view::View) -> Unit {
+        let _ = t.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        t.show(fn() -> Bool { title() != "" }, fn(x : view::View) -> Unit {
+          let _ = arc_parts::label_text(x, title, s.text_sm, ink_fg(x), weight=500)
+        }, at_once=true)
+        let _ = morph_words(t, fn() -> String {
+          let n = comment_count(tree())
+          n.to_string() + (if n == 1 { " comment" } else { " comments" })
+        }, s.text_sm, ink_muted(t), weight=400)
+      })
+      let _ = headless::button(head, fn() -> String { if is_resolved() { "Reopen" } else { "Resolve" } }, fn(_b : view::View) -> Unit { set_resolved(!signals::untracked(is_resolved)) }, fn(b : view::View, hb : headless::Button) -> Unit {
+        let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).height(view::Live::Is(Some(36.0))).padding(view::Live::Is((12.0, 0.0, 14.0, 0.0))).radius(view::Live::Is(18.0))
+        .ground(view::Live::By(fn() -> Int64 { if hb.hovered() { arc_tokens::tokens(b).palette.surface_muted } else { arc_tokens::tokens(b).palette.surface } }))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(b).palette.border) }))
+        let _ = b.switch_by(is_resolved, fn(ic : view::View, r : Bool) -> Unit {
+          let _ = data_icon(ic, if r { "refresh" } else { "check" }, 16.0, fn() -> Int64 {
+            let p = arc_tokens::tokens(ic).palette
+            if r { p.text_secondary } else { p.success }
+          })
+        })
+        let _ = morph_words(b, fn() -> String { if is_resolved() { "Reopen" } else { "Resolve" } }, s.text_sm, ink_fg(b), weight=500)
+        arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 18.0 })
+      })
+    })
+    // Resolved: the thread folds into a chip.
+    let open_k = springs_on(root, fn() -> Double { if is_resolved() { 0.0 } else { 1.0 } }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.smooth })
+    let _ = arc_parts::opening(root, fn() -> Double { 1.0 - open_k() }, fn(chip : view::View) -> Unit {
+      let _ = chip.fills_across(view::Live::Is(true)).row(view::Live::Is(true)).padding(view::Live::Is((20.0, 0.0, 20.0, 20.0)))
+      let _ = chip.box(fn(c : view::View) -> Unit {
+        let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).height(view::Live::Is(Some(32.0))).padding(view::Live::Is((12.0, 0.0, 14.0, 0.0))).radius(view::Live::Is(16.0))
+        .ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(arc_tokens::tokens(c).palette.success, 0.12) }))
+        let _ = data_icon(c, "check", 14.0, fn() -> Int64 { arc_tokens::tokens(c).palette.success })
+        let _ = arc_parts::body_text(c, fn() -> String {
+          let n = comment_count(tree())
+          "Resolved · " + n.to_string() + (if n == 1 { " comment" } else { " comments" })
+        }, s.text_sm, fn() -> Int64 { arc_tokens::tokens(c).palette.success }, weight=500)
+      })
+    })
+    let _ = arc_parts::opening(root, open_k, fn(body : view::View) -> Unit {
+      let _ = body.fills_across(view::Live::Is(true))
+      // The comments.
+      let _ = body.box(fn(list : view::View) -> Unit {
+        let _ = list.fills_across(view::Live::Is(true)).padding(view::Live::Is((20.0, 4.0, 20.0, 16.0))).gap(view::Live::Is(18.0))
+        list.show(fn() -> Bool { comment_count(tree()) == 0 }, fn(e : view::View) -> Unit {
+          let _ = arc_parts::body_text(e, fn() -> String { "No comments yet" }, s.text_sm, ink_muted(e))
+        }, at_once=true)
+        let ctx = CommentCtx::{ current_user, tree, set_tree, names, reply_to, editing, deleting, picking, hidden, edit_field, reactions, focus_composer: fn() -> Unit {
+          match field_ref.v {
+            Some(f) => { let _ = f.ask_focus(visible=true) }
+            None => ()
+          }
+          field.focus()
+        } }
+        comment_list(list, ctx, fn() -> Array[ArcComment] { tree() }, 1)
+      })
+      arc_parts::hairline(body)
+      // The composer.
+      let _ = body.box(fn(comp : view::View) -> Unit {
+        let _ = comp.fills_across(view::Live::Is(true)).padding(view::Live::Is((20.0, 12.0, 20.0, 20.0))).gap(view::Live::Is(8.0))
+        comp.show(fn() -> Bool { reply_to.get() != "" }, fn(r : view::View) -> Unit {
+          let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).padding(view::Live::Is((52.0, 0.0, 0.0, 0.0)))
+          let _ = arc_parts::body_text(r, fn() -> String { "Replying to " + author_of(reply_to.get()) }, s.text_xs, ink_muted(r))
+          grid_text_button(r, "Cancel reply", fn() -> Unit { reply_to.set("") })
+        }, at_once=true)
+        let query : signals::Signal[Option[String]] = signals::signal(None)
+        let pick_at : signals::Signal[Int] = signals::signal(0)
+        let matches = fn() -> Array[ArcCommentAuthor] {
+          match query.get() {
+            Some(q) => keep_where(who(), fn(p : ArcCommentAuthor) -> Bool { p.id != current_user.id && contains_ci(p.name, q) })
+            None => []
+          }
+        }
+        let insert = fn(p : ArcCommentAuthor) -> Unit {
+          let t = field.text()
+          match mention_query(t) {
+            Some(q) => field.set(t.slice(0, t.length() - q.length()) + p.name + " ")
+            None => ()
+          }
+          query.set(None)
+        }
+        let _ = comp.box(fn(line : view::View) -> Unit {
+          let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0)).fills_across(view::Live::Is(true))
+          let _ = avatar_node(line, fn() -> String { current_user.name }, src=fn() -> String { current_user.avatar }, px=28.0, said=false)
+          let _ = line.box(fn(fb : view::View) -> Unit {
+            let _ = fb.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(80.0))).min_height(view::Live::Is(Some(38.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((12.0, 8.0, 12.0, 8.0))).radius(view::Live::Is(19.0))
+            .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(fb).palette.border) }))
+            let ed = ui::field(fb, field, placeholder=placeholder, font_size=s.text_sm, max_lines=5, label="Write a comment", edited=fn(t : String) -> Unit {
+              query.set(mention_query(t))
+              pick_at.set(0)
+            }, colors_by=fn() -> (Int64, Int64, Int64) {
+              let p = arc_tokens::tokens(fb).palette
+              (p.foreground, p.text_muted, p.accent)
+            })
+            field_ref.v = Some(ed)
+            let _ = ed.grow(view::Live::Is(1.0))
+            let _ = ed.on_key_first(fn(k : view::Key) -> Bool {
+              if !arc_parts::focus_in(ed) {
+                return false
+              }
+              let ms = signals::untracked(matches)
+              let cmd = k.mods == ui::mod_cmd || k.mods == ui::mod_ctrl
+              if ms.length() > 0 && k.mods == 0 && (k.code == ui::key_code_down || k.code == ui::key_code_up) {
+                let n = ms.length()
+                pick_at.set((pick_at.untracked() + (if k.code == ui::key_code_down { 1 } else { n - 1 })) % n)
+                true
+              } else if ms.length() > 0 && k.mods == 0 && (k.code == ui::key_code_enter || k.code == ui::key_tab) {
+                insert(ms[imin(pick_at.untracked(), ms.length() - 1)])
+                true
+              } else if k.code == ui::key_escape && k.mods == 0 {
+                if ms.length() > 0 {
+                  query.set(None)
+                  true
+                } else if reply_to.untracked() != "" {
+                  reply_to.set("")
+                  true
+                } else {
+                  false
+                }
+              } else if cmd && k.code == ui::key_code_enter {
+                send()
+                true
+              } else {
+                false
+              }
+            })
+          })
+          let _ = headless::button(line, fn() -> String { "Send" }, fn(_b : view::View) -> Unit { send() }, fn(b : view::View, hb : headless::Button) -> Unit {
+            let has = fn() -> Bool { field.text() != "" || true }
+            let _ = has
+            let _ = b.height(view::Live::Is(Some(38.0))).padding(view::Live::Is((16.0, 0.0, 16.0, 0.0))).center().radius(view::Live::Is(19.0))
+            .ground(view::Live::By(fn() -> Int64 {
+              let p = arc_tokens::tokens(b).palette
+              if hb.hovered() { arc_tokens::mix(p.foreground, 0.85, p.surface) } else { p.foreground }
+            }))
+            let _ = arc_parts::label_text(b, fn() -> String { "Send" }, s.text_sm, fn() -> Int64 { arc_tokens::tokens(b).palette.surface }, weight=500)
+            arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 19.0 })
+          })
+        })
+        // Mention suggestions.
+        comp.show(fn() -> Bool { matches().length() > 0 }, fn(sug : view::View) -> Unit {
+          let _ = sug.padding(view::Live::Is((38.0, 0.0, 0.0, 0.0))).gap(view::Live::Is(2.0)).says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Listbox, label="People")) }))
+          sug.each(matches, fn(p : ArcCommentAuthor) -> String { p.id }, fn(o : view::View, p : signals::Signal[ArcCommentAuthor]) -> Unit {
+            let lit = fn() -> Bool {
+              let ms = matches()
+              let i = pick_at.get()
+              i < ms.length() && ms[i].id == p.get().id
+            }
+            let _ = o.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).height(view::Live::Is(Some(36.0))).padding(view::Live::Is((8.0, 0.0, 10.0, 0.0))).radius(view::Live::Is(10.0))
+            .ground(view::Live::By(fn() -> Int64 { if lit() { arc_tokens::tokens(o).palette.surface_muted } else { 0L } }))
+            .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Option, label=p.get().name, selected=lit())) }))
+            .on_press(fn() -> Unit { insert(p.untracked()) })
+            let _ = avatar_node(o, fn() -> String { p.get().name }, src=fn() -> String { p.get().avatar }, px=22.0, said=false)
+            let _ = arc_parts::body_text(o, fn() -> String { p.get().name }, s.text_sm, ink_fg(o))
+          })
+        }, at_once=true)
+      })
+    })
+  })
+}
+
+/// What every comment of a thread reads and changes.
+struct CommentCtx {
+  current_user : ArcCommentAuthor
+  tree : () -> Array[ArcComment]
+  set_tree : (Array[ArcComment], ArcCommentEvent) -> Unit
+  names : () -> Array[String]
+  reply_to : signals::Signal[String]
+  editing : signals::Signal[String]
+  deleting : signals::Signal[String]
+  picking : signals::Signal[String]
+  hidden : signals::Signal[Array[String]]
+  edit_field : ui::Field
+  reactions : Array[String]
+  focus_composer : () -> Unit
+}
+
+fn comment_list(parent : view::View, ctx : CommentCtx, cs : () -> Array[ArcComment], depth : Int) -> Unit {
+  parent.each(cs, fn(c : ArcComment) -> String { c.id }, fn(slot : view::View, c : signals::Signal[ArcComment]) -> Unit {
+    comment_item(slot, ctx, c, depth)
+  })
+}
+
+fn comment_item(slot : view::View, ctx : CommentCtx, c : signals::Signal[ArcComment], depth : Int) -> Unit {
+  let s = arc_parts::tokens_now(slot).scale
+  let id = c.untracked().id
+  let came = arc_parts::fades_in(slot, ms=200.0)
+  let mine = fn() -> Bool { c.get().author.id == ctx.current_user.id && !c.get().deleted }
+  let _ = slot
+  .fills_across(view::Live::Is(true))
+  .gap(view::Live::Is(10.0))
+  .alpha(view::Live::By(came))
+  .says(view::Live::By(fn() -> Option[view::Said] {
+    let x = c.get()
+    Some(view::said(view::Role::Group, label=if x.deleted { "Deleted comment" } else { x.author.name + ", " + x.created_at }))
+  }))
+  let _ = slot.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(12.0)).fills_across(view::Live::Is(true))
+    let _ = row.box(fn(av : view::View) -> Unit {
+      let _ = av.size(28.0, 28.0).shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, 1.0, 0.0, 0.0)))
+      let _ = avatar_node(av, fn() -> String { c.get().author.name }, src=fn() -> String { c.get().author.avatar }, px=28.0, said=false)
+      let _ = av.alpha(view::Live::By(fn() -> Double { if c.get().deleted { 0.4 } else { 1.0 } }))
+    })
+    let _ = row.box(fn(main : view::View) -> Unit {
+      let _ = main.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(4.0))
+      // Name, time, edited.
+      let _ = main.box(fn(top : view::View) -> Unit {
+        let _ = top.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+        let _ = arc_parts::label_text(top, fn() -> String { if c.get().deleted { "Deleted comment" } else { c.get().author.name } }, s.text_sm, fn() -> Int64 {
+          let p = arc_tokens::tokens(top).palette
+          if c.get().deleted { p.text_muted } else { p.foreground }
+        }, weight=500)
+        let _ = arc_parts::body_text(top, fn() -> String { c.get().created_at + (if c.get().edited && !c.get().deleted { " · edited" } else { "" }) }, s.text_xs, ink_muted(top))
+      })
+      // The body, or its editor.
+      let _ = main.switch_by(fn() -> Bool { ctx.editing.get() == id }, fn(b : view::View, ed : Bool) -> Unit {
+        let _ = b.fills_across(view::Live::Is(true))
+        if ed {
+          let p = arc_parts::presence(b, enter=fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy }, exit_ms=120.0)
+          let _ = b.gap(view::Live::Is(8.0)).offset(view::Live::By(fn() -> (Double, Double) { if arc_tokens::tokens(b).motion.reduced { (0.0, 0.0) } else { (12.0 * (1.0 - p()), 0.0) } })).alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(p()) }))
+          let save = fn() -> Unit {
+            let t = ctx.edit_field.text()
+            if t.trim(" \n") != "" {
+              ctx.set_tree(comment_edit(signals::untracked(ctx.tree), id, t), ArcCommentEvent::CommentEdit(id))
+            }
+            ctx.editing.set("")
+          }
+          let _ = b.box(fn(fb : view::View) -> Unit {
+            let _ = fb.fills_across(view::Live::Is(true)).padding(view::Live::Is((12.0, 8.0, 12.0, 8.0))).radius(view::Live::Is(12.0)).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(fb).palette.border_strong) }))
+            let fe = ui::field(fb, ctx.edit_field, font_size=s.text_sm, max_lines=6, label="Edit comment", colors_by=fn() -> (Int64, Int64, Int64) {
+              let pp = arc_tokens::tokens(fb).palette
+              (pp.foreground, pp.text_muted, pp.accent)
+            })
+            let _ = fe.on_key_first(fn(k : view::Key) -> Bool {
+              if !arc_parts::focus_in(fe) {
+                false
+              } else if k.code == ui::key_escape && k.mods == 0 {
+                ctx.editing.set("")
+                true
+              } else if (k.mods == ui::mod_cmd || k.mods == ui::mod_ctrl) && k.code == ui::key_code_enter {
+                save()
+                true
+              } else {
+                false
+              }
+            })
+            ctx.edit_field.focus()
+          })
+          let _ = b.box(fn(acts : view::View) -> Unit {
+            let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(4.0))
+            grid_text_button(acts, "Save", save)
+            grid_text_button(acts, "Cancel", fn() -> Unit { ctx.editing.set("") })
+          })
+        } else {
+          let _ = b.words_runs(view::Live::By(fn() -> Array[text::Run] {
+            let p = arc_tokens::tokens(b).palette
+            if c.get().deleted { [text::span("This comment was deleted.", color=p.text_muted, italic=true)] } else { comment_runs(c.get().body, ctx.names(), p.text_secondary, p.foreground) }
+          }), look=view::WordsLook::of(s.text_sm, line=(s.text_sm * 1.5).round(), wrap=true))
+        }
+      })
+      // Reactions and actions.
+      main.show(fn() -> Bool { !c.get().deleted && ctx.editing.get() != id }, fn(acts : view::View) -> Unit {
+        let _ = acts.row(view::Live::Is(true)).wraps(view::Live::Is(Some(4.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0)).margin(view::Live::Is((-8.0, 2.0, 0.0, 0.0)))
+        acts.each(fn() -> Array[(String, Array[String])] { c.get().reactions }, fn(r : (String, Array[String])) -> String { r.0 }, fn(chip : view::View, r : signals::Signal[(String, Array[String])]) -> Unit {
+          let emoji = r.untracked().0
+          let mine_on = fn() -> Bool { has_str(r.get().1, ctx.current_user.id) }
+          let _ = headless::button(chip, fn() -> String {
+            let n = r.get().1.length()
+            emoji + " " + n.to_string() + (if mine_on() { ", including you" } else { "" })
+          }, fn(_b : view::View) -> Unit {
+            ctx.set_tree(comment_react(signals::untracked(ctx.tree), id, emoji, ctx.current_user.id), ArcCommentEvent::CommentReact(id, emoji))
+          }, fn(b : view::View, hb : headless::Button) -> Unit {
+            let last = ui::ref_new(signals::untracked(fn() -> Int { r.get().1.length() }))
+            let dir = ui::ref_new(1.0)
+            b.reacts(fn() -> Int { r.get().1.length() }, fn(n : Int) -> Unit {
+              dir.v = if n >= last.v { 1.0 } else { -1.0 }
+              last.v = n
+            }, at_start=false)
+            let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).height(view::Live::Is(Some(36.0))).padding(view::Live::Is((10.0, 0.0, 12.0, 0.0))).radius(view::Live::Is(18.0))
+            .ground(view::Live::By(fn() -> Int64 {
+              let p = arc_tokens::tokens(b).palette
+              if mine_on() { arc_tokens::mix(p.foreground, 0.08, p.surface) } else if hb.hovered() { p.surface_muted } else { p.surface }
+            }))
+            .edge(view::Live::By(fn() -> (Double, Int64) {
+              let p = arc_tokens::tokens(b).palette
+              (1.0, if mine_on() { p.text_muted } else { p.border })
+            }))
+            .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Button, label=emoji + " " + r.get().1.length().to_string() + (if mine_on() { ", including you" } else { "" }), pressed=mine_on())) }))
+            let _ = arc_parts::label_text(b, fn() -> String { emoji }, s.text_sm, ink_fg(b), weight=400)
+            let _ = arc_parts::rolling_text(b, fn() -> String { r.get().1.length().to_string() }, fn() -> Double { dir.v }, s.text_sm, ink_fg(b), weight=500)
+            arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 18.0 })
+          })
+        })
+        comment_icon_button(acts, fn() -> String { if ctx.picking.get() == id { "Close reactions" } else { "Add reaction" } }, "", fn() -> Unit {
+          ctx.picking.set(if ctx.picking.untracked() == id { "" } else { id })
+        })
+        // The picker slides in beside them.
+        acts.show(fn() -> Bool { ctx.picking.get() == id }, fn(pk : view::View) -> Unit {
+          let p = arc_parts::presence(pk, enter=fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy }, exit_ms=120.0)
+          let _ = pk.row(view::Live::Is(true)).gap(view::Live::Is(0.0)).radius(view::Live::Is(18.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(pk).palette.surface_muted }))
+          .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(p()) }))
+          .offset(view::Live::By(fn() -> (Double, Double) { if arc_tokens::tokens(pk).motion.reduced { (0.0, 0.0) } else { (-10.0 * (1.0 - p()), 0.0) } }))
+          .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Toolbar, label="Reactions")) }))
+          for e in ctx.reactions {
+            let em = e
+            let _ = headless::button(pk, fn() -> String { "React with " + em }, fn(_b : view::View) -> Unit {
+              ctx.set_tree(comment_react(signals::untracked(ctx.tree), id, em, ctx.current_user.id), ArcCommentEvent::CommentReact(id, em))
+              ctx.picking.set("")
+            }, fn(b : view::View, hb : headless::Button) -> Unit {
+              let _ = b.size(36.0, 36.0).center().radius(view::Live::Is(18.0)).ground(view::Live::By(fn() -> Int64 { if hb.hovered() { arc_tokens::mix(arc_tokens::tokens(b).palette.foreground, 0.08, arc_tokens::tokens(b).palette.surface_muted) } else { 0L } }))
+              let _ = arc_parts::label_text(b, fn() -> String { em }, s.text_base, ink_fg(b), weight=400)
+              arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 18.0 })
+            })
+          }
+        }, leave=120.0)
+        grid_text_button(acts, "Reply", muted=true, fn() -> Unit {
+          ctx.reply_to.set(id)
+          (ctx.focus_composer)()
+        })
+        acts.show(fn() -> Bool { mine() }, fn(own : view::View) -> Unit {
+          let _ = own.row(view::Live::Is(true)).gap(view::Live::Is(4.0))
+          grid_text_button(own, "Edit", muted=true, fn() -> Unit {
+            ctx.edit_field.set(signals::untracked(fn() -> String { c.get().body }))
+            ctx.deleting.set("")
+            ctx.editing.set(id)
+          })
+          grid_text_button(own, "Delete", fn() -> Unit { ctx.deleting.set(id) }, muted=true)
+        }, at_once=true)
+      }, at_once=true)
+      // Delete confirmation.
+      main.show(fn() -> Bool { ctx.deleting.get() == id }, fn(cf : view::View) -> Unit {
+        let p = arc_parts::presence(cf, enter=fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy }, exit_ms=120.0)
+        let _ = cf.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+        .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(p()) }))
+        .offset(view::Live::By(fn() -> (Double, Double) { if arc_tokens::tokens(cf).motion.reduced { (0.0, 0.0) } else { (12.0 * (1.0 - p()), 0.0) } }))
+        let _ = arc_parts::body_text(cf, fn() -> String { "Delete this comment?" }, s.text_sm, ink_secondary(cf))
+        let _ = cf.on_key(fn(k : view::Key) -> Bool {
+          if arc_parts::focus_in(cf) && k.code == ui::key_escape && k.mods == 0 {
+            ctx.deleting.set("")
+            true
+          } else {
+            false
+          }
+        })
+        grid_text_button(cf, "Confirm delete", fn() -> Unit {
+          ctx.deleting.set("")
+          ctx.set_tree(comment_delete(signals::untracked(ctx.tree), id), ArcCommentEvent::CommentDelete(id))
+        })
+        grid_text_button(cf, "Cancel", fn() -> Unit { ctx.deleting.set("") })
+      }, leave=120.0)
+      // Replies.
+      main.show(fn() -> Bool { c.get().replies.length() > 0 }, fn(rp : view::View) -> Unit {
+        let _ = rp.fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0))
+        let shut = fn() -> Bool { has_str(ctx.hidden.get(), id) }
+        let _ = headless::button(rp, fn() -> String {
+          let n = comment_count(c.get().replies)
+          if shut() { "Show " + n.to_string() + (if n == 1 { " reply" } else { " replies" }) } else { "Hide replies" }
+        }, fn(_b : view::View) -> Unit {
+          let h = ctx.hidden.untracked()
+          ctx.hidden.set(if has_str(h, id) { without_str(h, id) } else { with_str(h, id) })
+        }, fn(b : view::View, hb : headless::Button) -> Unit {
+          let turn = springs_on(b, fn() -> Double { if shut() { 0.0 } else { arc_parts::tau * 0.25 } }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+          let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).height(view::Live::Is(Some(36.0))).padding(view::Live::Is((8.0, 0.0, 10.0, 0.0))).margin(view::Live::Is((-8.0, 0.0, 0.0, 0.0))).radius(view::Live::Is(10.0))
+          .ground(view::Live::By(fn() -> Int64 { if hb.hovered() { arc_tokens::tokens(b).palette.surface_muted } else { 0L } }))
+          .says(view::Live::By(fn() -> Option[view::Said] {
+            let n = comment_count(c.get().replies)
+            Some(view::said(view::Role::Button, label=if shut() { "Show " + n.to_string() + (if n == 1 { " reply" } else { " replies" }) } else { "Hide replies" }, expanded=!shut()))
+          }))
+          let _ = chevron(b, 14.0, ink_muted(b), turn)
+          let _ = morph_words(b, fn() -> String {
+            let n = comment_count(c.get().replies)
+            if shut() { "Show " + n.to_string() + (if n == 1 { " reply" } else { " replies" }) } else { "Hide replies" }
+          }, s.text_sm, ink_secondary(b), weight=500)
+          arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 10.0 })
+        })
+        let k = springs_on(rp, fn() -> Double { if shut() { 0.0 } else { 1.0 } }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.smooth })
+        let _ = arc_parts::opening(rp, k, fn(kids : view::View) -> Unit {
+          let _ = kids.fills_across(view::Live::Is(true)).padding(view::Live::Is((20.0, 8.0, 0.0, 4.0))).gap(view::Live::Is(16.0))
+          let _ = kids.box(fn(g : view::View) -> Unit {
+            let _ = g.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(1.0))).points(view::Live::Is(false)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(g).palette.border }))
+          })
+          comment_list(kids, ctx, fn() -> Array[ArcComment] { c.get().replies }, depth + 1)
+        }, gap=8.0)
+      }, at_once=true)
+    })
+  })
+}
+
+fn comment_icon_button(parent : view::View, label : () -> String, icon : String, act : () -> Unit) -> Unit {
+  let _ = headless::button(parent, label, fn(_b : view::View) -> Unit { act() }, fn(b : view::View, hb : headless::Button) -> Unit {
+    let _ = b.size(36.0, 36.0).center().shrink(view::Live::Is(0.0)).radius(view::Live::Is(18.0)).ground(view::Live::By(fn() -> Int64 { if hb.hovered() { arc_tokens::tokens(b).palette.surface_muted } else { 0L } }))
+    let ink = fn() -> Int64 {
+      let p = arc_tokens::tokens(b).palette
+      if hb.hovered() { p.foreground } else { p.text_secondary }
+    }
+    let _ = if icon == "" { smile_plus_glyph(b, 18.0, ink) } else { data_icon(b, icon, 18.0, ink) }
+    arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 18.0 })
+  })
+}
+
+/// `<CommentThread current_user={me} default_comments={thread} title="Hero headline" />`
+pub fn CommentThread(
+  parent : view::View,
+  current_user~ : ArcCommentAuthor = ArcCommentAuthor::new("me", "You"),
+  comments? : Array[ArcComment],
+  comments_by? : () -> Array[ArcComment],
+  default_comments~ : Array[ArcComment] = [],
+  on_comments_change~ : (Array[ArcComment], ArcCommentEvent) -> Unit = fn(_c : Array[ArcComment], _e : ArcCommentEvent) -> Unit { () },
+  people? : Array[ArcCommentAuthor],
+  resolved? : Bool,
+  resolved_by? : () -> Bool,
+  default_resolved~ : Bool = false,
+  on_resolved_change~ : (Bool) -> Unit = fn(_r : Bool) -> Unit { () },
+  into title~ : view::Live[String] = .Is(""),
+  title_by? : () -> String,
+  reactions~ : Array[String] = comment_emoji,
+  placeholder~ : String = "Reply, or @mention someone",
+  max_depth~ : Int = 2,
+  now_label~ : String = "now",
+  loc~ : String = "",
+) -> view::View {
+  comment_thread_node(
+    parent,
+    current_user,
+    comments?=match comments_by {
+      Some(f) => Some(f)
+      None =>
+      match comments {
+        Some(x) => Some(fn() -> Array[ArcComment] { x })
+        None => None
+      }
+    },
+    default_comments~,
+    on_comments_change~,
+    people?=match people {
+      Some(x) => Some(fn() -> Array[ArcCommentAuthor] { x })
+      None => None
+    },
+    resolved?=match resolved_by {
+      Some(f) => Some(f)
+      None =>
+      match resolved {
+        Some(x) => Some(fn() -> Bool { x })
+        None => None
+      }
+    },
+    default_resolved~,
+    on_resolved_change~,
+    title=arc_parts::live_getter(title, title_by),
+    reactions~,
+    placeholder~,
+    max_depth~,
+    now_label~,
+    loc~,
+  )
+}

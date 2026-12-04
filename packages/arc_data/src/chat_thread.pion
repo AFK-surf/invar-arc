@@ -1,0 +1,866 @@
+// Chat thread: a chat or support thread. Messages from one person within `group_window` share a group (the name and
+// time over its first bubble, the avatar beside its last); days are split by separators ("Today", "Yesterday",
+// "Sep 18"); the viewer's own messages sit on the right in the foreground colour. Under a bubble: its reactions
+// (toggle chips, counts rolling), and on hover or focus an add-reaction button opening a picker (← → between the emoji,
+// wrapping; Escape closes it and returns to the button); the avatars of those who have read up to it (gliding to the
+// newest they have read); the delivery state of the viewer's newest message ("Sent", "Read", "Failed" with Retry); and
+// a typing bubble while others type. The log stays pinned to the newest message; when one lands out of view a "New
+// messages" pill springs in to jump down. The composer sends with Enter (Shift+Enter a new line), takes files by its
+// attach button, paste or drop, and lifts its arrow out on each send.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "hostapi"
+import "motion"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+/// Someone in a thread.
+#derive(Eq)
+pub struct ArcChatParticipant {
+  pub id : String
+  pub name : String
+  pub avatar : String
+}
+
+/// A participant.
+pub fn ArcChatParticipant::new(id : String, name : String, avatar~ : String = "") -> ArcChatParticipant {
+  ArcChatParticipant::{ id, name, avatar }
+}
+
+/// A file with a message: an image (`url`) shows as a tile, anything else as a row with its size.
+#derive(Eq)
+pub struct ArcChatAttachment {
+  pub name : String
+  pub image : Bool
+  pub url : String
+  pub size : Double
+}
+
+/// An attachment.
+pub fn ArcChatAttachment::new(name : String, image~ : Bool = false, url~ : String = "", size~ : Double = 0.0) -> ArcChatAttachment {
+  ArcChatAttachment::{ name, image, url, size }
+}
+
+/// A reaction on a message: its emoji, how many gave it, and whether the viewer is one.
+#derive(Eq)
+pub struct ArcChatReaction {
+  pub emoji : String
+  pub count : Int
+  pub mine : Bool
+}
+
+/// Where the viewer's own message is.
+#derive(Eq)
+pub enum ArcChatStatus {
+  ChatNone
+  ChatSending
+  ChatSent
+  ChatDelivered
+  ChatRead
+  ChatFailed
+}
+
+/// A message of a thread (`created_at` in ms since the epoch).
+#derive(Eq)
+pub struct ArcChatMessage {
+  pub id : String
+  pub author_id : String
+  pub text : String
+  pub created_at : Double
+  pub attachments : Array[ArcChatAttachment]
+  pub reactions : Array[ArcChatReaction]
+  pub status : ArcChatStatus
+}
+
+/// A message.
+pub fn ArcChatMessage::new(
+  id : String,
+  author_id : String,
+  text : String,
+  created_at : Double,
+  attachments~ : Array[ArcChatAttachment] = [],
+  reactions~ : Array[ArcChatReaction] = [],
+  status~ : ArcChatStatus = ArcChatStatus::ChatNone,
+) -> ArcChatMessage {
+  ArcChatMessage::{ id, author_id, text, created_at, attachments, reactions, status }
+}
+
+/// "512 B", "3.4 KB", "12.0 MB".
+pub fn format_bytes(bytes : Double) -> String {
+  if bytes < 1024.0 {
+    fixed_number(arc_parts::dmax(0.0, bytes), decimals=0) + " B"
+  } else if bytes < 1024.0 * 1024.0 {
+    fixed_number(bytes / 1024.0, decimals=1) + " KB"
+  } else {
+    fixed_number(bytes / 1024.0 / 1024.0, decimals=1) + " MB"
+  }
+}
+
+/// "4:12 PM" (UTC).
+pub fn chat_time(ms : Double) -> String {
+  let mins = ((ms / 60000.0).floor().to_int() % 1440 + 1440) % 1440
+  let h = mins / 60
+  let m = mins % 60
+  let h12 = if h % 12 == 0 { 12 } else { h % 12 }
+  h12.to_string() + ":" + (if m < 10 { "0" } else { "" }) + m.to_string() + (if h < 12 { " AM" } else { " PM" })
+}
+
+/// "Today", "Yesterday", or "Sep 18" for the day of `ms`, as seen on the day of `now`.
+pub fn chat_day(ms : Double, now : Double) -> String {
+  let d = utc_day(ms)
+  let n = utc_day(now)
+  if d == n {
+    "Today"
+  } else if d == n - 1 {
+    "Yesterday"
+  } else {
+    let (y, _, _) = civil_of(n)
+    short_date(d, now_year=y)
+  }
+}
+
+/// A line of a thread as it is shown.
+#derive(Eq)
+pub enum ArcChatLine {
+  /// A day separator.
+  ChatDayLine(String)
+  /// A message, whether it starts and ends its group, and the names of those who have read up to it.
+  ChatMsgLine(ArcChatMessage, Bool, Bool, Array[String])
+}
+
+/// The lines of `msgs` (oldest first): day separators and messages grouped by author within `window` ms.
+pub fn chat_lines(msgs : Array[ArcChatMessage], now : Double, window~ : Double = 300000.0, read_by~ : Array[(String, String)] = []) -> Array[ArcChatLine] {
+  let out : Array[ArcChatLine] = []
+  for i in 0..<msgs.length() {
+    let m = msgs[i]
+    if i == 0 || utc_day(msgs[i - 1].created_at) != utc_day(m.created_at) {
+      out.push(ArcChatLine::ChatDayLine(chat_day(m.created_at, now)))
+    }
+    let first = i == 0 || msgs[i - 1].author_id != m.author_id || m.created_at - msgs[i - 1].created_at > window || utc_day(msgs[i - 1].created_at) != utc_day(m.created_at)
+    let last = i == msgs.length() - 1 || msgs[i + 1].author_id != m.author_id || msgs[i + 1].created_at - m.created_at > window || utc_day(msgs[i + 1].created_at) != utc_day(m.created_at)
+    let readers : Array[String] = []
+    for r in read_by {
+      if r.1 == m.id {
+        readers.push(r.0)
+      }
+    }
+    out.push(ArcChatLine::ChatMsgLine(m, first, last, readers))
+  }
+  out
+}
+
+fn chat_status_word(s : ArcChatStatus) -> String {
+  match s {
+    ArcChatStatus::ChatSending => "Sending…"
+    ArcChatStatus::ChatSent => "Sent"
+    ArcChatStatus::ChatDelivered => "Delivered"
+    ArcChatStatus::ChatRead => "Read"
+    ArcChatStatus::ChatFailed => "Failed"
+    ArcChatStatus::ChatNone => ""
+  }
+}
+
+pub let chat_emoji : Array[String] = ["👍", "❤️", "😂", "🎉", "👀", "🙏"]
+
+/// A chat thread in `parent` among `participants`, seen by `current_user_id`.
+pub fn chat_thread_node(
+  parent : view::View,
+  participants : () -> Array[ArcChatParticipant],
+  current_user_id : String,
+  messages? : () -> Array[ArcChatMessage],
+  default_messages~ : Array[ArcChatMessage] = [],
+  typing~ : () -> Array[String] = fn() -> Array[String] { [] },
+  read_by~ : () -> Array[(String, String)] = fn() -> Array[(String, String)] { [] },
+  on_send~ : (String, Array[(String, Bytes)]) -> Unit = fn(_t : String, _f : Array[(String, Bytes)]) -> Unit { () },
+  on_react~ : (String, String) -> Unit = fn(_m : String, _e : String) -> Unit { () },
+  on_retry? : (String) -> Unit,
+  reactions~ : Array[String] = chat_emoji,
+  placeholder~ : String = "Message",
+  composer~ : Bool = true,
+  allow_attachments~ : Bool = true,
+  group_window~ : Double = 300000.0,
+  now~ : () -> Double = fn() -> Double { -1.0 },
+  max_height~ : Double = 420.0,
+  label~ : () -> String = fn() -> String { "Conversation" },
+  loc~ : String = "",
+) -> view::View {
+  let own : signals::Signal[Array[ArcChatMessage]] = signals::signal(default_messages)
+  let msgs = match messages {
+    Some(f) => f
+    None => fn() -> Array[ArcChatMessage] { own.get() }
+  }
+  let made = ui::ref_new(0)
+  let person = fn(id : String) -> ArcChatParticipant {
+    for p in participants() {
+      if p.id == id {
+        return p
+      }
+    }
+    ArcChatParticipant::new(id, "Unknown")
+  }
+  let today = fn() -> Double {
+    let n = now()
+    if n >= 0.0 {
+      n
+    } else {
+      let ms = msgs()
+      if ms.length() > 0 { ms[ms.length() - 1].created_at } else { 0.0 }
+    }
+  }
+  let lines = signals::computed(fn(_p : Option[Array[ArcChatLine]]) -> Array[ArcChatLine] {
+    chat_lines(msgs(), today(), window=group_window, read_by=keep_where(read_by(), fn(r : (String, String)) -> Bool { r.0 != current_user_id }))
+  })
+  let newest_own = fn() -> String {
+    let ms = msgs()
+    let mut id = ""
+    for m in ms {
+      if m.author_id == current_user_id {
+        id = m.id
+      }
+    }
+    id
+  }
+  let react = fn(mid : String, emoji : String) -> Unit {
+    on_react(mid, emoji)
+    if messages is None {
+      let one = fn(m : ArcChatMessage) -> ArcChatMessage {
+        if m.id != mid {
+          return m
+        }
+        let rs : Array[ArcChatReaction] = []
+        let mut found = false
+        for r in m.reactions {
+          if r.emoji == emoji {
+            found = true
+            let n = if r.mine { r.count - 1 } else { r.count + 1 }
+            if n > 0 {
+              rs.push(ArcChatReaction::{ emoji, count: n, mine: !r.mine })
+            }
+          } else {
+            rs.push(r)
+          }
+        }
+        if !found {
+          rs.push(ArcChatReaction::{ emoji, count: 1, mine: true })
+        }
+        ArcChatMessage::{ ..m, reactions: rs }
+      }
+      let next : Array[ArcChatMessage] = []
+      for m in own.untracked() {
+        next.push(one(m))
+      }
+      own.set(next)
+    }
+  }
+  let picking : signals::Signal[String] = signals::signal("")
+  let unseen : signals::Signal[Int] = signals::signal(0)
+  let sc = view::Scroll::new()
+  // Pinned to the newest from the start.
+  sc.put(1.0e18)
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let s = arc_parts::tokens_now(root).scale
+    let _ = root.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+    // New messages: followed at the foot, else counted for the pill.
+    let count_was = ui::ref_new(signals::untracked(msgs).length())
+    root.reacts(fn() -> Int { msgs().length() }, fn(n : Int) -> Unit {
+      let added = n - count_was.v
+      count_was.v = n
+      if added <= 0 {
+        return
+      }
+      let ms = signals::untracked(msgs)
+      let mine = ms.length() > 0 && ms[ms.length() - 1].author_id == current_user_id
+      if mine || signals::untracked(fn() -> Bool { sc.at_foot_now() }) {
+        sc.put(1.0e18)
+      } else {
+        unseen.set(unseen.untracked() + added)
+      }
+    }, at_start=false)
+    root.reacts(fn() -> Bool { sc.at_foot_now() }, fn(at : Bool) -> Unit {
+      if at {
+        unseen.set(0)
+      }
+    }, at_start=false)
+    let _ = root.box(fn(port : view::View) -> Unit {
+      let _ = port.fills_across(view::Live::Is(true))
+      let _ = port.box(fn(log : view::View) -> Unit {
+        let _ = log
+        .fills_across(view::Live::Is(true))
+        .height(view::Live::Is(Some(max_height)))
+        .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Group, label=label())) }))
+        .scrolls(sc, fn(list : view::View) -> Unit {
+          let _ = list.fills_across(view::Live::Is(true)).padding(view::Live::Is((18.0, 16.0, 18.0, 12.0))).gap(view::Live::Is(4.0))
+          list.each(fn() -> Array[ArcChatLine] { lines.get() }, fn(l : ArcChatLine) -> String {
+            match l {
+              ArcChatLine::ChatDayLine(d) => "\u{0}day:" + d
+              ArcChatLine::ChatMsgLine(m, _, _, _) => m.id
+            }
+          }, fn(row : view::View, line : signals::Signal[ArcChatLine]) -> Unit {
+            match line.untracked() {
+              ArcChatLine::ChatDayLine(_) => chat_day_line(row, line)
+              ArcChatLine::ChatMsgLine(m0, _, _, _) => {
+                let mine = m0.author_id == current_user_id
+                chat_message(row, line, mine, person, picking, reactions, react, fn() -> Bool { newest_own() == m0.id }, on_retry)
+              }
+            }
+          })
+          // Typing.
+          list.show(fn() -> Bool { keep_where(typing(), fn(x : String) -> Bool { x != current_user_id }).length() > 0 }, fn(tb : view::View) -> Unit {
+            let p = arc_parts::presence(tb, enter=fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.smooth }, exit_ms=160.0)
+            let _ = tb.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(8.0)).margin(view::Live::Is((0.0, 6.0, 0.0, 0.0))).alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(p()) }))
+            let who = fn() -> Array[String] { keep_where(typing(), fn(x : String) -> Bool { x != current_user_id }) }
+            let _ = avatar_node(tb, fn() -> String {
+              let w = who()
+              if w.length() > 0 { person(w[0]).name } else { "" }
+            }, src=fn() -> String {
+              let w = who()
+              if w.length() > 0 { person(w[0]).avatar } else { "" }
+            }, px=28.0, said=false)
+            let _ = tb.box(fn(b : view::View) -> Unit {
+              let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0)).height(view::Live::Is(Some(36.0))).padding(view::Live::Is((14.0, 0.0, 14.0, 0.0))).radius(view::Live::Is(18.0))
+              .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(b).palette.surface_muted }))
+              .hides(view::Live::Is(true))
+              for i in 0..<3 {
+                let k = i
+                let _ = b.box(fn(d : view::View) -> Unit {
+                  let _ = d.size(6.0, 6.0).radius(view::Live::Is(3.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(d).palette.text_muted }))
+                  .offset(view::Live::By(fn() -> (Double, Double) {
+                    if arc_tokens::tokens(d).motion.reduced {
+                      (0.0, 0.0)
+                    } else {
+                      let c = d.cycle(1200.0) * 1.0 - k.to_double() * 0.15
+                      let ph = c - c.floor()
+                      (0.0, if ph < 0.3 { -3.0 * (ph / 0.15 - (if ph > 0.15 { 2.0 * (ph / 0.15 - 1.0) } else { 0.0 })) } else { 0.0 })
+                    }
+                  }))
+                })
+              }
+            })
+            let _ = tb.box(fn(st : view::View) -> Unit {
+              let _ = st.size(1.0, 1.0).points(view::Live::Is(false)).says(view::Live::By(fn() -> Option[view::Said] {
+                let w = who()
+                let names : Array[String] = []
+                for x in w {
+                  names.push(person(x).name)
+                }
+                let n = if names.length() == 1 { names[0] + " is typing" } else if names.length() == 2 { names[0] + " and " + names[1] + " are typing" } else { names.length().to_string() + " people are typing" }
+                Some(view::said(view::Role::Status, label=n))
+              }))
+            })
+          }, leave=160.0)
+        }, slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), fill=false)
+      })
+      // The jump to the newest.
+      port.show(fn() -> Bool { unseen.get() > 0 }, fn(pill : view::View) -> Unit {
+        let p = arc_parts::presence(pill, enter=fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy }, exit_ms=140.0)
+        let _ = pill.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(12.0))).row(view::Live::Is(true)).points(view::Live::Is(false))
+        let _ = pill.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)).points(view::Live::Is(false)) })
+        let _ = headless::button(pill, fn() -> String {
+          let n = unseen.get()
+          n.to_string() + (if n == 1 { " new message" } else { " new messages" }) + ", jump to latest"
+        }, fn(_b : view::View) -> Unit {
+          sc.put(1.0e18)
+          unseen.set(0)
+        }, fn(b : view::View, hb : headless::Button) -> Unit {
+          let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).height(view::Live::Is(Some(36.0))).padding(view::Live::Is((14.0, 0.0, 16.0, 0.0)))
+          .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(p()) }))
+          .offset(view::Live::By(fn() -> (Double, Double) { if arc_tokens::tokens(b).motion.reduced { (0.0, 0.0) } else { (0.0, 10.0 * (1.0 - p())) } }))
+          arc_parts::floating_surface(b, fn() -> Double { 18.0 })
+          let _ = b.ground(view::Live::By(fn() -> Int64 {
+            let pp = arc_tokens::tokens(b).palette
+            if hb.hovered() { pp.surface_muted } else { pp.surface_raised }
+          }))
+          let _ = data_icon(b, "arrow-down", 14.0, ink_fg(b))
+          let _ = arc_parts::rolling_text(b, fn() -> String {
+            let n = unseen.get()
+            n.to_string() + (if n == 1 { " new message" } else { " new messages" })
+          }, fn() -> Double { 1.0 }, s.text_sm, ink_fg(b), weight=500)
+          arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 18.0 })
+        })
+        let _ = pill.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)).points(view::Live::Is(false)) })
+      }, leave=140.0)
+    })
+    if composer {
+      arc_parts::hairline(root)
+      let _ = chat_composer_node(root, fn(t : String, files : Array[(String, Bytes)]) -> Unit {
+        on_send(t, files)
+        if messages is None {
+          made.v = made.v + 1
+          let at = signals::untracked(fn() -> Double {
+            let ms = own.get()
+            arc_parts::dmax(if ms.length() > 0 { ms[ms.length() - 1].created_at + 1000.0 } else { 0.0 }, signals::untracked(now))
+          })
+          let atts : Array[ArcChatAttachment] = []
+          for f in files {
+            atts.push(ArcChatAttachment::new(f.0, size=f.1.length().to_double()))
+          }
+          let next = own.untracked().copy()
+          next.push(ArcChatMessage::new("local-" + made.v.to_string(), current_user_id, t, at, attachments=atts, status=ArcChatStatus::ChatSent))
+          own.set(next)
+        }
+      }, placeholder=placeholder, allow_attachments=allow_attachments)
+    }
+  })
+}
+
+fn chat_day_line(row : view::View, line : signals::Signal[ArcChatLine]) -> Unit {
+  let s = arc_parts::tokens_now(row).scale
+  let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0)).fills_across(view::Live::Is(true)).padding(view::Live::Is((0.0, 10.0, 0.0, 10.0)))
+  let rule = fn() -> Unit {
+    let _ = row.box(fn(r : view::View) -> Unit {
+      let _ = r.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(1.0))).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(r).palette.border_subtle }))
+    })
+  }
+  rule()
+  let _ = arc_parts::body_text(row, fn() -> String {
+    match line.get() {
+      ArcChatLine::ChatDayLine(d) => d
+      _ => ""
+    }
+  }, s.text_xs, ink_muted(row), weight=500)
+  rule()
+}
+
+fn chat_message(
+  row : view::View,
+  line : signals::Signal[ArcChatLine],
+  mine : Bool,
+  person : (String) -> ArcChatParticipant,
+  picking : signals::Signal[String],
+  reactions : Array[String],
+  react : (String, String) -> Unit,
+  newest_own : () -> Bool,
+  on_retry : Option[(String) -> Unit],
+) -> Unit {
+  let s = arc_parts::tokens_now(row).scale
+  let m = fn() -> ArcChatMessage {
+    match line.get() {
+      ArcChatLine::ChatMsgLine(x, _, _, _) => x
+      _ => ArcChatMessage::new("", "", "", 0.0)
+    }
+  }
+  let first = fn() -> Bool {
+    match line.get() {
+      ArcChatLine::ChatMsgLine(_, f, _, _) => f
+      _ => false
+    }
+  }
+  let last = fn() -> Bool {
+    match line.get() {
+      ArcChatLine::ChatMsgLine(_, _, l, _) => l
+      _ => false
+    }
+  }
+  let readers = fn() -> Array[String] {
+    match line.get() {
+      ArcChatLine::ChatMsgLine(_, _, _, r) => r
+      _ => []
+    }
+  }
+  let id = signals::untracked(m).id
+  // It rises in from its own side.
+  let came = arc_parts::presence(row, enter=fn(mo : arc_tokens::ArcMotion) -> motion::Spec { mo.smooth }, exit_ms=120.0)
+  // (the row takes no press itself: read as pointed at, it is found under the pointer anyway)
+  let hovered = signals::computed(fn(_p : Option[Bool]) -> Bool { row.pointed() || row.pointed_in() })
+  let _ = row
+  .fills_across(view::Live::Is(true))
+  .gap(view::Live::Is(4.0))
+  .margin(view::Live::By(fn() -> (Double, Double, Double, Double) { (0.0, if first() { 10.0 } else { 0.0 }, 0.0, 0.0) }))
+  .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(came()) }))
+  .offset(view::Live::By(fn() -> (Double, Double) { if arc_tokens::tokens(row).motion.reduced { (0.0, 0.0) } else { ((if mine { 12.0 } else { -12.0 }) * (1.0 - came()), 6.0 * (1.0 - came())) } }))
+  .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Group, label=(if mine { "You" } else { person(m().author_id).name }) + ", " + chat_time(m().created_at) + ": " + m().text)) }))
+  let indent = if mine { 0.0 } else { 40.0 }
+  let add_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  // Name and time over a group's first bubble.
+  row.show(first, fn(h : view::View) -> Unit {
+    let _ = h.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).padding(view::Live::Is((indent + 12.0, 0.0, 12.0, 2.0)))
+    if mine {
+      let _ = h.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+    } else {
+      let _ = arc_parts::label_text(h, fn() -> String { person(m().author_id).name }, s.text_xs, ink_secondary(h), weight=500)
+    }
+    let _ = arc_parts::body_text(h, fn() -> String { chat_time(m().created_at) }, s.text_xs, ink_muted(h))
+  }, at_once=true)
+  let _ = row.box(fn(line2 : view::View) -> Unit {
+    let _ = line2.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(12.0)).fills_across(view::Live::Is(true))
+    // The add-reaction button sits beside the bubble, showing on hover, focus or while its picker is open.
+    let add_button = fn() -> Unit {
+      // The add button shows on hover, focus within the row, or while its picker is open.
+      let add = headless::button(line2, fn() -> String { if picking.get() == id { "Close reactions" } else { "Add reaction" } }, fn(_b : view::View) -> Unit {
+        picking.set(if picking.untracked() == id { "" } else { id })
+      }, fn(b : view::View, hb : headless::Button) -> Unit {
+        let shown = fn() -> Bool { hovered.get() || hb.focus_shown() || picking.get() == id }
+        let _ = b.size(36.0, 36.0).center().shrink(view::Live::Is(0.0)).radius(view::Live::Is(18.0))
+        .alpha(view::Live::By(fn() -> Double { if shown() { 1.0 } else { 0.0 } }))
+        // Hidden, it takes no pointer (a press on the empty space beside a bubble does nothing); the keyboard still
+        // reaches it, and its focus shows it.
+        .points(view::Live::By(shown))
+        .ground(view::Live::By(fn() -> Int64 { if hb.hovered() { arc_tokens::tokens(b).palette.surface_muted } else { 0L } }))
+        let _ = smile_plus_glyph(b, 18.0, fn() -> Int64 {
+          let p = arc_tokens::tokens(b).palette
+          if hb.hovered() { p.foreground } else { p.text_muted }
+        })
+        arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 18.0 })
+      })
+      add_ref.v = Some(add)
+    }
+    if mine {
+      let _ = line2.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(48.0))) })
+      add_button()
+    } else {
+      let _ = line2.box(fn(av : view::View) -> Unit {
+        let _ = av.size(28.0, 28.0).shrink(view::Live::Is(0.0))
+        av.show(last, fn(a : view::View) -> Unit {
+          let _ = avatar_node(a, fn() -> String { person(m().author_id).name }, src=fn() -> String { person(m().author_id).avatar }, px=28.0, said=false)
+        }, at_once=true)
+      })
+    }
+    let _ = line2.box(fn(col : view::View) -> Unit {
+      let _ = col.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).max_width(view::Live::Is(Some(420.0))).gap(view::Live::Is(6.0))
+      if mine {
+        let _ = col.lines_up(view::Live::Is(Some(view::Along::End)))
+      }
+      col.show(fn() -> Bool { m().text != "" }, fn(b : view::View) -> Unit {
+        let _ = b.padding(view::Live::Is((16.0, 10.0, 16.0, 10.0))).radius(view::Live::Is(20.0))
+        .ground(view::Live::By(fn() -> Int64 {
+          let p = arc_tokens::tokens(b).palette
+          if mine { arc_tokens::mix(p.foreground, 0.82, p.surface) } else { p.surface_muted }
+        }))
+        let _ = b.box(fn(w : view::View) -> Unit {
+          let _ = w.words_runs(view::Live::By(fn() -> Array[text::Run] {
+            let p = arc_tokens::tokens(w).palette
+            [text::span(m().text, color=if mine { p.surface } else { p.foreground })]
+          }), look=view::WordsLook::of(s.text_sm + 1.0, line=((s.text_sm + 1.0) * 1.45).round(), wrap=true))
+        })
+      }, at_once=true)
+      // Attachments.
+      col.each(fn() -> Array[ArcChatAttachment] { m().attachments }, fn(a : ArcChatAttachment) -> String { a.name }, fn(f : view::View, a : signals::Signal[ArcChatAttachment]) -> Unit {
+        let _ = f.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0)).padding(view::Live::Is((12.0, 8.0, 14.0, 8.0))).radius(view::Live::Is(14.0))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(f).palette.border) }))
+        .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Group, label=a.get().name + ", " + format_bytes(a.get().size))) }))
+        if a.untracked().image && a.untracked().url != "" {
+          let _ = f.box(fn(im : view::View) -> Unit {
+            let _ = im.size(160.0, 120.0).radius(view::Live::Is(10.0)).clips(view::Live::Is(true)).image(view::Live::By(fn() -> Option[(String, String, Int)] { Some((a.get().url, "", 640)) })).image_covers(view::Live::Is(true))
+          })
+        } else {
+          let _ = data_icon(f, "file", 18.0, ink_secondary(f))
+          let _ = f.box(fn(t : view::View) -> Unit {
+            let _ = arc_parts::label_text(t, fn() -> String { a.get().name }, s.text_sm, ink_fg(t), weight=500)
+            let _ = arc_parts::body_text(t, fn() -> String { format_bytes(a.get().size) }, s.text_xs, ink_muted(t))
+          })
+        }
+      })
+      // Reactions, the add button and its picker.
+      col.show(fn() -> Bool { m().reactions.length() > 0 || picking.get() == id }, fn(rx : view::View) -> Unit {
+        let _ = rx.row(view::Live::Is(true)).wraps(view::Live::Is(Some(4.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0))
+        rx.each(fn() -> Array[ArcChatReaction] { m().reactions }, fn(r : ArcChatReaction) -> String { r.emoji }, fn(chip : view::View, r : signals::Signal[ArcChatReaction]) -> Unit {
+          let emoji = r.untracked().emoji
+          let pop = arc_parts::presence(chip, enter=fn(mo : arc_tokens::ArcMotion) -> motion::Spec { mo.snappy }, exit_ms=120.0)
+          let _ = chip.scale(view::Live::By(fn() -> Double { if arc_tokens::tokens(chip).motion.reduced { 1.0 } else { 0.85 + 0.15 * pop() } })).alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(pop()) }))
+          let _ = headless::button(chip, fn() -> String { emoji + " " + r.get().count.to_string() + (if r.get().mine { ", including you" } else { "" }) }, fn(_b : view::View) -> Unit { react(id, emoji) }, fn(b : view::View, hb : headless::Button) -> Unit {
+            let last_n = ui::ref_new(signals::untracked(fn() -> Int { r.get().count }))
+            let dir = ui::ref_new(1.0)
+            b.reacts(fn() -> Int { r.get().count }, fn(n : Int) -> Unit {
+              dir.v = if n >= last_n.v { 1.0 } else { -1.0 }
+              last_n.v = n
+            }, at_start=false)
+            let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0)).height(view::Live::Is(Some(36.0))).padding(view::Live::Is((10.0, 0.0, 12.0, 0.0))).radius(view::Live::Is(18.0))
+            .ground(view::Live::By(fn() -> Int64 {
+              let p = arc_tokens::tokens(b).palette
+              if r.get().mine { arc_tokens::mix(p.accent, 0.12, p.surface) } else if hb.hovered() { p.surface_muted } else { p.surface }
+            }))
+            .edge(view::Live::By(fn() -> (Double, Int64) {
+              let p = arc_tokens::tokens(b).palette
+              (1.0, if r.get().mine { arc_tokens::mix(p.accent, 0.4, p.surface) } else { p.border })
+            }))
+            .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Button, label=emoji + " " + r.get().count.to_string() + (if r.get().mine { ", including you" } else { "" }), pressed=r.get().mine)) }))
+            let _ = arc_parts::label_text(b, fn() -> String { emoji }, s.text_sm, ink_fg(b), weight=400)
+            let _ = arc_parts::rolling_text(b, fn() -> String { r.get().count.to_string() }, fn() -> Double { dir.v }, s.text_sm, ink_fg(b), weight=500)
+            arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 18.0 })
+          })
+        }, leave=120.0)
+        rx.show(fn() -> Bool { picking.get() == id }, fn(pk : view::View) -> Unit {
+          let p = arc_parts::presence(pk, enter=fn(mo : arc_tokens::ArcMotion) -> motion::Spec { mo.snappy }, exit_ms=120.0)
+          let _ = pk.row(view::Live::Is(true)).radius(view::Live::Is(18.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(pk).palette.surface_muted }))
+          .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(p()) }))
+          .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Toolbar, label="Reactions")) }))
+          let rove = headless::RovingFocus::new(axis=headless::GroupAxis::Horizontal, wraps=true)
+          let firsts : Array[view::View] = []
+          for e in reactions {
+            let em = e
+            let b = headless::button(pk, fn() -> String { "React with " + em }, fn(_b : view::View) -> Unit {
+              react(id, em)
+              picking.set("")
+            }, fn(b : view::View, hb : headless::Button) -> Unit {
+              let _ = b.size(36.0, 36.0).center().radius(view::Live::Is(18.0)).ground(view::Live::By(fn() -> Int64 { if hb.hovered() { arc_tokens::mix(arc_tokens::tokens(b).palette.foreground, 0.08, arc_tokens::tokens(b).palette.surface_muted) } else { 0L } }))
+              let _ = arc_parts::label_text(b, fn() -> String { em }, s.text_base, ink_fg(b), weight=400)
+              arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 18.0 })
+            })
+            rove.add(b)
+            firsts.push(b)
+            let _ = b.on_key(fn(k : view::Key) -> Bool {
+              if !arc_parts::focus_in(b) || k.mods != 0 {
+                false
+              } else if k.code == ui::key_escape {
+                picking.set("")
+                match add_ref.v {
+                  Some(a) => { let _ = a.ask_focus(visible=true) }
+                  None => ()
+                }
+                true
+              } else {
+                rove.step(k.code) is Some(_)
+              }
+            })
+          }
+          // The first emoji takes the focus as it opens.
+          if firsts.length() > 0 {
+            let _ = pk.at_moment(pk.cause_at() + 1.0, fn() -> Unit { let _ = firsts[0].ask_focus(visible=true) })
+          }
+        }, leave=120.0)
+      }, at_once=true)
+      // Readers, and the newest own message's state.
+      col.show(fn() -> Bool { readers().length() > 0 }, fn(rd : view::View) -> Unit {
+        let _ = rd.row(view::Live::Is(true)).gap(view::Live::Is(-4.0)).says(view::Live::By(fn() -> Option[view::Said] {
+          let ns : Array[String] = []
+          for x in readers() {
+            ns.push(person(x).name)
+          }
+          Some(view::said(view::Role::Group, label="Read by " + ns.join(", ")))
+        }))
+        rd.each(readers, fn(x : String) -> String { x }, fn(a : view::View, x : signals::Signal[String]) -> Unit {
+          let pop = arc_parts::presence(a, enter=fn(mo : arc_tokens::ArcMotion) -> motion::Spec { mo.snappy }, exit_ms=120.0)
+          let _ = a.size(16.0, 16.0).alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(pop()) })).scale(view::Live::By(fn() -> Double { 0.6 + 0.4 * pop() }))
+          let _ = avatar_node(a, fn() -> String { person(x.get()).name }, src=fn() -> String { person(x.get()).avatar }, px=16.0, said=false)
+        }, leave=120.0)
+      }, at_once=true)
+      if mine {
+        col.show(fn() -> Bool { newest_own() && m().status != ArcChatStatus::ChatNone }, fn(st : view::View) -> Unit {
+          let _ = st.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+          let _ = morph_words(st, fn() -> String { chat_status_word(m().status) }, s.text_xs, fn() -> Int64 {
+            let p = arc_tokens::tokens(st).palette
+            if m().status == ArcChatStatus::ChatFailed { p.danger } else { p.text_muted }
+          }, weight=400)
+          match on_retry {
+            Some(f) => st.show(fn() -> Bool { m().status == ArcChatStatus::ChatFailed }, fn(r : view::View) -> Unit {
+              grid_text_button(r, "Retry", fn() -> Unit { f(id) })
+            }, at_once=true)
+            None => ()
+          }
+        }, at_once=true)
+      }
+    })
+    if !mine {
+      add_button()
+    }
+  })
+}
+
+/// The message box on its own: text up to six lines, files by its attach button, paste or drop (up to ten), and a
+/// send button whose arrow lifts out on each send. `on_send` is told the trimmed text and the files; it clears itself.
+pub fn chat_composer_node(
+  parent : view::View,
+  on_send : (String, Array[(String, Bytes)]) -> Unit,
+  placeholder~ : String = "Message",
+  allow_attachments~ : Bool = true,
+  disabled~ : () -> Bool = fn() -> Bool { false },
+  loc~ : String = "",
+) -> view::View {
+  let field = ui::Field::new()
+  let files : signals::Signal[Array[(String, Bytes)]] = signals::signal([])
+  let draft : signals::Signal[String] = signals::signal("")
+  let sends : signals::Signal[Int] = signals::signal(0)
+  let add_files = fn(fs : Array[(String, Bytes)]) -> Unit {
+    let next = files.untracked().copy()
+    for f in fs {
+      if next.length() < 10 {
+        next.push(f)
+      }
+    }
+    files.set(next)
+  }
+  let send = fn() -> Unit {
+    let t = field.text().trim(" \n\t")
+    if (t == "" && files.untracked().length() == 0) || signals::untracked(disabled) {
+      return
+    }
+    on_send(t, files.untracked())
+    field.set("")
+    draft.set("")
+    files.set([])
+    sends.set(sends.untracked() + 1)
+  }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let s = arc_parts::tokens_now(root).scale
+    let _ = root.fills_across(view::Live::Is(true)).padding(view::Live::Is((12.0, 12.0, 12.0, 12.0))).gap(view::Live::Is(8.0))
+    // The attachment tray.
+    root.show(fn() -> Bool { files.get().length() > 0 }, fn(tray : view::View) -> Unit {
+      let _ = tray.row(view::Live::Is(true)).wraps(view::Live::Is(Some(6.0))).gap(view::Live::Is(6.0)).padding(view::Live::Is((44.0, 0.0, 0.0, 0.0))).says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Group, label="Attachments")) }))
+      tray.each(fn() -> Array[String] {
+        let out : Array[String] = []
+        for f in files.get() {
+          out.push(f.0)
+        }
+        out
+      }, fn(n : String) -> String { n }, fn(chip : view::View, n : signals::Signal[String]) -> Unit {
+        let _ = chip.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0)).height(view::Live::Is(Some(36.0))).padding(view::Live::Is((12.0, 0.0, 0.0, 0.0))).radius(view::Live::Is(18.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(chip).palette.surface_muted }))
+        let _ = arc_parts::body_text(chip, fn() -> String { n.get() }, s.text_xs, ink_fg(chip))
+        let _ = headless::button(chip, fn() -> String { "Remove " + n.get() }, fn(_b : view::View) -> Unit {
+          files.set(keep_where(files.untracked(), fn(f : (String, Bytes)) -> Bool { f.0 != n.untracked() }))
+        }, fn(b : view::View, hb : headless::Button) -> Unit {
+          let _ = b.size(36.0, 36.0).center()
+          let _ = data_icon(b, "close", 12.0, fn() -> Int64 {
+            let p = arc_tokens::tokens(b).palette
+            if hb.hovered() { p.foreground } else { p.text_muted }
+          })
+          arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 18.0 }, inset=true)
+        })
+      })
+    }, at_once=true)
+    let _ = root.box(fn(line : view::View) -> Unit {
+      let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(8.0)).fills_across(view::Live::Is(true))
+      if allow_attachments {
+        let _ = headless::button(line, fn() -> String { "Attach files" }, fn(_b : view::View) -> Unit {
+          let _ = ui::pick(hostapi::PickKind::Files, on_got=fn(got : Array[hostapi::Picked]) -> Unit {
+            let fs : Array[(String, Bytes)] = []
+            for p in got {
+              fs.push((p.name, p.bytes))
+            }
+            add_files(fs)
+          })
+        }, fn(b : view::View, hb : headless::Button) -> Unit {
+          let _ = b.size(40.0, 40.0).center().shrink(view::Live::Is(0.0)).radius(view::Live::Is(20.0)).ground(view::Live::By(fn() -> Int64 { if hb.hovered() { arc_tokens::tokens(b).palette.surface_muted } else { 0L } }))
+          let _ = data_icon(b, "paperclip", 18.0, fn() -> Int64 {
+            let p = arc_tokens::tokens(b).palette
+            if hb.hovered() { p.foreground } else { p.text_secondary }
+          })
+          arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 20.0 })
+        }, disabled=disabled)
+      }
+      let _ = line.box(fn(fb : view::View) -> Unit {
+        let _ = fb.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(80.0))).min_height(view::Live::Is(Some(40.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).padding(view::Live::Is((16.0, 0.0, 2.0, 0.0))).radius(view::Live::Is(20.0))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(fb).palette.border) }))
+        let _ = fb.box(fn(slot : view::View) -> Unit {
+          let _ = slot.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(40.0))).padding(view::Live::Is((0.0, 10.0, 0.0, 10.0)))
+          let ed = ui::field(slot, field, placeholder=placeholder, font_size=s.text_sm, max_lines=6, label=placeholder, edited=fn(t : String) -> Unit { draft.set(t) }, files=fn(fs : Array[(String, Bytes)]) -> Unit { if allow_attachments { add_files(fs) } }, colors_by=fn() -> (Int64, Int64, Int64) {
+            let p = arc_tokens::tokens(slot).palette
+            (p.foreground, p.text_muted, p.accent)
+          })
+          let _ = ed.on_key_first(fn(k : view::Key) -> Bool {
+            if !arc_parts::focus_in(ed) {
+              false
+            } else if k.code == ui::key_code_enter && k.mods == 0 && !field.composing() {
+              send()
+              true
+            } else {
+              false
+            }
+          })
+        })
+        let _ = headless::button(fb, fn() -> String { "Send" }, fn(_b : view::View) -> Unit { send() }, fn(b : view::View, hb : headless::Button) -> Unit {
+          let ready = fn() -> Bool { draft.get().trim(" \n\t") != "" || files.get().length() > 0 }
+          let _ = b.size(36.0, 36.0).center().shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, 0.0, 0.0, 2.0))).radius(view::Live::Is(18.0)).clips(view::Live::Is(true))
+          .ground(view::Live::By(fn() -> Int64 {
+            let p = arc_tokens::tokens(b).palette
+            if ready() { p.foreground } else if hb.hovered() { p.surface_muted } else { 0L }
+          }))
+          // The arrow lifts out and a new one rises in on each send.
+          let _ = b.switch_by(fn() -> Int { sends.get() }, fn(a : view::View, _n : Int) -> Unit {
+            let p = arc_parts::presence(a, enter=fn(mo : arc_tokens::ArcMotion) -> motion::Spec { mo.snappy }, exit_ms=160.0)
+            let _ = a.offset(view::Live::By(fn() -> (Double, Double) {
+              if arc_tokens::tokens(a).motion.reduced { (0.0, 0.0) } else if a.leaving() { (0.0, -18.0 * (1.0 - p())) } else { (0.0, 14.0 * (1.0 - p())) }
+            })).alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(p()) }))
+            let _ = data_icon(a, "arrow-up", 18.0, fn() -> Int64 {
+              let pp = arc_tokens::tokens(a).palette
+              if ready() { pp.surface } else { pp.text_secondary }
+            })
+          }, leave=160.0)
+          arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 18.0 })
+        }, disabled=disabled)
+      })
+    })
+  })
+}
+
+/// `<ChatThread participants={people} current_user_id="you" default_messages={history} />`
+pub fn ChatThread(
+  parent : view::View,
+  participants~ : Array[ArcChatParticipant] = [],
+  participants_by? : () -> Array[ArcChatParticipant],
+  current_user_id~ : String = "",
+  messages? : Array[ArcChatMessage],
+  messages_by? : () -> Array[ArcChatMessage],
+  default_messages~ : Array[ArcChatMessage] = [],
+  typing~ : Array[String] = [],
+  typing_by? : () -> Array[String],
+  read_by~ : Array[(String, String)] = [],
+  read_by_by? : () -> Array[(String, String)],
+  on_send~ : (String, Array[(String, Bytes)]) -> Unit = fn(_t : String, _f : Array[(String, Bytes)]) -> Unit { () },
+  on_react~ : (String, String) -> Unit = fn(_m : String, _e : String) -> Unit { () },
+  on_retry? : (String) -> Unit,
+  reactions~ : Array[String] = chat_emoji,
+  placeholder~ : String = "Message",
+  composer~ : Bool = true,
+  allow_attachments~ : Bool = true,
+  group_window~ : Double = 300000.0,
+  now~ : Double = -1.0,
+  max_height~ : Double = 420.0,
+  into label~ : view::Live[String] = .Is("Conversation"),
+  label_by? : () -> String,
+  loc~ : String = "",
+) -> view::View {
+  chat_thread_node(
+    parent,
+    match participants_by {
+      Some(f) => f
+      None => fn() -> Array[ArcChatParticipant] { participants }
+    },
+    current_user_id,
+    messages?=match messages_by {
+      Some(f) => Some(f)
+      None =>
+      match messages {
+        Some(x) => Some(fn() -> Array[ArcChatMessage] { x })
+        None => None
+      }
+    },
+    default_messages~,
+    typing=match typing_by {
+      Some(f) => f
+      None => fn() -> Array[String] { typing }
+    },
+    read_by=match read_by_by {
+      Some(f) => f
+      None => fn() -> Array[(String, String)] { read_by }
+    },
+    on_send~,
+    on_react~,
+    on_retry?=on_retry,
+    reactions~,
+    placeholder~,
+    composer~,
+    allow_attachments~,
+    group_window~,
+    now=fn() -> Double { now },
+    max_height~,
+    label=arc_parts::live_getter(label, label_by),
+    loc~,
+  )
+}
+
+/// `<ChatComposer on_send={fn(text, files) { post(text, files) }} />`
+pub fn ChatComposer(
+  parent : view::View,
+  on_send~ : (String, Array[(String, Bytes)]) -> Unit = fn(_t : String, _f : Array[(String, Bytes)]) -> Unit { () },
+  placeholder~ : String = "Message",
+  allow_attachments~ : Bool = true,
+  into disabled~ : view::Live[Bool] = .Is(false),
+  disabled_by? : () -> Bool,
+  loc~ : String = "",
+) -> view::View {
+  chat_composer_node(parent, on_send, placeholder~, allow_attachments~, disabled=arc_parts::live_getter(disabled, disabled_by), loc~)
+}

@@ -1,0 +1,892 @@
+// JSON viewer: a collapsible tree of a JSON value with type colours (strings green, numbers in the accent, booleans
+// amber, null muted), a search that opens the branches holding matches (Enter / Shift+Enter step through them, Escape
+// clears), long branches paged (`page_size` at a time with a "Show more" row), and copy value or path for the current
+// row (the row's own copy buttons, ⌘C / ⌘⇧C, or the path bar's copy). Rows follow the tree pattern
+// (`headless::tree`: ↑ ↓, → opens or moves in, ← closes or moves to the parent, Home / End; Enter / Space toggle a
+// branch or load the next page; "/" goes to the search, ↓ from it into the tree). Each row reads its key and value,
+// or its type and how many it holds. One highlight glides to the current row; branches turn their chevron on the
+// snappy spring. Reduced motion makes the changes at once.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "hostapi"
+import "motion"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+/// A JSON value.
+pub enum ArcJson {
+  Null
+  Bool(Bool)
+  Num(Double)
+  Str(String)
+  Arr(Array[ArcJson])
+  Obj(Array[(String, ArcJson)])
+}
+
+/// The type of a JSON value, as the viewer names it.
+#derive(Eq)
+pub enum ArcJsonType {
+  JsonNull
+  JsonBool
+  JsonNumber
+  JsonString
+  JsonArray
+  JsonObject
+  JsonMore
+}
+
+fn json_type(v : ArcJson) -> ArcJsonType {
+  match v {
+    ArcJson::Null => ArcJsonType::JsonNull
+    ArcJson::Bool(_) => ArcJsonType::JsonBool
+    ArcJson::Num(_) => ArcJsonType::JsonNumber
+    ArcJson::Str(_) => ArcJsonType::JsonString
+    ArcJson::Arr(_) => ArcJsonType::JsonArray
+    ArcJson::Obj(_) => ArcJsonType::JsonObject
+  }
+}
+
+/// The word for a JSON type: "object", "array", "string", ...
+pub fn json_type_word(t : ArcJsonType) -> String {
+  match t {
+    ArcJsonType::JsonNull => "null"
+    ArcJsonType::JsonBool => "boolean"
+    ArcJsonType::JsonNumber => "number"
+    ArcJsonType::JsonString => "string"
+    ArcJsonType::JsonArray => "array"
+    ArcJsonType::JsonObject => "object"
+    ArcJsonType::JsonMore => "more"
+  }
+}
+
+/// A number as JSON writes it (whole numbers without a fraction).
+pub fn json_number(x : Double) -> String {
+  if x == x.floor() && x.abs() < 1.0e15 {
+    x.to_int64().to_string()
+  } else {
+    x.to_string()
+  }
+}
+
+/// `s` as a JSON string literal.
+pub fn json_quote(s : String) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("\"")
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 34 {
+      sb.write_string("\\\"")
+    } else if c == 92 {
+      sb.write_string("\\\\")
+    } else if c == 10 {
+      sb.write_string("\\n")
+    } else if c == 13 {
+      sb.write_string("\\r")
+    } else if c == 9 {
+      sb.write_string("\\t")
+    } else if c < 32 {
+      let hex = "0123456789abcdef"
+      sb.write_string("\\u00")
+      sb.write_string(hex.slice(c / 16, c / 16 + 1))
+      sb.write_string(hex.slice(c % 16, c % 16 + 1))
+    } else {
+      sb.write_byte(c as Byte)
+    }
+  }
+  sb.write_string("\"")
+  sb.to_string()
+}
+
+/// `v` as compact JSON text.
+pub fn json_text(v : ArcJson) -> String {
+  match v {
+    ArcJson::Null => "null"
+    ArcJson::Bool(b) => if b { "true" } else { "false" }
+    ArcJson::Num(x) => json_number(x)
+    ArcJson::Str(s) => json_quote(s)
+    ArcJson::Arr(xs) => {
+      let sb = StringBuilder::new()
+      sb.write_string("[")
+      for i in 0..<xs.length() {
+        if i > 0 {
+          sb.write_string(",")
+        }
+        sb.write_string(json_text(xs[i]))
+      }
+      sb.write_string("]")
+      sb.to_string()
+    }
+    ArcJson::Obj(kvs) => {
+      let sb = StringBuilder::new()
+      sb.write_string("{")
+      for i in 0..<kvs.length() {
+        if i > 0 {
+          sb.write_string(",")
+        }
+        sb.write_string(json_quote(kvs[i].0))
+        sb.write_string(":")
+        sb.write_string(json_text(kvs[i].1))
+      }
+      sb.write_string("}")
+      sb.to_string()
+    }
+  }
+}
+
+fn plain_key(k : String) -> Bool {
+  if k.length() == 0 || !is_ident_start(k.code_unit_at(0)) {
+    return false
+  }
+  for i in 0..<k.length() {
+    if !is_ident(k.code_unit_at(i)) {
+      return false
+    }
+  }
+  true
+}
+
+/// The path of `key` under `path`: `root.users`, or `root["a b"]` where the key is not a plain name.
+pub fn json_key_path(path : String, key : String) -> String {
+  if plain_key(key) { path + "." + key } else { path + "[" + json_quote(key) + "]" }
+}
+
+/// One row of a JSON viewer as it is shown.
+#derive(Eq)
+pub struct ArcJsonRow {
+  pub path : String
+  pub parent : String
+  pub level : Int
+  pub key : String
+  pub index : Bool
+  pub kind : ArcJsonType
+  pub value : String
+  pub preview : String
+  pub count : Int
+  pub hidden : Int
+}
+
+fn branch_preview(v : ArcJson) -> String {
+  match v {
+    ArcJson::Arr(_) => "[\u{2026}]"
+    ArcJson::Obj(kvs) => {
+      let sb = StringBuilder::new()
+      sb.write_string("{ ")
+      for i in 0..<kvs.length() {
+        if i < 3 {
+          sb.write_string(kvs[i].0)
+          sb.write_string(", ")
+        }
+      }
+      if kvs.length() > 3 {
+        sb.write_string("\u{2026} ")
+      }
+      sb.write_string("}")
+      sb.to_string()
+    }
+    _ => ""
+  }
+}
+
+fn count_of(v : ArcJson) -> Int {
+  match v {
+    ArcJson::Arr(xs) => xs.length()
+    ArcJson::Obj(kvs) => kvs.length()
+    _ => 0
+  }
+}
+
+/// "13 keys" / "3 items" / "1 key".
+pub fn json_count_words(kind : ArcJsonType, n : Int) -> String {
+  if kind == ArcJsonType::JsonArray {
+    n.to_string() + (if n == 1 { " item" } else { " items" })
+  } else {
+    n.to_string() + (if n == 1 { " key" } else { " keys" })
+  }
+}
+
+fn row_of(path : String, parent : String, level : Int, key : String, index : Bool, v : ArcJson) -> ArcJsonRow {
+  let kind = json_type(v)
+  let value = match v {
+    ArcJson::Arr(_) | ArcJson::Obj(_) => ""
+    _ => json_text(v)
+  }
+  ArcJsonRow::{ path, parent, level, key, index, kind, value, preview: branch_preview(v), count: count_of(v), hidden: 0 }
+}
+
+/// Whether `v` under `key` matches `q` (keys and primitive values, ASCII case ignored).
+fn json_hits(v : ArcJson, key : String, q : String) -> Bool {
+  if q == "" {
+    return false
+  }
+  if contains_ci(key, q) {
+    return true
+  }
+  match v {
+    ArcJson::Arr(_) | ArcJson::Obj(_) => false
+    ArcJson::Str(s) => contains_ci(s, q)
+    _ => contains_ci(json_text(v), q)
+  }
+}
+
+/// The paths under `path` (itself included) that match `q`, and the branches holding them, in order; at most 2000.
+fn json_matches(v : ArcJson, path : String, key : String, q : String, hits : Array[String], holders : Array[String]) -> Bool {
+  let mut any = false
+  if json_hits(v, key, q) && hits.length() < 2000 {
+    hits.push(path)
+    any = true
+  }
+  match v {
+    ArcJson::Arr(xs) => {
+      for i in 0..<xs.length() {
+        if json_matches(xs[i], path + "[" + i.to_string() + "]", i.to_string(), q, hits, holders) {
+          any = true
+          if !has_str(holders, path) {
+            holders.push(path)
+          }
+        }
+      }
+    }
+    ArcJson::Obj(kvs) => {
+      for kv in kvs {
+        if json_matches(kv.1, json_key_path(path, kv.0), kv.0, q, hits, holders) {
+          any = true
+          if !has_str(holders, path) {
+            holders.push(path)
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+  any
+}
+
+/// The rows of `v` shown while `open` holds the open branches, each branch showing `page_size` x its pages.
+pub fn json_rows(v : ArcJson, root : String, open : Array[String], page_size~ : Int = 50, pages~ : (String) -> Int = fn(_p : String) -> Int { 1 }) -> Array[ArcJsonRow] {
+  let out : Array[ArcJsonRow] = []
+  walk_json(v, root, "", 0, root, false, open, page_size, pages, out)
+  out
+}
+
+fn walk_json(
+  v : ArcJson,
+  path : String,
+  parent : String,
+  level : Int,
+  key : String,
+  index : Bool,
+  open : Array[String],
+  page_size : Int,
+  pages : (String) -> Int,
+  out : Array[ArcJsonRow],
+) -> Unit {
+  out.push(row_of(path, parent, level, key, index, v))
+  if !has_str(open, path) {
+    return
+  }
+  let limit = page_size * (if pages(path) < 1 { 1 } else { pages(path) })
+  match v {
+    ArcJson::Arr(xs) => {
+      for i in 0..<xs.length() {
+        if i < limit {
+          walk_json(xs[i], path + "[" + i.to_string() + "]", path, level + 1, i.to_string(), true, open, page_size, pages, out)
+        }
+      }
+      if xs.length() > limit {
+        out.push(ArcJsonRow::{ path: path + "#more", parent: path, level: level + 1, key: "", index: false, kind: ArcJsonType::JsonMore, value: "", preview: "", count: 0, hidden: xs.length() - limit })
+      }
+    }
+    ArcJson::Obj(kvs) => {
+      for i in 0..<kvs.length() {
+        if i < limit {
+          let kv = kvs[i]
+          walk_json(kv.1, json_key_path(path, kv.0), path, level + 1, kv.0, false, open, page_size, pages, out)
+        }
+      }
+      if kvs.length() > limit {
+        out.push(ArcJsonRow::{ path: path + "#more", parent: path, level: level + 1, key: "", index: false, kind: ArcJsonType::JsonMore, value: "", preview: "", count: 0, hidden: kvs.length() - limit })
+      }
+    }
+    _ => ()
+  }
+}
+
+/// The branch paths of `v` down to `depth` levels (1: the root alone).
+pub fn json_open_to(v : ArcJson, path : String, depth : Int, out : Array[String]) -> Unit {
+  if depth <= 0 {
+    return
+  }
+  match v {
+    ArcJson::Arr(xs) => {
+      out.push(path)
+      for i in 0..<xs.length() {
+        json_open_to(xs[i], path + "[" + i.to_string() + "]", depth - 1, out)
+      }
+    }
+    ArcJson::Obj(kvs) => {
+      out.push(path)
+      for kv in kvs {
+        json_open_to(kv.1, json_key_path(path, kv.0), depth - 1, out)
+      }
+    }
+    _ => ()
+  }
+}
+
+/// The value at `path` under `v` (named `root`), if any.
+pub fn json_at(v : ArcJson, root : String, path : String) -> Option[ArcJson] {
+  if path == root {
+    return Some(v)
+  }
+  match v {
+    ArcJson::Arr(xs) => {
+      for i in 0..<xs.length() {
+        let p = root + "[" + i.to_string() + "]"
+        if path == p || path.length() > p.length() && path.view(0, p.length()).to_string() == p {
+          return json_at(xs[i], p, path)
+        }
+      }
+    }
+    ArcJson::Obj(kvs) => {
+      for kv in kvs {
+        let p = json_key_path(root, kv.0)
+        if path == p || path.length() > p.length() && path.view(0, p.length()).to_string() == p && (path.code_unit_at(p.length()) == 46 || path.code_unit_at(p.length()) == 91) {
+          return json_at(kv.1, p, path)
+        }
+      }
+    }
+    _ => ()
+  }
+  None
+}
+
+let json_row_h : Double = 36.0
+
+/// A JSON viewer in `parent` of `data` (its root named `root_name` in paths).
+pub fn json_viewer_node(
+  parent : view::View,
+  data : () -> ArcJson,
+  root_name~ : String = "root",
+  default_expand_depth~ : Int = 1,
+  expanded? : () -> Array[String],
+  default_expanded? : Array[String],
+  on_expanded_change~ : (Array[String]) -> Unit = fn(_x : Array[String]) -> Unit { () },
+  searchable~ : Bool = true,
+  query? : () -> String,
+  default_query~ : String = "",
+  on_query_change~ : (String) -> Unit = fn(_q : String) -> Unit { () },
+  page_size~ : Int = 50,
+  copyable~ : Bool = true,
+  on_copy~ : (String, String, String) -> Unit = fn(_k : String, _p : String, _t : String) -> Unit { () },
+  on_select~ : (String, ArcJsonType) -> Unit = fn(_p : String, _t : ArcJsonType) -> Unit { () },
+  show_path~ : Bool = true,
+  max_height~ : Double = 420.0,
+  label~ : () -> String = fn() -> String { "JSON" },
+  loc~ : String = "",
+) -> view::View {
+  let start_open = match default_expanded {
+    Some(x) => x
+    None => {
+      let out : Array[String] = []
+      json_open_to(signals::untracked(data), root_name, default_expand_depth, out)
+      out
+    }
+  }
+  let (open, set_open) = arc_parts::owned_state(expanded, start_open, on_expanded_change)
+  let (q, set_q) = arc_parts::owned_state(query, default_query, on_query_change)
+  let pages : signals::Signal[Array[(String, Int)]] = signals::signal([])
+  let pages_of = fn(p : String) -> Int {
+    let mut n = 1
+    for x in pages.get() {
+      if x.0 == p {
+        n = x.1
+      }
+    }
+    n
+  }
+  let current = signals::signal(root_name)
+  let found = fn() -> (Array[String], Array[String]) {
+    let hits : Array[String] = []
+    let holders : Array[String] = []
+    let qq = q()
+    if qq != "" {
+      let _ = json_matches(data(), root_name, root_name, qq, hits, holders)
+    }
+    (hits, holders)
+  }
+  let shown_open = fn() -> Array[String] {
+    let (_, holders) = found()
+    let out = open().copy()
+    for h in holders {
+      if !has_str(out, h) {
+        out.push(h)
+      }
+    }
+    out
+  }
+  let rows = fn() -> Array[ArcJsonRow] { json_rows(data(), root_name, shown_open(), page_size=page_size, pages=pages_of) }
+  let hit_at = signals::signal(0)
+  let toggle = fn(path : String) -> Unit {
+    let cur = signals::untracked(open)
+    set_open(if has_str(cur, path) { without_str(cur, path) } else { with_str(cur, path) })
+  }
+  let more = fn(path : String) -> Unit {
+    let owner = path.view(0, path.length() - 5).to_string()
+    let cur = pages.untracked()
+    let out : Array[(String, Int)] = []
+    let mut seen = false
+    for x in cur {
+      if x.0 == owner {
+        out.push((x.0, x.1 + 1))
+        seen = true
+      } else {
+        out.push(x)
+      }
+    }
+    if !seen {
+      out.push((owner, 2))
+    }
+    pages.set(out)
+  }
+  let copy = fn(kind : String, path : String) -> Unit {
+    match json_at(signals::untracked(data), root_name, path) {
+      Some(v) => {
+        let txt = if kind == "path" { path } else { json_text(v) }
+        hostapi::clip_set_text(txt, if kind == "path" { "Path copied" } else { "Value copied" })
+        on_copy(kind, path, txt)
+      }
+      None => ()
+    }
+  }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let s = arc_parts::tokens_now(root).scale
+    let r = fn() -> Double { arc_tokens::tokens(root).scale.radius_panel }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .min_width(view::Live::Is(Some(0.0)))
+    .radius(view::Live::By(r))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(root).palette.surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(root).palette.border) }))
+    let tree_ref : signals::Ref[Option[headless::Tree[String]]] = ui::ref_new(None)
+    let field = ui::Field::new()
+    // The search.
+    if searchable {
+      let _ = root.box(fn(bar : view::View) -> Unit {
+        let _ = bar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((6.0, 6.0, 6.0, 6.0))).fills_across(view::Live::Is(true))
+        let _ = bar.box(fn(sf : view::View) -> Unit {
+          let _ = sf
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(4.0))
+          .grow(view::Live::Is(1.0))
+          .min_width(view::Live::Is(Some(0.0)))
+          .min_height(view::Live::Is(Some(36.0)))
+          .padding(view::Live::Is((10.0, 0.0, 4.0, 0.0)))
+          .radius(view::Live::Is(14.0))
+          .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(sf).palette.surface_muted }))
+          let _ = data_icon(sf, "search", 16.0, ink_muted(sf))
+          let _ = sf.box(fn(slot : view::View) -> Unit {
+            let _ = slot.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(60.0)))
+            let ed = ui::field(slot, field, placeholder="Search keys and values", font_size=s.text_sm, max_lines=1, enter_sends=true, label="Search keys and values", edited=fn(t : String) -> Unit {
+              hit_at.set(0)
+              set_q(t)
+            }, submitted=fn(_t : String) -> Unit {
+              let (hits, _) = signals::untracked(found)
+              if hits.length() > 0 {
+                hit_at.set((hit_at.untracked() + 1) % hits.length())
+              }
+            }, colors_by=fn() -> (Int64, Int64, Int64) {
+              let p = arc_tokens::tokens(slot).palette
+              (p.foreground, p.text_muted, p.accent)
+            })
+            let _ = ed.on_key_first(fn(k : view::Key) -> Bool {
+              // (a node's keys are asked whatever has the focus: only while it is in here)
+              if !arc_parts::focus_in(ed) {
+                return false
+              }
+              if k.code == ui::key_code_enter && k.mods == ui::mod_shift_key {
+                // Shift+Enter steps back through the matches.
+                let (hits, _) = signals::untracked(found)
+                if hits.length() > 0 {
+                  hit_at.set((hit_at.untracked() + hits.length() - 1) % hits.length())
+                }
+                true
+              } else if k.code == ui::key_escape && k.mods == 0 && signals::untracked(q) != "" {
+                field.set("")
+                set_q("")
+                true
+              } else if k.code == ui::key_code_down && k.mods == 0 {
+                match tree_ref.v {
+                  Some(tr) => tr.focus_stop(visible=true)
+                  None => false
+                }
+              } else {
+                false
+              }
+            })
+          })
+          sf.show(fn() -> Bool { q() != "" }, fn(c : view::View) -> Unit {
+            let _ = c.says(view::Live::By(fn() -> Option[view::Said] {
+              let (hits, _) = found()
+              Some(view::said(view::Role::Status, label=hits.length().to_string() + " matches"))
+            }))
+            let _ = arc_parts::label_text(c, fn() -> String {
+              let (hits, _) = found()
+              if hits.length() == 0 { "0" } else { (hit_at.get() % hits.length() + 1).to_string() + "/" + hits.length().to_string() }
+            }, s.text_xs, ink_muted(c), weight=400)
+          })
+        })
+      })
+      arc_parts::hairline(root)
+    }
+    // The current match comes into view.
+    root.reacts(fn() -> String {
+      let (hits, _) = found()
+      if hits.length() == 0 { "" } else { hits[hit_at.get() % hits.length()] }
+    }, fn(p : String) -> Unit {
+      if p != "" {
+        current.set(p)
+      }
+    }, at_start=false)
+    let sc = view::Scroll::new()
+    let _ = root.box(fn(port : view::View) -> Unit {
+      let _ = port
+      .scrolls(sc, fn(body : view::View) -> Unit {
+        let _ = body.fills_across(view::Live::Is(true)).padding(view::Live::Is((6.0, 6.0, 6.0, 6.0)))
+        // Copy chords and "/" are the viewer's before the tree's own keys (its typeahead) see them.
+        let _ = body.on_key_first(fn(k : view::Key) -> Bool {
+          // (a node's keys are asked whatever has the focus: only while it is in here)
+          if !arc_parts::focus_in(body) {
+            return false
+          }
+          let is_c = k.code == ui::key_code_copy || k.code == 1000 + 99 || k.code == 1000 + 67
+          let shift = (k.mods & ui::mod_shift_key) != 0
+          let rest = k.mods & (ui::mod_cmd | ui::mod_ctrl | ui::mod_alt)
+          let cmd = rest == ui::mod_cmd || rest == ui::mod_ctrl
+          if copyable && is_c && cmd {
+            copy(if shift { "path" } else { "value" }, current.untracked())
+            true
+          } else if k.code == 1000 + 47 && k.mods == 0 && searchable {
+            field.focus()
+            true
+          } else {
+            false
+          }
+        })
+        let _ = headless::tree(
+          body,
+          label,
+          fn(p : String) -> Bool { current.get() == p },
+          fn(p : String) -> Unit {
+            current.set(p)
+            let rs = signals::untracked(rows)
+            for x in rs {
+              if x.path == p {
+                on_select(p, x.kind)
+              }
+            }
+          },
+          fn(p : String) -> Bool { has_str(shown_open(), p) },
+          fn(p : String, on : Bool) -> Unit {
+            if on != has_str(signals::untracked(shown_open), p) {
+              toggle(p)
+            }
+          },
+          fn(col : view::View, tr : headless::Tree[String]) -> Unit {
+            tree_ref.v = Some(tr)
+            let _ = col.fills_across(view::Live::Is(true))
+            let index_of = fn(p : String) -> Int {
+              let rs = rows()
+              let mut k = -1
+              for i in 0..<rs.length() {
+                if rs[i].path == p {
+                  k = i
+                }
+              }
+              k
+            }
+            let hl_y = springs_on(col, fn() -> Double { index_of(current.get()).to_double() * json_row_h }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+            col.show(fn() -> Bool { index_of(current.get()) >= 0 }, fn(hl : view::View) -> Unit {
+              let _ = hl
+              .over(view::Live::Is(true), edges=(Some(0.0), Some(1.0), Some(0.0), None))
+              .height(view::Live::Is(Some(json_row_h - 2.0)))
+              .points(view::Live::Is(false))
+              .offset(view::Live::By(fn() -> (Double, Double) { (0.0, hl_y()) }))
+              .radius(view::Live::Is(10.0))
+              .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(hl).palette.surface_muted }))
+            })
+            col.each(rows, fn(x : ArcJsonRow) -> String { x.path }, fn(slot : view::View, row : signals::Signal[ArcJsonRow]) -> Unit {
+              let r0 = row.untracked()
+              let _ = slot.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(json_row_h)))
+              // ↑ ↓ Home End in the order shown (rows opened later are registered later in the tree's own order).
+              let _ = slot.on_key_first(fn(k : view::Key) -> Bool {
+                if !arc_parts::focus_in(slot) || k.mods != 0 || !(k.code == ui::key_code_up || k.code == ui::key_code_down || k.code == ui::key_code_home || k.code == ui::key_code_end) {
+                  return false
+                }
+                let ids : Array[String] = []
+                for r in signals::untracked(rows) {
+                  ids.push(r.path)
+                }
+                let me = row.untracked().path
+                let mut at = 0
+                for i in 0..<ids.length() {
+                  if ids[i] == me {
+                    at = i
+                  }
+                }
+                let to = if k.code == ui::key_code_home { 0 } else if k.code == ui::key_code_end { ids.length() - 1 } else if k.code == ui::key_code_up { arc_parts::imax(0, at - 1) } else if at + 1 < ids.length() { at + 1 } else { at }
+                let _ = tr.focus_key(ids[to], visible=true)
+                true
+              })
+
+              let said = fn() -> String {
+                let x = row.get()
+                if x.kind == ArcJsonType::JsonMore {
+                  "Show more, " + x.hidden.to_string() + " hidden"
+                } else if x.value != "" {
+                  x.key + ": " + x.value
+                } else {
+                  x.key + ", " + json_type_word(x.kind) + ", " + json_count_words(x.kind, x.count)
+                }
+              }
+              let _ = tr.item(slot, r0.path, said, fn(v : view::View, it : headless::TreeItem) -> Unit {
+                if r0.kind == ArcJsonType::JsonMore {
+                  v.reacts(fn() -> Bool { v.pressed() }, fn(down : Bool) -> Unit {
+                    if down {
+                      more(row.untracked().path)
+                    }
+                  }, at_start=false)
+                }
+                let _ = v.on_key(fn(k : view::Key) -> Bool {
+                  // (a node's keys are asked whatever has the focus: only while it is in here)
+                  if !arc_parts::focus_in(v) {
+                    return false
+                  }
+                  if k.mods == 0 && (k.code == ui::key_code_enter || k.code == ui::key_space) {
+                    let x = row.untracked()
+                    if x.kind == ArcJsonType::JsonMore {
+                      more(x.path)
+                      true
+                    } else if x.count > 0 {
+                      toggle(x.path)
+                      true
+                    } else {
+                      false
+                    }
+                  } else {
+                    false
+                  }
+                })
+                // The current row (path bar, highlight, copy chords) follows the keyboard focus.
+                v.reacts(fn() -> Bool { it.focused() }, fn(f : Bool) -> Unit {
+                  if f {
+                    current.set(row.untracked().path)
+                  }
+                }, at_start=false)
+                // A press on a branch toggles it.
+                v.reacts(fn() -> Bool { v.pressed() }, fn(down : Bool) -> Unit {
+                  let x = row.untracked()
+                  if down && x.count > 0 && x.kind != ArcJsonType::JsonMore {
+                    toggle(x.path)
+                  }
+                }, at_start=false)
+                let turn = springs_on(v, fn() -> Double { if it.expanded() { arc_parts::tau * 0.25 } else { 0.0 } }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+                let _ = v
+                .row(view::Live::Is(true))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .gap(view::Live::Is(6.0))
+                .fills_across(view::Live::Is(true))
+                .height(view::Live::Is(Some(json_row_h)))
+                .padding(view::Live::Is((4.0 + r0.level.to_double() * 16.0, 0.0, 6.0, 0.0)))
+                .radius(view::Live::Is(10.0))
+                .ground(view::Live::By(fn() -> Int64 {
+                  if it.hovered() && !it.selected() { arc_tokens::mix(arc_tokens::tokens(v).palette.foreground, 0.035, arc_tokens::tokens(v).palette.surface) } else { 0L }
+                }))
+                let _ = v.box(fn(c : view::View) -> Unit {
+                  let _ = c.size(14.0, 14.0).center().shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+                  if r0.count > 0 {
+                    let _ = chevron(c, 14.0, fn() -> Int64 {
+                      let p = arc_tokens::tokens(c).palette
+                      if it.selected() || it.hovered() { p.foreground } else { p.text_muted }
+                    }, turn)
+                  }
+                })
+                let _ = v.box(fn(t : view::View) -> Unit {
+                  let _ = t.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+                  let _ = t.words_runs(
+                    view::Live::By(fn() -> Array[text::Run] { json_row_runs(row.get(), arc_tokens::tokens(t), q()) }),
+                    look=view::WordsLook::of(s.text_sm - 1.0, wrap=false),
+                  )
+                })
+                if copyable && r0.kind != ArcJsonType::JsonMore {
+                  v.show(fn() -> Bool { it.hovered() || it.selected() }, fn(acts : view::View) -> Unit {
+                    let _ = acts.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+                    row_action(acts, "Copy value", "copy", fn() -> Unit { copy("value", row.untracked().path) })
+                    row_action(acts, "Copy path", "link", fn() -> Unit { copy("path", row.untracked().path) })
+                  })
+                }
+                arc_parts::focus_outline(v, fn() -> Bool { it.focus_shown() }, fn() -> Double { 10.0 }, inset=true)
+              }, parent_key?=if r0.parent == "" { None } else { Some(r0.parent) }, has_children=fn() -> Bool { row.get().count > 0 }, level=r0.level + 1)
+            })
+          },
+        )
+      }, slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), fill=false)
+      .fills_across(view::Live::Is(true))
+      .height(view::Live::By(fn() -> Option[Double] { Some(arc_parts::dmin(max_height, rows().length().to_double() * json_row_h + 12.0)) }))
+      .shrink(view::Live::Is(0.0))
+    })
+    // The path bar.
+    if show_path {
+      arc_parts::hairline(root)
+      let _ = root.box(fn(pb : view::View) -> Unit {
+        let _ = pb
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(10.0))
+        .fills_across(view::Live::Is(true))
+        .padding(view::Live::Is((14.0, 3.0, 3.0, 3.0)))
+        let _ = pb.box(fn(t : view::View) -> Unit {
+          let _ = t.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+          let _ = t.words_runs(
+            view::Live::By(fn() -> Array[text::Run] { [text::span(current.get(), mono=true, color=arc_tokens::tokens(t).palette.text_secondary)] }),
+            look=view::WordsLook::of(s.text_xs, wrap=false),
+          )
+        })
+        let _ = arc_parts::label_text(pb, fn() -> String {
+          match json_at(data(), root_name, current.get()) {
+            Some(v) => {
+              let k = json_type(v)
+              let n = count_of(v)
+              if k == ArcJsonType::JsonArray || k == ArcJsonType::JsonObject { json_type_word(k) + ", " + json_count_words(k, n) } else { json_type_word(k) }
+            }
+            None => ""
+          }
+        }, s.text_xs, ink_muted(pb), weight=400)
+        if copyable {
+          row_action(pb, "Copy path", "copy", fn() -> Unit { copy("path", current.untracked()) }, side=30.0, corner=14.0)
+        }
+      })
+    }
+  })
+}
+
+/// The runs a row draws: its key (or index), a colon, and its value in its type's colour or its branch preview and
+/// count; matches of `q` marked.
+fn json_row_runs(x : ArcJsonRow, t : arc_tokens::ArcTokens, q : String) -> Array[text::Run] {
+  let p = t.palette
+  let out : Array[text::Run] = []
+  let mark = arc_tokens::faded(p.warning, 0.22)
+  if x.kind == ArcJsonType::JsonMore {
+    out.push(text::span("Show more", weight=500, color=p.foreground))
+    out.push(text::span("  " + x.hidden.to_string() + " hidden", color=p.text_muted))
+    return out
+  }
+  let key_hit = q != "" && contains_ci(x.key, q)
+  out.push(text::span(x.key, mono=true, color=if x.index { p.text_muted } else { p.foreground }, bg=if key_hit { mark } else { 0L }))
+  out.push(text::span(": ", mono=true, color=p.text_muted))
+  if x.value != "" {
+    let ink = match x.kind {
+      ArcJsonType::JsonString => p.success
+      ArcJsonType::JsonNumber => p.accent
+      ArcJsonType::JsonBool => p.warning
+      _ => p.text_muted
+    }
+    let hit = q != "" && contains_ci(x.value, q)
+    out.push(text::span(x.value, mono=true, color=ink, bg=if hit { mark } else { 0L }))
+  } else {
+    out.push(text::span(x.preview + "  ", mono=true, color=p.text_muted))
+    out.push(text::span(json_count_words(x.kind, x.count), color=p.text_muted))
+  }
+  out
+}
+
+/// A 26 pt icon button (36 pt hit area) for a row's or a bar's action: `label`, `icon`, `act`; out of the tab order.
+// The glyph is `side` square inside a 36 pt hit area; `corner` keeps it concentric with what holds it.
+fn row_action(parent : view::View, label : String, icon : String, act : () -> Unit, side~ : Double = 26.0, corner~ : Double = 5.0) -> Unit {
+  let _ = headless::button(parent, fn() -> String { label }, fn(_b : view::View) -> Unit { act() }, fn(b : view::View, hb : headless::Button) -> Unit {
+    let _ = b.size(36.0, 36.0).center().shrink(view::Live::Is(0.0))
+    let _ = b.box(fn(g : view::View) -> Unit {
+      let _ = g
+      .size(side, side)
+      .center()
+      .points(view::Live::Is(false))
+      .radius(view::Live::Is(corner))
+      .ground(view::Live::By(fn() -> Int64 { if hb.hovered() { arc_tokens::tokens(g).palette.surface_muted } else { 0L } }))
+      let _ = data_icon(g, icon, 14.0, fn() -> Int64 {
+        let p = arc_tokens::tokens(g).palette
+        if hb.hovered() { p.foreground } else { p.text_secondary }
+      })
+    })
+  }, focusable=false)
+}
+
+/// `<JsonViewer data={payload} root_name="event" default_expand_depth={2} />`
+pub fn JsonViewer(
+  parent : view::View,
+  data~ : ArcJson = ArcJson::Null,
+  data_by? : () -> ArcJson,
+  root_name~ : String = "root",
+  default_expand_depth~ : Int = 1,
+  expanded? : Array[String],
+  expanded_by? : () -> Array[String],
+  default_expanded? : Array[String],
+  on_expanded_change~ : (Array[String]) -> Unit = fn(_x : Array[String]) -> Unit { () },
+  searchable~ : Bool = true,
+  query? : String,
+  query_by? : () -> String,
+  default_query~ : String = "",
+  on_query_change~ : (String) -> Unit = fn(_q : String) -> Unit { () },
+  page_size~ : Int = 50,
+  copyable~ : Bool = true,
+  on_copy~ : (String, String, String) -> Unit = fn(_k : String, _p : String, _t : String) -> Unit { () },
+  on_select~ : (String, ArcJsonType) -> Unit = fn(_p : String, _t : ArcJsonType) -> Unit { () },
+  show_path~ : Bool = true,
+  max_height~ : Double = 420.0,
+  into label~ : view::Live[String] = .Is("JSON"),
+  loc~ : String = "",
+) -> view::View {
+  let ex : Option[() -> Array[String]] = match expanded_by {
+    Some(f) => Some(f)
+    None =>
+    match expanded {
+      Some(x) => Some(fn() -> Array[String] { x })
+      None => None
+    }
+  }
+  let qq : Option[() -> String] = match query_by {
+    Some(f) => Some(f)
+    None =>
+    match query {
+      Some(x) => Some(fn() -> String { x })
+      None => None
+    }
+  }
+  json_viewer_node(
+    parent,
+    match data_by {
+      Some(f) => f
+      None => fn() -> ArcJson { data }
+    },
+    root_name=root_name,
+    default_expand_depth=default_expand_depth,
+    expanded?=ex,
+    default_expanded?=default_expanded,
+    on_expanded_change=on_expanded_change,
+    searchable=searchable,
+    query?=qq,
+    default_query=default_query,
+    on_query_change=on_query_change,
+    page_size=page_size,
+    copyable=copyable,
+    on_copy=on_copy,
+    on_select=on_select,
+    show_path=show_path,
+    max_height=max_height,
+    label=label.to_getter(),
+    loc=loc,
+  )
+}

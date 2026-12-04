@@ -1,0 +1,905 @@
+// Metric ticker: a strip of live KPIs. Each value rolls to its new reading digit by digit (the odometer of
+// `arc_parts::rolling_text`, turning the way the value moved), and its change flashes beside it as an arrow and an
+// amount, green or red by whether the move is good news for that metric (`positive`), with a thin ring that expands and
+// fades once; after `flash_ms` the tint drains to a quieter tone. Resting on a metric, focusing it or pressing it opens
+// a panel under it with the recent trend as a sparkline that draws itself in, the change in words and the low and high.
+// Metrics that fit share the width; when they do not, the strip becomes a slow marquee (`speed` points a second) that
+// glides to a halt under the pointer, on focus and while a panel is open, and picks up again gently, or a plain
+// sideways scroll (`overflow=.Scroll`, and always with reduced motion). The strip is a labelled region holding one
+// tab stop; ← → move between metrics (wrapping), Home / End jump, Enter / Space pin the panel, Escape closes it.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// How a ticker value is written.
+#derive(Eq)
+pub enum ArcTickerFormat {
+  /// Grouped whole numbers (1,284).
+  Whole
+  /// Grouped with `decimals` places.
+  Fixed(Int)
+  /// A currency `symbol` before it, with `decimals` places ($84,210).
+  Currency(String, Int)
+  /// A fraction written as a percent with `decimals` places (0.184 -> 18.4%).
+  Percent(Int)
+  /// A unit after it, with `decimals` places (214 ms).
+  Unit(String, Int)
+}
+
+/// How a change reads.
+#derive(Eq)
+pub enum ArcTickerDelta {
+  /// Relative to the previous value (2.1%).
+  DeltaPercent
+  /// The raw difference in the metric's own format (8 ms; a percent metric's in points: 0.3 pts).
+  DeltaAbsolute
+}
+
+/// Which way is good news.
+#derive(Eq)
+pub enum ArcTickerGood {
+  GoodUp
+  GoodDown
+}
+
+/// What a strip that does not fit does.
+#derive(Eq)
+pub enum ArcTickerOverflow {
+  Marquee
+  Scroll
+}
+
+/// One metric of a ticker.
+#derive(Eq)
+pub struct ArcTickerMetric {
+  pub id : String
+  pub label : String
+  pub value : Double
+  pub format : ArcTickerFormat
+  pub delta : ArcTickerDelta
+  pub positive : ArcTickerGood
+  pub history : Array[Double]
+  pub caption : String
+}
+
+/// A metric (`history` empty: the ticker keeps its own from the values it sees).
+pub fn ArcTickerMetric::new(
+  id : String,
+  label : String,
+  value : Double,
+  format~ : ArcTickerFormat = ArcTickerFormat::Whole,
+  delta~ : ArcTickerDelta = ArcTickerDelta::DeltaPercent,
+  positive~ : ArcTickerGood = ArcTickerGood::GoodUp,
+  history~ : Array[Double] = [],
+  caption~ : String = "",
+) -> ArcTickerMetric {
+  ArcTickerMetric::{ id, label, value, format, delta, positive, history, caption }
+}
+
+/// `x` written as `f` writes it.
+pub fn ticker_value_text(x : Double, f : ArcTickerFormat) -> String {
+  match f {
+    ArcTickerFormat::Whole => fixed_number(x, decimals=0)
+    ArcTickerFormat::Fixed(d) => fixed_number(x, decimals=d)
+    ArcTickerFormat::Currency(sym, d) => if x < 0.0 { "-" + sym + fixed_number(-x, decimals=d) } else { sym + fixed_number(x, decimals=d) }
+    ArcTickerFormat::Percent(d) => fixed_number(x * 100.0, decimals=d) + "%"
+    ArcTickerFormat::Unit(u, d) => fixed_number(x, decimals=d) + " " + u
+  }
+}
+
+/// The size of the change from `from` to `to` as `kind` reads it, unsigned ("2.1%", "8 ms", "0.3 pts"); "" for none.
+pub fn ticker_delta_text(from : Double, to : Double, f : ArcTickerFormat, kind : ArcTickerDelta) -> String {
+  let d = to - from
+  if d == 0.0 {
+    return ""
+  }
+  let ad = if d < 0.0 { -d } else { d }
+  match kind {
+    ArcTickerDelta::DeltaPercent => {
+      let base = if from < 0.0 { -from } else { from }
+      if base == 0.0 { "" } else { fixed_number(ad / base * 100.0, decimals=1) + "%" }
+    }
+    ArcTickerDelta::DeltaAbsolute =>
+    match f {
+      ArcTickerFormat::Percent(dd) => fixed_number(ad * 100.0, decimals=if dd < 1 { 1 } else { dd }) + " pts"
+      _ => ticker_value_text(ad, f)
+    }
+  }
+}
+
+/// 1 where a move from `from` to `to` is good news for `good`, -1 where bad, 0 for no move.
+pub fn ticker_tone(from : Double, to : Double, good : ArcTickerGood) -> Int {
+  if to == from {
+    0
+  } else if (to > from) == (good == ArcTickerGood::GoodUp) {
+    1
+  } else {
+    -1
+  }
+}
+
+/// What a metric's button is called: "API p95, 214 ms, up 2 ms".
+pub fn ticker_said(m : ArcTickerMetric, prev : Double) -> String {
+  let d = ticker_delta_text(prev, m.value, m.format, m.delta)
+  let base = m.label + ", " + ticker_value_text(m.value, m.format)
+  if d == "" { base } else { base + ", " + (if m.value > prev { "up " } else { "down " }) + d }
+}
+
+/// The points of a sparkline of `xs` in a `w` x `h` box (oldest at the left, the range filling the height, 3 points
+/// kept clear above and below for the end dot).
+pub fn spark_points(xs : Array[Double], w : Double, h : Double) -> Array[(Double, Double)] {
+  let out : Array[(Double, Double)] = []
+  let n = xs.length()
+  if n == 0 {
+    return out
+  }
+  let mut lo = xs[0]
+  let mut hi = xs[0]
+  for x in xs {
+    lo = if x < lo { x } else { lo }
+    hi = if x > hi { x } else { hi }
+  }
+  let span = if hi - lo == 0.0 { 1.0 } else { hi - lo }
+  for i in 0..<n {
+    let px = if n == 1 { w } else { i.to_double() / (n - 1).to_double() * w }
+    let py = if hi == lo { h * 0.5 } else { 4.0 + (1.0 - (xs[i] - lo) / span) * (h - 8.0) }
+    out.push((px, py))
+  }
+  out
+}
+
+/// What the ticker saw of one metric: its previous value, its own history, and how many changes it has seen.
+#derive(Eq)
+struct TickerSeen {
+  id : String
+  prev : Double
+  now : Double
+  own : Array[Double]
+  changes : Int
+}
+
+let ticker_pad_x : Double = 14.0
+let ticker_margin : Double = 4.0
+
+/// How wide a metric is laid out at its own size (its label, or its value and change, whichever is wider).
+fn ticker_natural_w(m : ArcTickerMetric, s : arc_tokens::ArcScale, compact : Bool) -> Double {
+  let vs = if compact { s.text_base } else { s.text_lg }
+  let lw = arc_parts::text_w(m.label, s.text_xs, weight=400)
+  let vw = arc_parts::text_w(ticker_value_text(m.value, m.format), vs, weight=500) + s.space_2 + 74.0
+  let pad = if compact { 10.0 } else { ticker_pad_x }
+  (if lw > vw { lw } else { vw }) + pad * 2.0 + ticker_margin * 2.0 + 1.0
+}
+
+/// A metric ticker in `parent` of `metrics` (matched by id as they change).
+pub fn metric_ticker_node(
+  parent : view::View,
+  metrics : () -> Array[ArcTickerMetric],
+  overflow~ : ArcTickerOverflow = ArcTickerOverflow::Marquee,
+  speed~ : Double = 32.0,
+  flash_ms~ : Double = 1600.0,
+  history_length~ : Int = 24,
+  label~ : () -> String = fn() -> String { "Live metrics" },
+  loc~ : String = "",
+) -> view::View {
+  // (a speed of 0 or less drifts at 1 pt/s rather than dividing by it)
+  let speed = if speed > 0.0 { speed } else { 1.0 }
+  // What has been seen of each metric, kept as they change.
+  let seen0 : Array[TickerSeen] = []
+  for m in signals::untracked(metrics) {
+    seen0.push(TickerSeen::{ id: m.id, prev: m.value, now: m.value, own: [m.value], changes: 0 })
+  }
+  let seen : signals::Signal[Array[TickerSeen]] = signals::signal(seen0)
+  // One computed reading per metric, shared by its copies (the strip reads it from many places).
+  let seen_cs : Array[(String, signals::Computed[Option[TickerSeen]])] = []
+  let seen_of = fn(id : String) -> Option[TickerSeen] {
+    for c in seen_cs {
+      if c.0 == id {
+        return c.1.get()
+      }
+    }
+    let c = signals::computed(fn(_p : Option[Option[TickerSeen]]) -> Option[TickerSeen] {
+      for x in seen.get() {
+        if x.id == id {
+          return Some(x)
+        }
+      }
+      None
+    })
+    seen_cs.push((id, c))
+    c.get()
+  }
+  let metric_of = fn(id : String) -> Option[ArcTickerMetric] {
+    for m in metrics() {
+      if m.id == id {
+        return Some(m)
+      }
+    }
+    None
+  }
+  // Which metric's panel shows: pinned (Enter, Space, a press), else the one the pointer rests on, else the focused.
+  let pinned : signals::Signal[String] = signals::signal("")
+  let hovered : signals::Signal[String] = signals::signal("")
+  let focused : signals::Signal[String] = signals::signal("")
+  let dismissed : signals::Signal[String] = signals::signal("")
+  // Which copy of the marquee the pointer or a press found it in (-1 before, 0 the metric itself, 1 after).
+  let hovered_k : signals::Signal[Int] = signals::signal(0)
+  let pinned_k : signals::Signal[Int] = signals::signal(0)
+  let open_c = signals::computed(fn(_p : Option[String]) -> String {
+    let p = pinned.get()
+    if p != "" {
+      p
+    } else if hovered.get() != "" {
+      hovered.get()
+    } else if focused.get() != "" && dismissed.get() != focused.get() {
+      focused.get()
+    } else {
+      ""
+    }
+  })
+  let open_id = fn() -> String { open_c.get() }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    root.reacts(metrics, fn(ms : Array[ArcTickerMetric]) -> Unit {
+      let was = seen.untracked()
+      let out : Array[TickerSeen] = []
+      for m in ms {
+        let mut found : Option[TickerSeen] = None
+        for x in was {
+          if x.id == m.id {
+            found = Some(x)
+          }
+        }
+        match found {
+          Some(x) =>
+          if x.now != m.value {
+            let own = x.own.copy()
+            own.push(m.value)
+            let tail : Array[Double] = []
+            let from = if own.length() > history_length { own.length() - history_length } else { 0 }
+            for i in from..<own.length() {
+              tail.push(own[i])
+            }
+            let kept = tail
+            out.push(TickerSeen::{ id: m.id, prev: x.now, now: m.value, own: kept, changes: x.changes + 1 })
+          } else {
+            out.push(x)
+          }
+          None => out.push(TickerSeen::{ id: m.id, prev: m.value, now: m.value, own: [m.value], changes: 0 })
+        }
+      }
+      seen.set(out)
+    }, at_start=false)
+    let s = arc_parts::tokens_now(root).scale
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .min_width(view::Live::Is(Some(0.0)))
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Region, label=label())) }))
+    let rove = headless::RovingFocus::new(axis=headless::GroupAxis::Horizontal, wraps=true)
+    let compact_c = signals::computed(fn(_p : Option[Bool]) -> Bool {
+      match root.laid_size_told() {
+        Some((w, _)) => w < 420.0
+        None => false
+      }
+    })
+    let compact = fn() -> Bool { compact_c.get() }
+    let natural_c = signals::computed(fn(_p : Option[Double]) -> Double {
+      let sc = arc_tokens::tokens(root).scale
+      let mut w = 0.0
+      for m in metrics() {
+        w = w + ticker_natural_w(m, sc, compact())
+      }
+      w
+    })
+    let natural = fn() -> Double { natural_c.get() }
+    let room = fn() -> Double {
+      match root.laid_size_told() {
+        Some((w, _)) => w - 2.0
+        None => 100000.0
+      }
+    }
+    // 0 fit, 1 marquee, 2 scroll.
+    let mode_c = signals::computed(fn(_p : Option[Int]) -> Int {
+      if natural() <= room() + 0.5 {
+        0
+      } else if overflow == ArcTickerOverflow::Scroll || arc_tokens::tokens(root).motion.reduced {
+        2
+      } else {
+        1
+      }
+    })
+    let mode = fn() -> Int { mode_c.get() }
+    // The marquee's travel: `drift` counts ms of travel at `speed`; it runs while nothing holds the strip.
+    let drift = motion::NodeWay::new(0.0)
+    let dragging : signals::Signal[Bool] = signals::signal(false)
+    let day = 86400000.0
+    let held = fn() -> Bool { root.pointed_in() || focused.get() != "" || open_id() != "" || dragging.get() }
+    let open_k = fn() -> Int {
+      if pinned.get() != "" {
+        pinned_k.get()
+      } else if hovered.get() != "" {
+        hovered_k.get()
+      } else {
+        0
+      }
+    }
+    // Resuming eases in over half a second (`starting`), then drifts on steadily as that ends.
+    let starting = ui::ref_new(false)
+    let run = fn() -> Unit {
+      let cur = signals::untracked(fn() -> Double { drift.shown(root) })
+      starting.v = true
+      drift.go_from(root, cur, cur + 250.0, motion::tween_to(duration=500.0, ease=motion::ease_in))
+    }
+    root.reacts(fn() -> Bool { drift.goes(root) }, fn(on : Bool) -> Unit {
+      if !on && starting.v {
+        starting.v = false
+        let cur = signals::untracked(fn() -> Double { drift.shown(root) })
+        drift.go_from(root, cur, cur + day, motion::tween(day, ease=ui::Ease::Linear))
+      }
+    }, at_start=false)
+    let brought = ui::ref_new(-1.0)
+    let halt = fn() -> Unit {
+      starting.v = false
+      // (a focused metric on its way into view stops there)
+      if drift.target() == brought.v {
+        return
+      }
+      let cur = signals::untracked(fn() -> Double { drift.shown(root) })
+      // Glides to a halt in half a second (what it would travel in a quarter second at speed).
+      drift.go_from(root, cur, cur + 250.0, motion::tween(500.0, ease=ui::Ease::Out))
+    }
+    root.reacts(fn() -> (Int, Bool) { (mode(), held()) }, fn(x : (Int, Bool)) -> Unit {
+      if x.0 != 1 {
+        drift.put(0.0)
+      } else if x.1 {
+        halt()
+      } else {
+        run()
+      }
+    }, at_start=true)
+    let loop_w = fn() -> Double { natural() }
+    let shift = fn() -> Double {
+      if mode() != 1 {
+        return 0.0
+      }
+      let w = loop_w()
+      if w <= 0.0 {
+        return 0.0
+      }
+      // (a copy each side of the metrics: any shift in (-w, w] shows the loop whole, and every metric can come to
+      // any place in sight)
+      let d = drift.shown(root) * speed / 1000.0
+      let r = d - (d / (2.0 * w)).floor() * 2.0 * w
+      w - r
+    }
+    // Brings metric `id` into view in the marquee, on the shortest way round the loop.
+    let bring = fn(id : String) -> Unit {
+      if signals::untracked(mode) != 1 {
+        return
+      }
+      let sc = arc_parts::tokens_now(root).scale
+      let mut x = 0.0
+      let mut iw = 0.0
+      for m in signals::untracked(metrics) {
+        if m.id == id {
+          iw = ticker_natural_w(m, sc, signals::untracked(compact))
+          break
+        }
+        x = x + ticker_natural_w(m, sc, signals::untracked(compact))
+      }
+      let w = signals::untracked(loop_w)
+      let cur_e = signals::untracked(fn() -> Double { drift.shown(root) })
+      let now = signals::untracked(shift)
+      let vis = signals::untracked(room)
+      // Already whole in view: stay.
+      if x + now >= 0.0 && x + now + iw <= vis {
+        return
+      }
+      // To 32 points in from the start (the feathered end) on the shortest way.
+      let want = 32.0 - x
+      let mut dd = now - want
+      if dd > w {
+        dd = dd - 2.0 * w
+      } else if dd < -w {
+        dd = dd + 2.0 * w
+      }
+      starting.v = false
+      brought.v = cur_e + dd * 1000.0 / speed
+      drift.go_from(root, cur_e, brought.v, motion::tween(420.0, ease=ui::Ease::Out))
+    }
+    let hsc = view::Scroll::across()
+    // Where metric `id` starts in the strip as it is drawn, kept so a panel under it stays inside the strip.
+    let item_x = fn(id : String) -> Double {
+      let sc = arc_tokens::tokens(root).scale
+      let c = compact()
+      let ms = metrics()
+      let md = mode()
+      let extra = if md == 0 && ms.length() > 0 { arc_parts::dmax(0.0, (room() - natural()) / ms.length().to_double()) } else { 0.0 }
+      let mut x = 0.0
+      let mut iw = 0.0
+      for m in ms {
+        let w = ticker_natural_w(m, sc, c) + extra
+        if m.id == id {
+          iw = w
+          break
+        }
+        x = x + w
+      }
+      let _ = iw
+      let pos = if md == 1 {
+        x + shift() + open_k().to_double() * loop_w()
+      } else if md == 2 {
+        x - hsc.drawn(root.tree)
+      } else {
+        x
+      }
+      arc_parts::dmax(0.0, arc_parts::dmin(pos + ticker_margin, room() + 2.0 - 248.0))
+    }
+    let _ = root.box(fn(port : view::View) -> Unit {
+      let _ = port
+      .fills_across(view::Live::Is(true))
+      .clips(view::Live::Is(true))
+      .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(port).scale.radius_control }))
+      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(port).palette.surface }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(port).palette.border) }))
+      // Dragging the marquee scrubs it; letting go hands it back to the drift.
+      let grab = ui::ref_new(0.0)
+      let _ = port.on_drag(fn(d : view::Drag) -> Unit {
+        if signals::untracked(mode) != 1 {
+          return
+        }
+        match d.kind {
+          view::DragIs::Down => {
+            grab.v = d.x
+            dragging.set(true)
+          }
+          view::DragIs::Moved => {
+            let cur = signals::untracked(fn() -> Double { drift.shown(root) })
+            drift.put(cur - (d.x - grab.v) * 1000.0 / speed)
+            grab.v = d.x
+          }
+          _ => dragging.set(false)
+        }
+      })
+      let one_item = fn(row : view::View, m : signals::Signal[ArcTickerMetric], first : Bool, k : Int, c : Bool) -> Unit {
+        let copy = k != 0
+        // Each metric reads the tokens through its own provider: one reader of the strip's per metric, however many
+        // of its parts read them.
+        arc_parts::carry_tokens(row, root)
+        let m0 = m.untracked()
+        let id = m0.id
+        let _ = row
+        .row(view::Live::Is(true))
+        .grow(view::Live::Is(1.0))
+        .shrink(view::Live::Is(0.0))
+        .min_width(view::Live::By(fn() -> Option[Double] { Some(ticker_natural_w(m.get(), arc_tokens::tokens(row).scale, c)) }))
+        .hides(view::Live::Is(copy))
+        // The rule between metrics.
+        if !first || copy {
+          let _ = row.box(fn(rule : view::View) -> Unit {
+            let _ = rule
+            .over(view::Live::Is(true), edges=(Some(0.0), Some(14.0), None, Some(14.0)))
+            .width(view::Live::Is(Some(1.0)))
+            .points(view::Live::Is(false))
+            .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(rule).palette.border }))
+          })
+        }
+        let prev_of = fn() -> Double {
+          match seen_of(id) {
+            Some(x) => x.prev
+            None => m.get().value
+          }
+        }
+        // Whether the pointer rests on it, read once for its ground and the panel.
+        let hov : signals::Ref[Option[signals::Computed[Bool]]] = ui::ref_new(None)
+        let b = headless::button(row, fn() -> String { ticker_said(m.get(), prev_of()) }, fn(_b : view::View) -> Unit {
+          pinned_k.set(k)
+          pinned.set(if pinned.untracked() == id { "" } else { id })
+          dismissed.set("")
+        }, fn(btn : view::View, hb : headless::Button) -> Unit {
+          let pad = fn() -> (Double, Double, Double, Double) {
+            if c { (10.0, 6.0, 10.0, 7.0) } else { (ticker_pad_x, 8.0, ticker_pad_x, 9.0) }
+          }
+          let hc = signals::computed(fn(_p : Option[Bool]) -> Bool { hb.hovered() })
+          hov.v = Some(hc)
+          let _ = btn
+          .grow(view::Live::Is(1.0))
+          .margin(view::Live::Is((ticker_margin, ticker_margin, ticker_margin, ticker_margin)))
+          .padding(view::Live::By(pad))
+          .gap(view::Live::Is(2.0))
+          .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(btn).scale.radius_control - ticker_margin }))
+          .ground(view::Live::By(fn() -> Int64 {
+            if hc.get() || open_id() == id { arc_tokens::tokens(btn).palette.surface_muted } else { 0L }
+          }))
+          let _ = btn.box(fn(l : view::View) -> Unit {
+            let _ = l.fills_across(view::Live::Is(true)).clips(view::Live::Is(true))
+            let _ = arc_parts::body_text(l, fn() -> String { m.get().label }, s.text_xs, ink_muted(l))
+          })
+          let _ = btn.box(fn(reading : view::View) -> Unit {
+            let _ = reading.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(s.space_2))
+            let dir = fn() -> Double {
+              match seen_of(id) {
+                Some(x) => dir_of(x.prev, x.now)
+                None => 1.0
+              }
+            }
+            let _ = arc_parts::rolling_text(reading, fn() -> String { ticker_value_text(m.get().value, m.get().format) }, dir, if c { s.text_base } else { s.text_lg }, ink_fg(reading), weight=500)
+            ticker_delta(reading, m, fn() -> Option[TickerSeen] { seen_of(id) }, flash_ms)
+          })
+          arc_parts::focus_outline(btn, fn() -> Bool { hb.focus_shown() }, fn() -> Double { arc_tokens::tokens(btn).scale.radius_control - ticker_margin }, inset=true)
+        }, focusable=!copy)
+        b.reacts(fn() -> Bool {
+          match hov.v {
+            Some(c) => c.get()
+            None => false
+          }
+        }, fn(on : Bool) -> Unit {
+          if on {
+            hovered_k.set(k)
+            hovered.set(id)
+          } else if hovered.untracked() == id && hovered_k.untracked() == k {
+            hovered.set("")
+          }
+        }, at_start=false)
+        if !copy {
+          rove.add(b)
+          b.reacts(fn() -> Bool { b.focused() }, fn(on : Bool) -> Unit {
+            if on {
+              focused.set(id)
+              dismissed.set("")
+              bring(id)
+            } else if focused.untracked() == id {
+              focused.set("")
+            }
+          }, at_start=false)
+          let _ = b.on_key(fn(k : view::Key) -> Bool {
+            // (a node's keys are asked whatever has the focus: only while it is in here)
+            if !arc_parts::focus_in(b) {
+              return false
+            }
+            if k.mods != 0 {
+              false
+            } else if k.code == ui::key_escape && open_id() != "" {
+              pinned.set("")
+              dismissed.set(id)
+              hovered.set("")
+              true
+            } else {
+              rove.step(k.code) is Some(_)
+            }
+          })
+        }
+      }
+      let track = fn(t : view::View, k : Int, c : Bool) -> Unit {
+        let _ = t.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+        let _ = t.grow(view::Live::By(fn() -> Double { if mode() == 0 { 1.0 } else { 0.0 } }))
+        t.each(metrics, fn(m : ArcTickerMetric) -> String { m.id }, fn(row : view::View, m : signals::Signal[ArcTickerMetric]) -> Unit {
+          let first = signals::untracked(metrics).length() > 0 && signals::untracked(metrics)[0].id == m.untracked().id
+          one_item(row, m, first, k, c)
+        })
+      }
+      // (rebuilt when the strip turns compact: its metrics then read nothing of the strip's shape)
+      port.switch_by(fn() -> (Int, Bool) { (if mode() == 2 { 2 } else { 0 }, compact()) }, fn(slot : view::View, kc : (Int, Bool)) -> Unit {
+        let (k, c) = kc
+        let _ = slot.fills_across(view::Live::Is(true))
+        if k == 2 {
+          let _ = slot.scrolls(hsc, fn(row : view::View) -> Unit {
+            let _ = row.row(view::Live::Is(true))
+            let _ = row.box(fn(t : view::View) -> Unit { track(t, 0, c) })
+          }, slop=ui::touch_slop(), fill=false)
+        } else {
+          let _ = slot
+          .row(view::Live::Is(true))
+          .offset(view::Live::By(fn() -> (Double, Double) { (if mode() == 1 { shift() - loop_w() } else { 0.0 }, 0.0) }))
+          // The copies that make the marquee seamless: hidden from assistive technology, out of the tab order.
+          slot.show(fn() -> Bool { mode() == 1 }, fn(t : view::View) -> Unit { track(t, -1, c) }, at_once=true)
+          let _ = slot.box(fn(t : view::View) -> Unit {
+            let _ = t.grow(view::Live::By(fn() -> Double { if mode() == 0 { 1.0 } else { 0.0 } }))
+            track(t, 0, c)
+          })
+          slot.show(fn() -> Bool { mode() == 1 }, fn(t : view::View) -> Unit { track(t, 1, c) }, at_once=true)
+        }
+      })
+      // The ends feather while the marquee moves.
+      for side in [0, 1] {
+        port.show(fn() -> Bool { mode() == 1 }, fn(f : view::View) -> Unit {
+          let _ = f
+          .over(view::Live::Is(true), edges=if side == 0 { (Some(0.0), Some(0.0), None, Some(0.0)) } else { (None, Some(0.0), Some(0.0), Some(0.0)) })
+          .width(view::Live::Is(Some(32.0)))
+          .points(view::Live::Is(false))
+          .gradient(view::Live::By(fn() -> Option[paint::LinearGradient] {
+            let c = arc_tokens::tokens(f).palette.surface
+            Some(paint::linear_gradient(from=if side == 0 { c } else { arc_parts::fade_ink(c, 0.0) }, to=if side == 0 { arc_parts::fade_ink(c, 0.0) } else { c }, angle=90.0))
+          }))
+        }, at_once=true)
+      }
+    })
+    // One panel, under the open metric: it glides from metric to metric with its words morphing.
+    let shown_id : signals::Signal[String] = signals::signal("")
+    root.reacts(open_id, fn(id : String) -> Unit {
+      if id != "" {
+        shown_id.set(id)
+      }
+    }, at_start=true)
+    arc_parts::top_host(root).show(fn() -> Bool { open_id() != "" }, lives_with=root, fn(panel : view::View) -> Unit {
+      ticker_panel(
+        panel,
+        root,
+        fn() -> Double { item_x(shown_id.get()) },
+        fn() -> ArcTickerMetric {
+          match metric_of(shown_id.get()) {
+            Some(m) => m
+            None => ArcTickerMetric::new("", "", 0.0)
+          }
+        },
+        fn() -> Option[TickerSeen] { seen_of(shown_id.get()) },
+      )
+    }, leave=160.0)
+    // A press outside (the focus leaving the strip) closes a pinned panel.
+    root.reacts(fn() -> String { focused.get() }, fn(f : String) -> Unit {
+      if f == "" && !signals::untracked(fn() -> Bool { root.pointed_in() }) {
+        pinned.set("")
+      }
+    }, at_start=false)
+  })
+}
+
+/// The change beside a value: an arrow and the amount, tinted by its tone; deep for `flash_ms` after a change with a
+/// ring that expands and fades once, then quieter. Kept in place (hidden) before any change.
+fn ticker_delta(parent : view::View, m : signals::Signal[ArcTickerMetric], seen : () -> Option[TickerSeen], flash_ms : Double) -> Unit {
+  let s = arc_parts::tokens_now(parent).scale
+  let flash = motion::NodeWay::new(0.0)
+  let pulse = motion::NodeWay::new(1.0)
+  let changes = fn() -> Int {
+    match seen() {
+      Some(x) => x.changes
+      None => 0
+    }
+  }
+  let tone = fn() -> Int {
+    match seen() {
+      Some(x) => ticker_tone(x.prev, x.now, m.get().positive)
+      None => 0
+    }
+  }
+  let words = fn() -> String {
+    match seen() {
+      Some(x) => ticker_delta_text(x.prev, x.now, m.get().format, m.get().delta)
+      None => ""
+    }
+  }
+  let up = fn() -> Bool {
+    match seen() {
+      Some(x) => x.now > x.prev
+      None => true
+    }
+  }
+  let _ = parent.box(fn(chip : view::View) -> Unit {
+    chip.reacts(changes, fn(n : Int) -> Unit {
+      if n > 0 {
+        let mo = arc_parts::tokens_now(chip).motion
+        flash.go_from(chip, 1.0, 0.0, motion::keyframes_to([1.0, 1.0, 0.0], duration=flash_ms + mo.standard_ms, times=[0.0, flash_ms / (flash_ms + mo.standard_ms), 1.0]))
+        if !mo.reduced {
+          pulse.go_from(chip, 0.0, 1.0, motion::tween(600.0, ease=ui::Ease::Out))
+        }
+      }
+    }, at_start=false)
+    let ink = fn() -> Int64 {
+      let p = arc_tokens::tokens(chip).palette
+      let k = arc_parts::clamp01(flash.shown(chip))
+      match tone() {
+        1 => arc_tokens::mix(arc_tokens::mix(p.success, 0.7, p.text_muted), k, p.success)
+        -1 => arc_tokens::mix(arc_tokens::mix(p.danger, 0.7, p.text_muted), k, p.danger)
+        _ => p.text_muted
+      }
+    }
+    let w = arc_parts::springs_to(chip, fn() -> Double { if words() == "" { 0.0 } else { arc_parts::text_w(words(), s.text_xs, weight=500) + 22.0 } })
+    let _ = chip
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .gap(view::Live::Is(2.0))
+    .shrink(view::Live::Is(0.0))
+    .padding(view::Live::Is((4.0, 1.0, 6.0, 1.0)))
+    .width(view::Live::By(fn() -> Option[Double] { Some(w()) }))
+    .radius(view::Live::Is(999.0))
+    .alpha(view::Live::By(fn() -> Double { if words() == "" { 0.0 } else { 1.0 } }))
+    .ground(view::Live::By(fn() -> Int64 {
+      let p = arc_tokens::tokens(chip).palette
+      let k = arc_parts::clamp01(flash.shown(chip))
+      match tone() {
+        1 => arc_tokens::faded(p.success, 0.14 * k)
+        -1 => arc_tokens::faded(p.danger, 0.13 * k)
+        _ => 0L
+      }
+    }))
+    let _ = chip.box(fn(ic : view::View) -> Unit {
+      let _ = ic.size(12.0, 12.0).center().shrink(view::Live::Is(0.0)).clips(view::Live::Is(true))
+      ic.switch_by(up, fn(g : view::View, u : Bool) -> Unit {
+        let p = arc_parts::presence(g, enter=fn(mo : arc_tokens::ArcMotion) -> motion::Spec { mo.snappy }, exit_ms=120.0)
+        let _ = g.offset(view::Live::By(fn() -> (Double, Double) { (0.0, (1.0 - p()) * (if u { 10.0 } else { -10.0 })) }))
+        let _ = data_icon(g, if u { "arrow-up" } else { "arrow-down" }, 12.0, ink)
+      }, leave=120.0)
+    })
+    let _ = arc_parts::rolling_text(chip, words, fn() -> Double { if up() { 1.0 } else { -1.0 } }, s.text_xs, ink, weight=500)
+    // The ring that expands and fades once.
+    let _ = chip.box(fn(ring : view::View) -> Unit {
+      let _ = ring
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      .points(view::Live::Is(false))
+      .radius(view::Live::Is(999.0))
+      .scale(view::Live::By(fn() -> Double { 1.0 + 0.3 * pulse.shown(ring) }))
+      .edge(view::Live::By(fn() -> (Double, Int64) {
+        let k = 1.0 - arc_parts::clamp01(pulse.shown(ring))
+        if k <= 0.001 { (0.0, 0L) } else { (1.0, arc_parts::fade_ink(ink(), k)) }
+      }))
+    })
+  })
+}
+
+/// The panel of metric `m` in `panel` (hosted over everything), under the strip `from` at `x`: its caption and change, a
+/// sparkline drawing itself in, and the low and high.
+fn ticker_panel(panel : view::View, from : view::View, x : () -> Double, m : () -> ArcTickerMetric, seen : () -> Option[TickerSeen]) -> Unit {
+  {
+    arc_parts::carry_tokens(panel, from)
+    let p = arc_parts::presence(panel, enter=fn(mo : arc_tokens::ArcMotion) -> motion::Spec { mo.morph }, exit_ms=140.0)
+    let s = arc_parts::tokens_now(panel).scale
+    let series = fn() -> Array[Double] {
+      let mm = m()
+      if mm.history.length() > 0 {
+        mm.history
+      } else {
+        match seen() {
+          Some(x) => x.own
+          None => [mm.value]
+        }
+      }
+    }
+    let trend = fn() -> Int {
+      let xs = series()
+      if xs.length() < 2 { 0 } else { ticker_tone(xs[0], xs[xs.length() - 1], m().positive) }
+    }
+    // Under the strip, at its metric (kept inside the strip's width), following it as it moves.
+    // Under the strip (kept inside its width), at its metric, gliding as that moves.
+    let _ = panel.float_beside(Some(from), side=view::Side::Bottom, along=view::Along::Start, offset=8.0, padding=0.0)
+    let _ = panel.points(view::Live::Is(false)).fills_across(view::Live::Is(false))
+    let _ = panel.box(fn(card : view::View) -> Unit {
+      let gx = springs_on(card, x, fn(mo : arc_tokens::ArcMotion) -> motion::Spec { mo.morph })
+      let _ = card.offset(view::Live::By(fn() -> (Double, Double) { (gx(), 0.0) }))
+      arc_parts::floating_surface(card, fn() -> Double { arc_tokens::tokens(card).scale.radius_control })
+      let _ = card
+      .width(view::Live::Is(Some(248.0)))
+      .padding(view::Live::Is((14.0, s.space_3, 14.0, s.space_3)))
+      .gap(view::Live::Is(s.space_2))
+      .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(p()) }))
+      .scale(view::Live::By(fn() -> Double { if arc_tokens::tokens(card).motion.reduced { 1.0 } else { 0.94 + 0.06 * p() } }))
+      .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Group, label=m().label + " trend")) }))
+      let _ = card.box(fn(head : view::View) -> Unit {
+        let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(s.space_2)).fills_across(view::Live::Is(true))
+        let _ = head.box(fn(c : view::View) -> Unit {
+          let _ = c.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+          let _ = arc_parts::body_text(c, fn() -> String {
+            let mm = m()
+            if mm.caption != "" { mm.caption } else { "Last " + series().length().to_string() + " updates" }
+          }, s.text_xs, ink_muted(c))
+        })
+        let _ = arc_parts::body_text(head, fn() -> String {
+          let xs = series()
+          let mm = m()
+          if xs.length() < 2 {
+            "No change yet"
+          } else {
+            let d = ticker_delta_text(xs[0], xs[xs.length() - 1], mm.format, mm.delta)
+            if d == "" { "Flat" } else { (if xs[xs.length() - 1] > xs[0] { "Up " } else { "Down " }) + d }
+          }
+        }, s.text_xs, ink_secondary(head))
+      })
+      // The sparkline: the line draws itself in, the area fades up under it, the last point pops in as it arrives.
+      let _ = card.box(fn(sp : view::View) -> Unit {
+        let draw = motion::NodeWay::new(0.0)
+        let mo = arc_parts::tokens_now(sp).motion
+        draw.go(sp, 1.0, if mo.reduced { motion::tween(0.0, ease=ui::Ease::Out) } else { motion::tween(600.0, ease=ui::Ease::Out) })
+        let spark_ink = fn() -> Int64 {
+          let pp = arc_tokens::tokens(sp).palette
+          match trend() {
+            1 => pp.success
+            -1 => pp.danger
+            _ => pp.text_secondary
+          }
+        }
+        let pts = fn() -> Array[(Double, Double)] { spark_points(series(), 248.0 - 30.0, 56.0) }
+        let _ = sp
+        .fills_across(view::Live::Is(true))
+        .height(view::Live::Is(Some(56.0)))
+        .points(view::Live::Is(false))
+        .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+          let ps = pts()
+          if ps.length() < 2 {
+            return []
+          }
+          let flat : Array[Double] = []
+          for q in ps {
+            flat.push(q.0)
+            flat.push(q.1)
+          }
+          flat.push(ps[ps.length() - 1].0)
+          flat.push(56.0)
+          flat.push(ps[0].0)
+          flat.push(56.0)
+          [paint::shape_of([(flat, true)], fill=arc_tokens::faded(spark_ink(), 0.1 * arc_parts::clamp01(draw.shown(sp))))]
+        }))
+        .lines(view::Live::By(fn() -> Array[paint::Line] {
+          let ps = pts()
+          if ps.length() < 2 { [] } else { [paint::line(ps, width=1.75, color=spark_ink(), upto=arc_parts::clamp01(draw.shown(sp)))] }
+        }))
+        // The last point.
+        let _ = sp.box(fn(dot : view::View) -> Unit {
+          let _ = dot
+          .over(view::Live::Is(true))
+          .size(8.0, 8.0)
+          .points(view::Live::Is(false))
+          .offset(view::Live::By(fn() -> (Double, Double) {
+            let ps = pts()
+            if ps.length() == 0 { (0.0, 0.0) } else { (ps[ps.length() - 1].0 - 4.0, ps[ps.length() - 1].1 - 4.0) }
+          }))
+          .radius(view::Live::Is(4.0))
+          .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(dot).palette.surface_raised }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (2.0, spark_ink()) }))
+          .scale(view::Live::By(fn() -> Double {
+            let k = arc_parts::clamp01((draw.shown(dot) - 0.85) / 0.15)
+            if mo.reduced { 1.0 } else { k }
+          }))
+        })
+      })
+      let _ = card.box(fn(range : view::View) -> Unit {
+        let _ = range.row(view::Live::Is(true)).fills_across(view::Live::Is(true))
+        let lo_hi = fn() -> (Double, Double) {
+          let xs = series()
+          let mut lo = xs[0]
+          let mut hi = xs[0]
+          for x in xs {
+            lo = if x < lo { x } else { lo }
+            hi = if x > hi { x } else { hi }
+          }
+          (lo, hi)
+        }
+        let _ = range.box(fn(l : view::View) -> Unit {
+          let _ = l.grow(view::Live::Is(1.0))
+          let _ = arc_parts::body_text(l, fn() -> String { "Low " + ticker_value_text(lo_hi().0, m().format) }, s.text_xs, ink_muted(l))
+        })
+        let _ = arc_parts::body_text(range, fn() -> String { "High " + ticker_value_text(lo_hi().1, m().format) }, s.text_xs, ink_muted(range))
+      })
+    })
+  }
+}
+
+/// `<MetricTicker metrics={stats} label="Product health" />`
+pub fn MetricTicker(
+  parent : view::View,
+  metrics~ : Array[ArcTickerMetric] = [],
+  metrics_by? : () -> Array[ArcTickerMetric],
+  overflow~ : ArcTickerOverflow = ArcTickerOverflow::Marquee,
+  speed~ : Double = 32.0,
+  flash_duration~ : Double = 1600.0,
+  history_length~ : Int = 24,
+  into label~ : view::Live[String] = .Is("Live metrics"),
+  label_by? : () -> String,
+  loc~ : String = "",
+) -> view::View {
+  metric_ticker_node(
+    parent,
+    match metrics_by {
+      Some(f) => f
+      None => fn() -> Array[ArcTickerMetric] { metrics }
+    },
+    overflow=overflow,
+    speed=speed,
+    flash_ms=flash_duration,
+    history_length=history_length,
+    label=arc_parts::live_getter(label, label_by),
+    loc=loc,
+  )
+}

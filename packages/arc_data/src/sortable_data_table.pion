@@ -1,0 +1,459 @@
+// Sortable data table: a table with sortable columns (a header press sorts ascending, again descending; the arrow
+// turns), rows that glide to their new places on a spring when the sort changes, and optional row selection: a check
+// column with Select all (mixed while some are checked), a press on a row checks it, Shift+press checks the range
+// from the last one, Escape clears, and a count line ("2 of 6 projects selected") with Clear. ← → move between sort
+// headers, ↑ ↓ between the checks (down from Select all enters the rows), Home / End jump. Sort and selection changes
+// are said in a status line. Reduced motion reorders at once.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+/// One column of a sortable table. `render` draws a cell in place of its words (a badge, an avatar).
+pub struct ArcTableColumn {
+  pub key : String
+  pub label : String
+  pub sortable : Bool
+  pub numeric : Option[Bool]
+  pub width : Double
+  pub render : Option[(view::View, ArcGridRow, String) -> Unit]
+}
+
+/// A column (`width` 0: it shares the spare width; `numeric` None: numeric where every value reads as a number).
+pub fn ArcTableColumn::new(
+  key : String,
+  label : String,
+  sortable~ : Bool = true,
+  numeric? : Bool,
+  width~ : Double = 0.0,
+  render? : (view::View, ArcGridRow, String) -> Unit,
+) -> ArcTableColumn {
+  ArcTableColumn::{ key, label, sortable, numeric, width, render }
+}
+
+/// A table's sort.
+#derive(Eq)
+pub struct ArcTableSort {
+  pub key : String
+  pub desc : Bool
+}
+
+/// Whether column `c` is numeric over `rows`.
+pub fn table_numeric(c : ArcTableColumn, rows : Array[ArcGridRow]) -> Bool {
+  match c.numeric {
+    Some(b) => b
+    None => {
+      if rows.length() == 0 {
+        return false
+      }
+      for r in rows {
+        if grid_parse_number(grid_value(r, c.key)) is None {
+          return false
+        }
+      }
+      true
+    }
+  }
+}
+
+/// `rows` in `sort` order (stable; numbers by value, words ignoring case).
+pub fn table_sorted(cols : Array[ArcTableColumn], rows : Array[ArcGridRow], sort : Option[ArcTableSort]) -> Array[ArcGridRow] {
+  match sort {
+    None => rows
+    Some(s) => {
+      let mut numeric = false
+      for c in cols {
+        if c.key == s.key {
+          numeric = table_numeric(c, rows)
+        }
+      }
+      let kind = if numeric { ArcGridType::GridNumber } else { ArcGridType::GridText }
+      let gcols = [ArcGridColumn::new(s.key, s.key, kind=kind)]
+      let idx = grid_view(gcols, rows, [ArcGridSort::{ key: s.key, desc: s.desc }], [], "")
+      let out : Array[ArcGridRow] = []
+      for i in idx {
+        out.push(rows[i])
+      }
+      out
+    }
+  }
+}
+
+let table_check_w : Double = 60.0
+
+/// A sortable data table in `parent` of `rows` (each keyed by its id) under `columns`.
+pub fn sortable_data_table_node(
+  parent : view::View,
+  rows : () -> Array[ArcGridRow],
+  columns : Array[ArcTableColumn],
+  caption~ : () -> String = fn() -> String { "Data table" },
+  empty_message~ : String = "No rows to show",
+  sort? : () -> Option[ArcTableSort],
+  default_sort~ : Option[ArcTableSort] = None,
+  on_sort_change~ : (Option[ArcTableSort]) -> Unit = fn(_s : Option[ArcTableSort]) -> Unit { () },
+  selectable~ : Bool = false,
+  selected_keys? : () -> Array[String],
+  default_selected_keys~ : Array[String] = [],
+  on_selection_change~ : (Array[String]) -> Unit = fn(_k : Array[String]) -> Unit { () },
+  item_one~ : String = "row",
+  item_other~ : String = "rows",
+  loc~ : String = "",
+) -> view::View {
+  let (cur_sort, set_sort) = arc_parts::owned_state(sort, default_sort, on_sort_change)
+  let (sel, set_sel) = arc_parts::owned_state(selected_keys, default_selected_keys, on_selection_change)
+  let said : signals::Signal[String] = signals::signal("")
+  let last_pick : signals::Ref[Int] = ui::ref_new(-1)
+  let sorted = signals::computed(fn(_p : Option[Array[ArcGridRow]]) -> Array[ArcGridRow] { table_sorted(columns, rows(), cur_sort()) })
+  let sel_k : signals::Keyed[String] = signals::keyed()
+  let noun = fn(n : Int) -> String { if n == 1 { item_one } else { item_other } }
+  let numeric_of = fn(c : ArcTableColumn) -> Bool { table_numeric(c, signals::untracked(rows)) }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    root.reacts(sel, fn(ks : Array[String]) -> Unit { sel_k.set(ks) }, at_start=true)
+    let s = arc_parts::tokens_now(root).scale
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .min_width(view::Live::Is(Some(0.0)))
+    .clips(view::Live::Is(true))
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Table, label=caption())) }))
+    arc_parts::card_surface(root, fn() -> Double { arc_tokens::tokens(root).scale.radius_panel })
+    let heads = headless::RovingFocus::new(axis=headless::GroupAxis::Horizontal)
+    let checks = headless::RovingFocus::new(axis=headless::GroupAxis::Vertical)
+    let toggle_row = fn(id : String, shift : Bool) -> Unit {
+      let order = signals::untracked(fn() -> Array[ArcGridRow] { sorted.get() })
+      let mut at = -1
+      for i in 0..<order.length() {
+        if order[i].id == id {
+          at = i
+        }
+      }
+      let cur = signals::untracked(sel)
+      let next : Array[String] = []
+      if shift && last_pick.v >= 0 && at >= 0 {
+        let lo = arc_parts::imax(0, if last_pick.v < at { last_pick.v } else { at })
+        let hi = if last_pick.v < at { at } else { last_pick.v }
+        let keep : Array[String] = []
+        for i in 0..<order.length() {
+          if has_str(cur, order[i].id) || (i >= lo && i <= hi) {
+            keep.push(order[i].id)
+          }
+        }
+        set_sel(keep)
+      } else {
+        for r in order {
+          let on = if r.id == id { !has_str(cur, r.id) } else { has_str(cur, r.id) }
+          if on {
+            next.push(r.id)
+          }
+        }
+        set_sel(next)
+      }
+      last_pick.v = at
+      let n = signals::untracked(sel).length()
+      said.set(n.to_string() + " " + noun(n) + " selected")
+    }
+    let width_of = fn(c : ArcTableColumn) -> (view::View) -> Unit {
+      fn(cell : view::View) -> Unit {
+        if c.width > 0.0 {
+          let _ = cell.width(view::Live::Is(Some(c.width))).shrink(view::Live::Is(0.0))
+        } else {
+          let _ = cell.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(96.0)))
+        }
+      }
+    }
+    // The header.
+    let _ = root.box(fn(head : view::View) -> Unit {
+      let _ = head
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .fills_across(view::Live::Is(true))
+      .height(view::Live::Is(Some(44.0)))
+      .padding(view::Live::Is((if selectable { 0.0 } else { 24.0 }, 0.0, 24.0, 0.0)))
+      if selectable {
+        let _ = head.box(fn(c : view::View) -> Unit {
+          let _ = c.width(view::Live::Is(Some(table_check_w))).shrink(view::Live::Is(0.0)).center()
+          let all_on = fn() -> Bool { rows().length() > 0 && sel().length() >= rows().length() }
+          let b = table_check(c, fn() -> String { "Select all" }, all_on, fn() -> Bool { sel().length() > 0 && !all_on() }, fn(on : Bool) -> Unit {
+            let ids : Array[String] = []
+            if on {
+              for r in signals::untracked(fn() -> Array[ArcGridRow] { sorted.get() }) {
+                ids.push(r.id)
+              }
+            }
+            set_sel(ids)
+            let n = signals::untracked(sel).length()
+            said.set(if on { "All " + n.to_string() + " " + noun(n) + " selected" } else { "Selection cleared" })
+          })
+          checks.add(b)
+          let _ = b.on_key(fn(k : view::Key) -> Bool { arc_parts::focus_in(b) && (k.mods == 0 && checks.step(k.code) is Some(_)) })
+        })
+      }
+      for c in columns {
+        let _ = head.box(fn(cell : view::View) -> Unit {
+          (width_of(c))(cell)
+          let numeric = numeric_of(c)
+          let _ = cell.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let state = fn() -> Int {
+            match cur_sort() {
+              Some(x) if x.key == c.key => if x.desc { -1 } else { 1 }
+              _ => 0
+            }
+          }
+          let _ = cell.says(view::Live::By(fn() -> Option[view::Said] {
+            Some(view::said(view::Role::ColumnHeader, label=c.label, value=match state() { 1 => "ascending" ; -1 => "descending" ; _ => "none" }))
+          }))
+          if numeric {
+            let _ = cell.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+          }
+          let face = fn(b : view::View, lit : () -> Bool) -> Unit {
+            let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).height(view::Live::Is(Some(36.0))).padding(view::Live::Is((10.0, 0.0, 10.0, 0.0))).radius(view::Live::Is(10.0))
+            .ground(view::Live::By(fn() -> Int64 { if lit() { arc_tokens::tokens(b).palette.surface_muted } else { 0L } }))
+            let _ = arc_parts::label_text(b, fn() -> String { c.label }, s.text_sm, fn() -> Int64 {
+              let p = arc_tokens::tokens(b).palette
+              if state() != 0 { p.foreground } else { p.text_muted }
+            }, weight=500)
+            if c.sortable {
+              let turn = springs_on(b, fn() -> Double { if state() == -1 { arc_parts::tau * 0.5 } else { 0.0 } }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+              let _ = b.box(fn(ic : view::View) -> Unit {
+                let _ = ic.size(14.0, 14.0).shrink(view::Live::Is(0.0)).alpha(view::Live::By(fn() -> Double { if state() != 0 { 1.0 } else if lit() { 0.45 } else { 0.0 } }))
+                let a = data_icon(ic, "arrow-up", 14.0, ink_fg(ic))
+                let _ = a.turn(view::Live::By(turn))
+              })
+            }
+          }
+          if c.sortable {
+            let b = headless::button(cell, fn() -> String {
+              "Sort by " + c.label + ", currently " + (match state() { 1 => "ascending" ; -1 => "descending" ; _ => "not sorted" })
+            }, fn(_b : view::View) -> Unit {
+              let next = match signals::untracked(cur_sort) {
+                Some(x) if x.key == c.key => ArcTableSort::{ key: c.key, desc: !x.desc }
+                _ => ArcTableSort::{ key: c.key, desc: false }
+              }
+              set_sort(Some(next))
+              said.set("Sorted by " + c.label + ", " + (if next.desc { "descending" } else { "ascending" }))
+            }, fn(b : view::View, hb : headless::Button) -> Unit {
+              let _ = b.margin(view::Live::Is((if numeric { 0.0 } else { -10.0 }, 0.0, 0.0, 0.0)))
+              face(b, fn() -> Bool { hb.hovered() })
+              arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 10.0 })
+            })
+            heads.add(b)
+            let _ = b.on_key(fn(k : view::Key) -> Bool { arc_parts::focus_in(b) && (k.mods == 0 && heads.step(k.code) is Some(_)) })
+          } else {
+            let _ = cell.box(fn(b : view::View) -> Unit {
+              let _ = b.margin(view::Live::Is((-10.0, 0.0, 0.0, 0.0)))
+              face(b, fn() -> Bool { false })
+            })
+          }
+        })
+      }
+    })
+    arc_parts::hairline(root)
+    // The rows.
+    let _ = root.box(fn(body : view::View) -> Unit {
+      let _ = body.fills_across(view::Live::Is(true))
+      body.show(fn() -> Bool { rows().length() == 0 }, fn(e : view::View) -> Unit {
+        let _ = e.fills_across(view::Live::Is(true)).padding(view::Live::Is((16.0, 28.0, 16.0, 28.0))).center()
+        let _ = arc_parts::body_text(e, fn() -> String { empty_message }, s.text_sm, ink_muted(e))
+      }, at_once=true)
+      body.each(fn() -> Array[(Int, ArcGridRow)] {
+        let rs = sorted.get()
+        let out : Array[(Int, ArcGridRow)] = []
+        for i in 0..<rs.length() {
+          out.push((i, rs[i]))
+        }
+        out
+      }, fn(x : (Int, ArcGridRow)) -> String { x.1.id }, fn(line : view::View, rsig : signals::Signal[(Int, ArcGridRow)]) -> Unit {
+        let id = rsig.untracked().1.id
+        let on = fn() -> Bool { sel_k.has(id) }
+        // Re-sorted: it glides from where it stood to its new place.
+        let glide = motion::NodeWay::new(0.0)
+        let was_y = ui::ref_new(0.0)
+        line.reacts(fn() -> Int { rsig.get().0 }, fn(_i : Int) -> Unit {
+          let (_, before, _, _) = line.placed_now()
+          was_y.v = before
+          let (_, after, _, _) = line.laid_place_now()
+          let m = arc_parts::tokens_now(line).motion
+          if !m.reduced && before != after {
+            glide.go_from(line, before - after + glide.target() * 0.0, 0.0, m.smooth)
+          }
+        }, at_start=false)
+        let hovered = signals::computed(fn(_p : Option[Bool]) -> Bool { line.pointed_in() })
+        let _ = line
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .fills_across(view::Live::Is(true))
+        .min_height(view::Live::Is(Some(52.0)))
+        .padding(view::Live::Is((if selectable { 0.0 } else { 24.0 }, 6.0, 22.0, 6.0)))
+        .offset(view::Live::By(fn() -> (Double, Double) { (0.0, glide.shown(line)) }))
+        .ground(view::Live::By(fn() -> Int64 {
+          let p = arc_tokens::tokens(line).palette
+          if on() { arc_tokens::mix(p.accent, 0.06, p.surface) } else if selectable && hovered.get() { arc_tokens::mix(p.foreground, 0.025, p.surface) } else { p.surface }
+        }))
+        .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Row, label=grid_value(rsig.get().1, if columns.length() > 0 { columns[0].key } else { "" }), selected=on())) }))
+        if selectable {
+          let _ = line.on_press(fn() -> Unit { toggle_row(id, (ui::mods_held() & ui::mod_shift_key) != 0) })
+          let _ = line.box(fn(c : view::View) -> Unit {
+            let _ = c.width(view::Live::Is(Some(table_check_w))).shrink(view::Live::Is(0.0)).center()
+            let b = table_check(c, fn() -> String { "Select " + grid_value(rsig.get().1, if columns.length() > 0 { columns[0].key } else { "" }) }, on, fn() -> Bool { false }, fn(_on : Bool) -> Unit {
+              toggle_row(id, (ui::mods_held() & ui::mod_shift_key) != 0)
+            })
+            checks.add(b)
+            let _ = b.on_key(fn(k : view::Key) -> Bool {
+              // (a node's keys are asked whatever has the focus: only while it is in here)
+              if !arc_parts::focus_in(b) {
+                return false
+              }
+              if k.code == ui::key_escape && k.mods == 0 && signals::untracked(sel).length() > 0 {
+                set_sel([])
+                said.set("Selection cleared")
+                true
+              } else {
+                k.mods == 0 && checks.step(k.code) is Some(_)
+              }
+            })
+          })
+        }
+        for c in columns {
+          let _ = line.box(fn(cell : view::View) -> Unit {
+            (width_of(c))(cell)
+            let _ = cell.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, 0.0, 12.0, 0.0)))
+            let _ = cell.says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Cell, label=c.label, value=grid_value(rsig.get().1, c.key))) }))
+            if numeric_of(c) {
+              let _ = cell.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+            }
+            match c.render {
+              Some(f) => cell.switch_by(fn() -> String { grid_value(rsig.get().1, c.key) }, fn(slot : view::View, v : String) -> Unit {
+                f(slot, signals::untracked(fn() -> ArcGridRow { rsig.get().1 }), v)
+              })
+              None => {
+                let _ = cell.box(fn(t : view::View) -> Unit {
+                  let _ = t.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                  let _ = arc_parts::body_text(t, fn() -> String { grid_value(rsig.get().1, c.key) }, s.text_sm, ink_fg(t))
+                })
+              }
+            }
+          })
+        }
+        // the rule under it
+        let _ = line.box(fn(rule : view::View) -> Unit {
+          let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(1.0))).points(view::Live::Is(false)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(rule).palette.border_subtle }))
+        })
+      })
+    })
+    // The count line.
+    let _ = root.box(fn(foot : view::View) -> Unit {
+      let _ = foot
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(10.0))
+      .fills_across(view::Live::Is(true))
+      .height(view::Live::Is(Some(48.0)))
+      .padding(view::Live::Is((16.0, 0.0, 10.0, 0.0)))
+      let _ = foot.box(fn(t : view::View) -> Unit {
+        let _ = t.grow(view::Live::Is(1.0))
+        let _ = morph_words(t, fn() -> String {
+          let n = rows().length()
+          let k = sel().length()
+          if k > 0 { k.to_string() + " of " + n.to_string() + " " + noun(n) + " selected" } else { n.to_string() + " " + noun(n) }
+        }, s.text_sm, ink_muted(t), weight=400)
+      })
+      foot.show(fn() -> Bool { sel().length() > 0 }, fn(b : view::View) -> Unit {
+        let p = arc_parts::presence(b, enter=fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy }, exit_ms=140.0)
+        let _ = b.alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(p()) }))
+        grid_text_button(b, "Clear", fn() -> Unit {
+          set_sel([])
+          said.set("Selection cleared")
+        })
+      }, leave=140.0)
+      let _ = foot.box(fn(st : view::View) -> Unit {
+        let _ = st.size(1.0, 1.0).points(view::Live::Is(false)).says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Status, label=said.get())) }))
+      })
+    })
+  })
+}
+
+/// A table checkbox: 18 points drawn in a 36 point target. Its node.
+fn table_check(parent : view::View, label : () -> String, on : () -> Bool, mixed : () -> Bool, turn : (Bool) -> Unit) -> view::View {
+  let out : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  let v = headless::toggle(parent, headless::ToggleKind::Checkbox, label, on, turn, fn(b : view::View, tg : headless::Toggle) -> Unit {
+    out.v = Some(b)
+    let _ = b.size(36.0, 36.0).center().shrink(view::Live::Is(0.0))
+    let drawn = springs_on(b, fn() -> Double { if tg.on() { 1.0 } else { 0.0 } }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+    let _ = b.box(fn(box : view::View) -> Unit {
+      let _ = box
+      .size(18.0, 18.0)
+      .center()
+      .points(view::Live::Is(false))
+      .radius(view::Live::Is(5.0))
+      .ground(view::Live::By(fn() -> Int64 {
+        let p = arc_tokens::tokens(box).palette
+        if tg.on() || tg.mixed() { p.foreground } else { p.surface }
+      }))
+      .edge(view::Live::By(fn() -> (Double, Int64) {
+        let p = arc_tokens::tokens(box).palette
+        if tg.on() || tg.mixed() { (0.0, 0L) } else { (1.5, if tg.hovered() { p.text_muted } else { p.border_strong }) }
+      }))
+      let _ = arc_parts::check_mark(box, 14.0, fn() -> Int64 { arc_tokens::tokens(box).palette.surface }, drawn)
+      box.show(fn() -> Bool { tg.mixed() && !tg.on() }, fn(d : view::View) -> Unit {
+        let _ = d.over(view::Live::Is(true)).size(8.0, 2.0).offset(view::Live::Is((5.0, 8.0))).radius(view::Live::Is(1.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(d).palette.surface }))
+      }, at_once=true)
+    })
+    arc_parts::focus_outline(b, fn() -> Bool { tg.focus_shown() }, fn() -> Double { 9.0 })
+  }, mixed=mixed)
+  match out.v {
+    Some(b) => b
+    None => v
+  }
+}
+
+/// `<SortableDataTable rows={rows} columns={cols} caption="Projects" selectable />`
+pub fn SortableDataTable(
+  parent : view::View,
+  rows~ : Array[ArcGridRow] = [],
+  rows_by? : () -> Array[ArcGridRow],
+  columns~ : Array[ArcTableColumn] = [],
+  into caption~ : view::Live[String] = .Is("Data table"),
+  caption_by? : () -> String,
+  empty_message~ : String = "No rows to show",
+  default_sort~ : Option[ArcTableSort] = None,
+  on_sort_change~ : (Option[ArcTableSort]) -> Unit = fn(_s : Option[ArcTableSort]) -> Unit { () },
+  selectable~ : Bool = false,
+  selected_keys? : Array[String],
+  selected_keys_by? : () -> Array[String],
+  default_selected_keys~ : Array[String] = [],
+  on_selection_change~ : (Array[String]) -> Unit = fn(_k : Array[String]) -> Unit { () },
+  item_one~ : String = "row",
+  item_other~ : String = "rows",
+  loc~ : String = "",
+) -> view::View {
+  let sk : Option[() -> Array[String]] = match selected_keys_by {
+    Some(f) => Some(f)
+    None =>
+    match selected_keys {
+      Some(x) => Some(fn() -> Array[String] { x })
+      None => None
+    }
+  }
+  sortable_data_table_node(
+    parent,
+    match rows_by {
+      Some(f) => f
+      None => fn() -> Array[ArcGridRow] { rows }
+    },
+    columns,
+    caption=arc_parts::live_getter(caption, caption_by),
+    empty_message~,
+    default_sort~,
+    on_sort_change~,
+    selectable~,
+    selected_keys?=sk,
+    default_selected_keys~,
+    on_selection_change~,
+    item_one~,
+    item_other~,
+    loc~,
+  )
+}
