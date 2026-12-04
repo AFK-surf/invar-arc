@@ -1,0 +1,853 @@
+// ShareAccess: a share panel for a document, board or project. Typed names and addresses become chips (people from
+// the directory show their portrait; an address that is not valid turns red, with an icon and a message under the
+// field); suggestions appear as you type (↓ ↑ move, Enter adds); Comma, Semicolon or Tab turn the text into a chip
+// (Space too once it holds an @), Backspace in an empty field marks the last chip then removes it, Escape clears the
+// text. Pick the invite role and send: the people slide into the list with a brief accent tint. Each person's role
+// changes from a compact menu (radio items, Remove access at its foot): a removed row folds away with an Undo bar.
+// General access switches between restricted and anyone with the link (the link's role menu slides in beside it),
+// and Copy link confirms in place without changing width. Every change is told (`on_members_change`,
+// `on_access_change`, `on_link_role_change`); `on_invite` is handed the people and role with a task to settle
+// (Sending meanwhile; a rejection keeps the chips and says so). Reduced motion applies everything at once.
+
+import "arc_actions"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+/// What a person may do.
+#derive(Eq)
+pub enum ArcShareRole {
+  Owner
+  Editor
+  Commenter
+  Viewer
+}
+
+/// How a role reads in its menu ("Can edit").
+pub fn ArcShareRole::label(self : ArcShareRole) -> String {
+  match self {
+    Owner => "Owner"
+    Editor => "Can edit"
+    Commenter => "Can comment"
+    Viewer => "Can view"
+  }
+}
+
+/// Who can open it without an invite.
+#derive(Eq)
+pub enum ArcGeneralAccess {
+  Restricted
+  Link
+}
+
+/// A person with access.
+#derive(Eq)
+pub struct ArcShareMember {
+  pub id : String
+  pub email : String
+  pub name : String
+  pub role : ArcShareRole
+  pub pending : Bool
+}
+
+/// A member `id` at `email` (named `name`) with `role`.
+pub fn ArcShareMember::new(id : String, email : String, role : ArcShareRole, name~ : String = "", pending~ : Bool = false) -> ArcShareMember {
+  ArcShareMember::{ id, email, name, role, pending }
+}
+
+/// Someone the field can suggest.
+#derive(Eq)
+pub struct ArcShareContact {
+  pub email : String
+  pub name : String
+}
+
+/// A contact at `email` named `name`.
+pub fn ArcShareContact::new(email : String, name~ : String = "") -> ArcShareContact {
+  ArcShareContact::{ email, name }
+}
+
+fn shown_name(name : String, email : String) -> String {
+  if name == "" { email } else { name }
+}
+
+/// Whether `s` looks like an email address: a name, one at sign, a domain with a dot, no spaces.
+pub fn valid_email(s : String) -> Bool {
+  let mut at = -1
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 32 || c == 44 || c == 59 {
+      return false
+    }
+    if c == 64 {
+      if at >= 0 {
+        return false
+      }
+      at = i
+    }
+  }
+  if at <= 0 || at >= s.length() - 1 {
+    return false
+  }
+  let mut dot = -1
+  for i in (at + 1)..<s.length() {
+    if s.code_unit_at(i) == 46 {
+      dot = i
+    }
+  }
+  dot > at + 1 && dot < s.length() - 1
+}
+
+/// Whether `c` matches what was typed: the start of any part of its name, or of its address.
+fn contact_matches(c : ArcShareContact, q : String) -> Bool {
+  let q = lower_ascii(trim_spaces(q))
+  if q == "" {
+    return false
+  }
+  let starts = fn(s : String) -> Bool { s.length() >= q.length() && s.view(0, q.length()).to_string() == q }
+  if starts(lower_ascii(c.email)) {
+    return true
+  }
+  let n = lower_ascii(c.name)
+  let mut from = 0
+  for i in 0..<(n.length() + 1) {
+    if i == n.length() || n.code_unit_at(i) == 32 {
+      if i > from && starts(n.view(from, i).to_string()) {
+        return true
+      }
+      from = i + 1
+    }
+  }
+  false
+}
+
+/// A chip in the invite field.
+#derive(Eq)
+struct Chip {
+  email : String
+  name : String
+  valid : Bool
+}
+
+let menu_roles : Array[ArcShareRole] = [Editor, Commenter, Viewer]
+
+/// A share panel in `parent`.
+pub fn share_access_node(
+  parent : view::View,
+  title~ : String = "Q3 launch plan",
+  members_by? : () -> Array[ArcShareMember],
+  default_members~ : Array[ArcShareMember] = [],
+  on_members_change~ : (Array[ArcShareMember]) -> Unit = fn(_m : Array[ArcShareMember]) -> Unit { () },
+  access_by? : () -> ArcGeneralAccess,
+  default_access~ : ArcGeneralAccess = Restricted,
+  on_access_change~ : (ArcGeneralAccess) -> Unit = fn(_a : ArcGeneralAccess) -> Unit { () },
+  link_role_by? : () -> ArcShareRole,
+  default_link_role~ : ArcShareRole = Viewer,
+  on_link_role_change~ : (ArcShareRole) -> Unit = fn(_r : ArcShareRole) -> Unit { () },
+  directory~ : Array[ArcShareContact] = [],
+  link~ : String = "",
+  self_id~ : String = "",
+  default_invite_role~ : ArcShareRole = Editor,
+  on_invite? : (Array[ArcShareContact], ArcShareRole, arc_actions::ArcTask) -> Unit,
+  on_copy_link~ : (String) -> Unit = fn(_l : String) -> Unit { () },
+  on_done? : () -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  let (members, set_members) = owned_state(members_by, default_members, on_members_change)
+  let (access, set_access) = owned_state(access_by, default_access, on_access_change)
+  let (link_role, set_link_role) = owned_state(link_role_by, default_link_role, on_link_role_change)
+  let chips : signals::Signal[Array[Chip]] = signals::signal([])
+  let text = signals::signal("")
+  let field = ui::Field::new()
+  let highlight = signals::signal(0)
+  let marked = signals::signal(false)
+  let invite_role = signals::signal(default_invite_role)
+  let sending = signals::signal(false)
+  let send_error = signals::signal("")
+  let fresh : signals::Signal[Array[String]] = signals::signal([])
+  let removed : signals::Signal[Option[(Int, ArcShareMember)]] = signals::signal(None)
+  let epoch = ui::ref_new(0)
+  let suggestions = fn() -> Array[ArcShareContact] {
+    let q = text.get()
+    let have = members()
+    let cs = chips.get()
+    let out : Array[ArcShareContact] = []
+    for c in directory {
+      let taken = any_of(have, fn(m : ArcShareMember) -> Bool { lower_ascii(m.email) == lower_ascii(c.email) }) ||
+      any_of(cs, fn(ch : Chip) -> Bool { lower_ascii(ch.email) == lower_ascii(c.email) })
+      if !taken && contact_matches(c, q) && out.length() < 5 {
+        out.push(c)
+      }
+    }
+    out
+  }
+  let add_chip = fn(raw : String) -> Unit {
+    let s = trim_spaces(raw)
+    if s == "" {
+      return
+    }
+    // A directory name typed exactly resolves to that person.
+    let mut chip = Chip::{ email: s, name: "", valid: valid_email(s) }
+    // A member's name typed exactly is that member (already with access, refused below).
+    for m in signals::untracked(members) {
+      if m.name != "" && lower_ascii(m.name) == lower_ascii(s) {
+        chip = Chip::{ email: m.email, name: m.name, valid: true }
+      }
+    }
+    for c in directory {
+      if lower_ascii(c.name) == lower_ascii(s) || lower_ascii(c.email) == lower_ascii(s) {
+        chip = Chip::{ email: c.email, name: c.name, valid: true }
+      }
+    }
+    let cs = chips.untracked()
+    // Someone who already has access is not invited again: the field says so instead.
+    let has_access = any_of(signals::untracked(members), fn(m : ArcShareMember) -> Bool { lower_ascii(m.email) == lower_ascii(chip.email) })
+    if has_access {
+      text.set("")
+      field.set("")
+      highlight.set(0)
+      marked.set(false)
+      send_error.set("\{shown_name(chip.name, chip.email)} already has access")
+      return
+    }
+    if !any_of(cs, fn(ch : Chip) -> Bool { lower_ascii(ch.email) == lower_ascii(chip.email) }) {
+      let next = cs.copy()
+      next.push(chip)
+      chips.set(next)
+    }
+    text.set("")
+    field.set("")
+    highlight.set(0)
+    marked.set(false)
+    send_error.set("")
+  }
+  let add_contact = fn(c : ArcShareContact) -> Unit { add_chip(c.email) }
+  let remove_chip = fn(email : String) -> Unit {
+    chips.set(keep(chips.untracked(), fn(ch : Chip) -> Bool { ch.email != email }))
+  }
+  let invalid = fn() -> Array[Chip] { keep(chips.get(), fn(ch : Chip) -> Bool { !ch.valid }) }
+  let invite = fn() -> Unit {
+    let cs = chips.untracked()
+    if cs.length() == 0 || sending.untracked() || signals::untracked(invalid).length() > 0 {
+      return
+    }
+    let people : Array[ArcShareContact] = map_to(cs, fn(ch : Chip) -> ArcShareContact { ArcShareContact::{ email: ch.email, name: ch.name } })
+    let role = invite_role.untracked()
+    let join = fn() -> Unit {
+      let next = signals::untracked(members).copy()
+      let ids : Array[String] = []
+      for p in people {
+        next.push(ArcShareMember::{ id: "invite:" + p.email, email: p.email, name: p.name, role, pending: true })
+        ids.push("invite:" + p.email)
+      }
+      set_members(next)
+      fresh.set(ids)
+      chips.set([])
+      sending.set(false)
+    }
+    match on_invite {
+      None => join()
+      Some(f) => {
+        sending.set(true)
+        send_error.set("")
+        f(people, role, arc_actions::task_for(epoch, fn(ok : Bool) -> Unit {
+          if ok {
+            join()
+          } else {
+            sending.set(false)
+            send_error.set("Couldn’t send the invites. Try again.")
+          }
+        }))
+      }
+    }
+  }
+  parent.box(loc=loc, fn(panel : view::View) -> Unit {
+    let pal = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(panel).palette }
+    let sc = now_tokens(panel).scale
+    let _ = panel
+    .fills_across(view::Live::Is(true))
+    .max_width(view::Live::Is(Some(440.0)))
+    // 14 pt at the foot: the footer's 32 pt pills sit 2 pt inside their 36 pt hit areas, so they are 16 pt from
+    // both edges, and the panel's corner is concentric with theirs (16 + 16).
+    .padding(view::Live::Is((16.0, 16.0, 16.0, 14.0)))
+    .gap(view::Live::Is(14.0))
+    .radius(view::Live::Is(32.0))
+    .ground(view::Live::By(fn() -> Int64 { pal().surface_raised }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal().border) }))
+    .says(view::Live::Is(Some(view::said(view::Role::Region, label="Share “\{title}”"))))
+    // Heading and count.
+    let _ = panel.box(fn(head : view::View) -> Unit {
+      let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+      let h = label_text(head, fn() -> String { "Share “\{title}”" }, sc.text_field, fn() -> Int64 { pal().foreground }, weight=500)
+      let _ = h.shrink(view::Live::Is(1.0)).grow(view::Live::Is(1.0)).cut()
+      let count = fn() -> String {
+        let n = members().length()
+        if n == 1 { "1 person" } else { "\{n} people" }
+      }
+      let _ = head.box(fn(c : view::View) -> Unit {
+        let fresh_k = arc_actions::arrives(c, count, ms=200.0)
+        let _ = c
+        .words(view::Live::By(count), look=arc_actions::label_look(sc.text_sm, weight=400))
+        .ink(view::Live::By(fn() -> Int64 { pal().text_muted }))
+        .shrink(view::Live::Is(0.0))
+        .alpha(view::Live::By(fresh_k))
+        .offset(view::Live::By(fn() -> (Double, Double) { (0.0, 4.0 * (1.0 - fresh_k())) }))
+      })
+    })
+    // The invite field, its role and the Invite button.
+    let _ = panel.box(fn(inv : view::View) -> Unit {
+      let _ = inv.gap(view::Live::Is(8.0)).fills_across(view::Live::Is(true))
+      let _ = inv.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::Start))).fills_across(view::Live::Is(true))
+        let (fbox, _ed) = arc_field(
+          row,
+          field,
+          label="Add people by name or email",
+          placeholder="Add people by name or email",
+          invalid=fn() -> Bool { invalid().length() > 0 },
+          edited=fn(s : String) -> Unit {
+            let n = s.length()
+            if n > 0 {
+              let last = s.code_unit_at(n - 1)
+              let has_at = has_byte(s.view(0, n - 1).to_string(), 64)
+              if last == 44 || last == 59 || (last == 32 && has_at) {
+                add_chip(s.view(0, n - 1).to_string())
+                return
+              }
+            }
+            text.set(s)
+            highlight.set(0)
+            marked.set(false)
+          },
+          submitted=fn(s : String) -> Unit {
+            let sg = signals::untracked(suggestions)
+            if sg.length() > 0 && trim_spaces(s) != "" {
+              add_contact(sg[clampd(highlight.untracked().to_double(), 0.0, (sg.length() - 1).to_double()).to_int()])
+            } else if trim_spaces(s) != "" {
+              add_chip(s)
+            } else {
+              invite()
+            }
+          },
+          lead=fn(b : view::View) -> Unit {
+            b.each(
+              fn() -> Array[Chip] { chips.get() },
+              fn(ch : Chip) -> String { ch.email },
+              fn(cell : view::View, sig : signals::Signal[Chip]) -> Unit {
+                let ch = sig.untracked()
+                chip_view(cell, ch, fn() -> Bool {
+                  let cs = chips.get()
+                  marked.get() && cs.length() > 0 && cs[cs.length() - 1].email == ch.email
+                }, fn() -> Unit { remove_chip(ch.email) })
+              },
+            )
+          },
+          wraps=true,
+        )
+        let _ = fbox.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        // Keys the editor leaves: suggestions, Backspace on an empty field, Escape, Tab to a chip.
+        let _ = fbox.on_key_first(fn(k : view::Key) -> Bool {
+          let sg = signals::untracked(suggestions)
+          if k.code == ui::key_code_down && sg.length() > 0 {
+            highlight.set((highlight.untracked() + 1) % sg.length())
+            true
+          } else if k.code == ui::key_code_up && sg.length() > 0 {
+            highlight.set((highlight.untracked() + sg.length() - 1) % sg.length())
+            true
+          } else if k.code == ui::key_code_backspace && text.untracked() == "" && chips.untracked().length() > 0 {
+            if marked.untracked() {
+              let cs = chips.untracked()
+              remove_chip(cs[cs.length() - 1].email)
+              marked.set(false)
+            } else {
+              marked.set(true)
+            }
+            true
+          } else if k.code == ui::key_escape && text.untracked() != "" {
+            text.set("")
+            field.set("")
+            true
+          } else if k.code == ui::key_tab && k.mods == 0 && trim_spaces(text.untracked()) != "" {
+            add_chip(text.untracked())
+            true
+          } else {
+            false
+          }
+        })
+        let _ = role_menu(row, fn() -> String { "Role for new invites" }, fn() -> ArcShareRole { invite_role.get() }, fn(r : ArcShareRole) -> Unit {
+          invite_role.set(r)
+        }, None, height=40.0)
+      })
+      // Suggestions under the field.
+      let _ = inv.show(fn() -> Bool { suggestions().length() > 0 }, fn(list : view::View) -> Unit {
+        let came = arc_actions::fades_in(list, ms=140.0)
+        let shown = fn() -> Double { came() * (1.0 - clamp01(list.going())) }
+        let _ = list
+        .fills_across(view::Live::Is(true))
+        .padding(view::Live::Is((4.0, 4.0, 4.0, 4.0)))
+        .radius(view::Live::Is(16.0))
+        .ground(view::Live::By(fn() -> Int64 { pal().surface }))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal().border) }))
+        .alpha(view::Live::By(shown))
+        .says(view::Live::Is(Some(view::said(view::Role::Listbox, label="Suggestions"))))
+        list.each(
+          fn() -> Array[ArcShareContact] { suggestions() },
+          fn(c : ArcShareContact) -> String { c.email },
+          fn(rowv : view::View, sig : signals::Signal[ArcShareContact]) -> Unit {
+            let c = sig.untracked()
+            let at = fn() -> Bool {
+              let sg = suggestions()
+              let i = highlight.get()
+              i < sg.length() && sg[i].email == c.email
+            }
+            let _ = rowv
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(10.0))
+            .fills_across(view::Live::Is(true))
+            .height(view::Live::Is(Some(44.0)))
+            .padding(view::Live::Is((8.0, 0.0, 8.0, 0.0)))
+            .radius(view::Live::Is(12.0))
+            .presses(view::Live::Is(true))
+            .on_press(fn() -> Unit { add_contact(c) })
+            .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Option, label=shown_name(c.name, c.email), selected=at())) }))
+            .ground(view::Live::By(fn() -> Int64 { if at() || rowv.pointed() { pal().surface_muted } else { 0L } }))
+            avatar(rowv, shown_name(c.name, c.email), 28.0)
+            let _ = rowv.box(fn(names : view::View) -> Unit {
+              let _ = names.gap(view::Live::Is(0.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let a = label_text(names, fn() -> String { shown_name(c.name, c.email) }, sc.text_sm, fn() -> Int64 { pal().foreground })
+              let _ = a.shrink(view::Live::Is(1.0)).cut()
+              if c.name != "" {
+                let b = label_text(names, fn() -> String { c.email }, sc.text_xs, fn() -> Int64 { pal().text_muted }, weight=400)
+                let _ = b.shrink(view::Live::Is(1.0)).cut()
+              }
+            })
+          },
+        )
+      }, leave=100.0)
+      // The error line, opening on a height spring.
+      let msg = fn() -> String {
+        let bad = invalid()
+        if bad.length() == 1 {
+          "\{bad[0].email} isn’t a valid email address"
+        } else if bad.length() > 1 {
+          "\{bad.length()} addresses aren’t valid"
+        } else {
+          send_error.get()
+        }
+      }
+      let err_k = follows(inv, fn() -> Bool { msg() != "" }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.smooth })
+      let _ = opening(inv, err_k, gap=8.0, fn(e : view::View) -> Unit {
+        let _ = e.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .says(view::Live::By(fn() -> Option[view::Said] { if msg() == "" { None } else { Some(view::said(view::Role::Status, label=msg())) } }))
+        let _ = arc_icon(e, "alert-circle", 14.0, fn() -> Int64 { pal().danger })
+        let _ = label_text(e, msg, sc.text_xs, fn() -> Int64 { pal().danger }, weight=500)
+      })
+      // The send row, shown while there are chips.
+      let send_k = follows(inv, fn() -> Bool { chips.get().length() > 0 }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.smooth })
+      let _ = opening(inv, send_k, gap=8.0, fn(sr : view::View) -> Unit {
+        let _ = sr.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).fills_across(view::Live::Is(true))
+        let n = fn() -> String {
+          let k = chips.get().length()
+          if k == 1 { "1 person will be invited" } else { "\{k} people will be invited" }
+        }
+        let l = label_text(sr, n, sc.text_xs, fn() -> Int64 { pal().text_secondary }, weight=400)
+        let _ = l.grow(view::Live::Is(1.0))
+        let _ = arc_actions::button_node(sr, fn() -> String { "Invite" }, invite, size=arc_actions::ArcButtonSize::Sm, loading=fn() -> Bool { sending.get() }, disabled=fn() -> Bool { invalid().length() > 0 })
+      })
+    })
+    hairline(panel)
+    // People with access.
+    let _ = panel.box(fn(list : view::View) -> Unit {
+      let _ = list.gap(view::Live::Is(2.0)).fills_across(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Group, label="People with access"))))
+      let _ = label_text(list, fn() -> String { "People with access" }, sc.text_xs, fn() -> Int64 { pal().text_muted }, weight=600)
+      list.each(
+        fn() -> Array[ArcShareMember] { members() },
+        fn(m : ArcShareMember) -> String { m.id },
+        fn(rowv : view::View, sig : signals::Signal[ArcShareMember]) -> Unit {
+          let m0 = sig.untracked()
+          let is_new = signals::untracked(fn() -> Bool { any_of(fresh.get(), fn(x : String) -> Bool { x == m0.id }) })
+          let tint = if is_new { arc_actions::fades_in(rowv, ms=1000.0) } else { fn() -> Double { 1.0 } }
+          let _ = rowv
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(10.0))
+          .fills_across(view::Live::Is(true))
+          // A removed row folds its height away and fades as it leaves (the rows below slide up).
+          .height(view::Live::By(fn() -> Option[Double] { Some(52.0 * (1.0 - clamp01(rowv.going()))) }))
+          .clips(view::Live::By(fn() -> Bool { rowv.going() > 0.0 }))
+          .alpha(view::Live::By(fn() -> Double { 1.0 - clamp01(rowv.going()) }))
+          .padding(view::Live::Is((8.0, 0.0, 4.0, 0.0)))
+          .radius(view::Live::Is(12.0))
+          .ground(view::Live::By(fn() -> Int64 { fade_ink(pal().accent_subtle, 1.0 - tint()) }))
+          let m = fn() -> ArcShareMember { sig.get() }
+          avatar(rowv, shown_name(m0.name, m0.email), 28.0)
+          let _ = rowv.box(fn(names : view::View) -> Unit {
+            let _ = names.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            let top = fn() -> String {
+              let mm = m()
+              let you = if mm.id == self_id { " (you)" } else { "" }
+              shown_name(mm.name, mm.email) + you
+            }
+            let a = label_text(names, top, sc.text_sm, fn() -> Int64 { pal().foreground })
+            let _ = a.shrink(view::Live::Is(1.0)).cut()
+            let sub = fn() -> String {
+              let mm = m()
+              if mm.pending { "Invite sent · " + mm.email } else if mm.name != "" { mm.email } else { "" }
+            }
+            let _ = names.show(fn() -> Bool { sub() != "" }, fn(s : view::View) -> Unit {
+              let b = label_text(s, sub, sc.text_xs, fn() -> Int64 { pal().text_muted }, weight=400)
+              let _ = b.shrink(view::Live::Is(1.0)).cut()
+            })
+          })
+          if m0.role == Owner {
+            let _ = label_text(rowv, fn() -> String { "Owner" }, sc.text_sm, fn() -> Int64 { pal().text_muted }, weight=400)
+            let _ = rowv.padding(view::Live::Is((8.0, 0.0, 12.0, 0.0)))
+          } else {
+            let _ = role_menu(
+              rowv,
+              fn() -> String {
+                let mm = m()
+                "Role for \{shown_name(mm.name, mm.email)}: \{mm.role.label()}"
+              },
+              fn() -> ArcShareRole { m().role },
+              fn(r : ArcShareRole) -> Unit {
+                let all = signals::untracked(members)
+                set_members(map_to(all, fn(x : ArcShareMember) -> ArcShareMember { if x.id == m0.id { { ..x, role: r } } else { x } }))
+              },
+              Some(fn() -> Unit {
+                let all = signals::untracked(members)
+                let mut at = 0
+                for i in 0..<all.length() {
+                  if all[i].id == m0.id {
+                    at = i
+                  }
+                }
+                removed.set(Some((at, signals::untracked(m))))
+                set_members(keep(all, fn(x : ArcShareMember) -> Bool { x.id != m0.id }))
+              }),
+            )
+          }
+        },
+        leave=220.0,
+      )
+      // The undo bar after a removal.
+      let _ = list.show(fn() -> Bool { removed.get() is Some(_) }, fn(bar : view::View) -> Unit {
+        let came = arc_actions::fades_in(bar, ms=200.0)
+        let shown = fn() -> Double { came() * (1.0 - clamp01(bar.going())) }
+        let _ = bar
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(8.0))
+        .fills_across(view::Live::Is(true))
+        .padding(view::Live::Is((12.0, 4.0, 4.0, 4.0)))
+        .radius(view::Live::Is(12.0))
+        .ground(view::Live::By(fn() -> Int64 { pal().surface_muted }))
+        .alpha(view::Live::By(shown))
+        .offset(view::Live::By(fn() -> (Double, Double) { (0.0, 6.0 * (1.0 - shown())) }))
+        let what = fn() -> String {
+          match removed.get() {
+            Some((_, mm)) => "Removed \{shown_name(mm.name, mm.email)}"
+            None => ""
+          }
+        }
+        let l = label_text(bar, what, sc.text_sm, fn() -> Int64 { pal().foreground }, weight=400)
+        let _ = l.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).cut()
+        let _ = arc_actions::button_node(bar, fn() -> String { "Undo" }, fn() -> Unit {
+          match removed.untracked() {
+            Some((at, mm)) => {
+              set_members(inserted(signals::untracked(members), at, mm))
+              removed.set(None)
+            }
+            None => ()
+          }
+        }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Ghost }, size=arc_actions::ArcButtonSize::Sm)
+      }, leave=160.0)
+    })
+    hairline(panel)
+    // General access.
+    let _ = panel.box(fn(ga : view::View) -> Unit {
+      let _ = ga.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0)).fills_across(view::Live::Is(true))
+      let open_link = fn() -> Bool { access() == Link }
+      let turn = follows(ga, open_link, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+      let _ = ga.box(fn(disc : view::View) -> Unit {
+        let _ = disc.center().size(32.0, 32.0).shrink(view::Live::Is(0.0)).radius(view::Live::Is(16.0)).points(view::Live::Is(false))
+        .ground(view::Live::By(fn() -> Int64 { if open_link() { pal().accent_subtle } else { pal().surface_muted } }))
+        let _ = disc.switch_by(fn() -> Bool { open_link() }, fn(slot : view::View, on : Bool) -> Unit {
+          let ic = arc_icon(slot, if on { "globe" } else { "lock" }, 16.0, fn() -> Int64 { if on { pal().accent_strong } else { pal().text_secondary } })
+          let _ = ic.turn(view::Live::By(fn() -> Double { if on { (1.0 - turn()) * -0.6 } else { turn() * 0.6 } }))
+        })
+      })
+      let _ = ga.box(fn(texts : view::View) -> Unit {
+        let _ = texts.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(0.0))
+        let _ = access_menu(texts, access, set_access)
+        let desc = fn() -> String {
+          if open_link() { "Anyone on the internet with the link" } else { "Only people with access can open" }
+        }
+        let _ = texts.box(fn(d : view::View) -> Unit {
+          let k = arc_actions::arrives(d, desc, ms=200.0)
+          let _ = d
+          .words(view::Live::By(desc), look=arc_actions::label_look(sc.text_xs, weight=400))
+          .ink(view::Live::By(fn() -> Int64 { pal().text_muted }))
+          .alpha(view::Live::By(k))
+          .padding(view::Live::Is((8.0, 0.0, 0.0, 0.0)))
+        })
+      })
+      let _ = ga.show(open_link, fn(slot : view::View) -> Unit {
+        let came = arc_actions::fades_in(slot, ms=180.0)
+        let k = fn() -> Double { came() * (1.0 - clamp01(slot.going())) }
+        let _ = slot.alpha(view::Live::By(k)).offset(view::Live::By(fn() -> (Double, Double) { (12.0 * (1.0 - k()), 0.0) }))
+        let _ = role_menu(slot, fn() -> String { "Link role: \{link_role().label()}" }, link_role, set_link_role, None)
+      }, leave=120.0)
+    })
+    // Copy link and Done.
+    let _ = panel.box(fn(foot : view::View) -> Unit {
+      let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).fills_across(view::Live::Is(true))
+      let _ = arc_actions::copy_button_node(foot, fn() -> String { link }, label=fn() -> String { "Copy link" }, on_copied=fn() -> Unit { on_copy_link(link) })
+      let _ = foot.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+      match on_done {
+        Some(f) => { let _ = arc_actions::button_node(foot, fn() -> String { "Done" }, f, size=arc_actions::ArcButtonSize::Sm) }
+        None => ()
+      }
+    })
+  })
+}
+
+/// A chip: portrait (or a warning icon where the address is not valid), name or address, and a remove button.
+fn chip_view(cell : view::View, ch : Chip, marked : () -> Bool, on_remove : () -> Unit) -> Unit {
+  let pop = presence(cell, enter=fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy }, exit_ms=100.0)
+  let pal = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(cell).palette }
+  let _ = cell
+  .row(view::Live::Is(true))
+  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+  .gap(view::Live::Is(4.0))
+  .height(view::Live::Is(Some(28.0)))
+  .padding(view::Live::Is((3.0, 0.0, 0.0, 0.0)))
+  .radius(view::Live::Is(14.0))
+  .shrink(view::Live::Is(1.0))
+  .min_width(view::Live::Is(Some(0.0)))
+  .max_width(view::Live::Is(Some(220.0)))
+  .ground(view::Live::By(fn() -> Int64 {
+    let p = pal()
+    if !ch.valid { ui::blend(p.surface, p.danger, 0.12) } else if marked() { p.accent_subtle } else { p.surface_muted }
+  }))
+  .edge(view::Live::By(fn() -> (Double, Int64) {
+    let p = pal()
+    if !ch.valid { (1.0, p.danger) } else if marked() { (1.0, p.accent) } else { (0.0, 0L) }
+  }))
+  .scale(view::Live::By(fn() -> Double { 0.8 + 0.2 * clamp01(pop()) }))
+  .alpha(view::Live::By(fn() -> Double { clamp01(pop()) }))
+  if ch.valid {
+    avatar(cell, shown_name(ch.name, ch.email), 22.0)
+  } else {
+    let _ = cell.box(fn(w : view::View) -> Unit {
+      let _ = w.center().size(22.0, 22.0).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+      let _ = arc_icon(w, "alert-circle", 14.0, fn() -> Int64 { pal().danger })
+    })
+  }
+  let l = label_text(cell, fn() -> String { shown_name(ch.name, ch.email) }, now_tokens(cell).scale.text_xs, fn() -> Int64 {
+    if ch.valid { pal().foreground } else { pal().danger }
+  })
+  let _ = l.shrink(view::Live::Is(1.0)).cut()
+  let _ = headless::button(cell, fn() -> String { "Remove \{shown_name(ch.name, ch.email)}" }, fn(_b : view::View) -> Unit { on_remove() }, fn(b : view::View, hb : headless::Button) -> Unit {
+    // Its 28 pt chip is the whole hit area's height: a 36 pt wide target, the glyph drawn small inside.
+    let _ = b.center().width(view::Live::Is(Some(36.0))).height(view::Live::Is(Some(36.0))).margin(view::Live::Is((-6.0, -4.0, -4.0, -4.0))).shrink(view::Live::Is(0.0))
+    let _ = arc_icon(b, "close", 12.0, fn() -> Int64 { if hb.hovered() { pal().foreground } else { pal().text_muted } })
+    arc_actions::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 14.0 }, inset=true)
+  })
+}
+
+/// A compact role menu: a quiet trigger showing `current`'s label whose width follows it on the morph spring, opening
+/// radio items for each role (and Remove access, where `on_remove` is given). `name` names the trigger.
+fn role_menu(
+  parent : view::View,
+  name : () -> String,
+  current : () -> ArcShareRole,
+  set : (ArcShareRole) -> Unit,
+  on_remove : Option[() -> Unit],
+  height~ : Double = 36.0,
+) -> view::View {
+  let open = signals::signal(false)
+  let pop = headless::Popover::new(fn() -> Bool { open.get() }, fn(o : Bool) -> Unit { open.set(o) })
+  parent.box(fn(wrap : view::View) -> Unit {
+    let _ = wrap.shrink(view::Live::Is(0.0))
+    let sc = now_tokens(wrap).scale
+    let pal = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(wrap).palette }
+    let _ = pop.trigger(wrap, name, fn(v : view::View, d : headless::Disclosure) -> Unit {
+      let w = springs(v, fn() -> Double { tw(current().label(), sc.text_sm) + 12.0 + 6.0 + 14.0 + 10.0 }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.morph })
+      let _ = v
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(6.0))
+      .padding(view::Live::Is((12.0, 0.0, 10.0, 0.0)))
+      .height(view::Live::Is(Some(height)))
+      .width(view::Live::By(fn() -> Option[Double] { Some(dmax(w(), 36.0)) }))
+      .shrink(view::Live::Is(0.0))
+      .clips(view::Live::Is(false))
+      .radius(view::Live::Is(10.0))
+      .ground(view::Live::By(fn() -> Int64 { if d.hovered() || d.open() { pal().surface_muted } else { 0L } }))
+      let _ = v.box(fn(t : view::View) -> Unit {
+        let k = arc_actions::arrives(t, fn() -> String { current().label() }, ms=180.0)
+        let _ = t
+        .words(view::Live::By(fn() -> String { current().label() }), look=arc_actions::label_look(sc.text_sm, weight=500))
+        .ink(view::Live::By(fn() -> Int64 { pal().text_secondary }))
+        .shrink(view::Live::Is(0.0))
+        .grow(view::Live::Is(1.0))
+        .alpha(view::Live::By(k))
+        .offset(view::Live::By(fn() -> (Double, Double) { (0.0, 5.0 * (1.0 - k())) }))
+      })
+      let turn = follows(v, fn() -> Bool { d.open() }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+      let _ = chevron(v, 14.0, fn() -> Int64 { pal().text_muted }, fn() -> Double { turn() * tau * 0.5 })
+      arc_actions::focus_outline(v, fn() -> Bool { d.focus_shown() }, fn() -> Double { 10.0 }, inset=true)
+    })
+    pop.layer(top_host(wrap), name, fn(panel : view::View, opener : Option[view::View]) -> Unit {
+      carry_tokens(panel, wrap)
+      let p = presence(panel, enter=fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy }, exit_ms=120.0)
+      let _ = panel.float_beside(opener, side=view::Side::Bottom, along=view::Along::End, offset=4.0, padding=10.0)
+      floating_surface(panel, fn() -> Double { 16.0 })
+      let _ = panel
+      .width(view::Live::Is(Some(200.0)))
+      .padding(view::Live::Is((4.0, 4.0, 4.0, 4.0)))
+      // Opaque from its first frame (menus open over words): it grows from 0.96 instead of fading.
+      .scale(view::Live::By(fn() -> Double { 0.96 + 0.04 * clamp01(p()) }))
+      let _ = headless::menu(panel, fn(mbox : view::View, m : headless::Menu) -> Unit {
+        let _ = mbox.gap(view::Live::Is(2.0)).fills_across(view::Live::Is(true))
+        for r in menu_roles {
+          let role = r
+          let _ = m.radio_item(mbox, fn() -> String { role.label() }, fn() -> Bool { current() == role }, fn(_v : view::View) -> Unit {
+            set(role)
+            pop.close()
+          }, fn(row : view::View, mi : headless::MenuItem) -> Unit {
+            menu_row_look(row, mi, role.label(), false)
+          })
+        }
+        match on_remove {
+          Some(f) => {
+            hairline(mbox)
+            let _ = m.item(mbox, fn() -> String { "Remove access" }, fn(_v : view::View) -> Unit {
+              pop.close()
+              f()
+            }, fn(row : view::View, mi : headless::MenuItem) -> Unit { menu_row_look(row, mi, "Remove access", true) })
+          }
+          None => ()
+        }
+      }, label=name)
+    }, leave=120.0)
+  })
+}
+
+/// A menu row: 36 pt, a check where it is chosen, quiet fill under the pointer or the keyboard's focus.
+fn menu_row_look(row : view::View, mi : headless::MenuItem, text : String, danger : Bool) -> Unit {
+  let pal = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(row).palette }
+  let _ = row
+  .row(view::Live::Is(true))
+  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+  .gap(view::Live::Is(8.0))
+  .fills_across(view::Live::Is(true))
+  .height(view::Live::Is(Some(36.0)))
+  .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
+  .radius(view::Live::Is(12.0))
+  .ground(view::Live::By(fn() -> Int64 { if mi.hovered() || mi.focused() { pal().surface_muted } else { 0L } }))
+  let l = label_text(row, fn() -> String { text }, now_tokens(row).scale.text_sm, fn() -> Int64 { if danger { pal().danger } else { pal().foreground } })
+  let _ = l.grow(view::Live::Is(1.0))
+  let _ = row.show(fn() -> Bool { mi.checked() }, fn(c : view::View) -> Unit {
+    let _ = arc_icon(c, "check", 14.0, fn() -> Int64 { pal().accent_strong })
+  })
+}
+
+/// The general access menu: Restricted or Anyone with the link.
+fn access_menu(parent : view::View, access : () -> ArcGeneralAccess, set : (ArcGeneralAccess) -> Unit) -> view::View {
+  let open = signals::signal(false)
+  let pop = headless::Popover::new(fn() -> Bool { open.get() }, fn(o : Bool) -> Unit { open.set(o) })
+  let word = fn(a : ArcGeneralAccess) -> String {
+    match a {
+      Restricted => "Restricted"
+      Link => "Anyone with the link"
+    }
+  }
+  parent.box(fn(wrap : view::View) -> Unit {
+    let pal = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(wrap).palette }
+    let sc = now_tokens(wrap).scale
+    let _ = wrap.row(view::Live::Is(true))
+    let _ = pop.trigger(wrap, fn() -> String { "General access: \{word(access())}" }, fn(v : view::View, d : headless::Disclosure) -> Unit {
+      let _ = v
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(4.0))
+      .height(view::Live::Is(Some(36.0)))
+      .padding(view::Live::Is((8.0, 0.0, 6.0, 0.0)))
+      .margin(view::Live::Is((-8.0, -6.0, 0.0, -6.0)))
+      .radius(view::Live::Is(10.0))
+      .shrink(view::Live::Is(0.0))
+      .ground(view::Live::By(fn() -> Int64 { if d.hovered() || d.open() { pal().surface_muted } else { 0L } }))
+      let _ = label_text(v, fn() -> String { word(access()) }, sc.text_sm, fn() -> Int64 { pal().foreground }, weight=600)
+      let _ = chevron(v, 14.0, fn() -> Int64 { pal().text_muted }, fn() -> Double { 0.0 })
+      arc_actions::focus_outline(v, fn() -> Bool { d.focus_shown() }, fn() -> Double { 10.0 }, inset=true)
+    })
+    pop.layer(top_host(wrap), fn() -> String { "General access" }, fn(panel : view::View, opener : Option[view::View]) -> Unit {
+      carry_tokens(panel, wrap)
+      let p = presence(panel, enter=fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy }, exit_ms=120.0)
+      let _ = panel.float_beside(opener, side=view::Side::Bottom, along=view::Along::Start, offset=4.0, padding=10.0)
+      floating_surface(panel, fn() -> Double { 16.0 })
+      let _ = panel.width(view::Live::Is(Some(240.0))).padding(view::Live::Is((4.0, 4.0, 4.0, 4.0))).scale(view::Live::By(fn() -> Double { 0.96 + 0.04 * clamp01(p()) }))
+      let _ = headless::menu(panel, fn(mbox : view::View, m : headless::Menu) -> Unit {
+        let _ = mbox.gap(view::Live::Is(2.0)).fills_across(view::Live::Is(true))
+        for a in [Restricted, Link] {
+          let opt = a
+          let _ = m.radio_item(mbox, fn() -> String { word(opt) }, fn() -> Bool { access() == opt }, fn(_v : view::View) -> Unit {
+            set(opt)
+            pop.close()
+          }, fn(row : view::View, mi : headless::MenuItem) -> Unit { menu_row_look(row, mi, word(opt), false) })
+        }
+      }, label=fn() -> String { "General access" })
+    }, leave=120.0)
+  })
+}
+
+/// `<ShareAccess title="Q3 launch plan" default_members={…} directory={…} link="https://…" self_id="u1" />`
+pub fn ShareAccess(
+  parent : view::View,
+  title~ : String = "Q3 launch plan",
+  members_by? : () -> Array[ArcShareMember],
+  default_members~ : Array[ArcShareMember] = [],
+  on_members_change~ : (Array[ArcShareMember]) -> Unit = fn(_m : Array[ArcShareMember]) -> Unit { () },
+  access_by? : () -> ArcGeneralAccess,
+  default_access~ : ArcGeneralAccess = .Restricted,
+  on_access_change~ : (ArcGeneralAccess) -> Unit = fn(_a : ArcGeneralAccess) -> Unit { () },
+  link_role_by? : () -> ArcShareRole,
+  default_link_role~ : ArcShareRole = .Viewer,
+  on_link_role_change~ : (ArcShareRole) -> Unit = fn(_r : ArcShareRole) -> Unit { () },
+  directory~ : Array[ArcShareContact] = [],
+  link~ : String = "",
+  self_id~ : String = "",
+  default_invite_role~ : ArcShareRole = .Editor,
+  on_invite? : (Array[ArcShareContact], ArcShareRole, arc_actions::ArcTask) -> Unit,
+  on_copy_link~ : (String) -> Unit = fn(_l : String) -> Unit { () },
+  on_done? : () -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  share_access_node(
+    parent,
+    title=title,
+    members_by?=members_by,
+    default_members=default_members,
+    on_members_change=on_members_change,
+    access_by?=access_by,
+    default_access=default_access,
+    on_access_change=on_access_change,
+    link_role_by?=link_role_by,
+    default_link_role=default_link_role,
+    on_link_role_change=on_link_role_change,
+    directory=directory,
+    link=link,
+    self_id=self_id,
+    default_invite_role=default_invite_role,
+    on_invite?=on_invite,
+    on_copy_link=on_copy_link,
+    on_done?=on_done,
+    loc=loc,
+  )
+}

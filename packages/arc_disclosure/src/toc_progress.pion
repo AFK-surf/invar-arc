@@ -1,0 +1,464 @@
+// TocProgress: a table of contents that reads along with you. A thin line runs down the headings and bends through
+// their indentation with a smooth S between levels; the part read fills with the accent, section by section, and a
+// marker rides the tip of the fill, lighting each heading as it arrives. The reading position is a section index plus
+// how far through that section the reader is (from where its heading crosses the `offset` line to where the next one
+// does), followed on a critically damped spring; near the end the reading line eases down to the viewport's foot so
+// short last sections are still reached. Choosing a heading (pointer or Enter; ↓ ↑ Home End move between them)
+// scrolls the article there smoothly while the line traces the way, and moves the focus to the heading. The minutes
+// left beside the title count down, then read Finished. Read, current and upcoming headings differ in text colour,
+// never by the line alone. Reduced motion follows the scroll directly and jumps to chosen headings.
+//
+// The article is an `ArcToc`'s: its scroller (`ArcToc::article`) and the headings in it (`ArcToc::heading`).
+
+import "arc_actions"
+import "arc_tokens"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// One heading: the id it was marked with (`ArcToc::heading`), its label and its level (1..3).
+pub struct ArcTocItem {
+  pub id : String
+  pub label : String
+  pub level : Int
+}
+
+/// A heading `id` called `label` at `level`.
+pub fn ArcTocItem::new(id : String, label : String, level~ : Int = 1) -> ArcTocItem {
+  ArcTocItem::{ id, label, level: if level < 1 { 1 } else if level > 3 { 3 } else { level } }
+}
+
+/// An article a table of contents reads: its scroll and its marked headings.
+pub struct ArcToc {
+  scroll : view::Scroll
+  heads : Map[String, view::View]
+  port : signals::Ref[Option[view::View]]
+  made : signals::Signal[Int]
+}
+
+/// A new article.
+pub fn ArcToc::new() -> ArcToc {
+  ArcToc::{ scroll: view::Scroll::new(), heads: Map::new(), port: ui::ref_new(None), made: signals::signal(0) }
+}
+
+/// Its scroller in `parent` (filling what holds it), what `make` makes in it.
+pub fn ArcToc::article(self : ArcToc, parent : view::View, make : (view::View) -> Unit) -> view::View {
+  let vp = ui::scroll_box(parent, scroll=self.scroll, fill=true, bar=true, make)
+  self.port.v = Some(vp)
+  self.made.set(self.made.untracked() + 1)
+  vp
+}
+
+/// A heading `id` in `parent`, what `make` makes in it: what a table of contents scrolls to and focuses.
+pub fn ArcToc::heading(self : ArcToc, parent : view::View, id : String, make : (view::View) -> Unit) -> view::View {
+  parent.box(fn(h : view::View) -> Unit {
+    let _ = h.fills_across(view::Live::Is(true)).focusable(view::Live::Is(true), keys=0, tab=false)
+    self.heads.set(id, h)
+    let _ = h.owns(fn() -> Unit { self.heads.remove(id) })
+    make(h)
+  })
+}
+
+/// Where each of `items`' headings starts down the article (its scroll's terms), as laid out now; -1 where unmarked.
+fn ArcToc::tops(self : ArcToc, items : Array[ArcTocItem]) -> Array[Double] {
+  let out : Array[Double] = []
+  match self.port.v {
+    None => {
+      for _ in items {
+        out.push(-1.0)
+      }
+    }
+    Some(p) => {
+      let (_, py, _, _) = p.laid_window_now()
+      let at = self.scroll.at(p.tree)
+      for it in items {
+        match self.heads.get(it.id) {
+          Some(h) if h.alive() => {
+            let (_, hy, _, _) = h.laid_window_now()
+            out.push(hy - py + at)
+          }
+          _ => out.push(-1.0)
+        }
+      }
+    }
+  }
+  out
+}
+
+// Each heading row is a 36 pt pointer target (the room rule).
+let toc_row_h : Double = 36.0
+
+let toc_lane : Double = 12.0
+
+fn lane_x(level : Int) -> Double {
+  5.0 + (level - 1).to_double() * toc_lane
+}
+
+/// The rail's points and the length along it at each heading's start (and the total at the end).
+fn rail(items : Array[ArcTocItem]) -> (Array[(Double, Double)], Array[Double]) {
+  let pts : Array[(Double, Double)] = []
+  let at : Array[Double] = []
+  let mut len = 0.0
+  let push = fn(p : (Double, Double)) -> Unit {
+    if pts.length() > 0 {
+      let (x0, y0) = pts[pts.length() - 1]
+      let dx = p.0 - x0
+      let dy = p.1 - y0
+      len = len + (dx * dx + dy * dy).sqrt()
+    }
+    pts.push(p)
+  }
+  for i in 0..<items.length() {
+    let x = lane_x(items[i].level)
+    let top = i.to_double() * toc_row_h + 6.0
+    let foot = (i + 1).to_double() * toc_row_h - 6.0
+    if i == 0 {
+      push((x, top))
+    }
+    at.push(len)
+    push((x, foot))
+    if i + 1 < items.length() {
+      let nx = lane_x(items[i + 1].level)
+      let ny = foot + 12.0
+      // A smooth S from this lane to the next (sampled finely, so what rides it never stops dead at its ends).
+      for s in 1..=24 {
+        let t = s.to_double() / 24.0
+        let e = t * t * (3.0 - 2.0 * t)
+        push((x + (nx - x) * e, foot + (ny - foot) * t))
+      }
+    }
+  }
+  at.push(len)
+  (pts, at)
+}
+
+/// The point `dist` along `pts`.
+fn point_along(pts : Array[(Double, Double)], dist : Double) -> (Double, Double) {
+  if pts.length() == 0 {
+    return (0.0, 0.0)
+  }
+  let mut left = dist
+  for i in 1..<pts.length() {
+    let (x0, y0) = pts[i - 1]
+    let (x1, y1) = pts[i]
+    let d = ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).sqrt()
+    if left <= d && d > 0.0 {
+      let k = left / d
+      return (x0 + (x1 - x0) * k, y0 + (y1 - y0) * k)
+    }
+    left = left - d
+  }
+  pts[pts.length() - 1]
+}
+
+/// A table of contents in `parent` reading `toc`'s article.
+pub fn toc_progress_node(
+  parent : view::View,
+  items : Array[ArcTocItem],
+  toc : ArcToc,
+  offset~ : Double = 96.0,
+  active_id? : () -> String,
+  on_active_change~ : (String) -> Unit = fn(_i : String) -> Unit { () },
+  on_navigate~ : (String) -> Unit = fn(_i : String) -> Unit { () },
+  reading_time? : Double,
+  title~ : String = "On this page",
+  show_time_left~ : Bool = true,
+  label~ : String = "On this page",
+  loc~ : String = "",
+) -> view::View {
+  let n = items.length()
+  let (pts, marks) = rail(items)
+  let total = if marks.length() > 0 { marks[marks.length() - 1] } else { 0.0 }
+  // The reading position (section index + share through it) and how far through the article (0..1).
+  let target = signals::signal(0.0)
+  let read_share = signals::signal(0.0)
+  parent.box(loc=loc, fn(nav : view::View) -> Unit {
+    let pal = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(nav).palette }
+    let sc = now_tokens(nav).scale
+    let _ = nav
+    .gap(view::Live::Is(10.0))
+    .fills_across(view::Live::Is(true))
+    .says(view::Live::Is(Some(view::said(view::Role::Navigation, label=if title == "" { label } else { title }))))
+    let measure = fn() -> Unit {
+      match toc.port.v {
+        None => ()
+        Some(p) => {
+          let tops = toc.tops(items)
+          let at = toc.scroll.at(p.tree)
+          let most = toc.scroll.most()
+          let (_, _, _, vh) = p.laid_window_now()
+          // Near the end the reading line eases from the offset down to the viewport's foot.
+          let e = if most <= 0.0 { 1.0 } else { clamp01((at - (most - vh)) / dmax(vh, 1.0)) }
+          let line = offset + (vh - offset) * e * e * (3.0 - 2.0 * e)
+          let y = at + line
+          let mut pos = 0.0
+          for i in 0..<n {
+            let t0 = tops[i]
+            if t0 >= 0.0 && y >= t0 {
+              let t1 = if i + 1 < n && tops[i + 1] >= 0.0 { tops[i + 1] } else { most + vh }
+              pos = i.to_double() + (if t1 > t0 { clamp01((y - t0) / (t1 - t0)) } else { 1.0 })
+            }
+          }
+          target.set(pos)
+          read_share.set(if most <= 0.0 { 1.0 } else { clamp01(at / most) })
+        }
+      }
+    }
+    nav.reacts(
+      fn() -> (Double, Option[(Double, Double)]) {
+        let _ = toc.made.get()
+        match toc.port.v {
+          Some(p) => (toc.scroll.drawn(p.tree), p.laid_size_told())
+          None => (0.0, None)
+        }
+      },
+      fn(_x : (Double, Option[(Double, Double)])) -> Unit { measure() },
+      at_start=true,
+    )
+    let pos = springs(nav, fn() -> Double { target.get() }, fn(m : arc_tokens::ArcMotion) -> motion::Spec {
+      if m.reduced { motion::Spec::Snap(0.0) } else { motion::spring(ratio=1.0, stiffness=260.0, threshold=0.001) }
+    })
+    let active = fn() -> Int {
+      match active_id {
+        Some(f) => {
+          let id = f()
+          let mut k = 0
+          for i in 0..<n {
+            if items[i].id == id {
+              k = i
+            }
+          }
+          k
+        }
+        None => {
+          let p = target.get()
+          let k = p.floor().to_int()
+          if k >= n { n - 1 } else if k < 0 { 0 } else { k }
+        }
+      }
+    }
+    nav.reacts(
+      active,
+      fn(k : Int) -> Unit {
+        if k >= 0 && k < n {
+          on_active_change(items[k].id)
+        }
+      },
+      at_start=false,
+    )
+    // Title and time left.
+    if title != "" || show_time_left {
+      let _ = nav.box(fn(head : view::View) -> Unit {
+        let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).fills_across(view::Live::Is(true))
+        let t = label_text(head, fn() -> String { title }, sc.text_sm, fn() -> Int64 { pal().foreground }, weight=600)
+        let _ = t.grow(view::Live::Is(1.0))
+        match reading_time {
+          Some(mins) if show_time_left => {
+            let left = fn() -> String {
+              let m = (mins * (1.0 - read_share.get())).ceil().to_int()
+              if read_share.get() >= 0.995 || m <= 0 { "Finished" } else { "\{m} min left" }
+            }
+            let _ = head.box(fn(c : view::View) -> Unit {
+              let k = arc_actions::arrives(c, left, ms=220.0)
+              let _ = c.row(view::Live::Is(true)).gap(view::Live::Is(4.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .alpha(view::Live::By(k))
+              .offset(view::Live::By(fn() -> (Double, Double) { if arc_tokens::tokens(c).motion.reduced { (0.0, 0.0) } else { (0.0, 4.0 * (1.0 - k())) } }))
+              let _ = c.show(fn() -> Bool { left() == "Finished" }, fn(ck : view::View) -> Unit {
+                let _ = arc_icon(ck, "check", 12.0, fn() -> Int64 { pal().success })
+              })
+              let _ = label_text(c, left, sc.text_xs, fn() -> Int64 { pal().text_muted }, weight=500)
+            })
+          }
+          _ => ()
+        }
+      })
+    }
+    // The rail (track, fill, marker) under the rows.
+    let rows : Array[view::View] = []
+    let _ = nav.box(fn(list : view::View) -> Unit {
+      let _ = list.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(n.to_double() * toc_row_h)))
+      let fill_len = fn() -> Double {
+        let p = pos()
+        let k = p.floor().to_int()
+        if k < 0 {
+          0.0
+        } else if k >= n {
+          total
+        } else {
+          marks[k] + (marks[k + 1] - marks[k]) * (p - k.to_double())
+        }
+      }
+      let _ = list.box(fn(lines : view::View) -> Unit {
+        let _ = lines
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .lines(view::Live::By(fn() -> Array[paint::Line] {
+          let p = pal()
+          [
+            paint::line(pts, width=2.0, color=p.border),
+            paint::line(pts, width=2.0, color=p.accent, upto=if total > 0.0 { clamp01(fill_len() / total) } else { 0.0 }),
+          ]
+        }))
+        .says(view::Live::Is(None))
+      })
+      let _ = list.box(fn(marker : view::View) -> Unit {
+        // Across, it eases after the bend's lane (a small lag) so it never stops dead as a bend straightens.
+        let mx = springs(marker, fn() -> Double { point_along(pts, fill_len()).0 }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+        let _ = marker
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+        .size(9.0, 9.0)
+        .radius(view::Live::Is(4.5))
+        .points(view::Live::Is(false))
+        .ground(view::Live::By(fn() -> Int64 { pal().accent }))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (2.0, pal().surface) }))
+        .offset(view::Live::By(fn() -> (Double, Double) {
+          let (_, y) = point_along(pts, fill_len())
+          (mx() - 4.5, y - 4.5)
+        }))
+      })
+      for i in 0..<n {
+        let item = items[i]
+        let idx = i
+        let row = list.box(fn(r : view::View) -> Unit {
+          let ink = fn() -> Int64 {
+            let p = pal()
+            let a = active()
+            if idx == a { p.foreground } else if idx < a { p.text_secondary } else { p.text_muted }
+          }
+          let _ = r
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(idx.to_double() * toc_row_h), Some(0.0), None))
+          .height(view::Live::Is(Some(toc_row_h)))
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .padding(view::Live::Is((lane_x(item.level) + 15.0, 0.0, 8.0, 0.0)))
+          .radius(view::Live::Is(8.0))
+          .presses(view::Live::Is(true))
+          .focusable(view::Live::Is(true))
+          .ground(view::Live::By(fn() -> Int64 { if r.focus_shown() || r.pointed() { pal().surface_muted } else { 0L } }))
+          .says(view::Live::By(fn() -> Option[view::Said] {
+            Some(view::said(view::Role::Link, label=item.label, description=if idx == active() { "Current location" } else { "" }))
+          }))
+          let l = label_text(r, fn() -> String { item.label }, sc.text_sm, ink, weight=if item.level == 1 { 500 } else { 400 })
+          let _ = l.shrink(view::Live::Is(1.0)).cut()
+          arc_actions::focus_outline(r, fn() -> Bool { r.focus_shown() }, fn() -> Double { 8.0 }, inset=true)
+        })
+        rows.push(row)
+      }
+      // ↓ ↑ Home End move the focus between headings.
+      let _ = list.on_key(fn(k : view::Key) -> Bool {
+        if k.mods != 0 {
+          return false
+        }
+        let mut at = -1
+        for i in 0..<rows.length() {
+          if signals::untracked(fn() -> Bool { rows[i].focused() }) {
+            at = i
+          }
+        }
+        if at < 0 {
+          return false
+        }
+        let to = if k.code == ui::key_code_down {
+          if at + 1 < n { at + 1 } else { at }
+        } else if k.code == ui::key_code_up {
+          if at > 0 { at - 1 } else { 0 }
+        } else if k.code == ui::key_code_home {
+          0
+        } else if k.code == ui::key_code_end {
+          n - 1
+        } else {
+          return false
+        }
+        let _ = rows[to].ask_focus(visible=true)
+        true
+      })
+    })
+    // Choosing a heading: told, then the article glides there and the heading takes the focus.
+    let glide : signals::Ref[Array[() -> Unit]] = ui::ref_new([])
+    for i in 0..<rows.length() {
+      let idx = i
+      let row = rows[i]
+      let _ = row.on_press(fn() -> Unit {
+        let id = items[idx].id
+        on_navigate(id)
+        for c in glide.v {
+          c()
+        }
+        glide.v = []
+        match toc.port.v {
+          None => ()
+          Some(p) => {
+            let tops = toc.tops(items)
+            let from = toc.scroll.at(p.tree)
+            let to = clampd(tops[idx] - offset, 0.0, toc.scroll.most())
+            let land = fn() -> Unit {
+              match toc.heads.get(id) {
+                Some(h) => { let _ = h.ask_focus(visible=false) }
+                None => ()
+              }
+            }
+            if now_tokens(row).motion.reduced || (to - from).abs() < 1.0 {
+              toc.scroll.put(to)
+              land()
+            } else {
+              let ms = dmin(700.0, 320.0 + (to - from).abs() * 0.25)
+              let steps = (ms / 16.0).ceil().to_int()
+              let t0 = row.cause_at()
+              let cancels : Array[() -> Unit] = []
+              for s in 1..=steps {
+                let k = s.to_double() / steps.to_double()
+                let e = arc_tokens::ease_in_out(k)
+                cancels.push(row.at_moment(t0 + k * ms, fn() -> Unit {
+                  toc.scroll.put(from + (to - from) * e)
+                  if s == steps {
+                    land()
+                  }
+                }))
+              }
+              glide.v = cancels
+            }
+          }
+        }
+      })
+    }
+    let _ = nav.owns(fn() -> Unit {
+      for c in glide.v {
+        c()
+      }
+    })
+  })
+}
+
+/// `<TocProgress items={[ArcTocItem::new("intro", "Introduction")]} toc={toc} reading_time={6.0} />`
+pub fn TocProgress(
+  parent : view::View,
+  items~ : Array[ArcTocItem] = [],
+  toc~ : ArcToc,
+  offset~ : Double = 96.0,
+  active_id? : String,
+  active_id_by? : () -> String,
+  on_active_change~ : (String) -> Unit = fn(_i : String) -> Unit { () },
+  on_navigate~ : (String) -> Unit = fn(_i : String) -> Unit { () },
+  reading_time? : Double,
+  title~ : String = "On this page",
+  show_time_left~ : Bool = true,
+  label~ : String = "On this page",
+  loc~ : String = "",
+) -> view::View {
+  toc_progress_node(
+    parent,
+    items,
+    toc,
+    offset=offset,
+    active_id?=opt_getter(active_id, active_id_by),
+    on_active_change=on_active_change,
+    on_navigate=on_navigate,
+    reading_time?=reading_time,
+    title=title,
+    show_time_left=show_time_left,
+    label=label,
+    loc=loc,
+  )
+}

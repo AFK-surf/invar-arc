@@ -1,0 +1,406 @@
+// ResizablePanels: a horizontal split view whose panes trade space by dragging the dividers between them. Each
+// divider is a `headless::split` separator (focusable, read out with its pane's share in percent): it follows the
+// pointer 1:1, rubber-bands past a pane's limits and springs to rest on release; ← → move it 16 pt (64 with Shift),
+// Home / End to its least and most, Enter collapses or restores a collapsible neighbour, Escape during a drag puts it
+// back where it started, a double click resets the layout. A collapsible pane dragged well past its minimum snaps
+// closed and leaves a restore tab that pops in on the snappy spring. Pane content fades as it is squeezed below its
+// minimum. `on_layout_change` is told each pane's share in percent once a change settles. Reduced motion jumps panes
+// to their targets. The group needs a definite height from what holds it.
+
+import "arc_actions"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+/// One pane: a stable id, the label its divider is named by, its starting share (relative), the width in points
+/// where it starts to resist (`min_size`), its most (`max_size`), whether it can collapse and starts collapsed, and
+/// what it holds.
+pub struct ArcPane {
+  pub id : String
+  pub label : String
+  pub default_size : Double
+  pub min_size : Double
+  pub max_size : Option[Double]
+  pub collapsible : Bool
+  pub default_collapsed : Bool
+  pub content : (view::View) -> Unit
+}
+
+/// A pane `id` named `label` starting at the relative share `default_size`.
+pub fn ArcPane::new(
+  id : String,
+  label : String,
+  default_size : Double,
+  content : (view::View) -> Unit,
+  min_size~ : Double = 80.0,
+  max_size? : Double,
+  collapsible~ : Bool = false,
+  default_collapsed~ : Bool = false,
+) -> ArcPane {
+  ArcPane::{ id, label, default_size, min_size, max_size, collapsible, default_collapsed: collapsible && default_collapsed, content }
+}
+
+/// How wide a divider is laid out (its hairline is drawn in its middle).
+pub let divider_w : Double = 12.0
+
+/// How far a key press moves a divider, and with Shift.
+pub let divider_step : Double = 16.0
+
+pub let divider_big_step : Double = 64.0
+
+/// A resizable group in `parent` of `panes`, named `label`.
+pub fn resizable_panels_node(
+  parent : view::View,
+  panes : Array[ArcPane],
+  label~ : String = "",
+  on_layout_change~ : (Array[Double]) -> Unit = fn(_s : Array[Double]) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let n = panes.length()
+  let starts = fn() -> Array[Double] {
+    let mut sum = 0.0
+    for p in panes {
+      if !p.default_collapsed {
+        sum = sum + p.default_size
+      }
+    }
+    let out : Array[Double] = []
+    for p in panes {
+      out.push(if p.default_collapsed || sum <= 0.0 { 0.0 } else { p.default_size / sum })
+    }
+    out
+  }
+  let first = starts()
+  // Each pane's share of the room the panes have, as drawn (springing) and as aimed at.
+  let ways : Array[motion::NodeWay] = []
+  let aims : Array[Double] = []
+  let collapsed : Array[signals::Signal[Bool]] = []
+  // What a pane had before it collapsed (restored to that).
+  let before : Array[Double] = []
+  for i in 0..<n {
+    ways.push(motion::NodeWay::new(first[i]))
+    aims.push(first[i])
+    collapsed.push(signals::signal(panes[i].default_collapsed))
+    before.push(if panes[i].default_collapsed { panes[i].default_size / 100.0 } else { first[i] })
+  }
+  // Bumped as an aim changes, so what reads shares as numbers (labels) is told.
+  let version = signals::signal(0)
+  let outer = parent.by_room(loc=loc, fn(group : view::View, room : view::Room) -> Unit {
+    let _ = group
+    .row(view::Live::Is(true))
+    .fill()
+    .says(view::Live::Is(Some(view::said(view::Role::Group, label=label))))
+    let usable = fn() -> Double { dmax(0.0, room.width() - divider_w * (n - 1).to_double()) }
+    let usable_now = fn() -> Double { signals::untracked(usable) }
+    let max_px = fn(i : Int) -> Double {
+      match panes[i].max_size {
+        Some(m) => m
+        None => 1.0e9
+      }
+    }
+    let tell = fn() -> Unit {
+      let out : Array[Double] = []
+      for a in aims {
+        out.push((a * 1000.0).round() / 10.0)
+      }
+      on_layout_change(out)
+    }
+    // Aim pane i and j (its neighbour) at shares a and b, springing there (or at once).
+    let aim = fn(i : Int, a : Double, j : Int, b : Double, springy : Bool) -> Unit {
+      aims[i] = a
+      aims[j] = b
+      let m = now_tokens(group).motion
+      for k in [i, j] {
+        if springy && !m.reduced {
+          ways[k].go(group, aims[k], m.smooth)
+        } else {
+          ways[k].put(aims[k])
+        }
+      }
+      version.set(version.untracked() + 1)
+    }
+    let collapse = fn(i : Int, j : Int) -> Unit {
+      before[i] = aims[i]
+      collapsed[i].set(true)
+      aim(i, 0.0, j, aims[i] + aims[j], true)
+      tell()
+    }
+    let restore = fn(i : Int, j : Int) -> Unit {
+      let pair = aims[i] + aims[j]
+      let w = usable_now()
+      let least = if w > 0.0 { panes[i].min_size / w } else { 0.0 }
+      let back = clampd(dmax(before[i], least), 0.0, pair - (if w > 0.0 { panes[j].min_size / w } else { 0.0 }))
+      collapsed[i].set(false)
+      aim(i, back, j, pair - back, true)
+      tell()
+    }
+    // Settle the boundary between pane i and i + 1 so pane i is `px` wide: within both panes' limits, or collapsing a
+    // collapsible pane pushed well past its minimum.
+    let settle = fn(i : Int, px : Double, springy : Bool) -> Unit {
+      let j = i + 1
+      let w = usable_now()
+      if w <= 0.0 {
+        return
+      }
+      let pair_px = (aims[i] + aims[j]) * w
+      let right_px = pair_px - px
+      if panes[i].collapsible && !collapsed[i].untracked() && px < panes[i].min_size * 0.5 {
+        collapse(i, j)
+      } else if panes[j].collapsible && !collapsed[j].untracked() && right_px < panes[j].min_size * 0.5 {
+        collapse(j, i)
+      } else {
+        if collapsed[i].untracked() && px > 0.0 {
+          collapsed[i].set(false)
+        }
+        if collapsed[j].untracked() && right_px > 0.0 {
+          collapsed[j].set(false)
+        }
+        let lo = dmax(panes[i].min_size, pair_px - max_px(j))
+        let hi = dmin(max_px(i), pair_px - panes[j].min_size)
+        let x = if lo > hi { pair_px * 0.5 } else { clampd(px, lo, hi) }
+        aim(i, x / w, j, (pair_px - x) / w, springy)
+        tell()
+      }
+    }
+    for i in 0..<n {
+      let pane = panes[i]
+      let idx = i
+      let _ = group.box(fn(p : view::View) -> Unit {
+        let px = fn() -> Double { ways[idx].shown(p) * usable() }
+        let _ = p
+        .width(view::Live::By(fn() -> Option[Double] { Some(dmax(0.0, px())) }))
+        .shrink(view::Live::Is(0.0))
+        .grow(view::Live::Is(0.0))
+        .height_share(view::Live::Is(1.0))
+        .clips(view::Live::Is(true))
+        .says(view::Live::Is(Some(view::said(view::Role::Region, label=pane.label))))
+        .hides(view::Live::By(fn() -> Bool { collapsed[idx].get() && px() < 1.0 }))
+        .presses(view::Live::By(fn() -> Bool { !collapsed[idx].get() }))
+        // Laid out at least at its minimum and faded as it is squeezed below it, never reflowed narrower.
+        let _ = p.box(fn(body : view::View) -> Unit {
+          let _ = body
+          .width(view::Live::By(fn() -> Option[Double] { Some(dmax(px(), pane.min_size)) }))
+          .height_share(view::Live::Is(1.0))
+          .shrink(view::Live::Is(0.0))
+          .alpha(view::Live::By(fn() -> Double { clamp01(px() / dmax(pane.min_size, 1.0)) }))
+          (pane.content)(body)
+        })
+      })
+      if i < n - 1 {
+        let left = i
+        let right = i + 1
+        let start_aims = ui::ref_new((0.0, 0.0))
+        let raw = ui::ref_new(0.0)
+        let dragged = ui::ref_new(false)
+        let cancelled = ui::ref_new(false)
+        let pair_now = fn() -> Double { aims[left] + aims[right] }
+        let handle = headless::split(
+          group,
+          fn() -> String { "Resize \{panes[left].label}" },
+          fn() -> Double {
+            let _ = version.get()
+            let pair = aims[left] + aims[right]
+            if pair <= 0.0 { 0.0 } else { aims[left] / pair }
+          },
+          min=0.0,
+          max=1.0,
+          step=0.0,
+          fn(v : Double) -> Unit {
+            if cancelled.v {
+              return
+            }
+            dragged.v = true
+            let w = usable_now()
+            let pair_px = pair_now() * w
+            let x = v * pair_px
+            raw.v = x
+            // 1:1 within the limits, rubber-banded past them.
+            // The limits: each pane's minimum (none for a collapsible one) and maximum, either side of the divider.
+            let lo = dmax(if panes[left].collapsible { 0.0 } else { panes[left].min_size }, pair_px - max_px(right))
+            let hi = dmin(pair_px - (if panes[right].collapsible { 0.0 } else { panes[right].min_size }), max_px(left))
+            let shown = if x < lo {
+              lo - motion::rubber_band(lo - x, pair_px)
+            } else if x > hi {
+              hi + motion::rubber_band(x - hi, pair_px)
+            } else {
+              x
+            }
+            if w > 0.0 {
+              ways[left].put(clampd(shown, 0.0, pair_px) / w)
+              ways[right].put(clampd(pair_px - shown, 0.0, pair_px) / w)
+            }
+          },
+          fn(d : view::View, sp : headless::Split) -> Unit {
+            let _ = d
+            .width(view::Live::Is(Some(divider_w)))
+            .shrink(view::Live::Is(0.0))
+            .height_share(view::Live::Is(1.0))
+            .center()
+            .cursor(view::Live::Is(Some(view::Cursor::ResizeX)))
+            // The hairline runs the whole height over the divider, centred across it; the grip is its only child in
+            // the flow, centred both ways by the divider.
+            let line_w = fn() -> Double { if sp.dragging() || sp.hovered() { 2.0 } else { 1.0 } }
+            let _ = d.box(fn(line : view::View) -> Unit {
+              let _ = line
+              .over(view::Live::Is(true))
+              .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
+                (Some((divider_w - line_w()) * 0.5), Some(0.0), None, Some(0.0))
+              }))
+              .width(view::Live::By(fn() -> Option[Double] { Some(line_w()) }))
+              .points(view::Live::Is(false))
+              .ground(
+                view::Live::By(fn() -> Int64 {
+                  let p = arc_tokens::tokens(line).palette
+                  if sp.dragging() || sp.focus_shown() { p.accent } else if sp.hovered() { p.border_strong } else { p.border }
+                }),
+              )
+            })
+            let _ = d.box(fn(grip : view::View) -> Unit {
+              let _ = grip
+              .size(8.0, 28.0)
+              .shrink(view::Live::Is(0.0))
+              .radius(view::Live::Is(4.0))
+              .points(view::Live::Is(false))
+              .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(grip).palette.surface_raised }))
+              .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(grip).palette.border) }))
+            })
+            arc_actions::focus_outline(d, fn() -> Bool { sp.focus_shown() }, fn() -> Double { 4.0 }, inset=true)
+            d.reacts(
+              fn() -> Bool { sp.dragging() },
+              fn(down : Bool) -> Unit {
+                if down {
+                  start_aims.v = (aims[left], aims[right])
+                  dragged.v = false
+                  cancelled.v = false
+                } else if dragged.v && !cancelled.v {
+                  settle(left, raw.v, true)
+                } else {
+                  cancelled.v = false
+                }
+              },
+              at_start=false,
+            )
+          },
+          span=fn() -> Double { pair_now() * usable() },
+          reset=fn() -> Unit {
+            let s = starts()
+            let m = now_tokens(group).motion
+            for k in 0..<n {
+              aims[k] = s[k]
+              collapsed[k].set(panes[k].default_collapsed)
+              if m.reduced { ways[k].put(s[k]) } else { ways[k].go(group, s[k], m.smooth) }
+            }
+            version.set(version.untracked() + 1)
+            tell()
+          },
+          said_value=fn(v : Double) -> String {
+            if collapsed[left].untracked() {
+              "\{panes[left].label} hidden, press Enter to show"
+            } else if collapsed[right].untracked() {
+              "\{panes[right].label} hidden, press Enter to show"
+            } else {
+              "\{(v * pair_now() * 100.0).round()}%"
+            }
+          },
+        )
+        // Its keys replace the split's own (a node has one key handler): Shift steps and Enter / Escape too.
+        // No key presses it (Enter is its own: collapse or restore).
+        let _ = handle.focusable(view::Live::Is(true), keys=0)
+        let _ = handle.on_key(fn(k : view::Key) -> Bool {
+          let w = usable_now()
+          let cur = aims[left] * w
+          let shift = k.mods == ui::key_in_shift
+          if k.mods != 0 && !shift {
+            return false
+          }
+          let step = if shift { divider_big_step } else { divider_step }
+          if k.code == ui::key_code_left {
+            settle(left, cur - step, true)
+            true
+          } else if k.code == ui::key_code_right {
+            settle(left, cur + step, true)
+            true
+          } else if k.code == ui::key_code_home {
+            settle(left, if panes[left].collapsible { 0.0 } else { panes[left].min_size }, true)
+            true
+          } else if k.code == ui::key_code_end {
+            let pair_px = pair_now() * w
+            settle(left, if panes[right].collapsible { pair_px } else { pair_px - panes[right].min_size }, true)
+            true
+          } else if k.code == ui::key_code_enter {
+            if collapsed[left].untracked() {
+              restore(left, right)
+            } else if collapsed[right].untracked() {
+              restore(right, left)
+            } else if panes[left].collapsible {
+              collapse(left, right)
+            } else if panes[right].collapsible {
+              collapse(right, left)
+            }
+            true
+          } else if k.code == ui::key_escape && handle.pressed() {
+            cancelled.v = true
+            let (a, b) = start_aims.v
+            aim(left, a, right, b, true)
+            true
+          } else {
+            false
+          }
+        })
+        // The restore tab of a collapsed neighbour, over the divider's middle.
+        for side in [left, right] {
+          let k = side
+          let other = if k == left { right } else { left }
+          let _ = group.show(fn() -> Bool { collapsed[k].get() }, fn(slot : view::View) -> Unit {
+            let pop = presence(slot, enter=fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy }, exit_ms=120.0)
+            let _ = slot
+            .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+            .center()
+            .points(view::Live::Is(false))
+            let _ = headless::button(slot, fn() -> String { "Show \{panes[k].label}" }, fn(_b : view::View) -> Unit { restore(k, other) }, fn(b : view::View, hb : headless::Button) -> Unit {
+              let _ = b
+              .center()
+              .size(36.0, 36.0)
+              .points(view::Live::Is(true))
+              .scale(view::Live::By(fn() -> Double { 0.6 + 0.4 * pop() }))
+              .alpha(view::Live::By(pop))
+              .offset(view::Live::By(fn() -> (Double, Double) {
+                // At the edge the collapsed pane went to.
+                let w = usable()
+                let mut x = 0.0
+                for q in 0..<right {
+                  x = x + ways[q].shown(b) * w + divider_w
+                }
+                (if k == left { x + 4.0 } else { x - divider_w - 40.0 }, 0.0)
+              }))
+              let _ = b.box(fn(disc : view::View) -> Unit {
+                let _ = disc.center().size(28.0, 28.0).points(view::Live::Is(false))
+                floating_surface(disc, fn() -> Double { 14.0 })
+                let _ = arc_icon(disc, if k == left { "chevron-right" } else { "chevron-left" }, 14.0, fn() -> Int64 {
+                  let p = arc_tokens::tokens(disc).palette
+                  if hb.hovered() { p.foreground } else { p.text_secondary }
+                })
+              })
+              arc_actions::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 18.0 }, inset=true)
+            })
+          }, leave=120.0)
+        }
+      }
+    }
+  })
+  outer.fill()
+}
+
+/// `<ResizablePanels label="Editor" panes={[ArcPane::new("files", "Files", 25.0, ...), ...]} />`
+pub fn ResizablePanels(
+  parent : view::View,
+  panes~ : Array[ArcPane] = [],
+  label~ : String = "",
+  on_layout_change~ : (Array[Double]) -> Unit = fn(_s : Array[Double]) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  resizable_panels_node(parent, panes, label=label, on_layout_change=on_layout_change, loc=loc)
+}
