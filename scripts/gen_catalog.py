@@ -59,7 +59,7 @@ def validate(items):
                 errors.append(f"{slug}: package {pkg} has no sources")
                 continue
             exported = any(
-                not n.endswith("_test.pion") and re.search(r"^pub fn " + re.escape(tag) + r"\(", s, re.M)
+                not n.endswith("_test.pion") and re.search(r"^pub fn " + re.escape(tag) + r"(\[[^\]]*\])?\(", s, re.M)
                 for n, s in files.items()
             )
             tested = any(n.endswith("_test.pion") and re.search(r"<" + re.escape(tag) + r"\b", s) for n, s in files.items())
@@ -97,7 +97,7 @@ def render_llms(items):
         "> natively on Invar's signals, headless behaviours, motion and GPU renderer, never ported from web sources.",
         f"> {len(done)} of {len(items)} components are implemented; the rest are listed as pending.",
         "",
-        "Import `arc` for every tag (or a micro-package: `arc_tokens`, `arc_actions`, `arc_text`). Wrap a screen in",
+        "Import `arc` for every tag (or a micro-package: `arc_tokens`, `arc_actions`, `arc_text`, `arc_feedback`). Wrap a screen in",
         "`<ArcProvider mode={.Dark} accent={.Violet}>` to theme it; every tag reads the nearest provider.",
         "",
         "## Implemented",
