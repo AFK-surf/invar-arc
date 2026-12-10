@@ -86,7 +86,9 @@ changing a component.
 - `AFK-surf/invar` is pinned to one revision in `pion.toml` (`[workspace.dependencies]`),
   `packages/arc_shots/pion.toml` and `packages/arc_showcase_app/pion.toml`; bump all three together and keep
   `PION_SHA` in CI on the Pion revision that invar revision is built with.
-- CI: one job per OS, `timeout-minutes: 3`, aiming at 60 s; never split jobs or shard to dodge the limit.
+- CI: one job per OS, `timeout-minutes: 3`, aiming at 60 s; never split jobs or shard to dodge the limit. Only `main`
+  saves caches (pull requests restore them) and `main` runs are never cancelled; the `ci-policy` job runs the org's
+  pinned CI policy linter (`AFK-surf/pion` `reusable-ci-policy.yml`) over `.github/workflows` on every push.
 - Generated files: `packages/arc_tokens/src/palette_gen.pion` (`scripts/gen_palette.py`); `catalog.json`,
   `llms.txt` and `packages/arc_showcase/src/catalog_gen.pion` (`scripts/gen_catalog.py`). Edit the generators'
   inputs, never the outputs.
