@@ -104,6 +104,15 @@ LIGHT = dict(
     tone_teal=oklch(0.50, 0.095, 182), tone_sky=oklch(0.51, 0.11, 240), tone_orchid=oklch(0.52, 0.17, 322),
     tone_violet=oklch(0.51, 0.16, 290), tone_rose=oklch(0.53, 0.18, 10), tone_amber=oklch(0.55, 0.12, 68),
     tone_green=oklch(0.50, 0.12, 162),
+    arc_gradient_from=oklch(0.90, 0.045, 300),
+    arc_gradient_to=oklch(0.92, 0.045, 65),
+    arc_gradient_foreground=oklch(0.22, 0.01, 300),
+    arc_gradient_soft_from=oklch(0.975, 0.016, 300),
+    arc_gradient_soft_to=oklch(0.98, 0.016, 65),
+    arc_gradient_line_from=oklch(0.83, 0.06, 300),
+    arc_gradient_line_to=oklch(0.86, 0.06, 65),
+    arc_gradient_ink_from=oklch(0.47, 0.1, 300),
+    arc_gradient_ink_to=oklch(0.50, 0.09, 55),
 )
 DARK = dict(
     background=grey(0.19), surface=grey(0.215), surface_raised=grey(0.24), surface_muted=grey(0.26),
@@ -113,6 +122,15 @@ DARK = dict(
     tone_teal=oklch(0.79, 0.13, 182), tone_sky=oklch(0.79, 0.095, 236), tone_orchid=oklch(0.76, 0.15, 322),
     tone_violet=oklch(0.74, 0.125, 290), tone_rose=oklch(0.71, 0.155, 8), tone_amber=oklch(0.83, 0.12, 78),
     tone_green=oklch(0.79, 0.14, 162),
+    arc_gradient_from=oklch(0.38, 0.05, 300),
+    arc_gradient_to=oklch(0.40, 0.045, 60),
+    arc_gradient_foreground=oklch(0.96, 0.005, 300),
+    arc_gradient_soft_from=oklch(0.235, 0.016, 300),
+    arc_gradient_soft_to=oklch(0.24, 0.014, 65),
+    arc_gradient_line_from=oklch(0.48, 0.06, 300),
+    arc_gradient_line_to=oklch(0.52, 0.055, 65),
+    arc_gradient_ink_from=oklch(0.82, 0.07, 300),
+    arc_gradient_ink_to=oklch(0.86, 0.065, 70),
 )
 
 # accent, accent_strong, accent_subtle, accent_foreground (None: the background)
@@ -185,9 +203,13 @@ def series(accent, dark):
 FIELDS = [
     "background", "surface", "surface_raised", "surface_muted", "foreground", "text_secondary", "text_muted",
     "border", "border_subtle", "border_strong", "accent", "accent_strong", "accent_subtle", "accent_foreground",
-    "control_on", "control_glyph", "control_track", "control_track_hover", "control_thumb", "control_thumb_on",
+    "control_on", "control_on_subtle", "control_glyph", "control_track", "control_track_hover", "control_thumb", "control_thumb_on",
     "control_fill", "tone_teal", "tone_sky", "tone_orchid", "tone_violet", "tone_rose", "tone_amber", "tone_green",
     "success", "warning", "danger", "info", "series_1", "series_2", "series_3", "series_4", "focus_outline",
+    "arc_gradient_from", "arc_gradient_to", "arc_gradient_foreground",
+    "arc_gradient_soft_from", "arc_gradient_soft_to",
+    "arc_gradient_line_from", "arc_gradient_line_to",
+    "arc_gradient_ink_from", "arc_gradient_ink_to",
 ]
 
 
@@ -203,7 +225,7 @@ def palette(dark, accent):
     p.update(
         accent=acc, accent_strong=strong, accent_subtle=subtle,
         accent_foreground=fg if fg is not None else base["background"],
-        control_on=on, control_thumb_on=thumb_on, control_glyph=glyph,
+        control_on=on, control_on_subtle=mix_alpha(on, 0.10), control_thumb_on=thumb_on, control_glyph=glyph,
         control_fill=fill if fill is not None else on,
         success=base["tone_green"], warning=base["tone_amber"], danger=base["tone_rose"], info=base["tone_sky"],
         # Keyboard focus outline: the strong accent at 72%.
