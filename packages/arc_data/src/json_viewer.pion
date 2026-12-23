@@ -265,6 +265,10 @@ fn json_matches(v : ArcJson, path : String, key : String, q : String, hits : Arr
   any
 }
 
+fn json_is_descendant(path : String, ancestor : String) -> Bool {
+  path.starts_with(ancestor + ".") || path.starts_with(ancestor + "[") || path.starts_with(ancestor + "#")
+}
+
 /// The rows of `v` shown while `open` holds the open branches, each branch showing `page_size` x its pages.
 pub fn json_rows(v : ArcJson, root : String, open : Array[String], page_size~ : Int = 50, pages~ : (String) -> Int = fn(_p : String) -> Int { 1 }) -> Array[ArcJsonRow] {
   let out : Array[ArcJsonRow] = []
@@ -364,7 +368,170 @@ pub fn json_at(v : ArcJson, root : String, path : String) -> Option[ArcJson] {
   None
 }
 
-let json_row_h : Double = 36.0
+let json_row_h : Double = 30.0
+
+fn json_slot_h(r : ArcJsonRow) -> Double {
+  if r.level >= 2 { 18.0 } else { json_row_h }
+}
+
+/// Cached O(N) per-row layout metrics, DFS subtree ranges, and sorted path index.
+pub struct JsonRowLayout {
+  pub rows : Array[ArcJsonRow]
+  pub first_pad : Array[Double]
+  pub tail_pad : Array[Double]
+  pub base_h : Array[Double]
+  pub prefix_base : Array[Double]
+  pub l2_prefix : Array[Double]
+  pub subtree_end : Array[Int]
+  pub total_base : Double
+  pub idx_keys : Array[String]
+  pub idx_vals : Array[Int]
+}
+
+/// Stable bottom-up iterative merge sort for `(keys, vals)`; returns key comparison count.
+pub fn json_sort_index_cmp(keys : Array[String], vals : Array[Int]) -> Int {
+  let n = keys.length()
+  if n <= 1 {
+    return 0
+  }
+  let mut src_k = keys.copy()
+  let mut src_v = vals.copy()
+  let mut dst_k = keys.copy()
+  let mut dst_v = vals.copy()
+  let mut cmps = 0
+  let mut width = 1
+  while width < n {
+    let mut left = 0
+    while left < n {
+      let mid = if left + width < n { left + width } else { n }
+      let right = if left + width * 2 < n { left + width * 2 } else { n }
+      let mut i = left
+      let mut j = mid
+      let mut k = left
+      while i < mid && j < right {
+        cmps = cmps + 1
+        if src_k[i] <= src_k[j] {
+          dst_k[k] = src_k[i]
+          dst_v[k] = src_v[i]
+          i = i + 1
+        } else {
+          dst_k[k] = src_k[j]
+          dst_v[k] = src_v[j]
+          j = j + 1
+        }
+        k = k + 1
+      }
+      while i < mid {
+        dst_k[k] = src_k[i]
+        dst_v[k] = src_v[i]
+        i = i + 1
+        k = k + 1
+      }
+      while j < right {
+        dst_k[k] = src_k[j]
+        dst_v[k] = src_v[j]
+        j = j + 1
+        k = k + 1
+      }
+      left = right
+    }
+    let tk = src_k
+    let tv = src_v
+    src_k = dst_k
+    src_v = dst_v
+    dst_k = tk
+    dst_v = tv
+    width = width * 2
+  }
+  keys.clear()
+  vals.clear()
+  for idx in 0..<n {
+    keys.push(src_k[idx])
+    vals.push(src_v[idx])
+  }
+  cmps
+}
+
+fn json_sort_index(keys : Array[String], vals : Array[Int]) -> Unit {
+  let _ = json_sort_index_cmp(keys, vals)
+}
+
+fn json_layout_empty() -> JsonRowLayout {
+  JsonRowLayout::{ rows: [], first_pad: [], tail_pad: [], base_h: [], prefix_base: [], l2_prefix: [0.0], subtree_end: [], total_base: 0.0, idx_keys: [], idx_vals: [] }
+}
+
+fn json_layout_find(lay : JsonRowLayout, p : String) -> Int {
+  let mut lo = 0
+  let mut hi = lay.idx_keys.length()
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    let k = lay.idx_keys[mid]
+    if k == p {
+      return lay.idx_vals[mid]
+    } else if k < p {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  -1
+}
+
+/// Compute first-child level>=2 padding, base heights, prefix sums, DFS subtree ranges, and path index.
+pub fn build_json_layout(rs : Array[ArcJsonRow]) -> JsonRowLayout {
+  let n = rs.length()
+  let first_pad : Array[Double] = []
+  let tail_pad : Array[Double] = []
+  let base_h : Array[Double] = []
+  let prefix_base : Array[Double] = []
+  let l2_prefix : Array[Double] = [0.0]
+  let subtree_end : Array[Int] = []
+  let idx_keys : Array[String] = []
+  let idx_vals : Array[Int] = []
+  let mut acc = 0.0
+  let mut l2_acc = 0.0
+  for i, r in rs {
+    let pad_top = if r.level >= 2 && i > 0 && rs[i - 1].path == r.parent { 6.0 } else { 0.0 }
+    let next_lv = if i + 1 == n { 1 } else { arc_parts::imax(1, rs[i + 1].level) }
+    let pad_bot = if r.level >= 2 && next_lv < r.level { 4.0 * (r.level - next_lv).to_double() } else { 0.0 }
+    let bh = json_slot_h(r) + pad_top + pad_bot
+    first_pad.push(pad_top)
+    tail_pad.push(pad_bot)
+    base_h.push(bh)
+    prefix_base.push(acc)
+    acc = acc + bh
+    if r.level >= 2 {
+      l2_acc = l2_acc + bh
+    }
+    l2_prefix.push(l2_acc)
+    subtree_end.push(i + 1)
+    idx_keys.push(r.path)
+    idx_vals.push(i)
+  }
+  // Right-to-left monotonic stack computes exclusive DFS subtree end for every row in O(N).
+  let stack : Array[Int] = []
+  let mut i = n - 1
+  while i >= 0 {
+    let lv = rs[i].level
+    while stack.length() > 0 && rs[stack[stack.length() - 1]].level > lv {
+      let _ = stack.pop()
+    }
+    subtree_end[i] = if stack.length() > 0 { stack[stack.length() - 1] } else { n }
+    stack.push(i)
+    i = i - 1
+  }
+  json_sort_index(idx_keys, idx_vals)
+  JsonRowLayout::{ rows: rs, first_pad, tail_pad, base_h, prefix_base, l2_prefix, subtree_end, total_base: acc, idx_keys, idx_vals }
+}
+
+fn json_removed_h(lay : JsonRowLayout, ancestor : String) -> Double {
+  let idx = json_layout_find(lay, ancestor)
+  if idx < 0 {
+    return 0.0
+  }
+  let end = lay.subtree_end[idx]
+  lay.l2_prefix[end] - lay.l2_prefix[idx + 1]
+}
 
 /// A JSON viewer in `parent` of `data` (its root named `root_name` in paths).
 pub fn json_viewer_node(
@@ -430,9 +597,75 @@ pub fn json_viewer_node(
   }
   let rows = fn() -> Array[ArcJsonRow] { json_rows(data(), root_name, shown_open(), page_size=page_size, pages=pages_of) }
   let hit_at = signals::signal(0)
+  let key_nav = signals::signal(false)
+  let reveal_parent : signals::Signal[String] = signals::signal("")
+  let reveal_way = motion::NodeWay::new(1.0)
+  let collapse_parent : signals::Signal[String] = signals::signal("")
+  let collapse_h : signals::Ref[Double] = ui::ref_new(0.0)
+  let collapse_way = motion::NodeWay::new(0.0)
+  let collapse_gap_px = fn(v : view::View) -> Double {
+    let u = arc_parts::clamp01(collapse_way.shown(v))
+    if u <= 0.0 || collapse_h.v <= 0.0 {
+      0.0
+    } else {
+      let t = 1.0 - u
+      collapse_h.v * (1.0 - t * t * t)
+    }
+  }
+  let reveal_host : signals::Ref[Option[view::View]] = ui::ref_new(None)
   let toggle = fn(path : String) -> Unit {
     let cur = signals::untracked(open)
-    set_open(if has_str(cur, path) { without_str(cur, path) } else { with_str(cur, path) })
+    let closing = has_str(cur, path)
+    if closing {
+      if reveal_parent.untracked() == path {
+        reveal_parent.set("")
+        reveal_way.put(1.0)
+      }
+      match reveal_host.v {
+        Some(h) => {
+          let m = arc_parts::tokens_now(h).motion
+          let removed_h = json_removed_h(build_json_layout(signals::untracked(rows)), path)
+          if !m.reduced && removed_h > 0.0 {
+            collapse_parent.set(path)
+            collapse_h.v = removed_h
+            collapse_way.go_from(h, 1.0, 0.0, motion::tween(556.0, ease=ui::Ease::Linear))
+          } else {
+            collapse_parent.set("")
+            collapse_h.v = 0.0
+            collapse_way.put(0.0)
+          }
+        }
+        None => {
+          collapse_parent.set("")
+          collapse_h.v = 0.0
+          collapse_way.put(0.0)
+        }
+      }
+      set_open(without_str(cur, path))
+    } else {
+      if collapse_parent.untracked() == path {
+        collapse_parent.set("")
+        collapse_h.v = 0.0
+        collapse_way.put(0.0)
+      }
+      match reveal_host.v {
+        Some(h) => {
+          let m = arc_parts::tokens_now(h).motion
+          if m.reduced {
+            reveal_parent.set("")
+            reveal_way.put(1.0)
+          } else {
+            reveal_parent.set(path)
+            reveal_way.go_from(h, 0.0, 1.0, motion::tween(420.0, ease=ui::Ease::InOut))
+          }
+        }
+        None => {
+          reveal_parent.set("")
+          reveal_way.put(1.0)
+        }
+      }
+      set_open(with_str(cur, path))
+    }
   }
   let more = fn(path : String) -> Unit {
     let owner = path.view(0, path.length() - 5).to_string()
@@ -463,6 +696,105 @@ pub fn json_viewer_node(
     }
   }
   parent.box(loc=loc, fn(root : view::View) -> Unit {
+    reveal_host.v = Some(root)
+    let layout_cache : signals::Ref[JsonRowLayout] = ui::ref_new(json_layout_empty())
+    let layout_of = fn(rs : Array[ArcJsonRow]) -> JsonRowLayout {
+      let cur = layout_cache.v
+      if cur.rows == rs {
+        cur
+      } else {
+        let next = build_json_layout(rs)
+        layout_cache.v = next
+        next
+      }
+    }
+    let row_idx_in = fn(lay : JsonRowLayout, p : String) -> Int {
+      json_layout_find(lay, p)
+    }
+    let first_pad_of = fn(rs : Array[ArcJsonRow], p : String) -> Double {
+      let lay = layout_of(rs)
+      let i = row_idx_in(lay, p)
+      if i >= 0 { lay.first_pad[i] } else { 0.0 }
+    }
+    let tail_pad_of = fn(rs : Array[ArcJsonRow], p : String) -> Double {
+      let lay = layout_of(rs)
+      let i = row_idx_in(lay, p)
+      if i >= 0 { lay.tail_pad[i] } else { 0.0 }
+    }
+    let reveal_total_of = fn(lay : JsonRowLayout, rp : String) -> Double {
+      if rp == "" { 0.0 } else { json_removed_h(lay, rp) }
+    }
+    let slot_h_live_in = fn(lay : JsonRowLayout, idx : Int, rp : String, reveal_px : Double) -> Double {
+      if idx < 0 || idx >= lay.rows.length() {
+        return json_row_h
+      }
+      let r = lay.rows[idx]
+      let base = lay.base_h[idx]
+      if rp != "" && r.level >= 2 {
+        let ridx = json_layout_find(lay, rp)
+        if ridx >= 0 && idx > ridx && idx < lay.subtree_end[ridx] {
+          let prior = lay.l2_prefix[idx] - lay.l2_prefix[ridx + 1]
+          return arc_parts::clampd(reveal_px - prior, 0.0, base)
+        }
+      }
+      base
+    }
+    let collapse_gap_of = fn(r : ArcJsonRow) -> Double {
+      let cp = collapse_parent.get()
+      if cp != "" && r.path == cp {
+        collapse_gap_px(root)
+      } else {
+        0.0
+      }
+    }
+    let slot_h_live = fn(r : ArcJsonRow) -> Double {
+      let lay = layout_of(rows())
+      let idx = row_idx_in(lay, r.path)
+      let rp = reveal_parent.get()
+      let rp_raw = arc_parts::clamp01(reveal_way.shown(root))
+      let reveal_px = if rp != "" { reveal_total_of(lay, rp) * (rp_raw * rp_raw * (3.0 - 2.0 * rp_raw)) } else { 0.0 }
+      slot_h_live_in(lay, idx, rp, reveal_px)
+    }
+    let list_h_live = fn(rs : Array[ArcJsonRow]) -> Double {
+      let lay = layout_of(rs)
+      let rp = reveal_parent.get()
+      let cp = collapse_parent.get()
+      let gap = if cp != "" && json_layout_find(lay, cp) >= 0 { collapse_gap_px(root) } else { 0.0 }
+      let removed = reveal_total_of(lay, rp)
+      let rp_raw_l = arc_parts::clamp01(reveal_way.shown(root))
+      let reveal_px = removed * (rp_raw_l * rp_raw_l * (3.0 - 2.0 * rp_raw_l))
+      lay.total_base - arc_parts::dmax(0.0, removed - reveal_px) + gap
+    }
+    let row_top_live = fn(rs : Array[ArcJsonRow], idx : Int) -> Double {
+      let lay = layout_of(rs)
+      if idx < 0 {
+        return 0.0
+      }
+      let clamped = if idx < lay.prefix_base.length() { idx } else { lay.prefix_base.length() }
+      let mut y = if clamped < lay.prefix_base.length() { lay.prefix_base[clamped] } else { lay.total_base }
+      let rp = reveal_parent.get()
+      if rp != "" {
+        let ridx = json_layout_find(lay, rp)
+        if ridx >= 0 && clamped > ridx + 1 {
+          let end = lay.subtree_end[ridx]
+          let upto = if clamped < end { clamped } else { end }
+          let removed_all = lay.l2_prefix[end] - lay.l2_prefix[ridx + 1]
+          let rp_raw_t = arc_parts::clamp01(reveal_way.shown(root))
+          let reveal_px = removed_all * (rp_raw_t * rp_raw_t * (3.0 - 2.0 * rp_raw_t))
+          let before_full = lay.l2_prefix[upto] - lay.l2_prefix[ridx + 1]
+          let before_shown = arc_parts::dmin(before_full, reveal_px)
+          y = y - (before_full - before_shown)
+        }
+      }
+      let cp = collapse_parent.get()
+      if cp != "" {
+        let cidx = json_layout_find(lay, cp)
+        if cidx >= 0 && clamped > cidx {
+          y = y + collapse_gap_px(root)
+        }
+      }
+      y
+    }
     let s = arc_parts::tokens_now(root).scale
     let r = fn() -> Double { arc_tokens::tokens(root).scale.radius_panel }
     let _ = root
@@ -472,6 +804,7 @@ pub fn json_viewer_node(
     .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(root).palette.surface }))
     .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(root).palette.border) }))
     let tree_ref : signals::Ref[Option[headless::Tree[String]]] = ui::ref_new(None)
+    let armed : signals::Ref[String] = ui::ref_new("")
     let field = ui::Field::new()
     // The search.
     if searchable {
@@ -486,7 +819,7 @@ pub fn json_viewer_node(
           .min_width(view::Live::Is(Some(0.0)))
           .min_height(view::Live::Is(Some(36.0)))
           .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
-          .radius(view::Live::Is(14.0))
+          .radius(view::Live::Is(10.0))
           .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(sf).palette.surface_muted }))
           let _ = data_icon(sf, "search", 16.0, ink_muted(sf))
           let _ = sf.box(fn(slot : view::View) -> Unit {
@@ -520,6 +853,7 @@ pub fn json_viewer_node(
                 set_q("")
                 true
               } else if k.code == ui::key_code_down && k.mods == 0 {
+                key_nav.set(true)
                 match tree_ref.v {
                   Some(tr) => tr.focus_stop(visible=true)
                   None => false
@@ -539,6 +873,52 @@ pub fn json_viewer_node(
               if hits.length() == 0 { "0" } else { (hit_at.get() % hits.length() + 1).to_string() + "/" + hits.length().to_string() }
             }, s.text_xs, ink_muted(c), weight=400)
           })
+          let _ = bar.box(fn(ctrl : view::View) -> Unit {
+            let _ = ctrl.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(2.0)).padding(view::Live::Is((4.0, 0.0, 2.0, 0.0)))
+            ctrl.show(fn() -> Bool { q() != "" }, fn(nav : view::View) -> Unit {
+              let _ = nav.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(2.0))
+              let _ = headless::button(nav, fn() -> String { "Previous match" }, fn(_b : view::View) -> Unit {
+                let (hits, _) = signals::untracked(found)
+                if hits.length() > 0 {
+                  hit_at.set((hit_at.untracked() + hits.length() - 1) % hits.length())
+                }
+              }, fn(b : view::View, _hb : headless::Button) -> Unit {
+                let _ = b.size(26.0, 26.0).center().radius(view::Live::Is(6.0))
+                let _ = data_icon(b, "chevron-up", 14.0, ink_muted(b))
+              })
+              let _ = headless::button(nav, fn() -> String { "Next match" }, fn(_b : view::View) -> Unit {
+                let (hits, _) = signals::untracked(found)
+                if hits.length() > 0 {
+                  hit_at.set((hit_at.untracked() + 1) % hits.length())
+                }
+              }, fn(b : view::View, _hb : headless::Button) -> Unit {
+                let _ = b.size(26.0, 26.0).center().radius(view::Live::Is(6.0))
+                let _ = data_icon(b, "chevron-down", 14.0, ink_muted(b))
+              })
+            }, at_once=true)
+            ctrl.show(fn() -> Bool { q() == "" }, fn(allb : view::View) -> Unit {
+              let _ = headless::button(allb, fn() -> String { "Toggle expand all" }, fn(_b : view::View) -> Unit {
+                let cur = signals::untracked(open)
+                if cur.length() > 1 {
+                  set_open([root_name])
+                } else {
+                  let all : Array[String] = []
+                  json_open_to(signals::untracked(data), root_name, 8, all)
+                  set_open(all)
+                }
+              }, fn(b : view::View, _hb : headless::Button) -> Unit {
+                let _ = b.size(26.0, 26.0).center().radius(view::Live::Is(6.0))
+                let _ = data_icon(b, "chevrons-up-down", 14.0, ink_muted(b))
+              })
+            }, at_once=true)
+            let _ = headless::button(ctrl, fn() -> String { "Clear search" }, fn(_b : view::View) -> Unit {
+              field.set("")
+              set_q("")
+            }, fn(b : view::View, _hb : headless::Button) -> Unit {
+              let _ = b.size(26.0, 26.0).center().radius(view::Live::Is(6.0))
+              let _ = data_icon(b, "close", 14.0, ink_muted(b))
+            })
+          })
         })
       })
       arc_parts::hairline(root)
@@ -556,7 +936,7 @@ pub fn json_viewer_node(
     let _ = root.box(fn(port : view::View) -> Unit {
       let _ = port
       .scrolls(sc, fn(body : view::View) -> Unit {
-        let _ = body.fills_across(view::Live::Is(true)).padding(view::Live::Is((6.0, 6.0, 6.0, 6.0)))
+        let _ = body.fills_across(view::Live::Is(true)).padding(view::Live::Is((6.0, 4.5, 6.0, 7.5)))
         // Copy chords and "/" are the viewer's before the tree's own keys (its typeahead) see them.
         let _ = body.on_key_first(fn(k : view::Key) -> Bool {
           // (a node's keys are asked whatever has the focus: only while it is in here)
@@ -586,6 +966,12 @@ pub fn json_viewer_node(
             let rs = signals::untracked(rows)
             for x in rs {
               if x.path == p {
+                if armed.v == p {
+                  armed.v = ""
+                  if x.count > 0 && x.kind != ArcJsonType::JsonMore {
+                    toggle(p)
+                  }
+                }
                 on_select(p, x.kind)
               }
             }
@@ -609,6 +995,58 @@ pub fn json_viewer_node(
               }
               k
             }
+            let hovered_row : signals::Signal[String] = signals::signal("")
+            let rail_target : signals::Signal[String] = signals::signal("")
+            let rail_hovered : signals::Signal[Bool] = signals::signal(false)
+            col.reacts(fn() -> Bool { col.pointed_in() }, fn(inside : Bool) -> Unit {
+              if !inside {
+                hovered_row.set("")
+                rail_target.set("")
+              }
+            }, at_start=false)
+            let action_path = fn() -> String {
+              if key_nav.get() {
+                current.get()
+              } else {
+                let h = hovered_row.get()
+                if h != "" {
+                  h
+                } else if rail_hovered.get() && rail_target.get() != "" {
+                  rail_target.get()
+                } else {
+                  current.get()
+                }
+              }
+            }
+            let hover_strip_path = fn() -> String {
+              if key_nav.get() {
+                ""
+              } else {
+                let h = hovered_row.get()
+                if h != "" && h != current.get() {
+                  h
+                } else if rail_hovered.get() && rail_target.get() != "" && rail_target.get() != current.get() {
+                  rail_target.get()
+                } else {
+                  ""
+                }
+              }
+            }
+            let action_row_copyable = fn() -> Bool {
+              if !copyable {
+                return false
+              }
+              let p = action_path()
+              if p == "" {
+                return false
+              }
+              for x in rows() {
+                if x.path == p {
+                  return x.kind != ArcJsonType::JsonMore
+                }
+              }
+              false
+            }
             let hl_y = springs_on(col, fn() -> Double { index_of(current.get()).to_double() * json_row_h }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
             col.show(fn() -> Bool { index_of(current.get()) >= 0 }, fn(hl : view::View) -> Unit {
               let _ = hl
@@ -616,127 +1054,194 @@ pub fn json_viewer_node(
               .height(view::Live::Is(Some(json_row_h - 2.0)))
               .points(view::Live::Is(false))
               .offset(view::Live::By(fn() -> (Double, Double) { (0.0, hl_y()) }))
-              .radius(view::Live::Is(10.0))
+              .radius(view::Live::Is(6.0))
               .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(hl).palette.surface_muted }))
             })
-            col.each(rows, fn(x : ArcJsonRow) -> String { x.path }, fn(slot : view::View, row : signals::Signal[ArcJsonRow]) -> Unit {
-              let r0 = row.untracked()
-              let _ = slot.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(json_row_h)))
-              // ↑ ↓ Home End in the order shown (rows opened later are registered later in the tree's own order).
-              let _ = slot.on_key_first(fn(k : view::Key) -> Bool {
-                if !arc_parts::focus_in(slot) || k.mods != 0 || !(k.code == ui::key_code_up || k.code == ui::key_code_down || k.code == ui::key_code_home || k.code == ui::key_code_end) {
-                  return false
-                }
-                let ids : Array[String] = []
-                for r in signals::untracked(rows) {
-                  ids.push(r.path)
-                }
-                let me = row.untracked().path
-                let mut at = 0
-                for i in 0..<ids.length() {
-                  if ids[i] == me {
-                    at = i
-                  }
-                }
-                let to = if k.code == ui::key_code_home { 0 } else if k.code == ui::key_code_end { ids.length() - 1 } else if k.code == ui::key_code_up { arc_parts::imax(0, at - 1) } else if at + 1 < ids.length() { at + 1 } else { at }
-                let _ = tr.focus_key(ids[to], visible=true)
-                true
-              })
-
-              let said = fn() -> String {
-                let x = row.get()
-                if x.kind == ArcJsonType::JsonMore {
-                  "Show more, " + x.hidden.to_string() + " hidden"
-                } else if x.value != "" {
-                  x.key + ": " + x.value
-                } else {
-                  x.key + ", " + json_type_word(x.kind) + ", " + json_count_words(x.kind, x.count)
-                }
-              }
-              let _ = tr.item(slot, r0.path, said, fn(v : view::View, it : headless::TreeItem) -> Unit {
-                if r0.kind == ArcJsonType::JsonMore {
-                  v.reacts(fn() -> Bool { v.pressed() }, fn(down : Bool) -> Unit {
-                    if down {
-                      more(row.untracked().path)
+            col.show(fn() -> Bool {
+              let hp = hover_strip_path()
+              hp != "" && index_of(hp) >= 0
+            }, fn(hs : view::View) -> Unit {
+              let _ = hs
+              .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+              .height(view::Live::Is(Some(json_row_h)))
+              .points(view::Live::Is(false))
+              .offset(view::Live::By(fn() -> (Double, Double) { (0.0, index_of(hover_strip_path()).to_double() * json_row_h) }))
+              .radius(view::Live::Is(6.0))
+              .ground(view::Live::By(fn() -> Int64 {
+                arc_tokens::mix(arc_tokens::tokens(hs).palette.foreground, 0.035, arc_tokens::tokens(hs).palette.surface)
+              }))
+            })
+            let _ = col.box(fn(layout_row : view::View) -> Unit {
+              let _ = layout_row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start)))
+              let _ = layout_row.box(fn(rows_col : view::View) -> Unit {
+                let _ = rows_col.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                rows_col.each(rows, fn(x : ArcJsonRow) -> String { x.path }, fn(slot : view::View, row : signals::Signal[ArcJsonRow]) -> Unit {
+                  let r0 = row.untracked()
+                  let rh = json_slot_h(r0)
+                  let _ = slot.fills_across(view::Live::Is(true)).height(view::Live::By(fn() -> Option[Double] { Some(slot_h_live(row.get()) + collapse_gap_of(row.get())) })).padding(view::Live::By(fn() -> (Double, Double, Double, Double) {
+                    let r = row.get()
+                    let rs = rows()
+                    let live_h = slot_h_live(r)
+                    let top_p = arc_parts::dmin(first_pad_of(rs, r.path), live_h)
+                    let bot_p = arc_parts::dmax(collapse_gap_of(r), arc_parts::dmin(tail_pad_of(rs, r.path), arc_parts::dmax(0.0, live_h - json_slot_h(r) - top_p)))
+                    (0.0, top_p, 0.0, bot_p)
+                  })).clips(view::Live::Is(true))
+                  // ↑ ↓ Home End in the order shown (rows opened later are registered later in the tree's own order).
+                  let _ = slot.on_key_first(fn(k : view::Key) -> Bool {
+                    if !arc_parts::focus_in(slot) || k.mods != 0 || !(k.code == ui::key_code_up || k.code == ui::key_code_down || k.code == ui::key_code_home || k.code == ui::key_code_end) {
+                      return false
                     }
-                  }, at_start=false)
-                }
-                let _ = v.on_key(fn(k : view::Key) -> Bool {
-                  // (a node's keys are asked whatever has the focus: only while it is in here)
-                  if !arc_parts::focus_in(v) {
-                    return false
-                  }
-                  if k.mods == 0 && (k.code == ui::key_code_enter || k.code == ui::key_space) {
-                    let x = row.untracked()
-                    if x.kind == ArcJsonType::JsonMore {
-                      more(x.path)
-                      true
-                    } else if x.count > 0 {
-                      toggle(x.path)
-                      true
-                    } else {
-                      false
+                    let ids : Array[String] = []
+                    for r in signals::untracked(rows) {
+                      ids.push(r.path)
                     }
-                  } else {
-                    false
-                  }
-                })
-                // The current row (path bar, highlight, copy chords) follows the keyboard focus.
-                v.reacts(fn() -> Bool { it.focused() }, fn(f : Bool) -> Unit {
-                  if f {
-                    current.set(row.untracked().path)
-                  }
-                }, at_start=false)
-                // A press on a branch toggles it.
-                v.reacts(fn() -> Bool { v.pressed() }, fn(down : Bool) -> Unit {
-                  let x = row.untracked()
-                  if down && x.count > 0 && x.kind != ArcJsonType::JsonMore {
-                    toggle(x.path)
-                  }
-                }, at_start=false)
-                let turn = springs_on(v, fn() -> Double { if it.expanded() { arc_parts::tau * 0.25 } else { 0.0 } }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
-                let _ = v
-                .row(view::Live::Is(true))
-                .lines_up(view::Live::Is(Some(view::Along::Middle)))
-                .gap(view::Live::Is(6.0))
-                .fills_across(view::Live::Is(true))
-                .height(view::Live::Is(Some(json_row_h)))
-                .padding(view::Live::Is((4.0 + r0.level.to_double() * 16.0, 0.0, 6.0, 0.0)))
-                .radius(view::Live::Is(10.0))
-                .ground(view::Live::By(fn() -> Int64 {
-                  if it.hovered() && !it.selected() { arc_tokens::mix(arc_tokens::tokens(v).palette.foreground, 0.035, arc_tokens::tokens(v).palette.surface) } else { 0L }
-                }))
-                let _ = v.box(fn(c : view::View) -> Unit {
-                  let _ = c.size(14.0, 14.0).center().shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
-                  if r0.count > 0 {
-                    let _ = chevron(c, 14.0, fn() -> Int64 {
-                      let p = arc_tokens::tokens(c).palette
-                      if it.selected() || it.hovered() { p.foreground } else { p.text_muted }
-                    }, turn)
-                  }
-                })
-                let _ = v.box(fn(t : view::View) -> Unit {
-                  let _ = t.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
-                  let _ = t.words_runs(
-                    view::Live::By(fn() -> Array[text::Run] { json_row_runs(row.get(), arc_tokens::tokens(t), q()) }),
-                    look=view::WordsLook::of(s.text_sm - 1.0, wrap=false),
-                  )
-                })
-                if copyable && r0.kind != ArcJsonType::JsonMore {
-                  v.show(fn() -> Bool { it.hovered() || it.selected() }, fn(acts : view::View) -> Unit {
-                    let _ = acts.row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
-                    row_action(acts, "Copy value", "copy", fn() -> Unit { copy("value", row.untracked().path) })
-                    row_action(acts, "Copy path", "link", fn() -> Unit { copy("path", row.untracked().path) })
+                    let me = row.untracked().path
+                    let mut at = 0
+                    for i in 0..<ids.length() {
+                      if ids[i] == me {
+                        at = i
+                      }
+                    }
+                    let to = if k.code == ui::key_code_home { 0 } else if k.code == ui::key_code_end { ids.length() - 1 } else if k.code == ui::key_code_up { arc_parts::imax(0, at - 1) } else if at + 1 < ids.length() { at + 1 } else { at }
+                    key_nav.set(true)
+                    let _ = tr.focus_key(ids[to], visible=true)
+                    true
                   })
-                }
-                arc_parts::focus_outline(v, fn() -> Bool { it.focus_shown() }, fn() -> Double { 10.0 }, inset=true)
-              }, parent_key?=if r0.parent == "" { None } else { Some(r0.parent) }, has_children=fn() -> Bool { row.get().count > 0 }, level=r0.level + 1)
+
+                  let said = fn() -> String {
+                    let x = row.get()
+                    if x.kind == ArcJsonType::JsonMore {
+                      "Show more, " + x.hidden.to_string() + " hidden"
+                    } else if x.value != "" {
+                      x.key + ": " + x.value
+                    } else {
+                      x.key + ", " + json_type_word(x.kind) + ", " + json_count_words(x.kind, x.count)
+                    }
+                  }
+                  let _ = tr.item(slot, r0.path, said, fn(v : view::View, it : headless::TreeItem) -> Unit {
+                    if r0.kind == ArcJsonType::JsonMore {
+                      v.reacts(fn() -> Bool { v.pressed() }, fn(down : Bool) -> Unit {
+                        if down {
+                          more(row.untracked().path)
+                        }
+                      }, at_start=false)
+                    }
+                    let _ = v.on_key(fn(k : view::Key) -> Bool {
+                      // (a node's keys are asked whatever has the focus: only while it is in here)
+                      if !arc_parts::focus_in(v) {
+                        return false
+                      }
+                      if k.mods == 0 && (k.code == ui::key_code_enter || k.code == ui::key_space) {
+                        let x = row.untracked()
+                        if x.kind == ArcJsonType::JsonMore {
+                          more(x.path)
+                          true
+                        } else if x.count > 0 {
+                          toggle(x.path)
+                          true
+                        } else {
+                          false
+                        }
+                      } else {
+                        false
+                      }
+                    })
+                    // The current row (path bar, highlight, copy chords) follows the keyboard focus.
+                    v.reacts(fn() -> Bool { it.focused() }, fn(f : Bool) -> Unit {
+                      if f {
+                        current.set(row.untracked().path)
+                      }
+                    }, at_start=false)
+                    v.reacts(fn() -> Bool { it.hovered() }, fn(h : Bool) -> Unit {
+                      let rp = row.untracked().path
+                      if h {
+                        key_nav.set(false)
+                        hovered_row.set(rp)
+                        rail_target.set(rp)
+                      } else if hovered_row.untracked() == rp {
+                        hovered_row.set("")
+                      }
+                    }, at_start=false)
+                    // Record which row received pointer-down so release toggles it cleanly even when already selected.
+                    v.reacts(fn() -> Bool { v.pressed() }, fn(down : Bool) -> Unit {
+                      let r = row.untracked()
+                      if down {
+                        armed.v = r.path
+                      } else if armed.v == r.path && current.untracked() == r.path && r.count > 0 && r.kind != ArcJsonType::JsonMore {
+                        armed.v = ""
+                        toggle(r.path)
+                      }
+                    }, at_start=false)
+                    let is_cur = fn() -> Bool { current.get() == r0.path }
+                    let turn = springs_on(v, fn() -> Double { if it.expanded() { arc_parts::tau * 0.25 } else { 0.0 } }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+                    let _ = v
+                    .row(view::Live::Is(true))
+                    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                    .gap(view::Live::Is(6.0))
+                    .fills_across(view::Live::Is(true))
+                    .height(view::Live::Is(Some(rh)))
+                    .padding(view::Live::Is((4.0 + r0.level.to_double() * 16.0, 0.0, 6.0, 0.0)))
+                    .radius(view::Live::Is(6.0))
+                    let _ = v.box(fn(c : view::View) -> Unit {
+                      let _ = c.size(14.0, 14.0).center().shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+                      if r0.count > 0 {
+                        let _ = chevron(c, 14.0, fn() -> Int64 {
+                          let p = arc_tokens::tokens(c).palette
+                          if is_cur() || it.hovered() { p.foreground } else { p.text_muted }
+                        }, turn)
+                      }
+                    })
+                    let _ = v.box(fn(t : view::View) -> Unit {
+                      let _ = t.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true)).alpha(view::Live::By(fn() -> Double {
+                        let rp = reveal_parent.get()
+                        let rv = row.get()
+                        if rp != "" && rv.level >= 2 && json_is_descendant(rv.path, rp) {
+                          arc_parts::clamp01((reveal_way.shown(root) - 0.24) / 0.20)
+                        } else {
+                          1.0
+                        }
+                      }))
+                      let _ = t.words_runs(
+                        view::Live::By(fn() -> Array[text::Run] { json_row_runs(row.get(), arc_tokens::tokens(t), q(), it.expanded()) }),
+                        look=view::WordsLook::of(s.text_sm - 1.0, wrap=false),
+                      )
+                    })
+                    arc_parts::focus_outline(v, fn() -> Bool { it.focus_shown() }, fn() -> Double { 6.0 }, inset=true)
+                  }, parent_key?=if r0.parent == "" { None } else { Some(r0.parent) }, has_children=fn() -> Bool { row.get().count > 0 }, level=r0.level + 1)
+                })
+              })
+              if copyable {
+                let _ = layout_row.box(fn(rail : view::View) -> Unit {
+                  let list_h = fn() -> Double { arc_parts::dmax(36.0, list_h_live(rows())) }
+                  let _ = rail.width(view::Live::Is(Some(72.0))).shrink(view::Live::Is(0.0)).height(view::Live::By(fn() -> Option[Double] { Some(list_h()) }))
+                  rail.reacts(fn() -> Bool { rail.pointed_in() }, fn(h : Bool) -> Unit {
+                    rail_hovered.set(h)
+                  }, at_start=false)
+                  rail.show(fn() -> Bool { index_of(action_path()) >= 0 && action_row_copyable() }, fn(acts : view::View) -> Unit {
+                    let rail_y = fn() -> Double {
+                      let rs = rows()
+                      let idx = index_of(action_path())
+                      let rh = if idx >= 0 && idx < rs.length() { slot_h_live(rs[idx]) } else { json_row_h }
+                      arc_parts::clampd(row_top_live(rs, idx) - (36.0 - rh) * 0.5, 0.0, arc_parts::dmax(0.0, list_h() - 36.0))
+                    }
+                    let _ = acts
+                    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+                    .offset(view::Live::By(fn() -> (Double, Double) { (0.0, rail_y()) }))
+                    .row(view::Live::Is(true))
+                    .shrink(view::Live::Is(0.0))
+                    row_action(acts, "Copy value", "copy", fn() -> Unit { copy("value", signals::untracked(action_path)) }, hit_w=36.0, hit_h=36.0)
+                    row_action(acts, "Copy path", "link", fn() -> Unit { copy("path", signals::untracked(action_path)) }, hit_w=36.0, hit_h=36.0)
+                  }, at_once=true)
+                })
+              }
             })
           },
         )
-      }, slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), fill=false)
+      }, slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), fill=false, fades=false)
       .fills_across(view::Live::Is(true))
-      .height(view::Live::By(fn() -> Option[Double] { Some(arc_parts::dmin(max_height, rows().length().to_double() * json_row_h + 12.0)) }))
+      .height(view::Live::By(fn() -> Option[Double] {
+        Some(arc_parts::dmin(max_height, list_h_live(rows()) + 20.0))
+      }))
       .shrink(view::Live::Is(0.0))
     })
     // The path bar.
@@ -767,7 +1272,7 @@ pub fn json_viewer_node(
           }
         }, s.text_xs, ink_muted(pb), weight=400)
         if copyable {
-          row_action(pb, "Copy path", "copy", fn() -> Unit { copy("path", current.untracked()) }, side=30.0, corner=14.0)
+          row_action(pb, "Copy path", "copy", fn() -> Unit { copy("path", current.untracked()) }, side=30.0, corner=8.0)
         }
       })
     }
@@ -776,7 +1281,7 @@ pub fn json_viewer_node(
 
 /// The runs a row draws: its key (or index), a colon, and its value in its type's colour or its branch preview and
 /// count; matches of `q` marked.
-fn json_row_runs(x : ArcJsonRow, t : arc_tokens::ArcTokens, q : String) -> Array[text::Run] {
+fn json_row_runs(x : ArcJsonRow, t : arc_tokens::ArcTokens, q : String, expanded : Bool) -> Array[text::Run] {
   let p = t.palette
   let out : Array[text::Run] = []
   let mark = arc_tokens::faded(p.warning, 0.22)
@@ -798,17 +1303,19 @@ fn json_row_runs(x : ArcJsonRow, t : arc_tokens::ArcTokens, q : String) -> Array
     let hit = q != "" && contains_ci(x.value, q)
     out.push(text::span(x.value, mono=true, color=ink, bg=if hit { mark } else { 0L }))
   } else {
-    out.push(text::span(x.preview + "  ", mono=true, color=p.text_muted))
+    if !expanded {
+      out.push(text::span(x.preview + "  ", mono=true, color=p.text_muted))
+    }
     out.push(text::span(json_count_words(x.kind, x.count), color=p.text_muted))
   }
   out
 }
 
 /// A 26 pt icon button (36 pt hit area) for a row's or a bar's action: `label`, `icon`, `act`; out of the tab order.
-// The glyph is `side` square inside a 36 pt hit area; `corner` keeps it concentric with what holds it.
-fn row_action(parent : view::View, label : String, icon : String, act : () -> Unit, side~ : Double = 26.0, corner~ : Double = 5.0) -> Unit {
+// The glyph is `side` square inside a 36 pt hit area.
+fn row_action(parent : view::View, label : String, icon : String, act : () -> Unit, side~ : Double = 22.0, corner~ : Double = 5.0, hit_w~ : Double = 36.0, hit_h~ : Double = 36.0) -> Unit {
   let _ = headless::button(parent, fn() -> String { label }, fn(_b : view::View) -> Unit { act() }, fn(b : view::View, hb : headless::Button) -> Unit {
-    let _ = b.size(36.0, 36.0).center().shrink(view::Live::Is(0.0))
+    let _ = b.size(hit_w, hit_h).center().shrink(view::Live::Is(0.0))
     let _ = b.box(fn(g : view::View) -> Unit {
       let _ = g
       .size(side, side)

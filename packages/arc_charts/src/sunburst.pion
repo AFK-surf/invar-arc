@@ -1,13 +1,14 @@
 // Sunburst: a hierarchy in rings around its centre node (the root at first). Up to `depth` rings show at once; a
 // shallower branch's rings share out the full radius. Each top branch takes the next series hue and its children
 // step lighter; names follow the ring where the arc can hold them. Press a segment (or Enter on the highlighted one)
-// and every arc swings around it as the new centre, angles and rings interpolating on one spring; the breadcrumb,
+// and every arc swings around it as the new centre, angles and rings interpolating on one unified overdamped spring; the breadcrumb,
 // the legend of the centre's children or Escape / Backspace zoom back. ←/→ move between siblings, ↓ to the first
 // child, ↑ to the parent; the highlighted segment reads its path, value and share of its parent, and the pointer
 // lights a segment's path. The centre rolls to each new total. Reduced motion jumps. Nothing reads the clock at rest.
 
 import "arc_parts"
 import "arc_tokens"
+import "dmath"
 import "headless"
 import "motion"
 import "paint"
@@ -59,6 +60,212 @@ pub fn tree_depth(n : ArcTreeNode) -> Int {
     }
   }
   d
+}
+
+/// Active highlight path, suppressed while zooming or before pointer moves again after a drill.
+pub fn sunburst_lit_path(active : Array[String], settled : Bool, tip_muted : Bool) -> Array[String] {
+  if !settled || tip_muted { [] } else { active }
+}
+
+/// Evaluates a monotonic piecewise-linear knot map `knots` at turn `a`.
+pub fn sunburst_eval_map(knots : Array[(Double, Double)], a : Double) -> Double {
+  let n = knots.length()
+  if n == 0 {
+    return arc_parts::clamp01(a)
+  }
+  if a <= knots[0].0 {
+    return knots[0].1
+  }
+  if a >= knots[n - 1].0 {
+    return knots[n - 1].1
+  }
+  for i in 1..<n {
+    let (x0, y0) = knots[i - 1]
+    let (x1, y1) = knots[i]
+    if a <= x1 {
+      let dx = x1 - x0
+      if dx <= 1.0e-12 {
+        return y1
+      }
+      return y0 + (a - x0) / dx * (y1 - y0)
+    }
+  }
+  knots[n - 1].1
+}
+
+/// Canonical piecewise-linear knot map projecting window `[w0, w1]` onto `[0, 1]` with zero width outside.
+pub fn sunburst_window_knots(w0 : Double, w1 : Double) -> Array[(Double, Double)] {
+  let out : Array[(Double, Double)] = []
+  let push_uniq = fn(x : Double, y : Double) -> Unit {
+    let xc = arc_parts::clamp01(x)
+    let yc = arc_parts::clamp01(y)
+    if out.length() > 0 && (xc - out[out.length() - 1].0).abs() <= 1.0e-9 {
+      out[out.length() - 1] = (xc, yc)
+    } else {
+      out.push((xc, yc))
+    }
+  }
+  push_uniq(0.0, 0.0)
+  push_uniq(w0, 0.0)
+  push_uniq(w1, 1.0)
+  push_uniq(1.0, 1.0)
+  out
+}
+
+fn sunburst_rational_gain(s_span : Double, f_span : Double, t : Double) -> Double {
+  let k = arc_parts::clamp01(t)
+  let s = arc_parts::dmax(s_span, 1.0e-6)
+  let f = arc_parts::dmax(f_span, 1.0e-6)
+  let denom = (1.0 - k) * s + k * f
+  if denom <= 1.0e-12 { k } else { arc_parts::clamp01(k * f / denom) }
+}
+
+fn sunburst_eval_blend_gain(start_map : Array[(Double, Double)], f0 : Double, f1 : Double, gain : Double, a : Double) -> Double {
+  let g = arc_parts::clamp01(gain)
+  let fspan = arc_parts::dmax(f1 - f0, 1.0e-6)
+  if g >= 1.0 {
+    return arc_parts::clamp01((a - f0) / fspan)
+  }
+  let y_s = sunburst_eval_map(start_map, a)
+  if g <= 0.0 {
+    return y_s
+  }
+  let y_f = arc_parts::clamp01((a - f0) / fspan)
+  (1.0 - g) * y_s + g * y_f
+}
+
+fn sunburst_blend_knots_gain(start_map : Array[(Double, Double)], f0 : Double, f1 : Double, gain : Double) -> Array[(Double, Double)] {
+  let g = arc_parts::clamp01(gain)
+  if g >= 1.0 {
+    return sunburst_window_knots(f0, f1)
+  }
+  let xs : Array[Double] = [0.0, arc_parts::clamp01(f0), arc_parts::clamp01(f1), 1.0]
+  for pt in start_map {
+    xs.push(arc_parts::clamp01(pt.0))
+  }
+  // Simple insertion sort + dedup (knot count is small, bounded by visited segment edges).
+  for i in 1..<xs.length() {
+    let v = xs[i]
+    let mut j = i
+    while j > 0 && xs[j - 1] > v {
+      xs[j] = xs[j - 1]
+      j = j - 1
+    }
+    xs[j] = v
+  }
+  let merged : Array[(Double, Double)] = []
+  for x in xs {
+    if merged.length() == 0 || (x - merged[merged.length() - 1].0).abs() > 1.0e-9 {
+      merged.push((x, arc_parts::clamp01(sunburst_eval_blend_gain(start_map, f0, f1, g, x))))
+    }
+  }
+  // Drop strictly collinear interior knots to keep the array compact across repeated reversals.
+  let out : Array[(Double, Double)] = []
+  for i in 0..<merged.length() {
+    if i == 0 || i == merged.length() - 1 {
+      out.push(merged[i])
+    } else {
+      let prev = out[out.length() - 1]
+      let cur = merged[i]
+      let next = merged[i + 1]
+      let dx = next.0 - prev.0
+      let lin = if dx <= 1.0e-12 { prev.1 } else { prev.1 + (cur.0 - prev.0) / dx * (next.1 - prev.1) }
+      if (cur.1 - lin).abs() > 1.0e-12 {
+        out.push(cur)
+      }
+    }
+  }
+  out
+}
+
+/// Evaluates the continuous blend from `start_map` (with span `s_span`) to window `[f0, f1]` at normalized progress `t`.
+pub fn sunburst_eval_blend(start_map : Array[(Double, Double)], f0 : Double, f1 : Double, s_span : Double, t : Double, a : Double) -> Double {
+  let k = arc_parts::clamp01(t)
+  let fspan = arc_parts::dmax(f1 - f0, 1.0e-6)
+  sunburst_eval_blend_gain(start_map, f0, f1, sunburst_rational_gain(s_span, fspan, k), a)
+}
+
+/// Evaluates the direct linear-gain blend from `start_map` to window `[f0, f1]` at eased progress `t`.
+pub fn sunburst_eval_linear_blend(start_map : Array[(Double, Double)], f0 : Double, f1 : Double, t : Double, a : Double) -> Double {
+  sunburst_eval_blend_gain(start_map, f0, f1, t, a)
+}
+
+/// Snapshots the exact blended piecewise-linear knot map at progress `t` so any mid-flight reversal or retarget starts with zero jump.
+pub fn sunburst_blend_knots(start_map : Array[(Double, Double)], f0 : Double, f1 : Double, s_span : Double, t : Double) -> Array[(Double, Double)] {
+  let k = arc_parts::clamp01(t)
+  let fspan = arc_parts::dmax(f1 - f0, 1.0e-6)
+  sunburst_blend_knots_gain(start_map, f0, f1, sunburst_rational_gain(s_span, fspan, k))
+}
+
+/// Snapshots the exact direct linear-gain knot map at eased progress `t` for zero-jump interruption and reversal.
+pub fn sunburst_linear_blend_knots(start_map : Array[(Double, Double)], f0 : Double, f1 : Double, t : Double) -> Array[(Double, Double)] {
+  sunburst_blend_knots_gain(start_map, f0, f1, t)
+}
+
+/// Pure geometric fit check for a rotated 15pt-tall label box centered at `rm = (r0 + r1) * 0.5`.
+pub fn sunburst_label_fits(tw : Double, r0 : Double, r1 : Double, span : Double) -> Bool {
+  let ring_t = r1 - r0
+  let rm = (r0 + r1) * 0.5
+  let r_in_box = rm - 7.5
+  if ring_t < 15.0 || r_in_box <= 0.0 || span <= 0.0 {
+    return false
+  }
+  let half_w = tw * 0.5 + 4.0
+  let r_out_box = ((rm + 7.5) * (rm + 7.5) + half_w * half_w).sqrt()
+  if r_out_box > r1 - 2.0 {
+    return false
+  }
+  let box_in_chord = if span >= arc_parts::tau * 0.5 { 2.0 * r_in_box } else { 2.0 * r_in_box * dmath::sin(span * 0.5) }
+  box_in_chord >= tw + 14.0
+}
+
+/// Maps turn position `a` in `[0, 1]` from starting window `[s0, s1]` to target `[f0, f1]` through current window `[w0, w1]`, compressing the complement proportionally and clamping outside the visible window to 0 width.
+pub fn sunburst_map_turn(a : Double, w0 : Double, w1 : Double, f0 : Double, f1 : Double, s0~ : Double = 0.0, s1~ : Double = 1.0) -> Double {
+  let span = arc_parts::dmax(w1 - w0, 0.000001)
+  let fspan = f1 - f0
+  let sspan = s1 - s0
+  if fspan <= 0.000001 || sspan <= 0.000001 || (f0 <= s0 + 0.000001 && f1 >= s1 - 0.000001 && s0 <= 0.000001 && s1 >= 1.0 - 0.000001) {
+    return arc_parts::clamp01((a - w0) / span)
+  }
+  if f0 >= s0 - 0.000001 && f1 <= s1 + 0.000001 {
+    if a <= s0 {
+      return 0.0
+    }
+    if a >= s1 {
+      return 1.0
+    }
+    let b0_f = arc_parts::clamp01((f0 - w0) / span)
+    let b1_f = arc_parts::clamp01((f1 - w0) / span)
+    if a <= f0 {
+      let l = f0 - s0
+      if l <= 0.000001 { 0.0 } else { arc_parts::clamp01((a - s0) / l) * b0_f }
+    } else if a >= f1 {
+      let r = s1 - f1
+      if r <= 0.000001 { 1.0 } else { b1_f + arc_parts::clamp01((a - f1) / r) * (1.0 - b1_f) }
+    } else {
+      b0_f + (a - f0) / fspan * (b1_f - b0_f)
+    }
+  } else if s0 >= f0 - 0.000001 && s1 <= f1 + 0.000001 {
+    if a <= f0 {
+      return 0.0
+    }
+    if a >= f1 {
+      return 1.0
+    }
+    let b0_s = arc_parts::clamp01((s0 - w0) / span)
+    let b1_s = arc_parts::clamp01((s1 - w0) / span)
+    if a <= s0 {
+      let l = s0 - f0
+      if l <= 0.000001 { 0.0 } else { arc_parts::clamp01((a - f0) / l) * b0_s }
+    } else if a >= s1 {
+      let r = f1 - s1
+      if r <= 0.000001 { 1.0 } else { b1_s + arc_parts::clamp01((a - s1) / r) * (1.0 - b1_s) }
+    } else {
+      b0_s + (a - s0) / sspan * (b1_s - b0_s)
+    }
+  } else {
+    arc_parts::clamp01((a - w0) / span)
+  }
 }
 
 /// A sunburst in `parent`.
@@ -121,7 +328,7 @@ pub fn sunburst_node(
     let p = fn() -> arc_tokens::ArcPalette { chart_pal(fig) }
     let ink_of = fn(s : BurstSeg) -> Int64 {
       let hue = if s.top < 4 { series_ink(p(), s.top) } else { mix(p().text_muted, p().border_strong, 0.3) }
-      mix(hue, p().surface, arc_parts::dmin(0.6, 0.22 * (s.depth - 1).to_double()))
+      mix(hue, p().surface, arc_parts::dmin(0.68, 0.28 * (s.depth - 1).to_double()))
     }
     // The breadcrumb.
     let _ = fig.box(fn(cr : view::View) -> Unit {
@@ -129,7 +336,7 @@ pub fn sunburst_node(
       .row(view::Live::Is(true))
       .wrap_on(line_gap=0.0)
       .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      .margin(view::Live::Is((-4.0, -2.0, 0.0, -2.0)))
+      .margin(view::Live::Is((-4.0, -5.5, 0.0, -1.5)))
       .says(view::Live::Is(Some(view::said(view::Role::Navigation, label="Sunburst levels"))))
       cr.each_of(
         fn() -> Array[(Int, ArcTreeNode, Bool)] {
@@ -167,44 +374,100 @@ pub fn sunburst_node(
         },
       )
     })
+    let hover_path : signals::Signal[Array[String]] = signals::signal([])
     let _ = fig.by_room(fn(wrap : view::View, room : view::Room) -> Unit {
       let _ = wrap.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Middle))
       let _ = wrap.box(fn(holder : view::View) -> Unit {
         let d = fn() -> Double { arc_parts::dmin(size, room.width()) }
         let _ = holder.width(view::Live::By(fn() -> Option[Double] { Some(d()) })).height(view::Live::By(fn() -> Option[Double] { Some(d()) })).shrink(view::Live::Is(0.0))
-        // The window: the focus's share of the turn and its depth, gliding as the focus changes.
-        let win = follow(holder, fn() -> Array[Double] {
+        // The window: the focus's share of the turn and its depth, gliding briskly as the focus changes.
+        let init_seg = signals::untracked(focus_seg)
+        let init_levels = arc_parts::imax(1, imin(depth, tree_depth(signals::untracked(focused)))).to_double()
+        let win = Morph::new([init_seg.2.to_double(), init_levels])
+        let ang_win = Morph::new([init_seg.0, init_seg.1])
+        let start_map : signals::Ref[Array[(Double, Double)]] = ui::ref_new(sunburst_window_knots(init_seg.0, init_seg.1))
+        let target_win : signals::Ref[(Double, Double)] = ui::ref_new((init_seg.0, init_seg.1))
+        holder.reacts_by(fn() -> Array[Double] {
           let (a0, a1, dp) = focus_seg()
           let levels = arc_parts::imax(1, imin(depth, tree_depth(focused())))
           [a0, a1, dp.to_double(), levels.to_double()]
-        })
+        }, fn(a : Array[Double], b : Array[Double]) -> Bool { same_doubles(a, b) }, fn(t : Array[Double]) -> Unit {
+          let t_prev = signals::untracked(fn() -> Double { ang_win.way.shown(holder) })
+          start_map.v = sunburst_linear_blend_knots(start_map.v, target_win.v.0, target_win.v.1, t_prev)
+          target_win.v = (t[0], t[1])
+          let m = arc_parts::tokens_now(holder).motion
+          let spec = if m.reduced { motion::Spec::Snap(0.0) } else { motion::spring(ratio=2.3, stiffness=4600.0, threshold=0.0003) }
+          win.go(holder, [t[2], t[3]], spec)
+          ang_win.go(holder, [t[0], t[1]], spec)
+        }, at_start=false)
         let geom = fn() -> (Double, Double, Double, Double, Double) {
           let dd = d()
           let c = dd * 0.5
           let r_out = c - 2.0
           let r_in = dd * 0.18
           let w = win.now(holder)
-          let levels = arc_parts::dmax(1.0, w[3])
-          (c, r_in, r_out, (r_out - r_in) / levels, w[2])
+          let levels = arc_parts::dmax(1.0, w[1])
+          (c, r_in, r_out, (r_out - r_in) / levels, w[0])
         }
         let place = fn(s : BurstSeg) -> Option[(Double, Double, Double, Double)] {
-          let w = win.now(holder)
-          let span = arc_parts::dmax(w[1] - w[0], 0.000001)
+          let t_now = ang_win.way.shown(holder)
+          let (f0, f1) = target_win.v
           let (_c, r_in, r_out, rw, fd) = geom()
           let ring_i = s.depth.to_double() - fd
           if ring_i <= 0.0 || ring_i > depth.to_double() + 0.999 {
             return None
           }
-          let a0 = (s.a0 - w[0]) / span * arc_parts::tau
-          let a1 = (s.a1 - w[0]) / span * arc_parts::tau
-          let b0 = arc_parts::clampd(a0, 0.0, arc_parts::tau)
-          let b1 = arc_parts::clampd(a1, 0.0, arc_parts::tau)
+          let b0 = sunburst_eval_linear_blend(start_map.v, f0, f1, t_now, s.a0) * arc_parts::tau
+          let b1 = sunburst_eval_linear_blend(start_map.v, f0, f1, t_now, s.a1) * arc_parts::tau
           if b1 - b0 < 0.0005 {
             return None
           }
-          let r0 = r_in + (ring_i - 1.0) * rw
-          let r1 = arc_parts::dmin(r_out, r0 + rw)
+          let raw_r0 = r_in + (ring_i - 1.0) * rw
+          let r1 = arc_parts::dmin(r_out, raw_r0 + rw)
+          let r0 = arc_parts::dmax(r_in, raw_r0)
           if r1 - r0 < 0.5 { None } else { Some((r0, r1, b0, b1)) }
+        }
+        let settled = signals::signal(true)
+        let tip_muted = signals::signal(false)
+        let muted_at_xy : signals::Ref[Int] = ui::ref_new(-1)
+        let ptr_xy = fn() -> Int {
+          holder.pointer_piece(fn(x : Double, y : Double) -> Int {
+            x.round().to_int() * 10000 + y.round().to_int()
+          })
+        }
+        holder.reacts(focus_id, fn(_id : String) -> Unit {
+          tip_muted.set(true)
+          muted_at_xy.v = signals::untracked(ptr_xy)
+        }, at_start=false)
+        holder.reacts(ptr_xy, fn(xy : Int) -> Unit {
+          if signals::untracked(fn() -> Bool { settled.get() }) && xy != muted_at_xy.v {
+            tip_muted.set(false)
+          }
+        }, at_start=false)
+        holder.reacts(fn() -> Bool { win.way.shown(holder) >= 1.0 && ang_win.way.shown(holder) >= 1.0 }, fn(b : Bool) -> Unit {
+          settled.set(b)
+          if b && signals::untracked(ptr_xy) != muted_at_xy.v {
+            tip_muted.set(false)
+          }
+        })
+        let rd_ref : signals::Ref[Option[Reader]] = ui::ref_new(None)
+        let active_lit_path = fn() -> Array[String] {
+          match rd_ref.v {
+            Some(r) => {
+              let a = r.at()
+              let ss = segs()
+              if a < 0 || a >= ss.length() {
+                []
+              } else {
+                let out : Array[String] = []
+                for n in tree_path(data(), ss[a].node.id) {
+                  out.push(n.id)
+                }
+                sunburst_lit_path(out, settled.get(), tip_muted.get() && r.by_pointer())
+              }
+            }
+            None => []
+          }
         }
         let _ = holder.box(fn(ring : view::View) -> Unit {
           let _ = ring.over(view::Live::Is(true))
@@ -223,7 +486,6 @@ pub fn sunburst_node(
             }
             if r < signals::untracked(geom).1 { -2 } else { -1 }
           }
-          let rd_ref : signals::Ref[Option[Reader]] = ui::ref_new(None)
           let rd = reader(
             ring,
             pick,
@@ -351,30 +613,29 @@ pub fn sunburst_node(
               }
             }
           })
-          let lit_path = fn() -> Array[String] {
-            let a = rd.at()
-            let ss = segs()
-            if a < 0 || a >= ss.length() {
-              return []
+          ring.reacts_by(fn() -> Array[String] {
+            if rd.by_pointer() {
+              active_lit_path()
+            } else {
+              []
             }
-            let out : Array[String] = []
-            for n in tree_path(data(), ss[a].node.id) {
-              out.push(n.id)
-            }
-            out
-          }
+          }, fn(a : Array[String], b : Array[String]) -> Bool { a == b }, fn(hp : Array[String]) -> Unit {
+            hover_path.set(hp)
+          })
           let _ = layer(ring, fn(arcs : view::View) -> Unit {
             let _ = arcs.shapes(
               view::Live::By(fn() -> Array[paint::Shape] {
                 let out : Array[paint::Shape] = []
-                let (c, _ri, _ro, _rw, _fd) = geom()
-                let lp = lit_path()
+                let (c, _ri, _ro, rw, fd) = geom()
+                let lp = active_lit_path()
                 for s in segs() {
                   match place(s) {
                     Some((r0, r1, b0, b1)) => {
                       let (pts, closed) = ring_piece(c, c, r0, r1, b0, b1)
-                      let dim = if lp.length() > 0 && !lp.contains(s.node.id) { 0.45 } else { 1.0 }
-                      out.push(paint::shape_of([(pts, closed)], fill=with_alpha(ink_of(s), dim), stroke=p().surface, width=1.5))
+                      let exit_fade = arc_parts::clamp01(s.depth.to_double() - fd)
+                      let dim = (if lp.length() > 0 && !lp.contains(s.node.id) { 0.45 } else { 1.0 }) * exit_fade
+                      let _ = rw
+                      out.push(paint::shape_of([(pts, closed)], fill=with_alpha(ink_of(s), dim), stroke=with_alpha(p().surface, exit_fade), width=1.5))
                     }
                     None => ()
                   }
@@ -385,104 +646,115 @@ pub fn sunburst_node(
           })
           // The centre: the focus's name, total and how many groups it holds.
           let _ = ring.box(fn(ce : view::View) -> Unit {
-            let _ = ce.over(view::Live::Is(true)).center().gap(view::Live::Is(2.0)).points(view::Live::Is(false))
+            let _ = ce.over(view::Live::Is(true)).center().gap(view::Live::Is(1.0)).points(view::Live::Is(false))
             let _ = chart_words(ce, fn() -> String { focused().label }, 13.0, fn() -> Int64 { p().text_secondary })
             let _ = ce.box(fn(v : view::View) -> Unit {
-              let _ = v.height(view::Live::Is(Some(30.0)))
+              let _ = v.height(view::Live::Is(Some(24.0))).margin(view::Live::Is((0.0, -3.0, 0.0, 3.0)))
               let _ = motion::rolling_slots_node(
                 v,
                 fn() -> String { if focused().total() <= 0.0 { "" } else { format_value(focused().total()) } },
                 fn() -> Double { 1.0 },
-                fn() -> ui::TextStyle { ui::text_style(size=ui::TextSize::Exact(24.0, 30.0), weight=ui::Weight::Medium, tabular=true) },
+                fn() -> ui::TextStyle { ui::text_style(size=ui::TextSize::Exact(22.0, 24.0), weight=ui::Weight::Medium, tabular=true) },
                 fn() -> Int64 { p().foreground },
                 rolls=fn() -> Bool { !chart_reduced(v) },
               )
             })
             let _ = chart_words(ce, fn() -> String {
-              let n = focused().children.length()
-              if focused().total() <= 0.0 { empty_label } else if n == 1 { "1 group" } else { "\{n} groups" }
+              let hovered = match rd_ref.v {
+                Some(r) => {
+                  let a = r.at()
+                  let ss = segs()
+                  if a >= 0 && a < ss.length() && settled.get() && !(tip_muted.get() && r.by_pointer()) {
+                    Some(ss[a])
+                  } else {
+                    None
+                  }
+                }
+                None => None
+              }
+              match hovered {
+                Some(seg) => fmt_pct(seg.a1 - seg.a0, decimals=1) + " of total"
+                None => {
+                  let n = focused().children.length()
+                  if focused().total() <= 0.0 {
+                    empty_label
+                  } else if path().length() > 1 {
+                    fmt_pct(safe_div(focused().total(), data().total()), decimals=1) + " of total"
+                  } else if n == 1 {
+                    "1 group"
+                  } else {
+                    "\{n} groups"
+                  }
+                }
+              }
             }, 13.0, fn() -> Int64 { p().text_muted })
           })
-          let _ = tooltip(
-            ring,
-            fn() -> Bool { rd.at() >= 0 && rd.by_pointer() },
-            fn() -> String {
-              let a = rd.at()
-              let ss = segs()
-              if a >= 0 && a < ss.length() { ss[a].node.label } else { "" }
-            },
-            fn() -> Array[TipRow] {
-              let a = rd.at()
-              let ss = segs()
-              if a < 0 || a >= ss.length() {
-                return []
-              }
-              [tip_row("Value", format_value(ss[a].node.total())), tip_row("Share", fmt_pct(ss[a].a1 - ss[a].a0, decimals=1) + " of all")]
-            },
-            fn(tw : Double, th : Double) -> (Double, Double) {
-              let a = rd.at()
-              let ss = segs()
-              if a < 0 || a >= ss.length() {
-                return (0.0, 0.0)
-              }
-              match place(ss[a]) {
-                Some((r0, r1, b0, b1)) => {
-                  let (c, _ri, _ro, _rw, _fd) = geom()
-                  let (x, y) = polar(c, c, (r0 + r1) * 0.5, (b0 + b1) * 0.5)
-                  tip_place(x, y, tw, th, d(), d())
-                }
-                None => (0.0, 0.0)
-              }
-            },
-          )
         })
-        // Names along the ring where the arc can hold them, waiting out a zoom (sibling of ring so labels stay outside its focus ring).
-        let settled = signals::signal(true)
-        holder.reacts(fn() -> Bool { win.way.shown(holder) >= 1.0 }, fn(b : Bool) -> Unit { settled.set(b) })
-        let _ = layer(holder, fn(nl : view::View) -> Unit {
-          let _ = nl.alpha(view::Live::By(fn() -> Double { if settled.get() { 1.0 } else { 0.0 } }))
-          nl.each(
-            fn() -> Array[ArcLabel] {
-              let out : Array[ArcLabel] = []
-              let (c, _ri, _ro, _rw, _fd) = geom()
-              for s in segs() {
-                match place(s) {
-                  Some((r0, r1, b0, b1)) => {
-                    let rm = (r0 + r1) * 0.5
-                    let tw = arc_parts::text_w(s.node.label, 12.0, weight=500, tracking=0.0)
-                    if (b1 - b0) * rm > tw + 12.0 && r1 - r0 >= 16.0 {
-                      let mid = (b0 + b1) * 0.5
-                      let (x, y) = polar(c, c, rm, mid)
-                      let flip = mid > arc_parts::tau * 0.25 && mid < arc_parts::tau * 0.75
-                      // a name whose box would meet one already placed gives way (the inner rings first)
-                      let mut clear = true
-                      for o in out {
-                        if (o.x - x).abs() < (o.w + tw) * 0.5 + 2.0 && (o.y - y).abs() < 17.0 {
-                          clear = false
-                        }
-                      }
-                      if clear {
-                        out.push(ArcLabel::{ key: s.node.id, text: s.node.label, x, y, turn: if flip { mid - arc_parts::tau * 0.5 } else { mid }, w: tw })
-                      }
+        // Compute rendered rotated arc labels once so both the label layer and tooltip placer share exact bounds.
+        let placed_labels = fn() -> Array[ArcLabel] {
+          let out : Array[ArcLabel] = []
+          let (c, _ri, _ro, _rw, _fd) = geom()
+          for s in segs() {
+            match place(s) {
+              Some((r0, r1, b0, b1)) => {
+                let rm = (r0 + r1) * 0.5
+                let tw = arc_parts::text_w(s.node.label, 12.0, weight=500, tracking=0.0)
+                // Text runs tangentially along the arc midpoint `mid`; verify clearance on the inner chord and ring thickness.
+                let fits_tangent = sunburst_label_fits(tw, r0, r1, b1 - b0)
+                if fits_tangent {
+                  let mid = (b0 + b1) * 0.5
+                  let (x, y) = polar(c, c, rm, mid)
+                  let flip = mid > arc_parts::tau * 0.25 && mid < arc_parts::tau * 0.75
+                  let turn = if flip { mid - arc_parts::tau * 0.5 } else { mid }
+                  let co = turn.cos()
+                  let si = turn.sin()
+                  // Check box overlap in the new label's rotated frame so concentric rings don't falsely suppress each other.
+                  let mut clear = true
+                  for o in out {
+                    let dx = o.x - x
+                    let dy = o.y - y
+                    let along = (dx * co + dy * si).abs()
+                    let across = (-dx * si + dy * co).abs()
+                    if along < (o.w + tw) * 0.42 + 4.0 && across < 14.0 {
+                      clear = false
                     }
                   }
-                  None => ()
+                  if clear {
+                    out.push(ArcLabel::{ key: s.node.id, text: s.node.label, x, y, turn, w: tw + 4.0, depth: s.depth })
+                  }
                 }
               }
-              out
-            },
+              None => ()
+            }
+          }
+          out
+        }
+        // Names along the ring where the interpolated arc can hold them (sibling of ring so labels stay outside its focus ring).
+        let _ = layer(holder, fn(nl : view::View) -> Unit {
+          nl.each(
+            placed_labels,
             fn(l : ArcLabel) -> String { l.key },
             fn(row : view::View, spot : signals::Signal[ArcLabel]) -> Unit {
               let _ = row
               .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
               .points(view::Live::Is(false))
               .center()
+              .width(view::Live::By(fn() -> Option[Double] { Some(spot.get().w) }))
               .height(view::Live::Is(Some(15.0)))
               .offset(view::Live::By(fn() -> (Double, Double) {
                 let l = spot.get()
                 (l.x - l.w * 0.5, l.y - 7.5)
               }))
-              .turn(view::Live::By(fn() -> Double { spot.get().turn }))
+              .alpha(view::Live::By(fn() -> Double {
+                let l = spot.get()
+                let (_c, _ri, _ro, _rw, fd) = geom()
+                let lp = active_lit_path()
+                let exit_fade = arc_parts::clamp01(l.depth.to_double() - fd)
+                (if lp.length() > 0 && !lp.contains(l.key) { 0.45 } else { 1.0 }) * exit_fade
+              }))
+              ui::perspective_3d(row, fn() -> ui::Perspective3D {
+                ui::Perspective3D::of(rotate_z=spot.get().turn)
+              })
               let _ = row.box(fn(lbl : view::View) -> Unit {
                 let _ = lbl
                 .shrink(view::Live::Is(0.0))
@@ -494,8 +766,87 @@ pub fn sunburst_node(
             },
           )
         })
+        // Tooltip mounted after the arc-label layer so its opaque surface always paints above ring labels.
+        let _ = tooltip(
+          holder,
+          fn() -> Bool {
+            match rd_ref.v {
+              Some(r) => r.at() >= 0 && r.by_pointer() && settled.get() && !tip_muted.get()
+              None => false
+            }
+          },
+          fn() -> String {
+            match rd_ref.v {
+              Some(r) => {
+                let a = r.at()
+                let ss = segs()
+                if a >= 0 && a < ss.length() {
+                  let pp = tree_path(data(), ss[a].parent)
+                  if pp.length() > 0 { pp[pp.length() - 1].label } else { data().label }
+                } else {
+                  ""
+                }
+              }
+              None => ""
+            }
+          },
+          fn() -> Array[TipRow] {
+            match rd_ref.v {
+              Some(r) => {
+                let a = r.at()
+                let ss = segs()
+                if a < 0 || a >= ss.length() {
+                  return []
+                }
+                let seg = ss[a]
+                [
+                  tip_row(seg.node.label, format_value(seg.node.total()), active=true),
+                  tip_row(fmt_pct(seg.a1 - seg.a0, decimals=1) + " of total", ""),
+                ]
+              }
+              None => []
+            }
+          },
+          fn(tw : Double, th : Double) -> (Double, Double) {
+            match rd_ref.v {
+              Some(r) => {
+                let a = r.at()
+                let ss = segs()
+                if a < 0 || a >= ss.length() {
+                  return (0.0, 0.0)
+                }
+                match place(ss[a]) {
+                  Some((_r0, r1, b0, b1)) => {
+                    let (c, _ri, _ro, _rw, _fd) = geom()
+                    let mid = (b0 + b1) * 0.5
+                    let sz = d()
+                    let (hx, hy) = polar(c, c, r1, mid)
+                    // Anchor beside the hovered segment on the side toward the center disc without covering the arc midpoint.
+                    let tx = if hx >= c {
+                      arc_parts::clampd(hx - tw, 0.0, arc_parts::dmax(0.0, sz - tw))
+                    } else {
+                      arc_parts::clampd(hx, 0.0, arc_parts::dmax(0.0, sz - tw))
+                    }
+                    let ty = if hy >= c {
+                      arc_parts::clampd(c - th + 3.0, 0.0, arc_parts::dmax(0.0, sz - th))
+                    } else {
+                      arc_parts::clampd(c + 3.0, 0.0, arc_parts::dmax(0.0, sz - th))
+                    }
+                    (tx, ty)
+                  }
+                  None => (0.0, 0.0)
+                }
+              }
+              None => (0.0, 0.0)
+            }
+          },
+          tight_empty=true,
+          min_w=152.0,
+          row_h=18.0,
+        )
       })
     })
+    let legend_lit_path = fn() -> Array[String] { hover_path.get() }
     if legend {
       let _ = fig.box(fn(lg : view::View) -> Unit {
         let _ = lg.gap(view::Live::Is(2.0))
@@ -530,6 +881,7 @@ pub fn sunburst_node(
                 }
               },
               fn(b : view::View, _s : headless::Button) -> Unit {
+                let is_lit = fn() -> Bool { legend_lit_path().contains(item.get().0) }
                 let _ = b
                 .row(view::Live::Is(true))
                 .lines_up(view::Live::Is(Some(view::Along::Middle)))
@@ -537,7 +889,11 @@ pub fn sunburst_node(
                 .height(view::Live::Is(Some(36.0)))
                 .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
                 .radius(view::Live::Is(12.0))
-                .ground(view::Live::By(fn() -> Int64 { if b.pointed() { with_alpha(p().foreground, 0.05) } else { 0L } }))
+                .ground(view::Live::By(fn() -> Int64 { if b.pointed() || is_lit() { with_alpha(p().foreground, 0.05) } else { 0L } }))
+                .alpha(view::Live::By(fn() -> Double {
+                  let lp = legend_lit_path()
+                  if lp.length() > 0 && !lp.contains(item.get().0) { 0.55 } else { 1.0 }
+                }))
                 arc_parts::press_scale(b, fn() -> Bool { true })
                 arc_parts::focus_outline(b, fn() -> Bool { b.focus_shown() }, fn() -> Double { 12.0 })
                 let _ = b.box(fn(dot : view::View) -> Unit {
@@ -545,7 +901,7 @@ pub fn sunburst_node(
                     let (_id, _l, _v, top, _d) = item.get()
                     let depth_now = focus_seg().2
                     let hue = if top < 4 { series_ink(p(), top) } else { mix(p().text_muted, p().border_strong, 0.3) }
-                    [disc(5.0, 5.0, 5.0, mix(hue, p().surface, arc_parts::dmin(0.6, 0.22 * depth_now.to_double())))]
+                    [disc(5.0, 5.0, 5.0, mix(hue, p().surface, arc_parts::dmin(0.68, 0.28 * depth_now.to_double())))]
                   }))
                 })
                 let _ = chart_words(b, fn() -> String { item.get().1 }, 13.0, fn() -> Int64 { p().text_secondary }, grow=true)
@@ -572,6 +928,7 @@ struct ArcLabel {
   y : Double
   turn : Double
   w : Double
+  depth : Int
 }
 
 /// `<Sunburst label="Cloud spend, September" data={tree_branch("all", "All teams", [...])} />`

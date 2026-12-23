@@ -81,6 +81,88 @@ fn ease_s(t : Double) -> Double {
   x * x * (3.0 - 2.0 * x)
 }
 
+/// Classifies a funnel flow particle: 1 = kept through `step`, 2 = falling out near entry of `step`, 0 = hidden.
+pub fn funnel_particle_band(who : Double, keep : Double, prev_keep : Double, step : Int, local_u : Double, py_top : Double, py_bot : Double) -> Int {
+  if py_bot <= py_top {
+    0
+  } else if who <= keep {
+    1
+  } else if step > 0 && who <= prev_keep && local_u < 0.3 {
+    2
+  } else {
+    0
+  }
+}
+
+let funnel_taper_half : Double = 0.21
+
+/// Advances cumulative particle cycle progress across arbitrarily long pauses.
+pub fn funnel_advance_elapsed(elapsed : Double, prev_ms : Double, now_ms : Double, period_ms : Double) -> Double {
+  if period_ms <= 0.0 || prev_ms < 0.0 {
+    return elapsed
+  }
+  let dt = if now_ms >= prev_ms { now_ms - prev_ms } else { now_ms + 1.0e9 - prev_ms }
+  elapsed + dt / period_ms
+}
+
+/// Wraps cumulative particle cycle progress into `[0, 1)`.
+pub fn funnel_cycle_phase(elapsed : Double) -> Double {
+  let r = elapsed % 1.0
+  if r < 0.0 { r + 1.0 } else { r }
+}
+
+/// Computes horizontal funnel tooltip position anchored to `x`, flipping left near the right edge.
+pub fn funnel_tooltip_pos(x : Double, tw : Double, th : Double, room_w : Double, header_h : Double, height : Double, total_h : Double, y_off~ : Double = -2.75) -> (Double, Double) {
+  let tx = if x + tw + 42.5 <= room_w {
+    x + 42.5
+  } else {
+    arc_parts::clampd(x - tw - 16.0, 4.0, arc_parts::dmax(4.0, room_w - tw - 4.0))
+  }
+  let ty = arc_parts::clampd(header_h + (height - th) * 0.5 + y_off, header_h + 4.0, arc_parts::dmax(header_h + 4.0, total_h - th))
+  (tx, ty)
+}
+
+/// Interpolates funnel tooltip x monotonically between `from_stage` (or an explicit `from_x` when retargeting mid-flight) and `to_stage`.
+pub fn funnel_tooltip_glide_x(
+  from_stage : Double,
+  to_stage : Double,
+  shown_stage : Double,
+  step_w : Double,
+  tw : Double,
+  th : Double,
+  room_w : Double,
+  header_h : Double,
+  height : Double,
+  total_h : Double,
+  from_x? : Double,
+  progress? : Double,
+) -> Double {
+  let span = to_stage - from_stage
+  if span.abs() < 1.0e-6 {
+    let x1 = funnel_tooltip_pos(step_w * (shown_stage + 0.5), tw, th, room_w, header_h, height, total_h).0
+    return match from_x {
+      Some(x0) => lerp(x0, x1, arc_parts::clamp01(match progress {
+        Some(p) => p
+        None => 0.0
+      }))
+      None => x1
+    }
+  }
+  let u = arc_parts::clamp01((shown_stage - from_stage) / span)
+  let x0 = match from_x {
+    Some(x) => x
+    None => funnel_tooltip_pos(step_w * (from_stage + 0.5), tw, th, room_w, header_h, height, total_h).0
+  }
+  let x1 = funnel_tooltip_pos(step_w * (to_stage + 0.5), tw, th, room_w, header_h, height, total_h).0
+  lerp(x0, x1, u)
+}
+
+/// Horizontal particle travel offset across all `stage_count` stages for cycle phase `t` in `[0, 1)`.
+pub fn funnel_particle_along(t : Double, step_w : Double, stage_count : Int) -> Double {
+  let m = arc_parts::dmax(0.0, stage_count.to_double())
+  arc_parts::clamp01(t) * step_w * m
+}
+
 /// A funnel chart in `parent`.
 pub fn funnel_chart_node(
   parent : view::View,
@@ -170,8 +252,10 @@ pub fn funnel_chart_node(
       let _ = body.height(view::Live::By(fn() -> Option[Double] { Some(total_h()) }))
       // Positions along the run: step i spans [i, i+1) of the span, flat for its first 55%.
       let step_w = fn() -> Double { span() / arc_parts::imax(1, n()).to_double() }
+      let band_pad = if vertical() { 0.0 } else { 8.0 }
+      let band_h = arc_parts::dmax(1.0, height - 2.0 * band_pad)
       let xy = fn(along : Double, across : Double) -> (Double, Double) {
-        if vertical() { (across * thick(), along) } else { (along, header_h() + across * height) }
+        if vertical() { (across * thick(), along) } else { (along, header_h() + band_pad + across * band_h) }
       }
       let pick = fn(x : Double, y : Double) -> Int {
         let along = if signals::untracked(vertical) { y } else { x }
@@ -221,6 +305,53 @@ pub fn funnel_chart_node(
           }
         }
       }
+      // Smoothly glide the highlighted stage column across transitions (matches reference motion).
+      let hl_pos = motion::NodeWay::new(-1.0)
+      let hl_alpha = motion::NodeWay::new(0.0)
+      let hl_from = ui::ref_new(-1.0)
+      let hl_to = ui::ref_new(-1.0)
+      let hl_from_x : signals::Ref[Option[Double]] = ui::ref_new(None)
+      let hl_x_way = motion::NodeWay::new(1.0)
+      let last_tip_dims : signals::Ref[Option[(Double, Double, Double, Double, Double, Double, Double)]] = ui::ref_new(None)
+      body.reacts(active, fn(a : Int) -> Unit {
+        let m = arc_parts::tokens_now(body).motion
+        if a < 0 {
+          hl_x_way.put(1.0)
+          if m.reduced { hl_alpha.put(0.0) } else { hl_alpha.go(body, 0.0, motion::tween(150.0, ease=ui::Ease::Out)) }
+        } else {
+          let was_hidden = signals::untracked(fn() -> Double { hl_alpha.shown(body) }) <= 0.02
+          if m.reduced || was_hidden {
+            hl_from.v = a.to_double()
+            hl_to.v = a.to_double()
+            hl_from_x.v = None
+            hl_x_way.put(1.0)
+            hl_pos.put(a.to_double())
+            if m.reduced { hl_alpha.put(1.0) } else { hl_alpha.go(body, 1.0, motion::tween(150.0, ease=ui::Ease::Out)) }
+          } else {
+            let shown = signals::untracked(fn() -> Double { hl_pos.shown(body) })
+            let x_prog = signals::untracked(fn() -> Double { hl_x_way.shown(body) })
+            let mid_flight = (shown - hl_to.v).abs() >= 1.0e-3 || x_prog < 1.0
+            hl_from_x.v = if mid_flight {
+              match last_tip_dims.v {
+                Some((sw, tw, th, rw, hh, h, th_tot)) => Some(funnel_tooltip_glide_x(hl_from.v, hl_to.v, shown, sw, tw, th, rw, hh, h, th_tot, from_x?=hl_from_x.v, progress=x_prog))
+                None => None
+              }
+            } else {
+              None
+            }
+            hl_from.v = shown
+            hl_to.v = a.to_double()
+            if (a.to_double() - shown).abs() < 1.0e-6 && hl_from_x.v is Some(_) {
+              hl_x_way.put(0.0)
+              hl_x_way.go(body, 1.0, motion::tween(250.0, ease=ui::Ease::InOut))
+            } else {
+              hl_x_way.put(1.0)
+            }
+            hl_pos.go(body, a.to_double(), motion::spring(ratio=0.95, stiffness=4.0))
+            hl_alpha.go(body, 1.0, motion::tween(150.0, ease=ui::Ease::Out))
+          }
+        }
+      }, at_start=false)
       body.reacts(active, fn(i : Int) -> Unit { on_active_change(i) }, at_start=false)
       // Step headings across the top.
       let _ = layer(body, fn(hd : view::View) -> Unit {
@@ -244,7 +375,7 @@ pub fn funnel_chart_node(
               if i < st.length() { st[i].label } else { "" }
             }
             // a name wider than its step wraps onto a second line, above the first (the headings keep one baseline)
-            let lines = fn() -> (String, String) { wrap_two(nm(), 12.0, step_w() - 8.0) }
+            let lines = fn() -> (String, String) { wrap_two(nm(), 12.0, step_w() - 4.0) }
             let _ = words_at(row, fn() -> String { lines().0 }, fn() -> (Double, Double) { (x(), y0() + 16.0 - (if lines().1 == "" { 0.0 } else { 15.0 })) }, ink=fn() -> Int64 { p().text_secondary }, alpha=fade)
             let _ = words_at(row, fn() -> String { lines().1 }, fn() -> (Double, Double) { (x(), y0() + 16.0) }, ink=fn() -> Int64 { p().text_secondary }, alpha=fade)
             let _ = words_at(row, fn() -> String {
@@ -259,23 +390,26 @@ pub fn funnel_chart_node(
       let _ = layer(body, fn(col : view::View) -> Unit {
         let _ = col.rects(
           view::Live::By(fn() -> Array[paint::Rect] {
-            let a = active()
-            if a < 0 {
+            let ha = arc_parts::clamp01(hl_alpha.shown(body))
+            if ha <= 0.01 {
               return []
             }
             let sw = step_w()
+            let lo = sw * hl_pos.shown(body)
+            let c = with_alpha(p().foreground, 0.045 * ha)
             if vertical() {
-              [paint::rect(0.0, sw * a.to_double(), room.width(), sw, color=with_alpha(p().foreground, 0.035), corners=(8.0, 8.0, 8.0, 8.0))]
+              [paint::rect(0.0, lo, thick(), sw, color=c)]
             } else {
-              [paint::rect(sw * a.to_double(), header_h(), sw, height, color=with_alpha(p().foreground, 0.035), corners=(8.0, 8.0, 8.0, 8.0))]
+              [paint::rect(lo, 0.0, sw, header_h() + height, color=c)]
             }
           }),
         )
       })
-      // The band.
+      // The band: symmetric smoothstep centered at each stage boundary.
       let band_pts = fn(lay : Array[Double], k : Int, nk : Int, top : Bool) -> Array[(Double, Double)] {
         let m = n()
         let sw = step_w()
+        let hw = sw * funnel_taper_half
         let g = grow()
         let out : Array[(Double, Double)] = []
         for i in 0..<m {
@@ -283,18 +417,17 @@ pub fn funnel_chart_node(
           let v = if idx < lay.length() { lay[idx] } else { 0.5 }
           let vv = 0.5 + (v - 0.5) * g
           let a0 = sw * i.to_double()
-          let flat = sw * 0.55
-          out.push(xy(a0, vv))
-          out.push(xy(a0 + flat, vv))
+          let x_start = if i == 0 { a0 } else { a0 + hw }
+          let x_end = if i + 1 < m { a0 + sw - hw } else { a0 + sw }
+          out.push(xy(x_start, vv))
+          out.push(xy(x_end, vv))
           if i + 1 < m {
             let nidx = 2 * ((i + 1) * nk + k) + (if top { 0 } else { 1 })
             let nv = if nidx < lay.length() { 0.5 + (lay[nidx] - 0.5) * g } else { vv }
-            for q in 1..<10 {
-              let t = q.to_double() / 10.0
-              out.push(xy(a0 + flat + (sw - flat) * t, lerp(vv, nv, ease_s(t))))
+            for q in 1..<12 {
+              let t = q.to_double() / 12.0
+              out.push(xy(x_end + hw * 2.0 * t, lerp(vv, nv, ease_s(t))))
             }
-          } else {
-            out.push(xy(a0 + sw, vv))
           }
         }
         out
@@ -326,41 +459,63 @@ pub fn funnel_chart_node(
               } else {
                 p().series_1
               }
-              let fill = mix(p().surface, tone, if v == "split" { 0.42 } else { 0.22 })
+              let fill = mix(p().surface, tone, if v == "split" { 0.42 } else { 0.23 })
               out.push(paint::shape_of([band_between(band_pts(lay, k, nk, true), band_pts(lay, k, nk, false))], fill=fill))
             }
-            // the step in focus lit
-            let a = active()
-            if a >= 0 {
+            // the step in focus lit (gliding smoothly from the previous active stage)
+            let ha = arc_parts::clamp01(hl_alpha.shown(body))
+            if ha > 0.01 {
               let sw = step_w()
-              let lo = sw * a.to_double()
+              let hp = hl_pos.shown(body)
+              let lo = sw * hp
               let hi = lo + sw
               let top = band_pts(lay, 0, nk, true)
               let bot = band_pts(lay, nk - 1, nk, false)
-              let t2 : Array[(Double, Double)] = []
-              let b2 : Array[(Double, Double)] = []
-              for q in top {
-                let al = if vertical() { q.1 } else { q.0 }
-                if al >= lo && al <= hi {
-                  t2.push(q)
+              let clip_span = fn(pts : Array[(Double, Double)]) -> Array[(Double, Double)] {
+                let res : Array[(Double, Double)] = []
+                let len = pts.length()
+                if len < 2 {
+                  return res
                 }
-              }
-              for q in bot {
-                let al = if vertical() { q.1 } else { q.0 }
-                if al >= lo && al <= hi {
-                  b2.push(q)
+                let coord = fn(q : (Double, Double)) -> Double { if vertical() { q.1 } else { q.0 } }
+                let interp = fn(p0 : (Double, Double), p1 : (Double, Double), at : Double) -> (Double, Double) {
+                  let c0 = coord(p0)
+                  let c1 = coord(p1)
+                  let t = if (c1 - c0).abs() < 1.0e-6 { 0.0 } else { (at - c0) / (c1 - c0) }
+                  (lerp(p0.0, p1.0, t), lerp(p0.1, p1.1, t))
                 }
+                for idx in 0..<(len - 1) {
+                  let p0 = pts[idx]
+                  let p1 = pts[idx + 1]
+                  let a0 = coord(p0)
+                  let a1 = coord(p1)
+                  if a0 < lo && a1 >= lo {
+                    res.push(interp(p0, p1, lo))
+                  } else if idx == 0 && a0 >= lo && a0 <= hi {
+                    res.push(p0)
+                  }
+                  if a1 >= lo && a1 <= hi {
+                    res.push(p1)
+                  } else if a0 <= hi && a1 > hi {
+                    res.push(interp(p0, p1, hi))
+                  }
+                }
+                res
               }
+              let t2 = clip_span(top)
+              let b2 = clip_span(bot)
               if t2.length() > 1 && b2.length() > 1 {
-                out.push(paint::shape_of([band_between(t2, b2)], fill=with_alpha(p().series_1, 0.35)))
+                out.push(paint::shape_of([band_between(t2, b2)], fill=with_alpha(mix(p().surface, p().series_1, 0.90), ha)))
               }
             }
             out
           }),
         )
       })
-      // Dots streaming through, each leaving where its share drops out.
+      // Dots streaming through from entry, each leaving where its share drops out.
       let _ = body.show(fn() -> Bool { flow() && !chart_reduced(body) && first() > 0.0 }, fn(dl : view::View) -> Unit {
+        let t_prev_ms = ui::ref_new(-1.0)
+        let elapsed = ui::ref_new(0.0)
         let _ = dl.over(view::Live::Is(true)).points(view::Live::Is(false)).shapes(
           view::Live::By(fn() -> Array[paint::Shape] {
             let c = counts()
@@ -369,31 +524,68 @@ pub fn funnel_chart_node(
             if m == 0 {
               return out
             }
-            let clock = dl.cycle(9000.0)
+            let period_ms = 5900.0
+            let now_ms = dl.cycle(1.0e9) * 1.0e9
+            if t_prev_ms.v < 0.0 {
+              t_prev_ms.v = now_ms
+            } else {
+              elapsed.v = funnel_advance_elapsed(elapsed.v, t_prev_ms.v, now_ms, period_ms)
+              t_prev_ms.v = now_ms
+            }
+            let raw = funnel_cycle_phase(elapsed.v)
+            // Leading edge advances smoothly from left entry across the full funnel (~5.9s) and stays steady once filled.
+            let front = elapsed.v + 0.072
             let sw = step_w()
             let lay = shown.now(dl)
             let nk = layer_count()
-            for k in 0..<36 {
-              let seed = (k * 53) % 97
-              let t = (clock + seed.to_double() / 97.0) % 1.0
-              let along = t * sw * m.to_double()
+            let n_dots = 136
+            for k in 0..<n_dots {
+              let seed = (k * 53) % 197
+              let phase = seed.to_double() / 197.0
+              let t = (raw + phase) % 1.0
+              // Particles enter sequentially from x=0 until the funnel stream has reached their slot.
+              if t > front {
+                continue
+              }
+              let along = funnel_particle_along(t, sw, m)
               let step = clampi((along / sw).floor().to_int(), m)
-              // the share that reaches this step decides who has left
+              let local_u = (along - sw * step.to_double()) / arc_parts::dmax(1.0, sw)
               let keep = safe_div(c[step], c[0])
               let who = ((seed * 31) % 89).to_double() / 89.0
               let across = ((seed * 17) % 83).to_double() / 83.0
-              let top = if 2 * (step * nk) < lay.length() { lay[2 * (step * nk)] } else { 0.5 }
-              let bot = if 2 * (step * nk + nk - 1) + 1 < lay.length() { lay[2 * (step * nk + nk - 1) + 1] } else { 0.5 }
-              if who <= keep {
-                let (x, y) = xy(along, lerp(top, bot, across))
-                out.push(disc(x, y, 1.3, with_alpha(p().foreground, 0.6)))
-              } else if step > 0 && who <= safe_div(c[step - 1], c[0]) {
-                // falling out just past the boundary
-                let past = (along - sw * step.to_double()) / sw
-                if past < 0.4 {
-                  let (x, y) = xy(along, bot + past * 0.6)
-                  out.push(disc(x, y, 1.3, with_alpha(p().foreground, 0.6 * (1.0 - past / 0.4))))
+              let t0 = if 2 * (step * nk) < lay.length() { lay[2 * (step * nk)] } else { 0.5 }
+              let b0 = if 2 * (step * nk + nk - 1) + 1 < lay.length() { lay[2 * (step * nk + nk - 1) + 1] } else { 0.5 }
+              let hi_u = 1.0 - funnel_taper_half
+              let span_u = funnel_taper_half * 2.0
+              let (top, bot) = if local_u > hi_u && step + 1 < m {
+                let tu = ease_s((local_u - hi_u) / span_u)
+                let t1 = if 2 * ((step + 1) * nk) < lay.length() { lay[2 * ((step + 1) * nk)] } else { t0 }
+                let b1 = if 2 * ((step + 1) * nk + nk - 1) + 1 < lay.length() { lay[2 * ((step + 1) * nk + nk - 1) + 1] } else { b0 }
+                (lerp(t0, t1, tu), lerp(b0, b1, tu))
+              } else if local_u < funnel_taper_half && step > 0 {
+                let tu = ease_s((local_u + funnel_taper_half) / span_u)
+                let tp = if 2 * ((step - 1) * nk) < lay.length() { lay[2 * ((step - 1) * nk)] } else { t0 }
+                let bp = if 2 * ((step - 1) * nk + nk - 1) + 1 < lay.length() { lay[2 * ((step - 1) * nk + nk - 1) + 1] } else { b0 }
+                (lerp(tp, t0, tu), lerp(bp, b0, tu))
+              } else {
+                (t0, b0)
+              }
+              let half_h = (bot - top) * 0.5
+              let pad = if half_h > 0.01 { 0.012 } else { 0.0 }
+              let py_top = top + pad
+              let py_bot = arc_parts::dmax(py_top, bot - pad)
+              let prev_keep = if step > 0 { safe_div(c[step - 1], c[0]) } else { keep }
+              match funnel_particle_band(who, keep, prev_keep, step, local_u, py_top, py_bot) {
+                1 => {
+                  let (x, y) = xy(along, lerp(py_top, py_bot, across))
+                  out.push(disc(x, y, 1.5, with_alpha(p().foreground, 0.78)))
                 }
+                2 => {
+                  // falling out near the boundary, strictly inside the tapered funnel contour
+                  let (x, y) = xy(along, arc_parts::clampd(lerp(py_top, py_bot, 0.82 + local_u * 0.4), py_top, py_bot))
+                  out.push(disc(x, y, 1.5, with_alpha(p().foreground, 0.78 * (1.0 - local_u / 0.3))))
+                }
+                _ => ()
               }
             }
             out
@@ -436,10 +628,9 @@ pub fn funnel_chart_node(
           if a < 0 || a >= c.length() {
             return []
           }
-          let out = [tip_row("Count", with_unit(fmt_grouped(c[a]), unit))]
+          let out = [tip_row("Total", fmt_grouped(c[a]))]
           if a > 0 {
-            out.push(tip_row("Kept", fmt_pct(safe_div(c[a], c[a - 1]))))
-            out.push(tip_row("Of start", fmt_pct(safe_div(c[a], c[0]), decimals=1)))
+            out.push(tip_row(fmt_pct(safe_div(c[a], c[a - 1])) + " kept from " + arc_parts::lower_ascii(stages()[a - 1].label), ""))
           }
           out
         },
@@ -448,9 +639,29 @@ pub fn funnel_chart_node(
           if a < 0 {
             return (0.0, 0.0)
           }
-          let (x, y) = xy(step_w() * (a.to_double() + 0.5), 0.3)
-          tip_place(x, y, tw, th, room.width(), total_h())
+          if vertical() {
+            let (x, y) = xy(step_w() * (a.to_double() + 0.5), 0.3)
+            tip_place(x, y, tw, th, room.width(), total_h())
+          } else {
+            // Interpolate tooltip x between start and target stage anchors so flipping across stages glides monotonically.
+            let shown = hl_pos.shown(body)
+            let sw = step_w()
+            let rw = room.width()
+            let hh = header_h()
+            let th_tot = total_h()
+            last_tip_dims.v = Some((sw, tw, th, rw, hh, height, th_tot))
+            let x_prog = hl_x_way.shown(body)
+            let tx = funnel_tooltip_glide_x(hl_from.v, hl_to.v, shown, sw, tw, th, rw, hh, height, th_tot, from_x?=hl_from_x.v, progress=x_prog)
+            let (_, ty) = funnel_tooltip_pos(sw * (shown + 0.5), tw, th, rw, hh, height, th_tot, y_off=-0.5)
+            (tx, ty)
+          }
         },
+        tight_empty=true,
+        pad_x=12.0,
+        row_size=12.0,
+        tip_tracking=-0.10,
+        title_gap=4.5,
+        row_h=21.0,
       )
     })
   })
