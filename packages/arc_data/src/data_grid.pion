@@ -52,6 +52,33 @@ fn density_word(d : ArcGridDensity) -> String {
 let grid_gutter_w : Double = 48.0
 let grid_head_h : Double = 40.0
 
+#derive(Eq)
+enum GridRenderLine {
+  Placeholder(Int)
+  GroupLine(Int, ArcGridGroup)
+  DataLine(Int, Int, ArcGridRow)
+}
+
+fn col_override(ovs : Array[(String, Bool)], key : String) -> Option[Bool] {
+  for x in ovs {
+    if x.0 == key {
+      return Some(x.1)
+    }
+  }
+  None
+}
+
+fn set_col_override(ovs : Array[(String, Bool)], key : String, v : Bool) -> Array[(String, Bool)] {
+  let out : Array[(String, Bool)] = []
+  for x in ovs {
+    if x.0 != key {
+      out.push(x)
+    }
+  }
+  out.push((key, v))
+  out
+}
+
 /// A data grid in `parent` of `columns` (`label` names it and its CSV).
 pub fn data_grid_node(
   parent : view::View,
@@ -73,6 +100,9 @@ pub fn data_grid_node(
   density? : () -> ArcGridDensity,
   default_density~ : ArcGridDensity = ArcGridDensity::DensityStandard,
   on_density_change~ : (ArcGridDensity) -> Unit = fn(_d : ArcGridDensity) -> Unit { () },
+  group_by? : () -> String,
+  default_group_by~ : String = "",
+  on_group_by_change~ : (String) -> Unit = fn(_g : String) -> Unit { () },
   row_selection~ : Bool = true,
   row_numbers~ : Bool = true,
   selection_stats~ : Bool = true,
@@ -81,7 +111,9 @@ pub fn data_grid_node(
   bulk_actions~ : Array[ArcGridBulkAction] = [],
   can_delete_rows~ : Bool = true,
   export_file_name~ : String = "",
+  data_source? : ArcGridDataSource,
   loading~ : () -> Bool = fn() -> Bool { false },
+  error_message~ : () -> String = fn() -> String { "" },
   empty_message~ : String = "No rows yet",
   loc~ : String = "",
 ) -> view::View {
@@ -90,10 +122,76 @@ pub fn data_grid_node(
   let (filt, set_filt) = arc_parts::owned_state(filters, default_filters, on_filters_change)
   let (checked, set_checked) = arc_parts::owned_state(selected_row_ids, default_selected_row_ids, on_selected_row_ids_change)
   let (dens, set_dens) = arc_parts::owned_state(density, default_density, on_density_change)
+  let (grp_by, set_grp_by) = arc_parts::owned_state(group_by, default_group_by, on_group_by_change)
+  let collapsed_groups : signals::Signal[Array[String]] = signals::signal([])
+  let hidden_overrides : signals::Signal[Array[(String, Bool)]] = signals::signal([])
+  let pin_overrides : signals::Signal[Array[(String, Bool)]] = signals::signal([])
+  let focus_filter_key : signals::Signal[String] = signals::signal("")
   let search : signals::Signal[String] = signals::signal("")
   let filter_open : signals::Signal[Bool] = signals::signal(signals::untracked(filt).length() > 0)
   let status : signals::Signal[String] = signals::signal("")
   let widths : signals::Signal[Array[(String, Double)]] = signals::signal([])
+  collapsed_groups.set_broadcast(true)
+  hidden_overrides.set_broadcast(true)
+  pin_overrides.set_broadcast(true)
+  focus_filter_key.set_broadcast(true)
+  search.set_broadcast(true)
+  filter_open.set_broadcast(true)
+  status.set_broadcast(true)
+  widths.set_broadcast(true)
+  // Remote / paged data source state.
+  let ds_total : signals::Signal[Int] = signals::signal(match data_source { Some(ds) => ds.total_hint ; None => 0 })
+  let ds_loading : signals::Signal[Bool] = signals::signal(false)
+  let ds_error : signals::Signal[String] = signals::signal("")
+  ds_total.set_broadcast(true)
+  ds_loading.set_broadcast(true)
+  ds_error.set_broadcast(true)
+  let ds_req_id : signals::Ref[Int] = ui::ref_new(0)
+  let is_loading = fn() -> Bool { loading() || ds_loading.get() }
+  let err_text = fn() -> String {
+    let dse = ds_error.get()
+    if dse != "" { dse } else { error_message() }
+  }
+  let request_page = fn(offset : Int) -> Unit {
+    match data_source {
+      Some(ds) => {
+        ds_req_id.v = ds_req_id.v + 1
+        let req_id = ds_req_id.v
+        ds_loading.set(true)
+        ds_error.set("")
+        let req = ArcGridPageRequest::new(
+          offset,
+          ds.page_size,
+          sort=signals::untracked(sorts),
+          filters=signals::untracked(filt),
+          search=search.untracked(),
+          group_by=signals::untracked(grp_by),
+        )
+        (ds.fetch)(
+          req,
+          fn(resp : ArcGridPageResponse) -> Unit {
+            if req_id != ds_req_id.v {
+              return
+            }
+            set_rows_raw(resp.rows)
+            ds_total.set(resp.total)
+            ds_loading.set(false)
+            ds_error.set("")
+            status.set("Loaded " + resp.rows.length().to_string() + (if resp.rows.length() == 1 { " row" } else { " rows" }))
+          },
+          fn(msg : String) -> Unit {
+            if req_id != ds_req_id.v {
+              return
+            }
+            ds_loading.set(false)
+            ds_error.set(if msg == "" { "Failed to load rows" } else { msg })
+            status.set("Load failed")
+          },
+        )
+      }
+      None => ()
+    }
+  }
   // Undo and redo keep whole row lists (each with what it undoes, for the status line).
   let undo : Array[(Array[ArcGridRow], String)] = []
   let redo : Array[(Array[ArcGridRow], String)] = []
@@ -138,32 +236,110 @@ pub fn data_grid_node(
       None => ()
     }
   }
+  // All columns with interactive hidden/pinned overrides applied.
+  let effective_cols = signals::computed(fn(_p : Option[Array[ArcGridColumn]]) -> Array[ArcGridColumn] {
+    let cs = columns()
+    let h_ov = hidden_overrides.get()
+    let p_ov = pin_overrides.get()
+    let any_pin = cs.length() > 0 && keep_where(cs, fn(c : ArcGridColumn) -> Bool {
+      match col_override(p_ov, c.key) {
+        Some(v) => v
+        None => c.pinned
+      }
+    }).length() > 0
+    let out : Array[ArcGridColumn] = []
+    for i in 0..<cs.length() {
+      let c = cs[i]
+      let hidden = match col_override(h_ov, c.key) {
+        Some(v) => v
+        None => c.hidden
+      }
+      let pinned = match col_override(p_ov, c.key) {
+        Some(v) => v
+        None => if any_pin { c.pinned } else { i == 0 }
+      }
+      out.push(ArcGridColumn::{ ..c, hidden, pinned })
+    }
+    out
+  })
+  let hidden_cols = signals::computed(fn(_p : Option[Array[ArcGridColumn]]) -> Array[ArcGridColumn] {
+    grid_hidden_columns(effective_cols.get())
+  })
   // The columns shown, pinned first, each at its width.
   let shown = signals::computed(fn(_p : Option[Array[ArcGridColumn]]) -> Array[ArcGridColumn] {
-    let cs = columns()
-    let any_pin = cs.length() > 0 && keep_where(cs, fn(c : ArcGridColumn) -> Bool { c.pinned }).length() > 0
+    let cs = effective_cols.get()
     let ws = widths.get()
     let out : Array[ArcGridColumn] = []
     for pass in [true, false] {
       for i in 0..<cs.length() {
         let c = cs[i]
-        let pinned = if any_pin { c.pinned } else { i == 0 }
-        if !c.hidden && pinned == pass {
+        if !c.hidden && c.pinned == pass {
           let mut w = c.width
           for x in ws {
             if x.0 == c.key {
               w = x.1
             }
           }
-          out.push(ArcGridColumn::{ ..c, width: w, pinned })
+          out.push(ArcGridColumn::{ ..c, width: w })
         }
       }
     }
     out
   })
   let view_idx = signals::computed(fn(_p : Option[Array[Int]]) -> Array[Int] {
-    grid_view(columns(), all_rows(), sorts(), filt(), search.get())
+    grid_view(effective_cols.get(), all_rows(), sorts(), filt(), search.get())
   })
+  let groups_c = signals::computed(fn(_p : Option[Array[ArcGridGroup]]) -> Array[ArcGridGroup] {
+    grid_groups(effective_cols.get(), all_rows(), grp_by(), sorts(), filt(), search.get(), collapsed_keys=collapsed_groups.get())
+  })
+  let flat_rows = signals::computed(fn(_p : Option[Array[ArcGridFlatRow]]) -> Array[ArcGridFlatRow] {
+    grid_flatten_groups(groups_c.get())
+  })
+  let is_grouped = fn() -> Bool {
+    grp_by() != "" && groups_c.get().length() > 0
+  }
+  let display_len = fn() -> Int {
+    if is_grouped() { flat_rows.get().length() } else { view_idx.get().length() }
+  }
+  let total_all_n = fn() -> Int {
+    match data_source {
+      Some(_) => {
+        let t = ds_total.get()
+        if t > 0 { t } else { all_rows().length() }
+      }
+      None => all_rows().length()
+    }
+  }
+  let orig_row_at = fn(r : Int) -> Option[Int] {
+    if r < 0 {
+      return None
+    }
+    if is_grouped() {
+      let fr = flat_rows.get()
+      if r >= fr.length() {
+        return None
+      }
+      match fr[r] {
+        ArcGridFlatRow::DataRow(orig, _) => Some(orig)
+        ArcGridFlatRow::GroupHeader(_) => None
+      }
+    } else {
+      let idx = view_idx.get()
+      if r >= idx.length() { None } else { Some(idx[r]) }
+    }
+  }
+  let grp_col_label = fn() -> String {
+    let key = grp_by()
+    if key == "" {
+      return ""
+    }
+    for c in effective_cols.get() {
+      if c.key == key {
+        return c.label
+      }
+    }
+    key
+  }
   // How many rows the filters and search keep, and how many of those are checked (what Select all reads).
   let vis_checked = signals::computed(fn(_p : Option[(Int, Int)]) -> (Int, Int) {
     let idx = view_idx.get()
@@ -178,22 +354,28 @@ pub fn data_grid_node(
     (idx.length(), k)
   })
   let core = headless_core::DataGridCore::new(
-    signals::untracked(fn() -> Int { view_idx.get().length() }),
+    signals::untracked(display_len),
     signals::untracked(fn() -> Int { shown.get().length() }),
-    cell_editable=fn(_r : Int, c : Int) -> Bool {
+    cell_editable=fn(r : Int, c : Int) -> Bool {
       let cs = signals::untracked(fn() -> Array[ArcGridColumn] { shown.get() })
-      c < cs.length() && cs[c].editable
+      let row_ok = signals::untracked(fn() -> Option[Int] { orig_row_at(r) }) is Some(_)
+      row_ok && c >= 0 && c < cs.length() && cs[c].editable
     },
   )
   // The first cell starts active, as a sheet opens on A1.
-  if signals::untracked(fn() -> Int { view_idx.get().length() }) > 0 && signals::untracked(fn() -> Int { shown.get().length() }) > 0 {
+  if signals::untracked(display_len) > 0 && signals::untracked(fn() -> Int { shown.get().length() }) > 0 {
     let _ = core.set_active_cell(0, 0)
   }
   let row_h = fn() -> Double { density_h(dens()) }
   let value_at = fn(r : Int, c : Int) -> String {
-    let idx = view_idx.get()
     let cs = shown.get()
-    if r < 0 || r >= idx.length() || c < 0 || c >= cs.length() { "" } else { grid_value(all_rows()[idx[r]], cs[c].key) }
+    if c < 0 || c >= cs.length() {
+      return ""
+    }
+    match orig_row_at(r) {
+      Some(orig) => grid_value(all_rows()[orig], cs[c].key)
+      None => ""
+    }
   }
   let range_of = fn() -> Option[headless_core::GridRange] {
     match core.cell_range() {
@@ -205,19 +387,22 @@ pub fn data_grid_node(
       }
     }
   }
-  // Writes `vals` (by view row and display column) into the rows, skipping read-only columns.
+  // Writes `vals` (by display row and display column) into the rows, skipping group headers and read-only columns.
   let write_cells = fn(vals : Array[(Int, Int, String)], what : String) -> Int {
-    let idx = signals::untracked(fn() -> Array[Int] { view_idx.get() })
     let cs = signals::untracked(fn() -> Array[ArcGridColumn] { shown.get() })
     let next = signals::untracked(all_rows).copy()
     let mut n = 0
     for x in vals {
       let (r, c, t) = x
-      if r >= 0 && r < idx.length() && c >= 0 && c < cs.length() && cs[c].editable {
-        match grid_parse(cs[c], t) {
-          Some(v) => {
-            next[idx[r]] = grid_with(next[idx[r]], cs[c].key, v)
-            n = n + 1
+      if c >= 0 && c < cs.length() && cs[c].editable {
+        match signals::untracked(fn() -> Option[Int] { orig_row_at(r) }) {
+          Some(orig) =>
+          match grid_parse(cs[c], t) {
+            Some(v) => {
+              next[orig] = grid_with(next[orig], cs[c].key, v)
+              n = n + 1
+            }
+            None => ()
           }
           None => ()
         }
@@ -345,8 +530,18 @@ pub fn data_grid_node(
     }
     set_sorts(next)
   }
+  let set_sort_dir = fn(key : String, desc : Bool) -> Unit {
+    set_sorts([ArcGridSort::{ key, desc }])
+    status.set("Sorted " + (if desc { "descending" } else { "ascending" }))
+  }
+  let clear_sort_key = fn(key : String) -> Unit {
+    let cur = signals::untracked(sorts)
+    let next = keep_where(cur, fn(s : ArcGridSort) -> Bool { s.key != key })
+    set_sorts(next)
+    status.set("Cleared sort")
+  }
   let resize = fn(key : String, w : Double) -> Unit {
-    let cs = signals::untracked(columns)
+    let cs = signals::untracked(fn() -> Array[ArcGridColumn] { effective_cols.get() })
     let mut mw = 72.0
     for c in cs {
       if c.key == key {
@@ -362,6 +557,102 @@ pub fn data_grid_node(
     }
     out.push((key, ww))
     widths.set(out)
+  }
+  let fit_col_width = fn(key : String) -> Unit {
+    let cs = signals::untracked(fn() -> Array[ArcGridColumn] { effective_cols.get() })
+    let rs = signals::untracked(all_rows)
+    let idx = signals::untracked(fn() -> Array[Int] { view_idx.get() })
+    for c in cs {
+      if c.key == key {
+        resize(key, grid_fit_width(c, rs, idx))
+        status.set("Fit " + c.label + " width")
+        return
+      }
+    }
+  }
+  let set_col_hidden = fn(key : String, hidden : Bool) -> Unit {
+    let cur_shown = signals::untracked(fn() -> Array[ArcGridColumn] { shown.get() })
+    if hidden && cur_shown.length() <= 1 {
+      return
+    }
+    if hidden && core.editing() is Some(_) {
+      let _ = core.cancel_edit()
+    }
+    hidden_overrides.set(set_col_override(hidden_overrides.untracked(), key, hidden))
+    if hidden && signals::untracked(grp_by) == key {
+      set_grp_by("")
+      collapsed_groups.set([])
+    }
+    status.set(if hidden { "Hid column " + key } else { "Showed column " + key })
+  }
+  let show_all_cols = fn() -> Unit {
+    let mut ov = hidden_overrides.untracked()
+    for c in signals::untracked(fn() -> Array[ArcGridColumn] { effective_cols.get() }) {
+      if c.hidden {
+        ov = set_col_override(ov, c.key, false)
+      }
+    }
+    hidden_overrides.set(ov)
+    status.set("All columns shown")
+  }
+  let toggle_pin = fn(key : String) -> Unit {
+    let cs = signals::untracked(fn() -> Array[ArcGridColumn] { effective_cols.get() })
+    let mut now_pin = false
+    for c in cs {
+      if c.key == key {
+        now_pin = c.pinned
+      }
+    }
+    // Materialize current pin states so toggling one column never flips the implicit first-column default.
+    let mut ov = pin_overrides.untracked()
+    for c in cs {
+      if col_override(ov, c.key) is None {
+        ov = set_col_override(ov, c.key, c.pinned)
+      }
+    }
+    ov = set_col_override(ov, key, !now_pin)
+    pin_overrides.set(ov)
+    status.set(if !now_pin { "Pinned column left" } else { "Unpinned column" })
+  }
+  let toggle_group_by = fn(key : String) -> Unit {
+    let cur = signals::untracked(grp_by)
+    collapsed_groups.set([])
+    if cur == key {
+      set_grp_by("")
+      status.set("Cleared grouping")
+    } else {
+      set_grp_by(key)
+      status.set("Grouped by " + key)
+    }
+  }
+  let toggle_group = fn(key : String) -> Unit {
+    let cur = collapsed_groups.untracked()
+    if has_str(cur, key) {
+      collapsed_groups.set(without_str(cur, key))
+      status.set("Expanded " + (if key == "" { "Empty" } else { key }))
+    } else {
+      collapsed_groups.set(with_str(cur, key))
+      status.set("Collapsed " + (if key == "" { "Empty" } else { key }))
+    }
+  }
+  let focus_col_filter = fn(key : String) -> Unit {
+    filter_open.set(true)
+    focus_filter_key.set(key)
+  }
+  let export_as = fn(fmt : String) -> Unit {
+    let cs = signals::untracked(fn() -> Array[ArcGridColumn] { shown.get() })
+    let ids = signals::untracked(checked)
+    let rs = signals::untracked(all_rows)
+    let idx : Array[Int] = []
+    for i in signals::untracked(fn() -> Array[Int] { view_idx.get() }) {
+      if ids.length() == 0 || has_str(ids, rs[i].id) {
+        idx.push(i)
+      }
+    }
+    let name = if export_file_name != "" { export_file_name } else { lower_ascii(signals::untracked(label)).replace(" ", "-") }
+    let (ext, payload) = grid_export_worksheet(cs, rs, idx, fmt, sheet_name=signals::untracked(label), group_by=signals::untracked(grp_by))
+    let _ = hostapi::save_file(name + "." + ext, payload.to_bytes())
+    status.set("Exported " + idx.length().to_string() + " rows (" + ext + ")")
   }
   let width_of = fn(key : String) -> Double {
     for c in signals::untracked(fn() -> Array[ArcGridColumn] { shown.get() }) {
@@ -386,6 +677,9 @@ pub fn data_grid_node(
   // Edit session.
   let field = ui::Field::new()
   let invalid : signals::Signal[Bool] = signals::signal(false)
+  let nav_by_key : signals::Signal[Bool] = signals::signal(false)
+  invalid.set_broadcast(true)
+  nav_by_key.set_broadcast(true)
   let grid_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
   let focus_grid = fn() -> Unit {
     match grid_ref.v {
@@ -423,7 +717,7 @@ pub fn data_grid_node(
             match core.commit_edit() {
               Some((cell, v)) => {
                 let _ = write_cells([(cell.row, cell.col, v)], "Edited " + cs[cell.col].label)
-                let rows_n = signals::untracked(fn() -> Int { view_idx.get().length() })
+                let rows_n = signals::untracked(display_len)
                 let nr = arc_parts::imax(0, imin(rows_n - 1, cell.row + dr))
                 let nc = arc_parts::imax(0, imin(cs.length() - 1, cell.col + dc))
                 go_to(core, nr, nc)
@@ -451,9 +745,16 @@ pub fn data_grid_node(
   }
   parent.box(loc=loc, fn(root : view::View) -> Unit {
     // The core follows the rows and columns shown.
-    root.reacts(fn() -> (Int, Int) { (view_idx.get().length(), shown.get().length()) }, fn(x : (Int, Int)) -> Unit {
+    root.reacts(fn() -> (Int, Int) { (display_len(), shown.get().length()) }, fn(x : (Int, Int)) -> Unit {
       core.set_dimensions(x.0, x.1)
     }, at_start=false)
+    if data_source is Some(_) {
+      root.reacts(fn() -> (Array[ArcGridSort], Array[(String, String)], String, String) {
+        (sorts(), filt(), search.get(), grp_by())
+      }, fn(_q : (Array[ArcGridSort], Array[(String, String)], String, String)) -> Unit {
+        request_page(0)
+      }, at_start=true)
+    }
     let s = arc_parts::tokens_now(root).scale
     let _ = root
     .fills_across(view::Live::Is(true))
@@ -462,28 +763,47 @@ pub fn data_grid_node(
     .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Group, label=label())) }))
     arc_parts::card_surface(root, fn() -> Double { arc_tokens::tokens(root).scale.radius_panel })
     if toolbar {
-      grid_toolbar(root, label, search, fn() -> Int { view_idx.get().length() }, fn() -> Int { all_rows().length() }, hist, undo_do, redo_do, filter_open, fn() -> Bool { filt().length() > 0 }, dens, set_dens, fn() -> Unit {
-        let cs = signals::untracked(fn() -> Array[ArcGridColumn] { shown.get() })
-        let ids = signals::untracked(checked)
-        let rs = signals::untracked(all_rows)
-        let idx : Array[Int] = []
-        for i in signals::untracked(fn() -> Array[Int] { view_idx.get() }) {
-          if ids.length() == 0 || has_str(ids, rs[i].id) {
-            idx.push(i)
-          }
-        }
-        let name = if export_file_name != "" { export_file_name } else { lower_ascii(signals::untracked(label)).replace(" ", "-") }
-        let _ = hostapi::save_file(name + ".csv", grid_csv(cs, rs, idx).to_bytes())
-        status.set("Exported " + idx.length().to_string() + " rows")
-      }, checked, bulk_actions, can_delete_rows, fn() -> Unit {
-        let ids = signals::untracked(checked)
-        let next = keep_where(signals::untracked(all_rows), fn(r : ArcGridRow) -> Bool { !has_str(ids, r.id) })
-        set_checked([])
-        set_rows(next, "Deleted " + ids.length().to_string() + (if ids.length() == 1 { " row" } else { " rows" }))
-      }, fn(a : ArcGridBulkAction) -> Unit {
-        let ids = signals::untracked(checked)
-        a.act(keep_where(signals::untracked(all_rows), fn(r : ArcGridRow) -> Bool { has_str(ids, r.id) }))
-      }, focus_grid)
+      grid_toolbar(
+        root,
+        label,
+        search,
+        fn() -> Int { view_idx.get().length() },
+        total_all_n,
+        hist,
+        undo_do,
+        redo_do,
+        filter_open,
+        fn() -> Bool { filt().length() > 0 },
+        dens,
+        set_dens,
+        fn() -> Unit { export_as("csv") },
+        fn() -> Unit { export_as("xlsx") },
+        checked,
+        fn() -> Unit { set_checked([]) },
+        bulk_actions,
+        can_delete_rows,
+        fn() -> Unit {
+          let ids = signals::untracked(checked)
+          let next = keep_where(signals::untracked(all_rows), fn(r : ArcGridRow) -> Bool { !has_str(ids, r.id) })
+          set_checked([])
+          set_rows(next, "Deleted " + ids.length().to_string() + (if ids.length() == 1 { " row" } else { " rows" }))
+        },
+        fn(a : ArcGridBulkAction) -> Unit {
+          let ids = signals::untracked(checked)
+          a.act(keep_where(signals::untracked(all_rows), fn(r : ArcGridRow) -> Bool { has_str(ids, r.id) }))
+        },
+        fn() -> Array[ArcGridColumn] { effective_cols.get() },
+        fn() -> Int { hidden_cols.get().length() },
+        set_col_hidden,
+        show_all_cols,
+        grp_col_label,
+        fn() -> Unit {
+          collapsed_groups.set([])
+          set_grp_by("")
+          status.set("Cleared grouping")
+        },
+        focus_grid,
+      )
       arc_parts::hairline(root)
     }
     let gutter = if row_selection { grid_gutter_w } else { 0.0 }
@@ -670,10 +990,33 @@ pub fn data_grid_node(
               }, focusable=true, always=true)
             }
           }, fn(slot : view::View, i : Int, _w : Double) -> Unit {
-            grid_header_cell(slot, fn() -> Option[ArcGridColumn] {
-              let cs = shown.get()
-              if i < cs.length() { Some(cs[i]) } else { None }
-            }, sorts, toggle_sort, fn(key : String, d : Double) -> Unit { resize(key, width_of(key) + d) }, fn(key : String, w : Double) -> Unit { resize(key, w) }, width_of)
+            grid_header_cell(
+              slot,
+              fn() -> Option[ArcGridColumn] {
+                let cs = shown.get()
+                if i < cs.length() { Some(cs[i]) } else { None }
+              },
+              fn() -> Bool {
+                match core.active_cell() {
+                  Some(c) => c.col == i
+                  None => false
+                }
+              },
+              sorts,
+              toggle_sort,
+              set_sort_dir,
+              clear_sort_key,
+              toggle_pin,
+              grp_by,
+              toggle_group_by,
+              fn(key : String) -> Unit { set_col_hidden(key, true) },
+              fn() -> Bool { shown.get().length() > 1 },
+              fit_col_width,
+              focus_col_filter,
+              fn(key : String, d : Double) -> Unit { resize(key, width_of(key) + d) },
+              fn(key : String, w : Double) -> Unit { resize(key, w) },
+              width_of,
+            )
           }, fn() -> Int64 { arc_tokens::tokens(head).palette.surface })
         })
         // The filter row.
@@ -683,12 +1026,12 @@ pub fn data_grid_node(
             grid_filter_cell(slot, fn() -> Option[ArcGridColumn] {
               let cs = shown.get()
               if i < cs.length() { Some(cs[i]) } else { None }
-            }, filt, set_filt, focus_grid)
+            }, filt, set_filt, focus_filter_key, focus_grid)
           }, surface)
         })
         // The rows: only those in sight are made.
         let body_h = fn() -> Double {
-          let n = if loading() { 6 } else { view_idx.get().length() }
+          let n = if is_loading() { 6 } else if err_text() != "" { 2 } else { display_len() }
           arc_parts::dmin(max_height, arc_parts::dmax(n.to_double(), 1.0) * row_h())
         }
         let _ = sheet.box(fn(bp : view::View) -> Unit {
@@ -799,7 +1142,7 @@ pub fn data_grid_node(
             } else if k.code == ui::key_space && rest == ui::mod_ctrl && !shift {
               match range_of() {
                 Some(g) => {
-                  let n = signals::untracked(fn() -> Int { view_idx.get().length() })
+                  let n = signals::untracked(display_len)
                   let _ = core.select_cell_range(headless_core::GridCell::new(0, g.start_col), headless_core::GridCell::new(n - 1, g.end_col))
                 }
                 None => ()
@@ -808,14 +1151,18 @@ pub fn data_grid_node(
             } else if k.code == ui::key_space && shift && rest == 0 && row_selection {
               match range_of() {
                 Some(g) => {
-                  let idx = signals::untracked(fn() -> Array[Int] { view_idx.get() })
                   let rs = signals::untracked(all_rows)
                   let ids : Array[String] = []
                   for r in g.start_row..=g.end_row {
-                    ids.push(rs[idx[r]].id)
+                    match signals::untracked(fn() -> Option[Int] { orig_row_at(r) }) {
+                      Some(orig) => ids.push(rs[orig].id)
+                      None => ()
+                    }
                   }
-                  let all_on = ids.length() > 0 && keep_where(ids, fn(x : String) -> Bool { has_str(signals::untracked(checked), x) }).length() == ids.length()
-                  check_rows(ids, !all_on)
+                  if ids.length() > 0 {
+                    let all_on = keep_where(ids, fn(x : String) -> Bool { has_str(signals::untracked(checked), x) }).length() == ids.length()
+                    check_rows(ids, !all_on)
+                  }
                 }
                 None => ()
               }
@@ -847,11 +1194,32 @@ pub fn data_grid_node(
               match core.on_key(k.code, shift~, ctrl_or_meta=cmd, page_size=page) {
                 headless_core::GridKeyOutcome::Ignored => false
                 headless_core::GridKeyOutcome::RequestEdit(_) => {
+                  // On a group header row, Enter/Space toggles collapse instead of editing.
+                  if signals::untracked(is_grouped) {
+                    match core.active_cell() {
+                      Some(a) => {
+                        let fr = signals::untracked(fn() -> Array[ArcGridFlatRow] { flat_rows.get() })
+                        if a.row >= 0 && a.row < fr.length() {
+                          match fr[a.row] {
+                            ArcGridFlatRow::GroupHeader(g) => {
+                              toggle_group(g.key)
+                              return true
+                            }
+                            _ => ()
+                          }
+                        }
+                      }
+                      None => ()
+                    }
+                  }
                   begin_edit(None)
                   true
                 }
                 headless_core::GridKeyOutcome::ExitedStart | headless_core::GridKeyOutcome::ExitedEnd => false
-                _ => true
+                _ => {
+                  nav_by_key.set(true)
+                  true
+                }
               }
             }
           })
@@ -859,15 +1227,24 @@ pub fn data_grid_node(
             let _ = list.fills_across(view::Live::Is(true))
             let win = signals::computed(fn(_p : Option[(Int, Int, Double)]) -> (Int, Int, Double) {
               let h = row_h()
-              let n = if loading() { 6 } else { view_idx.get().length() }
+              let n = if is_loading() { 6 } else if err_text() != "" { 0 } else { display_len() }
               let w = headless_core::grid_window_fixed(n, h, vsc.drawn(list.tree), body_h(), overscan=4)
               (w.start, w.end, w.offset)
             })
             let _ = list.box(fn(top : view::View) -> Unit {
               let _ = top.height(view::Live::By(fn() -> Option[Double] { Some(win.get().2) })).shrink(view::Live::Is(0.0))
             })
+            // The error state.
+            list.show(fn() -> Bool { !is_loading() && err_text() != "" }, fn(e : view::View) -> Unit {
+              let _ = e.fills_across(view::Live::Is(true)).height(view::Live::By(fn() -> Option[Double] { Some(row_h() * 2.0) })).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).padding(view::Live::Is((gutter + 14.0, 0.0, 14.0, 0.0)))
+              let _ = data_icon(e, "alert-circle", 16.0, fn() -> Int64 { arc_tokens::tokens(e).palette.danger })
+              let _ = arc_parts::body_text(e, err_text, s.text_sm, fn() -> Int64 { arc_tokens::tokens(e).palette.danger })
+              if data_source is Some(_) {
+                grid_text_button(e, "Retry", fn() -> Unit { request_page(0) })
+              }
+            })
             // The empty state.
-            list.show(fn() -> Bool { !loading() && view_idx.get().length() == 0 }, fn(e : view::View) -> Unit {
+            list.show(fn() -> Bool { !is_loading() && err_text() == "" && display_len() == 0 }, fn(e : view::View) -> Unit {
               let _ = e.fills_across(view::Live::Is(true)).height(view::Live::By(fn() -> Option[Double] { Some(row_h()) })).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).padding(view::Live::Is((gutter + 14.0, 0.0, 14.0, 0.0)))
               let _ = arc_parts::body_text(e, fn() -> String { if all_rows().length() == 0 { empty_message } else { "No rows match" } }, s.text_sm, ink_muted(e))
               e.show(fn() -> Bool { all_rows().length() > 0 && (filt().length() > 0 || search.get() != "") }, fn(b : view::View) -> Unit {
@@ -881,100 +1258,260 @@ pub fn data_grid_node(
               let (a, b, _) = win.get()
               (a, b)
             }, fn(w : (Int, Int)) -> Unit { win_rows.set(w) }, at_start=true)
-            // Each row in sight by its id, with where it stands: a sort moves rows, not what they show.
-            list.each(fn() -> Array[(Int, ArcGridRow)] {
+            // Each visible line (skeleton, group header, or data row) keyed uniquely.
+            list.each(fn() -> Array[GridRenderLine] {
               let (a, b, _) = win.get()
-              let out : Array[(Int, ArcGridRow)] = []
-              let idx = view_idx.get()
+              let out : Array[GridRenderLine] = []
+              if is_loading() {
+                for i in a..<b {
+                  out.push(GridRenderLine::Placeholder(i))
+                }
+                return out
+              }
+              if err_text() != "" {
+                return out
+              }
               let rs = all_rows()
-              for i in a..<b {
-                if loading() || i >= idx.length() {
-                  out.push((i, ArcGridRow::new("\u{0}p" + i.to_string(), [])))
-                } else {
-                  out.push((i, rs[idx[i]]))
+              if is_grouped() {
+                let fr = flat_rows.get()
+                for i in a..<b {
+                  if i < fr.length() {
+                    match fr[i] {
+                      ArcGridFlatRow::GroupHeader(g) => out.push(GridRenderLine::GroupLine(i, g))
+                      ArcGridFlatRow::DataRow(orig, data_i) => out.push(GridRenderLine::DataLine(i, data_i, rs[orig]))
+                    }
+                  }
+                }
+              } else {
+                let idx = view_idx.get()
+                for i in a..<b {
+                  if i < idx.length() {
+                    out.push(GridRenderLine::DataLine(i, i, rs[idx[i]]))
+                  }
                 }
               }
               out
-            }, fn(x : (Int, ArcGridRow)) -> String { x.1.id }, fn(line : view::View, rsig : signals::Signal[(Int, ArcGridRow)]) -> Unit {
-              let r = fn() -> Int { rsig.get().0 }
-              let rid = fn() -> String { rsig.get().1.id }
-              let is_checked = fn() -> Bool { chk_k.has(rid()) }
-              lay_row(line, row_h, fn(g : view::View) -> Unit {
-                grid_cell_edges(g, false)
-                let _ = g.center()
-                if loading() {
-                  return
+            }, fn(x : GridRenderLine) -> String {
+              match x {
+                GridRenderLine::Placeholder(i) => "\u{0}p:" + i.to_string()
+                GridRenderLine::GroupLine(_, g) => "\u{0}g:" + g.key
+                GridRenderLine::DataLine(_, _, row) => row.id
+              }
+            }, fn(line : view::View, rsig : signals::Signal[GridRenderLine]) -> Unit {
+              let init = signals::untracked(fn() -> GridRenderLine { rsig.get() })
+              match init {
+                GridRenderLine::Placeholder(_) => {
+                  lay_row(line, row_h, fn(g : view::View) -> Unit {
+                    grid_cell_edges(g, false)
+                  }, fn(slot : view::View, _ci : Int, _w : Double) -> Unit {
+                    grid_cell_edges(slot, false)
+                    let _ = slot.box(fn(b : view::View) -> Unit {
+                      let _ = b.margin(view::Live::Is((14.0, 0.0, 14.0, 0.0))).height(view::Live::Is(Some(10.0))).grow(view::Live::Is(1.0)).radius(view::Live::Is(5.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(b).palette.surface_muted }))
+                    })
+                    let _ = slot.center()
+                  }, surface)
                 }
-                let hover = signals::computed(fn(_p : Option[Bool]) -> Bool { line.pointed_in() })
-                if row_numbers {
-                  g.show(fn() -> Bool { !is_checked() && !hover.get() }, fn(n : view::View) -> Unit {
-                    let _ = arc_parts::body_text(n, fn() -> String { (r() + 1).to_string() }, s.text_sm, ink_muted(n))
-                  }, at_once=true)
-                }
-                if row_selection {
-                  g.show(fn() -> Bool { !row_numbers || is_checked() || hover.get() }, fn(c : view::View) -> Unit {
-                    grid_check(c, fn() -> String { "Check row " + (r() + 1).to_string() }, is_checked, fn() -> Bool { false }, fn(on : Bool) -> Unit {
-                      check_rows([signals::untracked(rid)], on)
-                    }, focusable=false, always=true)
-                  }, at_once=true)
-                }
-              }, fn(slot : view::View, ci : Int, _w : Double) -> Unit {
-                if loading() {
-                  grid_cell_edges(slot, false)
-                  let _ = slot.box(fn(b : view::View) -> Unit {
-                    let _ = b.margin(view::Live::Is((14.0, 0.0, 14.0, 0.0))).height(view::Live::Is(Some(10.0))).grow(view::Live::Is(1.0)).radius(view::Live::Is(5.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(b).palette.surface_muted }))
+                GridRenderLine::GroupLine(_, g0) => {
+                  let gkey = g0.key
+                  let grp = fn() -> ArcGridGroup {
+                    match rsig.get() {
+                      GridRenderLine::GroupLine(_, g) => g
+                      _ => g0
+                    }
+                  }
+                  let grp_lbl = fn() -> String {
+                    let g = grp()
+                    let c = g.count()
+                    (if g.collapsed { "Expand " } else { "Collapse " }) + grp_col_label() + " " + g.label + " (" + c.to_string() + (if c == 1 { " row)" } else { " rows)" })
+                  }
+                  let _ = line.fills_across(view::Live::Is(true)).height(view::Live::By(fn() -> Option[Double] { Some(row_h()) }))
+                  let _ = headless::button(line, grp_lbl, fn(_b : view::View) -> Unit { toggle_group(gkey) }, fn(btn : view::View, hb : headless::Button) -> Unit {
+                    let _ = btn.fills_across(view::Live::Is(true)).height(view::Live::By(fn() -> Option[Double] { Some(row_h()) })).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).ground(view::Live::By(fn() -> Int64 {
+                      let p = arc_tokens::tokens(btn).palette
+                      if hb.hovered() { p.surface_muted } else { arc_tokens::mix(p.surface_muted, 0.55, p.surface) }
+                    }))
+                    let _ = btn.box(fn(e : view::View) -> Unit {
+                      let _ = e.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(1.0))).points(view::Live::Is(false)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(e).palette.border_subtle }))
+                    })
+                    let _ = btn.box(fn(sp : view::View) -> Unit {
+                      let _ = sp.width(view::Live::By(fn() -> Option[Double] { Some(pinned_w()) })).shrink(view::Live::Is(0.0))
+                    })
+                    // Per-group subtotals aligned under scrolling columns.
+                    btn.each(fn() -> Array[Int] {
+                      let out : Array[Int] = []
+                      let cs = shown.get()
+                      for i in 0..<cs.length() {
+                        if !cs[i].pinned {
+                          out.push(i)
+                        }
+                      }
+                      out
+                    }, fn(i : Int) -> Int { i }, fn(slot : view::View, i : signals::Signal[Int]) -> Unit {
+                      let ii = i.untracked()
+                      let last = ii == signals::untracked(fn() -> Int { drawn_ws.get().length() }) - 1
+                      let w = fn() -> Double {
+                        let ws = drawn_ws.get()
+                        (if ii < ws.length() { ws[ii] } else { 0.0 }) + (if last { spare.get() } else { 0.0 })
+                      }
+                      let col = fn() -> Option[ArcGridColumn] {
+                        let cs = shown.get()
+                        if ii < cs.length() { Some(cs[ii]) } else { None }
+                      }
+                      let right = fn() -> Bool {
+                        match col() {
+                          Some(c) => grid_numeric(c.kind)
+                          None => false
+                        }
+                      }
+                      let tot = fn() -> String {
+                        match col() {
+                          Some(c) => grp().summary(c, all_rows())
+                          None => ""
+                        }
+                      }
+                      let _ = slot.width(view::Live::By(fn() -> Option[Double] { Some(w()) })).shrink(view::Live::Is(0.0)).height(view::Live::By(fn() -> Option[Double] { Some(row_h()) })).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((14.0, 0.0, 14.0, 0.0)))
+                      let _ = slot.box(fn(sp2 : view::View) -> Unit { let _ = sp2.grow(view::Live::By(fn() -> Double { if right() { 1.0 } else { 0.0 } })) })
+                      let _ = arc_parts::body_text(slot, tot, s.text_sm, ink_secondary(slot), weight=500)
+                    })
+                    // Sticky group label and chevron.
+                    let _ = btn.box(fn(st : view::View) -> Unit {
+                      let _ = st
+                      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+                      .row(view::Live::Is(true))
+                      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                      .gap(view::Live::Is(8.0))
+                      .padding(view::Live::Is((14.0, 0.0, 14.0, 0.0)))
+                      .width(view::Live::By(fn() -> Option[Double] { Some(pinned_w()) }))
+                      .height(view::Live::By(fn() -> Option[Double] { Some(row_h()) }))
+                      .offset(view::Live::By(fn() -> (Double, Double) { (hx(), 0.0) }))
+                      .ground(view::Live::By(fn() -> Int64 {
+                        let p = arc_tokens::tokens(st).palette
+                        if hb.hovered() { p.surface_muted } else { arc_tokens::mix(p.surface_muted, 0.55, p.surface) }
+                      }))
+                      let turn = springs_on(st, fn() -> Double { if grp().collapsed { 0.0 } else { arc_parts::tau * 0.25 } }, fn(mo : arc_tokens::ArcMotion) -> motion::Spec { mo.snappy })
+                      let _ = chevron(st, 14.0, ink_secondary(st), turn)
+                      let _ = st.box(fn(lb : view::View) -> Unit {
+                        let _ = lb.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+                        let _ = arc_parts::body_text(lb, fn() -> String { grp().label }, s.text_sm, ink_fg(lb), weight=600)
+                      })
+                      let _ = arc_parts::body_text(st, fn() -> String {
+                        let n = grp().count()
+                        n.to_string() + (if n == 1 { " row" } else { " rows" })
+                      }, s.text_xs, ink_muted(st))
+                    })
+                    arc_parts::focus_outline(btn, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 0.0 }, inset=true)
                   })
-                  let _ = slot.center()
-                  return
                 }
-                let key = fn() -> String { r().to_string() + ":" + ci.to_string() }
-                grid_body_cell(slot, r, ci, fn() -> Option[ArcGridColumn] {
-                  let cs = shown.get()
-                  if ci < cs.length() { Some(cs[ci]) } else { None }
-                }, fn() -> String {
-                  match signals::untracked(fn() -> Option[ArcGridColumn] {
-                    let cs = shown.get()
-                    if ci < cs.length() { Some(cs[ci]) } else { None }
-                  }) {
-                    Some(c) => grid_value(rsig.get().1, c.key)
-                    None => ""
-                  }
-                }, fn() -> Bool { act_k.has(key()) }, fn() -> Bool { rng_k.has(key()) }, fn() -> Bool { edit_k.has(key()) }, core, field, invalid, commit, cancel, fill_down, row_h, fn(x : Double, y : Double) -> (Int, Int) {
-                  // the cell under a point of the window
-                  let (bx, by, _, _) = bp.rect()
-                  let h = signals::untracked(row_h)
-                  let rr = ((y - by + vsc.at(bp.tree)) / h).floor().to_int()
-                  let cs = signals::untracked(fn() -> Array[ArcGridColumn] { shown.get() })
-                  let ws = signals::untracked(fn() -> Array[Double] { drawn_ws.get() })
-                  let pw = signals::untracked(pinned_w)
-                  let lx = x - bx
-                  let mut cx = gutter
-                  let mut found = cs.length() - 1
-                  // pinned first (drawn over), then the rest moved by the scroll
-                  for i in 0..<cs.length() {
-                    if cs[i].pinned {
-                      if lx >= cx && lx < cx + ws[i] {
-                        return (rr, i)
-                      }
-                      cx = cx + ws[i]
+                GridRenderLine::DataLine(_, _, row0) => {
+                  let r = fn() -> Int {
+                    match rsig.get() {
+                      GridRenderLine::DataLine(idx, _, _) => idx
+                      _ => 0
                     }
                   }
-                  let sx = lx + hsc.at(bp.tree)
-                  let mut ux = pw
-                  for i in 0..<cs.length() {
-                    if !cs[i].pinned {
-                      if sx >= ux && sx < ux + ws[i] {
-                        found = i
-                        break
-                      }
-                      ux = ux + ws[i]
+                  let data_num = fn() -> Int {
+                    match rsig.get() {
+                      GridRenderLine::DataLine(_, dn, _) => dn + 1
+                      _ => 1
                     }
                   }
-                  (rr, found)
-                }, focus_grid, fn() -> Bool { hnd_k.has(key()) })
-              }, fn() -> Int64 {
-                if is_checked() { arc_tokens::mix(arc_tokens::tokens(line).palette.accent, 0.06, arc_tokens::tokens(line).palette.surface) } else { arc_tokens::tokens(line).palette.surface }
-              })
+                  let row_get = fn() -> ArcGridRow {
+                    match rsig.get() {
+                      GridRenderLine::DataLine(_, _, rw) => rw
+                      _ => row0
+                    }
+                  }
+                  let rid = fn() -> String { row_get().id }
+                  let is_checked = fn() -> Bool { chk_k.has(rid()) }
+                  lay_row(line, row_h, fn(g : view::View) -> Unit {
+                    grid_cell_edges(g, false)
+                    let _ = g.center()
+                    let hover = signals::computed(fn(_p : Option[Bool]) -> Bool { line.pointed_in() })
+                    if row_numbers {
+                      g.show(fn() -> Bool { !is_checked() && !hover.get() }, fn(n : view::View) -> Unit {
+                        let _ = arc_parts::body_text(n, fn() -> String { data_num().to_string() }, s.text_sm, ink_muted(n))
+                      }, at_once=true)
+                    }
+                    if row_selection {
+                      g.show(fn() -> Bool { !row_numbers || is_checked() || hover.get() }, fn(c : view::View) -> Unit {
+                        grid_check(c, fn() -> String { "Check row " + data_num().to_string() }, is_checked, fn() -> Bool { false }, fn(on : Bool) -> Unit {
+                          check_rows([signals::untracked(rid)], on)
+                        }, focusable=false, always=true)
+                      }, at_once=true)
+                    }
+                  }, fn(slot : view::View, ci : Int, _w : Double) -> Unit {
+                    let key = fn() -> String { r().to_string() + ":" + ci.to_string() }
+                    grid_body_cell(
+                      slot,
+                      r,
+                      ci,
+                      fn() -> Option[ArcGridColumn] {
+                        let cs = shown.get()
+                        if ci < cs.length() { Some(cs[ci]) } else { None }
+                      },
+                      fn() -> String {
+                        match signals::untracked(fn() -> Option[ArcGridColumn] {
+                          let cs = shown.get()
+                          if ci < cs.length() { Some(cs[ci]) } else { None }
+                        }) {
+                          Some(c) => grid_value(row_get(), c.key)
+                          None => ""
+                        }
+                      },
+                      fn() -> Array[ArcGridRow] { signals::untracked(all_rows) },
+                      fn() -> Bool { act_k.has(key()) },
+                      fn() -> Bool { rng_k.has(key()) },
+                      fn() -> Bool { edit_k.has(key()) },
+                      core,
+                      field,
+                      invalid,
+                      status,
+                      commit,
+                      cancel,
+                      fill_down,
+                      row_h,
+                      fn(x : Double, y : Double) -> (Int, Int) {
+                        // the cell under a point of the window
+                        let (bx, by, _, _) = bp.rect()
+                        let h = signals::untracked(row_h)
+                        let rr = ((y - by + vsc.at(bp.tree)) / h).floor().to_int()
+                        let cs = signals::untracked(fn() -> Array[ArcGridColumn] { shown.get() })
+                        let ws = signals::untracked(fn() -> Array[Double] { drawn_ws.get() })
+                        let pw = signals::untracked(pinned_w)
+                        let lx = x - bx
+                        let mut cx = gutter
+                        let mut found = cs.length() - 1
+                        // pinned first (drawn over), then the rest moved by the scroll
+                        for i in 0..<cs.length() {
+                          if cs[i].pinned {
+                            if lx >= cx && lx < cx + ws[i] {
+                              return (rr, i)
+                            }
+                            cx = cx + ws[i]
+                          }
+                        }
+                        let sx = lx + hsc.at(bp.tree)
+                        let mut ux = pw
+                        for i in 0..<cs.length() {
+                          if !cs[i].pinned {
+                            if sx >= ux && sx < ux + ws[i] {
+                              found = i
+                              break
+                            }
+                            ux = ux + ws[i]
+                          }
+                        }
+                        (rr, found)
+                      },
+                      focus_grid,
+                      fn() -> Bool { hnd_k.has(key()) },
+                      nav_by_key,
+                    )
+                  }, fn() -> Int64 {
+                    if is_checked() { arc_tokens::mix(arc_tokens::tokens(line).palette.accent, 0.09, arc_tokens::tokens(line).palette.surface) } else { arc_tokens::tokens(line).palette.surface }
+                  })
+                }
+              }
             })
           }, slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), fill=false)
           arc_parts::focus_outline(bp, fn() -> Bool { bp.focus_shown() && core.active_cell() is None }, fn() -> Double { 0.0 }, inset=true)
@@ -1143,7 +1680,7 @@ fn grid_text_button(parent : view::View, label : String, act : () -> Unit, muted
 }
 
 /// An icon button of the toolbar (36 points), `on` drawn pressed in.
-fn grid_icon_button(parent : view::View, label : () -> String, icon : String, act : () -> Unit, disabled~ : () -> Bool = fn() -> Bool { false }, on~ : () -> Bool = fn() -> Bool { false }) -> Unit {
+fn grid_icon_button(parent : view::View, label : () -> String, icon : String, act : () -> Unit, disabled~ : () -> Bool = fn() -> Bool { false }, on~ : () -> Bool = fn() -> Bool { false }, danger~ : Bool = false) -> Unit {
   let _ = headless::button(parent, label, fn(_b : view::View) -> Unit { act() }, fn(b : view::View, hb : headless::Button) -> Unit {
     let _ = b.size(36.0, 36.0).center().shrink(view::Live::Is(0.0)).radius(view::Live::Is(10.0)).ground(view::Live::By(fn() -> Int64 {
       let p = arc_tokens::tokens(b).palette
@@ -1151,7 +1688,7 @@ fn grid_icon_button(parent : view::View, label : () -> String, icon : String, ac
     }))
     let _ = data_icon(b, icon, 18.0, fn() -> Int64 {
       let p = arc_tokens::tokens(b).palette
-      if disabled() { p.text_muted } else { p.text_secondary }
+      if disabled() { p.text_muted } else if danger { p.danger } else { p.text_secondary }
     })
     let _ = b.alpha(view::Live::By(fn() -> Double { if disabled() { 0.5 } else { 1.0 } }))
     arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 10.0 })
@@ -1171,12 +1708,20 @@ fn grid_toolbar(
   filtering : () -> Bool,
   dens : () -> ArcGridDensity,
   set_dens : (ArcGridDensity) -> Unit,
-  export : () -> Unit,
+  export_csv : () -> Unit,
+  export_xlsx : () -> Unit,
   checked : () -> Array[String],
+  clear_checked : () -> Unit,
   bulk : Array[ArcGridBulkAction],
   can_delete : Bool,
   delete_rows : () -> Unit,
   run_bulk : (ArcGridBulkAction) -> Unit,
+  all_cols : () -> Array[ArcGridColumn],
+  hidden_count : () -> Int,
+  set_col_hidden : (String, Bool) -> Unit,
+  show_all_cols : () -> Unit,
+  grp_label : () -> String,
+  clear_group : () -> Unit,
   focus_grid : () -> Unit,
 ) -> Unit {
   let _ = label
@@ -1185,98 +1730,192 @@ fn grid_toolbar(
     let _ = bar
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
-    .gap(view::Live::Is(4.0))
+    .gap(view::Live::Is(2.0))
     .fills_across(view::Live::Is(true))
-    .padding(view::Live::Is((10.0, 10.0, 10.0, 10.0)))
-    // Search.
-    let sfield = ui::Field::new()
-    let _ = bar.box(fn(sf : view::View) -> Unit {
-      let _ = sf
-      .row(view::Live::Is(true))
-      .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      .gap(view::Live::Is(6.0))
-      .width(view::Live::Is(Some(188.0)))
-      .shrink(view::Live::Is(1.0))
-      .min_width(view::Live::Is(Some(96.0)))
-      .height(view::Live::Is(Some(36.0)))
-      .padding(view::Live::Is((12.0, 0.0, 10.0, 0.0)))
-      .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(sf).scale.radius_panel - 10.0 }))
-      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(sf).palette.surface_muted }))
-      let _ = data_icon(sf, "search", 16.0, ink_muted(sf))
-      let _ = sf.box(fn(slot : view::View) -> Unit {
-        let _ = slot.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(40.0)))
-        let ed = ui::field(slot, sfield, placeholder="Search", font_size=s.text_sm, max_lines=1, enter_sends=true, label="Search rows", edited=fn(t : String) -> Unit { search.set(t) }, submitted=fn(_t : String) -> Unit { focus_grid() }, colors_by=fn() -> (Int64, Int64, Int64) {
-          let p = arc_tokens::tokens(slot).palette
-          (p.foreground, p.text_muted, p.accent)
-        })
-        let _ = ed.on_key_first(fn(k : view::Key) -> Bool {
-          // (a node's keys are asked whatever has the focus: only while it is in here)
-          if !arc_parts::focus_in(ed) {
-            return false
-          }
-          if k.code == ui::key_escape && k.mods == 0 {
-            if search.untracked() != "" {
-              sfield.set("")
-              search.set("")
-            } else {
-              focus_grid()
-            }
-            true
-          } else if k.code == ui::key_code_down && k.mods == 0 {
-            focus_grid()
-            true
-          } else {
-            false
-          }
-        })
-      })
-    })
-    let _ = bar.box(fn(n : view::View) -> Unit {
-      let _ = n.padding(view::Live::Is((10.0, 0.0, 6.0, 0.0))).shrink(view::Live::Is(0.0)).says(view::Live::By(fn() -> Option[view::Said] {
-        Some(view::said(view::Role::Status, label=fixed_number(shown_n().to_double()) + " rows"))
-      }))
-      let _ = arc_parts::body_text(n, fn() -> String {
-        let a = shown_n()
-        let b = all_n()
-        if a == b { fixed_number(a.to_double()) + (if a == 1 { " row" } else { " rows" }) } else { fixed_number(a.to_double()) + " of " + fixed_number(b.to_double()) }
-      }, s.text_sm, ink_muted(n))
-    })
-    grid_icon_button(bar, fn() -> String { "Undo" }, "undo", undo_do, disabled=fn() -> Bool { hist.get().0 == 0 })
-    grid_icon_button(bar, fn() -> String { "Redo" }, "redo", redo_do, disabled=fn() -> Bool { hist.get().1 == 0 })
-    let _ = bar.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
-    // While rows are checked: their count, the bulk actions and Delete.
+    .padding(view::Live::Is((8.0, 8.0, 8.0, 8.0)))
+    // While rows are checked: swap the toolbar to clear button, count, and right-side icon actions (copy, download, red trash).
     bar.show(fn() -> Bool { checked().length() > 0 }, fn(sel : view::View) -> Unit {
-      let _ = sel.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0))
-      let _ = arc_parts::body_text(sel, fn() -> String { checked().length().to_string() + " selected" }, s.text_sm, ink_secondary(sel), weight=500)
+      let _ = sel.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+      grid_icon_button(sel, fn() -> String { "Clear selection" }, "close", clear_checked)
+      let _ = arc_parts::label_text(sel, fn() -> String { checked().length().to_string() + " selected" }, s.text_sm, ink_fg(sel), weight=500)
       for a in bulk {
         grid_text_button(sel, a.label, fn() -> Unit { run_bulk(a) })
       }
+      let _ = sel.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+      grid_icon_button(sel, fn() -> String { "Copy" }, "copy", fn() -> Unit { () })
+      grid_icon_button(sel, fn() -> String { "Export CSV" }, "download", export_csv)
       if can_delete {
-        grid_text_button(sel, "Delete", delete_rows)
+        grid_icon_button(sel, fn() -> String { "Delete" }, "trash", delete_rows, danger=true)
       }
     }, at_once=true)
-    let _ = bar.box(fn(d : view::View) -> Unit {
-      let _ = d.size(1.0, 24.0).margin(view::Live::Is((6.0, 0.0, 6.0, 0.0))).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(d).palette.border }))
-    })
-    grid_icon_button(bar, fn() -> String { if filter_open.get() { "Hide filters" } else { "Show filters" } }, "filter", fn() -> Unit { filter_open.set(!filter_open.untracked()) }, on=fn() -> Bool { filter_open.get() || filtering() })
-    grid_icon_button(bar, fn() -> String { "Density: " + density_word(dens()) }, "list", fn() -> Unit {
-      set_dens(
-        match signals::untracked(dens) {
-          ArcGridDensity::DensityCompact => ArcGridDensity::DensityStandard
-          ArcGridDensity::DensityStandard => ArcGridDensity::DensityComfortable
-          ArcGridDensity::DensityComfortable => ArcGridDensity::DensityCompact
-        },
-      )
-    })
-    grid_icon_button(bar, fn() -> String { "Export CSV" }, "download", export)
+    // Otherwise: Search, row count, active group-by badge, Undo/Redo.
+    let sfield = ui::Field::new()
+    bar.show(fn() -> Bool { checked().length() == 0 }, fn(left : view::View) -> Unit {
+      let _ = left.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(2.0)).shrink(view::Live::Is(1.0))
+      let _ = left.box(fn(sf : view::View) -> Unit {
+        let _ = sf
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(6.0))
+        .width(view::Live::Is(Some(244.0)))
+        .shrink(view::Live::Is(1.0))
+        .min_width(view::Live::Is(Some(96.0)))
+        .height(view::Live::Is(Some(36.0)))
+        .padding(view::Live::Is((12.0, 0.0, 10.0, 0.0)))
+        .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(sf).scale.radius_panel - 10.0 }))
+        .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(sf).palette.surface_muted }))
+        let _ = data_icon(sf, "search", 16.0, ink_muted(sf))
+        let _ = sf.box(fn(slot : view::View) -> Unit {
+          let _ = slot.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(40.0)))
+          let ed = ui::field(slot, sfield, placeholder="Search", font_size=s.text_sm, max_lines=1, enter_sends=true, label="Search rows", edited=fn(t : String) -> Unit { search.set(t) }, submitted=fn(_t : String) -> Unit { focus_grid() }, colors_by=fn() -> (Int64, Int64, Int64) {
+            let p = arc_tokens::tokens(slot).palette
+            (p.foreground, p.text_muted, p.accent)
+          })
+          let _ = ed.on_key_first(fn(k : view::Key) -> Bool {
+            // (a node's keys are asked whatever has the focus: only while it is in here)
+            if !arc_parts::focus_in(ed) {
+              return false
+            }
+            if k.code == ui::key_escape && k.mods == 0 {
+              if search.untracked() != "" {
+                sfield.set("")
+                search.set("")
+              } else {
+                focus_grid()
+              }
+              true
+            } else if k.code == ui::key_code_down && k.mods == 0 {
+              focus_grid()
+              true
+            } else {
+              false
+            }
+          })
+        })
+      })
+      let _ = left.box(fn(n : view::View) -> Unit {
+        let _ = n.padding(view::Live::Is((10.0, 0.0, 6.0, 0.0))).shrink(view::Live::Is(0.0)).says(view::Live::By(fn() -> Option[view::Said] {
+          Some(view::said(view::Role::Status, label=fixed_number(shown_n().to_double()) + " rows"))
+        }))
+        let _ = arc_parts::body_text(n, fn() -> String {
+          let a = shown_n()
+          let b = all_n()
+          if a == b { fixed_number(a.to_double()) + (if a == 1 { " row" } else { " rows" }) } else { fixed_number(a.to_double()) + " of " + fixed_number(b.to_double()) }
+        }, s.text_sm, ink_muted(n))
+      })
+      // Active group-by badge with one-click clear.
+      left.show(fn() -> Bool { grp_label() != "" }, fn(gp : view::View) -> Unit {
+        let _ = gp.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(2.0)).height(view::Live::Is(Some(36.0))).padding(view::Live::Is((10.0, 0.0, 0.0, 0.0))).radius(view::Live::Is(10.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(gp).palette.surface_muted }))
+        let _ = arc_parts::body_text(gp, fn() -> String { "Grouped: " + grp_label() }, s.text_xs, ink_secondary(gp), weight=500)
+        let _ = headless::button(gp, fn() -> String { "Clear grouping" }, fn(_b : view::View) -> Unit { clear_group() }, fn(b : view::View, hb : headless::Button) -> Unit {
+          let _ = b.size(36.0, 36.0).center().radius(view::Live::Is(10.0)).ground(view::Live::By(fn() -> Int64 {
+            if hb.hovered() { arc_tokens::tokens(b).palette.border } else { 0L }
+          }))
+          let _ = data_icon(b, "close", 12.0, ink_secondary(b))
+          arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 10.0 }, inset=true)
+        })
+      }, at_once=true)
+      grid_icon_button(left, fn() -> String { "Undo" }, "undo", undo_do, disabled=fn() -> Bool { hist.get().0 == 0 })
+      grid_icon_button(left, fn() -> String { "Redo" }, "redo", redo_do, disabled=fn() -> Bool { hist.get().1 == 0 })
+    }, at_once=true)
+    bar.show(fn() -> Bool { checked().length() == 0 }, fn(right : view::View) -> Unit {
+      let _ = right.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(2.0)).shrink(view::Live::Is(0.0))
+      let _ = right.box(fn(d : view::View) -> Unit {
+        let _ = d.size(1.0, 24.0).margin(view::Live::Is((6.0, 0.0, 6.0, 0.0))).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(d).palette.border }))
+      })
+      grid_icon_button(right, fn() -> String { if filter_open.get() { "Hide filters" } else { "Show filters" } }, "filter", fn() -> Unit { filter_open.set(!filter_open.untracked()) }, on=fn() -> Bool { filter_open.get() || filtering() })
+      // Hidden-columns menu button + checklist popover.
+      let cols_open : signals::Signal[Bool] = signals::signal(false)
+      cols_open.set_broadcast(true)
+      let cols_pop = headless::Popover::new(fn() -> Bool { cols_open.get() }, fn(o : Bool) -> Unit { cols_open.set(o) })
+      let cols_trig_lbl = fn() -> String {
+        let hc = hidden_count()
+        if hc > 0 { "Columns, " + hc.to_string() + " hidden" } else { "Columns" }
+      }
+      let _ = cols_pop.trigger(right, cols_trig_lbl, fn(b : view::View, d : headless::Disclosure) -> Unit {
+        let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0)).height(view::Live::Is(Some(36.0))).min_width(view::Live::Is(Some(36.0))).padding(view::Live::Is((9.0, 0.0, 9.0, 0.0))).shrink(view::Live::Is(0.0)).radius(view::Live::Is(10.0)).ground(view::Live::By(fn() -> Int64 {
+          let p = arc_tokens::tokens(b).palette
+          if d.open() || hidden_count() > 0 || d.hovered() { p.surface_muted } else { 0L }
+        }))
+        b.switch_by(fn() -> Bool { hidden_count() > 0 }, fn(ic : view::View, _any_h : Bool) -> Unit {
+          let _ = data_icon(ic, "columns", 16.0, ink_secondary(ic))
+        })
+        b.show(fn() -> Bool { hidden_count() > 0 }, fn(cnt : view::View) -> Unit {
+          let _ = arc_parts::body_text(cnt, fn() -> String { hidden_count().to_string() }, s.text_xs, ink_fg(cnt), weight=600)
+        }, at_once=true)
+        arc_parts::focus_outline(b, fn() -> Bool { d.focus_shown() }, fn() -> Double { 10.0 })
+      })
+      cols_pop.layer(arc_parts::top_host(right), fn() -> String { "Column visibility" }, fn(panel : view::View, opener : Option[view::View]) -> Unit {
+        arc_parts::carry_tokens(panel, right)
+        let p = arc_parts::presence(panel, enter=fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy }, exit_ms=140.0)
+        let _ = panel.float_beside(opener, side=view::Side::Bottom, along=view::Along::End, offset=6.0, padding=10.0)
+        arc_parts::floating_surface(panel, fn() -> Double { arc_tokens::tokens(panel).scale.radius_control })
+        let _ = panel.min_width(view::Live::Is(Some(212.0))).padding(view::Live::Is((8.0, 8.0, 8.0, 8.0))).gap(view::Live::Is(4.0)).alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(p()) })).scale(view::Live::By(fn() -> Double { if arc_tokens::tokens(panel).motion.reduced { 1.0 } else { 0.97 + 0.03 * p() } }))
+        let _ = panel.box(fn(hd : view::View) -> Unit {
+          let _ = hd.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((6.0, 2.0, 2.0, 4.0)))
+          let _ = arc_parts::body_text(hd, fn() -> String { "Columns" }, s.text_sm, ink_fg(hd), weight=600)
+          let _ = hd.box(fn(sp2 : view::View) -> Unit { let _ = sp2.grow(view::Live::Is(1.0)) })
+          hd.show(fn() -> Bool { hidden_count() > 0 }, fn(sa : view::View) -> Unit {
+            grid_text_button(sa, "Show all", fn() -> Unit { show_all_cols() }, muted=true)
+          }, at_once=true)
+        })
+        let _ = panel.box(fn(sep : view::View) -> Unit {
+          let _ = sep.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(1.0))).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(sep).palette.border_subtle }))
+        })
+        let cs = signals::untracked(all_cols)
+        for c in cs {
+          let ckey = c.key
+          let clbl = c.label
+          let is_vis = fn() -> Bool {
+            for x in all_cols() {
+              if x.key == ckey {
+                return !x.hidden
+              }
+            }
+            true
+          }
+          let _ = panel.box(fn(row : view::View) -> Unit {
+            let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).height(view::Live::Is(Some(36.0))).padding(view::Live::Is((4.0, 0.0, 8.0, 0.0))).radius(view::Live::Is(8.0))
+            let _ = table_check(row, fn() -> String { "Show " + clbl }, is_vis, fn() -> Bool { false }, fn(on : Bool) -> Unit {
+              set_col_hidden(ckey, !on)
+            })
+            let _ = arc_parts::body_text(row, fn() -> String { clbl }, s.text_sm, fn() -> Int64 {
+              let pp = arc_tokens::tokens(row).palette
+              if is_vis() { pp.foreground } else { pp.text_muted }
+            })
+          })
+        }
+      }, leave=140.0)
+      grid_icon_button(right, fn() -> String { "Density: " + density_word(dens()) }, "rows", fn() -> Unit {
+        set_dens(
+          match signals::untracked(dens) {
+            ArcGridDensity::DensityCompact => ArcGridDensity::DensityStandard
+            ArcGridDensity::DensityStandard => ArcGridDensity::DensityComfortable
+            ArcGridDensity::DensityComfortable => ArcGridDensity::DensityCompact
+          },
+        )
+      })
+      let _ = export_xlsx
+      grid_icon_button(right, fn() -> String { "Export CSV" }, "download", export_csv)
+    }, at_once=true)
   })
 }
 
 fn grid_header_cell(
   slot : view::View,
   col : () -> Option[ArcGridColumn],
+  is_active_col : () -> Bool,
   sorts : () -> Array[ArcGridSort],
   toggle_sort : (String, Bool) -> Unit,
+  set_sort_dir : (String, Bool) -> Unit,
+  clear_sort_key : (String) -> Unit,
+  toggle_pin : (String) -> Unit,
+  grp_by : () -> String,
+  toggle_group_by : (String) -> Unit,
+  hide_col : (String) -> Unit,
+  can_hide : () -> Bool,
+  fit_width : (String) -> Unit,
+  focus_filter : (String) -> Unit,
   nudge : (String, Double) -> Unit,
   set_w : (String, Double) -> Unit,
   width_of : (String) -> Double,
@@ -1314,6 +1953,10 @@ fn grid_header_cell(
     Some(c) => c.sortable
     None => false
   }
+  let filterable = match signals::untracked(col) {
+    Some(c) => c.filterable
+    None => false
+  }
   let body = fn(b : view::View, hovered : () -> Bool) -> Unit {
     let _ = b
     .row(view::Live::Is(true))
@@ -1321,7 +1964,7 @@ fn grid_header_cell(
     .gap(view::Live::Is(4.0))
     .fills_across(view::Live::Is(true))
     .grow(view::Live::Is(1.0))
-    .padding(view::Live::Is((10.0, 0.0, 6.0, 0.0)))
+    .padding(view::Live::Is((10.0, 0.0, 4.0, 0.0)))
     .radius(view::Live::Is(8.0))
     .ground(view::Live::By(fn() -> Int64 { if hovered() { arc_tokens::tokens(b).palette.surface_muted } else { 0L } }))
     let _ = b.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::By(fn() -> Double { if right() { 1.0 } else { 0.0 } })) })
@@ -1334,7 +1977,7 @@ fn grid_header_cell(
         }
       }, s.text_sm, fn() -> Int64 {
         let p = arc_tokens::tokens(t).palette
-        if sort_at().0 >= 0 { p.foreground } else { p.text_secondary }
+        if sort_at().0 >= 0 || is_active_col() { p.foreground } else { p.text_secondary }
       }, weight=500)
     })
     b.show(fn() -> Bool { sort_at().0 >= 0 }, fn(m : view::View) -> Unit {
@@ -1348,6 +1991,7 @@ fn grid_header_cell(
     }, leave=120.0)
     let _ = b.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::By(fn() -> Double { if right() { 0.0 } else { 1.0 } })) })
   }
+  let _ = slot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
   if sortable {
     let _ = headless::button(slot, fn() -> String {
       match col() {
@@ -1358,7 +2002,7 @@ fn grid_header_cell(
         None => ""
       }
     }, fn(_b : view::View) -> Unit { toggle_sort(signals::untracked(key), (ui::mods_held() & ui::mod_shift_key) != 0) }, fn(b : view::View, hb : headless::Button) -> Unit {
-      let _ = b.grow(view::Live::Is(1.0)).margin(view::Live::Is((4.0, 4.0, 8.0, 4.0)))
+      let _ = b.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).margin(view::Live::Is((4.0, 4.0, 0.0, 4.0)))
       body(b, fn() -> Bool { hb.hovered() })
       let _ = b.on_key(fn(k : view::Key) -> Bool {
         // (a node's keys are asked whatever has the focus: only while it is in here)
@@ -1379,10 +2023,112 @@ fn grid_header_cell(
     })
   } else {
     let _ = slot.box(fn(b : view::View) -> Unit {
-      let _ = b.grow(view::Live::Is(1.0)).margin(view::Live::Is((4.0, 4.0, 8.0, 4.0)))
+      let _ = b.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).margin(view::Live::Is((4.0, 4.0, 0.0, 4.0)))
       body(b, fn() -> Bool { false })
     })
   }
+  // Per-column dropdown menu (sort, pin left, group by, fit width, focus filter, hide).
+  let menu_open : signals::Signal[Bool] = signals::signal(false)
+  let menu_by_keys : signals::Ref[Bool] = ui::ref_new(false)
+  let menu_pop = headless::Popover::new(fn() -> Bool { menu_open.get() }, fn(o : Bool) -> Unit { menu_open.set(o) })
+  let trig_lbl = fn() -> String {
+    match col() {
+      Some(c) => "Column menu " + c.label
+      None => "Column menu"
+    }
+  }
+  let trig = menu_pop.trigger(slot, trig_lbl, fn(b : view::View, d : headless::Disclosure) -> Unit {
+    let _ = b.size(36.0, 36.0).shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, 2.0, 10.0, 2.0))).center().radius(view::Live::Is(8.0)).ground(view::Live::By(fn() -> Int64 {
+      if d.open() || d.hovered() { arc_tokens::tokens(b).palette.surface_muted } else { 0L }
+    })).alpha(view::Live::By(fn() -> Double {
+      if d.open() || d.hovered() || d.focus_shown() || slot.pointed_in() { 1.0 } else { 0.55 }
+    }))
+    let _ = data_icon(b, "chevron-down", 14.0, ink_secondary(b))
+    arc_parts::focus_outline(b, fn() -> Bool { d.focus_shown() }, fn() -> Double { 8.0 }, inset=true)
+  })
+  let _ = trig.on_key(fn(k : view::Key) -> Bool {
+    if !arc_parts::focus_in(trig) {
+      return false
+    }
+    if k.mods == 0 && (k.code == ui::key_code_down || k.code == ui::key_code_enter || k.code == ui::key_space) && !menu_open.untracked() {
+      menu_by_keys.v = true
+      menu_open.set(true)
+      true
+    } else {
+      false
+    }
+  })
+  menu_pop.layer(arc_parts::top_host(slot), trig_lbl, fn(panel : view::View, opener : Option[view::View]) -> Unit {
+    arc_parts::carry_tokens(panel, slot)
+    let p = arc_parts::presence(panel, enter=fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy }, exit_ms=140.0)
+    let _ = panel.float_beside(opener, side=view::Side::Bottom, along=view::Along::End, offset=4.0, padding=10.0)
+    arc_parts::floating_surface(panel, fn() -> Double { arc_tokens::tokens(panel).scale.radius_control })
+    let _ = panel.alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(p()) })).scale(view::Live::By(fn() -> Double { if arc_tokens::tokens(panel).motion.reduced { 1.0 } else { 0.96 + 0.04 * p() } }))
+    let _ = headless::menu(panel, fn(mv : view::View, menu : headless::Menu) -> Unit {
+      let _ = mv.min_width(view::Live::Is(Some(196.0))).padding(view::Live::Is((6.0, 6.0, 6.0, 6.0))).gap(view::Live::Is(2.0))
+      let never_off = fn() -> Bool { false }
+      let add_item = fn(txt : String, ic : String, act : () -> Unit, disabled : () -> Bool) -> Unit {
+        let _ = menu.item(mv, fn() -> String { txt }, fn(_v : view::View) -> Unit {
+          menu_pop.close()
+          act()
+        }, fn(r : view::View, mi : headless::MenuItem) -> Unit {
+          let _ = r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).height(view::Live::Is(Some(32.0))).padding(view::Live::Is((10.0, 0.0, 10.0, 0.0))).radius(view::Live::Is(6.0)).fills_across(view::Live::Is(true)).ground(view::Live::By(fn() -> Int64 {
+            let pp = arc_tokens::tokens(r).palette
+            if !mi.disabled() && (mi.hovered() || mi.focused()) { pp.surface_muted } else { 0L }
+          }))
+          if ic != "" {
+            let _ = data_icon(r, ic, 14.0, fn() -> Int64 {
+              let pp = arc_tokens::tokens(r).palette
+              if mi.disabled() { pp.text_muted } else { pp.text_secondary }
+            })
+          }
+          let _ = arc_parts::body_text(r, fn() -> String { txt }, s.text_sm, fn() -> Int64 {
+            let pp = arc_tokens::tokens(r).palette
+            if mi.disabled() { pp.text_muted } else { pp.foreground }
+          })
+          arc_parts::focus_outline(r, fn() -> Bool { mi.focus_shown() }, fn() -> Double { 6.0 }, inset=true)
+        }, disabled=disabled)
+      }
+      let add_sep = fn() -> Unit {
+        let _ = mv.box(fn(sep : view::View) -> Unit {
+          let _ = sep.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(1.0))).margin(view::Live::Is((6.0, 3.0, 6.0, 3.0))).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(sep).palette.border_subtle }))
+        })
+      }
+      let k0 = signals::untracked(key)
+      let pinned_now = match signals::untracked(col) {
+        Some(c) => c.pinned
+        None => false
+      }
+      let grouped_here = signals::untracked(grp_by) == k0
+      if sortable {
+        add_item("Sort ascending", "arrow-up", fn() -> Unit { set_sort_dir(k0, false) }, never_off)
+        add_item("Sort descending", "arrow-down", fn() -> Unit { set_sort_dir(k0, true) }, never_off)
+        add_item("Clear sort", "close", fn() -> Unit { clear_sort_key(k0) }, fn() -> Bool { sort_at().0 < 0 })
+        add_sep()
+      }
+      add_item(if pinned_now { "Unpin" } else { "Pin left" }, "check", fn() -> Unit { toggle_pin(k0) }, never_off)
+      add_item(if grouped_here { "Clear group by" } else { "Group by this column" }, "list", fn() -> Unit { toggle_group_by(k0) }, never_off)
+      add_item("Fit width", "chevrons-up-down", fn() -> Unit { fit_width(k0) }, never_off)
+      if filterable {
+        add_item("Focus filter", "search", fn() -> Unit { focus_filter(k0) }, never_off)
+      }
+      add_sep()
+      add_item("Hide column", "eye-off", fn() -> Unit { hide_col(k0) }, fn() -> Bool { !can_hide() })
+      if menu_by_keys.v {
+        menu_by_keys.v = false
+        let _ = mv.at_moment(mv.cause_at(), fn() -> Unit { let _ = menu.focus_first(visible=true) })
+      }
+      let _ = mv.on_key(fn(k : view::Key) -> Bool {
+        if !arc_parts::focus_in(mv) {
+          return false
+        }
+        if k.code == ui::key_tab {
+          menu_pop.close()
+        }
+        false
+      })
+    }, label=trig_lbl, on_close=fn() -> Unit { menu_pop.close() }, takes_focus=true, roving=true)
+  }, leave=140.0)
   // The resize edge.
   let start_w = ui::ref_new(0.0)
   let _ = slot.box(fn(h : view::View) -> Unit {
@@ -1403,7 +2149,14 @@ fn grid_header_cell(
   })
 }
 
-fn grid_filter_cell(slot : view::View, col : () -> Option[ArcGridColumn], filt : () -> Array[(String, String)], set_filt : (Array[(String, String)]) -> Unit, focus_grid : () -> Unit) -> Unit {
+fn grid_filter_cell(
+  slot : view::View,
+  col : () -> Option[ArcGridColumn],
+  filt : () -> Array[(String, String)],
+  set_filt : (Array[(String, String)]) -> Unit,
+  focus_filter_key : signals::Signal[String],
+  focus_grid : () -> Unit,
+) -> Unit {
   let s = arc_parts::tokens_now(slot).scale
   grid_cell_edges(slot, false)
   let c0 = signals::untracked(col)
@@ -1436,6 +2189,12 @@ fn grid_filter_cell(slot : view::View, col : () -> Option[ArcGridColumn], filt :
           let p = arc_tokens::tokens(b).palette
           (p.foreground, p.text_muted, p.accent)
         })
+        b.reacts(fn() -> String { focus_filter_key.get() }, fn(k : String) -> Unit {
+          if k == c.key {
+            f.focus()
+            focus_filter_key.set("")
+          }
+        }, at_start=true)
         let _ = ed.on_key_first(fn(k : view::Key) -> Bool {
           // (a node's keys are asked whatever has the focus: only while it is in here)
           if !arc_parts::focus_in(ed) {
@@ -1468,12 +2227,14 @@ fn grid_body_cell(
   ci : Int,
   col : () -> Option[ArcGridColumn],
   value : () -> String,
+  all_rows_now : () -> Array[ArcGridRow],
   active : () -> Bool,
   in_range : () -> Bool,
   editing : () -> Bool,
   core : headless_core::DataGridCore,
   field : ui::Field,
   invalid : signals::Signal[Bool],
+  status : signals::Signal[String],
   commit : (Int, Int) -> Bool,
   cancel : () -> Unit,
   fill_down : (Int) -> Unit,
@@ -1481,7 +2242,9 @@ fn grid_body_cell(
   cell_at : (Double, Double) -> (Int, Int),
   focus_grid : () -> Unit,
   handle : () -> Bool,
+  nav_by_key : signals::Signal[Bool],
 ) -> Unit {
+  let _ = status
   let s = arc_parts::tokens_now(slot).scale
   let right = fn() -> Bool {
     match col() {
@@ -1512,10 +2275,12 @@ fn grid_body_cell(
             let _ = commit(0, 0)
           }
           let _ = core.click_cell(signals::untracked(r), ci, shift~, ctrl_or_meta=meta)
+          nav_by_key.set(false)
           focus_grid()
         }
       }
       view::DragIs::Moved => {
+        nav_by_key.set(false)
         let (rr, cc) = cell_at(d.wx, d.wy)
         let _ = core.drag_select_to(rr, cc)
       }
@@ -1537,34 +2302,185 @@ fn grid_body_cell(
   let _ = slot.switch_by(editing, fn(face : view::View, ed : Bool) -> Unit {
     let _ = face.fills_across(view::Live::Is(true)).grow(view::Live::Is(1.0)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((14.0, 0.0, 14.0, 0.0)))
     if ed {
-      let _ = face.box(fn(b : view::View) -> Unit {
-        let _ = b.grow(view::Live::Is(1.0))
-        let fe = ui::field(b, field, font_size=s.text_sm, max_lines=1, label=match signals::untracked(col) { Some(c) => c.label + " " + (signals::untracked(r) + 1).to_string() ; None => "" }, colors_by=fn() -> (Int64, Int64, Int64) {
-          let p = arc_tokens::tokens(b).palette
-          (p.foreground, p.text_muted, p.accent)
-        })
-        let _ = fe.on_key_first(fn(k : view::Key) -> Bool {
-          // (a node's keys are asked whatever has the focus: only while it is in here)
-          if !arc_parts::focus_in(fe) {
-            return false
+      let c_now = signals::untracked(col)
+      let cell_lbl = match c_now {
+        Some(c) => c.label + " " + (signals::untracked(r) + 1).to_string()
+        None => ""
+      }
+      let sel_opts : Array[String] = match c_now {
+        Some(c) if c.kind == ArcGridType::GridSelect => grid_select_options(c, all_rows_now())
+        _ => []
+      }
+      let is_date = match c_now {
+        Some(c) => c.kind == ArcGridType::GridDate
+        None => false
+      }
+      if sel_opts.length() > 0 {
+        // Inline select dropdown editor with keyboard navigation (arrows, Home/End, Enter, Tab, Escape).
+        let mut start_hi = 0
+        let cur_txt = field.text()
+        for i in 0..<sel_opts.length() {
+          if sel_opts[i] == cur_txt {
+            start_hi = i
+            break
           }
-          if k.code == ui::key_code_enter && k.mods == 0 {
-            commit(1, 0)
-          } else if k.code == ui::key_code_enter && k.mods == ui::mod_shift_key {
-            commit(-1, 0)
-          } else if k.code == ui::key_tab && k.mods == 0 {
-            commit(0, 1)
-          } else if k.code == ui::key_tab && k.mods == ui::mod_shift_key {
-            commit(0, -1)
-          } else if k.code == ui::key_escape && k.mods == 0 {
-            cancel()
-            true
-          } else {
-            false
-          }
+        }
+        let hi : signals::Signal[Int] = signals::signal(start_hi)
+        let _ = face.box(fn(sel_box : view::View) -> Unit {
+          let _ = sel_box.grow(view::Live::Is(1.0)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).focusable(view::Live::Is(true), keys=0).says(view::Live::By(fn() -> Option[view::Said] {
+            let idx = hi.get()
+            let cur = if idx >= 0 && idx < sel_opts.length() { sel_opts[idx] } else { field.text() }
+            Some(view::said(view::Role::TextField, label=cell_lbl, value=cur))
+          }))
+          let _ = sel_box.box(fn(tv : view::View) -> Unit {
+            let _ = tv.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+            let _ = arc_parts::body_text(tv, fn() -> String {
+              let idx = hi.get()
+              if idx >= 0 && idx < sel_opts.length() { sel_opts[idx] } else { field.text() }
+            }, s.text_sm, ink_fg(tv))
+          })
+          let _ = data_icon(sel_box, "chevron-down", 14.0, ink_secondary(sel_box))
+          let _ = sel_box.on_key_first(fn(k : view::Key) -> Bool {
+            if !arc_parts::focus_in(sel_box) {
+              return false
+            }
+            let n = sel_opts.length()
+            if k.code == ui::key_code_down && k.mods == 0 {
+              hi.set((hi.untracked() + 1) % n)
+              true
+            } else if k.code == ui::key_code_up && k.mods == 0 {
+              hi.set((hi.untracked() - 1 + n) % n)
+              true
+            } else if k.code == ui::key_code_home && k.mods == 0 {
+              hi.set(0)
+              true
+            } else if k.code == ui::key_code_end && k.mods == 0 {
+              hi.set(n - 1)
+              true
+            } else if k.code == ui::key_code_enter && k.mods == 0 {
+              let idx = hi.untracked()
+              if idx >= 0 && idx < n {
+                field.set(sel_opts[idx])
+              }
+              commit(1, 0)
+            } else if k.code == ui::key_code_enter && k.mods == ui::mod_shift_key {
+              let idx = hi.untracked()
+              if idx >= 0 && idx < n {
+                field.set(sel_opts[idx])
+              }
+              commit(-1, 0)
+            } else if k.code == ui::key_tab && k.mods == 0 {
+              let idx = hi.untracked()
+              if idx >= 0 && idx < n {
+                field.set(sel_opts[idx])
+              }
+              commit(0, 1)
+            } else if k.code == ui::key_tab && k.mods == ui::mod_shift_key {
+              let idx = hi.untracked()
+              if idx >= 0 && idx < n {
+                field.set(sel_opts[idx])
+              }
+              commit(0, -1)
+            } else if k.code == ui::key_escape && k.mods == 0 {
+              cancel()
+              true
+            } else {
+              false
+            }
+          })
+          // Floating options list anchored below the cell.
+          arc_parts::top_host(slot).show(fn() -> Bool { editing() }, lives_with=sel_box, fn(popup : view::View) -> Unit {
+            arc_parts::carry_tokens(popup, slot)
+            let p = arc_parts::presence(popup, enter=fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy }, exit_ms=100.0)
+            let _ = popup.float_beside(Some(slot), side=view::Side::Bottom, along=view::Along::Start, offset=2.0, padding=8.0)
+            arc_parts::floating_surface(popup, fn() -> Double { arc_tokens::tokens(popup).scale.radius_control })
+            let _ = popup.min_width(view::Live::Is(Some(164.0))).padding(view::Live::Is((6.0, 6.0, 6.0, 6.0))).gap(view::Live::Is(2.0)).alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(p()) })).says(view::Live::By(fn() -> Option[view::Said] {
+              Some(view::said(view::Role::Listbox, label=cell_lbl + " options"))
+            }))
+            for i in 0..<sel_opts.length() {
+              let opt = sel_opts[i]
+              let is_hi = fn() -> Bool { hi.get() == i }
+              let is_cur = opt == cur_txt
+              let _ = popup.box(fn(opt_row : view::View) -> Unit {
+                let _ = opt_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).height(view::Live::Is(Some(32.0))).padding(view::Live::Is((10.0, 0.0, 10.0, 0.0))).radius(view::Live::Is(6.0)).ground(view::Live::By(fn() -> Int64 {
+                  let pp = arc_tokens::tokens(opt_row).palette
+                  if is_hi() || opt_row.pointed_in() { pp.surface_muted } else { 0L }
+                })).says(view::Live::By(fn() -> Option[view::Said] {
+                  Some(view::said(view::Role::Option, label=opt, selected=is_hi() || is_cur))
+                })).on_press(fn() -> Unit {
+                  field.set(opt)
+                  let _ = commit(0, 0)
+                })
+                let _ = opt_row.box(fn(lbl : view::View) -> Unit {
+                  let _ = lbl.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+                  let _ = arc_parts::body_text(lbl, fn() -> String { opt }, s.text_sm, ink_fg(lbl), weight=if is_cur { 500 } else { 400 })
+                })
+                if is_cur {
+                  let _ = data_icon(opt_row, "check", 14.0, ink_fg(opt_row))
+                }
+              })
+            }
+          })
+          let _ = sel_box.at_moment(sel_box.cause_at(), fn() -> Unit { let _ = sel_box.ask_focus(visible=true) })
         })
-        field.focus()
-      })
+      } else {
+        let _ = face.box(fn(b : view::View) -> Unit {
+          let _ = b.grow(view::Live::Is(1.0)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+          if is_date {
+            let _ = data_icon(b, "calendar", 14.0, fn() -> Int64 {
+              let pp = arc_tokens::tokens(b).palette
+              if invalid.get() { pp.danger } else { pp.text_muted }
+            })
+          }
+          let _ = b.box(fn(fb : view::View) -> Unit {
+            let _ = fb.grow(view::Live::Is(1.0))
+            let fe = ui::field(fb, field, placeholder=if is_date { "YYYY-MM-DD" } else { "" }, font_size=s.text_sm, max_lines=1, label=cell_lbl, edited=fn(t : String) -> Unit {
+              if is_date {
+                if t == "" || grid_is_valid_date(t) {
+                  invalid.set(false)
+                }
+              } else {
+                invalid.set(false)
+              }
+            }, colors_by=fn() -> (Int64, Int64, Int64) {
+              let p = arc_tokens::tokens(fb).palette
+              (p.foreground, p.text_muted, p.accent)
+            })
+            let _ = fe.on_key_first(fn(k : view::Key) -> Bool {
+              // (a node's keys are asked whatever has the focus: only while it is in here)
+              if !arc_parts::focus_in(fe) {
+                return false
+              }
+              if k.code == ui::key_code_enter && k.mods == 0 {
+                commit(1, 0)
+              } else if k.code == ui::key_code_enter && k.mods == ui::mod_shift_key {
+                commit(-1, 0)
+              } else if k.code == ui::key_tab && k.mods == 0 {
+                commit(0, 1)
+              } else if k.code == ui::key_tab && k.mods == ui::mod_shift_key {
+                commit(0, -1)
+              } else if k.code == ui::key_escape && k.mods == 0 {
+                cancel()
+                true
+              } else {
+                false
+              }
+            })
+            if is_date {
+              // Floating validation hint when an invalid ISO day is submitted.
+              arc_parts::top_host(slot).show(fn() -> Bool { editing() && invalid.get() }, lives_with=fe, fn(tip : view::View) -> Unit {
+                arc_parts::carry_tokens(tip, slot)
+                let _ = tip.float_beside(Some(slot), side=view::Side::Bottom, along=view::Along::Start, offset=4.0, padding=8.0)
+                let _ = tip.padding(view::Live::Is((10.0, 6.0, 10.0, 6.0))).radius(view::Live::Is(8.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(tip).palette.danger })).says(view::Live::By(fn() -> Option[view::Said] {
+                  Some(view::said(view::Role::Status, label="Use YYYY-MM-DD (e.g. 2026-01-31)"))
+                }))
+                let _ = arc_parts::body_text(tip, fn() -> String { "Use YYYY-MM-DD (e.g. 2026-01-31)" }, s.text_xs, fn() -> Int64 { arc_tokens::tokens(tip).palette.background }, weight=500)
+              })
+            }
+            field.focus()
+          })
+        })
+      }
     } else {
       let _ = face.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::By(fn() -> Double { if right() { 1.0 } else { 0.0 } })) })
       let _ = face.box(fn(t : view::View) -> Unit {
@@ -1584,8 +2500,9 @@ fn grid_body_cell(
       })
     }
   })
-  // The active cell's outline and fill handle (dragging it fills the range down).
-  slot.show(fn() -> Bool { active() }, fn(o : view::View) -> Unit {
+  // The active cell's outline and fill handle (pointer selection / editing show the heavy 2pt box and handle;
+  // keyboard navigation keeps a subtle 1pt focus outline so focus remains clearly visible).
+  slot.show(fn() -> Bool { active() && (!nav_by_key.get() || editing()) }, fn(o : view::View) -> Unit {
     let _ = o
     .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
     .points(view::Live::Is(false))
@@ -1594,7 +2511,16 @@ fn grid_body_cell(
       (2.0, if editing() && invalid.get() { p.danger } else { p.foreground })
     }))
   }, at_once=true)
-  slot.show(fn() -> Bool { handle() }, fn(h : view::View) -> Unit {
+  slot.show(fn() -> Bool { active() && nav_by_key.get() && !editing() }, fn(o : view::View) -> Unit {
+    let _ = o
+    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+    .points(view::Live::Is(false))
+    .edge(view::Live::By(fn() -> (Double, Int64) {
+      let p = arc_tokens::tokens(o).palette
+      (1.0, arc_tokens::faded(p.border_strong, 0.35))
+    }))
+  }, at_once=true)
+  slot.show(fn() -> Bool { handle() && !nav_by_key.get() }, fn(h : view::View) -> Unit {
     let _ = h.over(view::Live::Is(true), edges=(None, None, Some(-4.0), Some(-4.0))).size(8.0, 8.0).radius(view::Live::Is(2.0))
     .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(h).palette.foreground }))
     .on_drag(fn(d : view::Drag) -> Unit {
@@ -1629,6 +2555,10 @@ pub fn DataGrid(
   on_selected_row_ids_change~ : (Array[String]) -> Unit = fn(_s : Array[String]) -> Unit { () },
   default_density~ : ArcGridDensity = ArcGridDensity::DensityStandard,
   on_density_change~ : (ArcGridDensity) -> Unit = fn(_d : ArcGridDensity) -> Unit { () },
+  group_by? : String,
+  group_by_by? : () -> String,
+  default_group_by~ : String = "",
+  on_group_by_change~ : (String) -> Unit = fn(_g : String) -> Unit { () },
   row_selection~ : Bool = true,
   row_numbers~ : Bool = true,
   selection_stats~ : Bool = true,
@@ -1637,8 +2567,11 @@ pub fn DataGrid(
   bulk_actions~ : Array[ArcGridBulkAction] = [],
   can_delete_rows~ : Bool = true,
   export_file_name~ : String = "",
+  data_source? : ArcGridDataSource,
   loading~ : Bool = false,
   loading_by? : () -> Bool,
+  into error_message~ : view::Live[String] = .Is(""),
+  error_message_by? : () -> String,
   empty_message~ : String = "No rows yet",
   loc~ : String = "",
 ) -> view::View {
@@ -1647,6 +2580,14 @@ pub fn DataGrid(
     None =>
     match rows {
       Some(x) => Some(fn() -> Array[ArcGridRow] { x })
+      None => None
+    }
+  }
+  let gb : Option[() -> String] = match group_by_by {
+    Some(f) => Some(f)
+    None =>
+    match group_by {
+      Some(x) => Some(fn() -> String { x })
       None => None
     }
   }
@@ -1669,6 +2610,9 @@ pub fn DataGrid(
     on_selected_row_ids_change~,
     default_density~,
     on_density_change~,
+    group_by?=gb,
+    default_group_by~,
+    on_group_by_change~,
     row_selection~,
     row_numbers~,
     selection_stats~,
@@ -1677,10 +2621,12 @@ pub fn DataGrid(
     bulk_actions~,
     can_delete_rows~,
     export_file_name~,
+    data_source?=data_source,
     loading=match loading_by {
       Some(f) => f
       None => fn() -> Bool { loading }
     },
+    error_message=arc_parts::live_getter(error_message, error_message_by),
     empty_message~,
     loc~,
   )

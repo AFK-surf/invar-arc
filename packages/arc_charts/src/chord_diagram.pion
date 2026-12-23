@@ -1,0 +1,854 @@
+// ChordDiagram: two-way flows between groups drawn as pinched ribbons around a ring. Arcs are sized by what each
+// group sends; hovering, focusing, or pressing a group (or legend row) isolates its ribbons and fades the rest.
+// Keyboard: ←/→ step groups, ↑/↓ walk the focused group's ribbons largest-first, Enter/Space pin or release the
+// focused group, Escape steps back from a ribbon to its group and then clears isolation. Switching datasets morphs
+// every arc and ribbon on one shared spring. Nothing reads the clock at rest.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "headless_core"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// One group around the ring: stable `id`, display `label`, optional `category` id for series colouring.
+#derive(Eq)
+pub struct ArcChordGroup {
+  pub id : String
+  pub label : String
+  pub category : String
+}
+
+/// A chord group.
+pub fn chord_group(id : String, label : String, category~ : String = "") -> ArcChordGroup {
+  ArcChordGroup::{ id, label, category }
+}
+
+/// A category family sharing one series hue: `id` and display `label`.
+#derive(Eq)
+pub struct ArcChordCategory {
+  pub id : String
+  pub label : String
+}
+
+/// A chord category.
+pub fn chord_category(id : String, label : String) -> ArcChordCategory {
+  ArcChordCategory::{ id, label }
+}
+
+/// Computed outer arc bounds for one group (radians, clockwise from 12 o'clock).
+#derive(Eq)
+pub struct ChordArc {
+  pub index : Int
+  pub a0 : Double
+  pub a1 : Double
+  pub value : Double
+}
+
+/// Computed bidirectional ribbon linking groups `from` and `to` (`from < to`).
+#derive(Eq)
+pub struct ChordRibbon {
+  pub from : Int
+  pub to : Int
+  pub s0 : Double
+  pub s1 : Double
+  pub t0 : Double
+  pub t1 : Double
+  pub value_out : Double
+  pub value_in : Double
+}
+
+/// Compute non-negative off-diagonal matrix entry `matrix[i][j]`.
+fn mat_val(matrix : Array[Array[Double]], i : Int, j : Int) -> Double {
+  if i == j || i < 0 || i >= matrix.length() {
+    return 0.0
+  }
+  let row = matrix[i]
+  if j < 0 || j >= row.length() {
+    return 0.0
+  }
+  arc_parts::dmax(0.0, finite(row[j]))
+}
+
+/// Number of unordered group pairs `(i, j)` with `0 <= i < j < n`.
+pub fn chord_pair_count(n : Int) -> Int {
+  if n <= 1 { 0 } else { n * (n - 1) / 2 }
+}
+
+/// Stable slot index for unordered pair `(i, j)` with `0 <= i < j < n`.
+pub fn chord_pair_slot(i : Int, j : Int, n : Int) -> Int {
+  let a = if i < j { i } else { j }
+  let b = if i < j { j } else { i }
+  a * (2 * n - a - 1) / 2 + (b - a - 1)
+}
+
+/// Pure chord layout returning fixed-slot ribbons for ALL `n * (n - 1) / 2` unordered pairs `(i, j)`.
+/// Each group orders its outgoing sub-arcs clockwise starting from its next neighbor `(i + 1) % n` so
+/// neighboring flows sit beside their shared gap and avoid artificial crossings.
+/// Absent pairs (`v_out == 0 && v_in == 0`) stay at zero width on their owning group arc cursors so
+/// morphing between sparse and dense matrices never mispairs unrelated ribbons.
+pub fn chord_pair_slots(matrix : Array[Array[Double]], n : Int, pad_angle~ : Double = 0.0733) -> (Array[ChordArc], Array[ChordRibbon], Double) {
+  let arcs : Array[ChordArc] = []
+  let ribbons : Array[ChordRibbon] = []
+  if n <= 0 {
+    return (arcs, ribbons, 0.0)
+  }
+  let sums : Array[Double] = []
+  let mut total = 0.0
+  let mut non_zero = 0
+  for i in 0..<n {
+    let mut s = 0.0
+    for j in 0..<n {
+      s = s + mat_val(matrix, i, j)
+    }
+    sums.push(s)
+    total = total + s
+    if s > 0.0 {
+      non_zero = non_zero + 1
+    }
+  }
+  if total <= 0.0 {
+    for i in 0..<n {
+      arcs.push(ChordArc::{ index: i, a0: 0.0, a1: 0.0, value: 0.0 })
+    }
+    for i in 0..<n {
+      for j in (i + 1)..<n {
+        ribbons.push(ChordRibbon::{ from: i, to: j, s0: 0.0, s1: 0.0, t0: 0.0, t1: 0.0, value_out: 0.0, value_in: 0.0 })
+      }
+    }
+    return (arcs, ribbons, 0.0)
+  }
+  let active_gaps = if non_zero > 1 { non_zero } else { 0 }
+  let pad = if active_gaps == 0 { 0.0 } else { arc_parts::dmin(pad_angle, arc_parts::tau * 0.4 / active_gaps.to_double()) }
+  let k = arc_parts::dmax(0.0, arc_parts::tau - pad * active_gaps.to_double()) / total
+  let mut cursor = pad * 0.5
+  for i in 0..<n {
+    let sweep = sums[i] * k
+    let a0 = cursor
+    let a1 = cursor + sweep
+    arcs.push(ChordArc::{ index: i, a0, a1, value: sums[i] })
+    cursor = a1 + (if sums[i] > 0.0 { pad } else { 0.0 })
+  }
+  let s0_mat : Array[Double] = []
+  let s1_mat : Array[Double] = []
+  for _idx in 0..<(n * n) {
+    s0_mat.push(0.0)
+    s1_mat.push(0.0)
+  }
+  for i in 0..<n {
+    let mut sub = arcs[i].a0
+    for off in 1..<n {
+      let j = (i + off) % n
+      let v = mat_val(matrix, i, j)
+      let cell = i * n + j
+      s0_mat[cell] = sub
+      let next = sub + v * k
+      s1_mat[cell] = next
+      sub = next
+    }
+  }
+  for i in 0..<n {
+    for j in (i + 1)..<n {
+      let v_out = mat_val(matrix, i, j)
+      let v_in = mat_val(matrix, j, i)
+      let c_out = i * n + j
+      let c_in = j * n + i
+      ribbons.push(ChordRibbon::{
+        from: i,
+        to: j,
+        s0: s0_mat[c_out],
+        s1: s1_mat[c_out],
+        t0: s0_mat[c_in],
+        t1: s1_mat[c_in],
+        value_out: v_out,
+        value_in: v_in,
+      })
+    }
+  }
+  (arcs, ribbons, total)
+}
+
+/// Pure chord layout for a square `matrix` (diagonal ignored). Returns `(arcs, ribbons, grand_total)`.
+pub fn chord_layout(matrix : Array[Array[Double]], n : Int, pad_angle~ : Double = 0.0733) -> (Array[ChordArc], Array[ChordRibbon], Double) {
+  let (arcs, all_ribs, total) = chord_pair_slots(matrix, n, pad_angle=pad_angle)
+  let active : Array[ChordRibbon] = []
+  for rb in all_ribs {
+    if rb.value_out > 0.0 || rb.value_in > 0.0 {
+      active.push(rb)
+    }
+  }
+  (arcs, active, total)
+}
+
+/// Quadratic Bézier polyline from `p0` to `p2` via control point `p1`.
+fn quad_curve(p0 : (Double, Double), p1 : (Double, Double), p2 : (Double, Double), steps~ : Int = 14) -> Array[(Double, Double)] {
+  let out : Array[(Double, Double)] = []
+  for k in 0..=steps {
+    let t = k.to_double() / steps.to_double()
+    let u = 1.0 - t
+    out.push((u * u * p0.0 + 2.0 * u * t * p1.0 + t * t * p2.0, u * u * p0.1 + 2.0 * u * t * p1.1 + t * t * p2.1))
+  }
+  out
+}
+
+/// Closed outline of a pinched chord ribbon between `(s0..s1)` and `(t0..t1)` on inner radius `r` about `(cx, cy)`.
+fn ribbon_outline(cx : Double, cy : Double, r : Double, s0 : Double, s1 : Double, t0 : Double, t1 : Double) -> (Array[Double], Bool) {
+  let flat : Array[Double] = []
+  let arc_s = paint::arc(cx, cy, r, from=s0 - arc_parts::tau * 0.25, sweep=arc_parts::dmax(0.0, s1 - s0))
+  for pt in arc_s {
+    flat.push(pt.0)
+    flat.push(pt.1)
+  }
+  let p_s1 = polar(cx, cy, r, s1)
+  let p_t0 = polar(cx, cy, r, t0)
+  for pt in quad_curve(p_s1, (cx, cy), p_t0, steps=14) {
+    flat.push(pt.0)
+    flat.push(pt.1)
+  }
+  let arc_t = paint::arc(cx, cy, r, from=t0 - arc_parts::tau * 0.25, sweep=arc_parts::dmax(0.0, t1 - t0))
+  for pt in arc_t {
+    flat.push(pt.0)
+    flat.push(pt.1)
+  }
+  let p_t1 = polar(cx, cy, r, t1)
+  let p_s0 = polar(cx, cy, r, s0)
+  for pt in quad_curve(p_t1, (cx, cy), p_s0, steps=14) {
+    flat.push(pt.0)
+    flat.push(pt.1)
+  }
+  (flat, true)
+}
+
+/// Label placement record for radial arc titles.
+#derive(Eq)
+struct ChordLabel {
+  key : String
+  text : String
+  x : Double
+  y : Double
+  turn : Double
+  w : Double
+}
+
+/// Total received by group `idx` from all other groups.
+fn chord_received(matrix : Array[Array[Double]], n : Int, idx : Int) -> Double {
+  let mut s = 0.0
+  for i in 0..<n {
+    s = s + mat_val(matrix, i, idx)
+  }
+  s
+}
+
+/// A chord diagram in `parent`.
+pub fn chord_diagram_node(
+  parent : view::View,
+  groups : () -> Array[ArcChordGroup],
+  matrix : () -> Array[Array[Double]],
+  label : () -> String,
+  categories~ : () -> Array[ArcChordCategory] = fn() -> Array[ArcChordCategory] { [] },
+  format_value~ : (Double) -> String = fn(v : Double) -> String { fmt_grouped(v) },
+  size~ : Double = 380.0,
+  active? : () -> String,
+  default_active~ : String = "",
+  on_active_change~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  legend~ : Bool = true,
+  empty_label~ : String = "No flows yet",
+  loc~ : String = "",
+) -> view::View {
+  let own_active = signals::signal(default_active)
+  let pinned_id = fn() -> String {
+    match active {
+      Some(f) => f()
+      None => own_active.get()
+    }
+  }
+  let set_active = fn(id : String) -> Unit {
+    if active is None {
+      own_active.set(id)
+    }
+    on_active_change(id)
+  }
+  let hover_id : signals::Signal[String] = signals::signal("")
+  let focus_ribbon : signals::Signal[Int] = signals::signal(-1)
+  let layout_now = fn() -> (Array[ChordArc], Array[ChordRibbon], Double) {
+    let gs = groups()
+    chord_layout(matrix(), gs.length())
+  }
+  let group_index = fn(id : String) -> Int {
+    if id == "" {
+      return -1
+    }
+    for i, g in groups() {
+      if g.id == id {
+        return i
+      }
+    }
+    -1
+  }
+  let active_id = fn() -> String {
+    let h = hover_id.get()
+    if h != "" { h } else { pinned_id() }
+  }
+  let active_idx = fn() -> Int { group_index(active_id()) }
+  let category_ink = fn(p : arc_tokens::ArcPalette, g : ArcChordGroup, idx : Int) -> Int64 {
+    let cats = categories()
+    if cats.length() > 0 && g.category != "" {
+      for ci, c in cats {
+        if c.id == g.category {
+          return series_ink(p, ci)
+        }
+      }
+    }
+    series_ink(p, idx)
+  }
+  let summary = fn() -> String {
+    let (arcs, _ribbons, total) = layout_now()
+    if total <= 0.0 {
+      return empty_label
+    }
+    let gs = groups()
+    let parts : Array[String] = []
+    for i, g in gs {
+      if i < arcs.length() {
+        parts.push(g.label + " sends " + format_value(arcs[i].value))
+      }
+    }
+    "Total flows " + format_value(total) + ". " + parts.join(", ") + "."
+  }
+  figure(parent, label, summary, gap=20.0, loc=loc, fn(fig : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { chart_pal(fig) }
+    let _ = fig.by_room(fn(stage : view::View, room : view::Room) -> Unit {
+      let d = fn() -> Double { arc_parts::dmax(180.0, arc_parts::dmin(size, room.width())) }
+      let _ = stage
+      .height(view::Live::By(fn() -> Option[Double] { Some(d()) }))
+      .row(view::Live::Is(true))
+      .lies_along(view::Live::Is(view::Lies::Middle))
+      let _ = stage.box(fn(holder : view::View) -> Unit {
+        let _ = holder
+        .width(view::Live::By(fn() -> Option[Double] { Some(d()) }))
+        .height(view::Live::By(fn() -> Option[Double] { Some(d()) }))
+        .shrink(view::Live::Is(0.0))
+        let geom = fn() -> (Double, Double, Double, Double) {
+          let dd = d()
+          let k = dd / 380.0
+          let r_out = dd * 0.5 - 34.0 * k
+          let r_in = r_out - 12.0 * k
+          let r_rib = r_in - 2.4 * k
+          (dd * 0.5, r_in, r_out, r_rib)
+        }
+        let slots_now = fn() -> (Array[ChordArc], Array[ChordRibbon], Double) {
+          let gs = groups()
+          chord_pair_slots(matrix(), gs.length())
+        }
+        let prev_dom : signals::Ref[Array[Int]] = ui::ref_new([])
+        let target_angles = fn() -> Array[Double] {
+          let (arcs, all_ribs, _t) = slots_now()
+          let doms : Array[Int] = []
+          for idx, r in all_ribs {
+            if r.value_out > 0.0 || r.value_in > 0.0 {
+              doms.push(if r.value_out >= r.value_in { r.from } else { r.to })
+            } else if idx < prev_dom.v.length() {
+              doms.push(prev_dom.v[idx])
+            } else {
+              doms.push(r.from)
+            }
+          }
+          prev_dom.v = doms
+          let out : Array[Double] = []
+          for a in arcs {
+            out.push(a.a0)
+            out.push(a.a1)
+          }
+          for r in all_ribs {
+            out.push(r.s0)
+            out.push(r.s1)
+            out.push(r.t0)
+            out.push(r.t1)
+          }
+          out
+        }
+        let target_alphas = fn() -> Array[Double] {
+          let gs = groups()
+          let n = gs.length()
+          let (_arcs, active_ribs, _t) = layout_now()
+          let ai = active_idx()
+          let ri_focus = focus_ribbon.get()
+          let foc_from = if ri_focus >= 0 && ri_focus < active_ribs.length() { active_ribs[ri_focus].from } else { -1 }
+          let foc_to = if ri_focus >= 0 && ri_focus < active_ribs.length() { active_ribs[ri_focus].to } else { -1 }
+          let out : Array[Double] = []
+          for i in 0..<n {
+            out.push(if ai >= 0 && ai != i { 0.3 } else { 1.0 })
+          }
+          for i in 0..<n {
+            for j in (i + 1)..<n {
+              let alpha = if foc_from >= 0 {
+                if i == foc_from && j == foc_to { 0.82 } else { 0.06 }
+              } else if ai >= 0 {
+                if i == ai || j == ai { 0.65 } else { 0.08 }
+              } else {
+                0.31
+              }
+              out.push(alpha)
+            }
+          }
+          out
+        }
+        let ang = follow(holder, target_angles, spec_of=fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.smooth })
+        let opac = follow(holder, target_alphas, spec_of=fn(_m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween(180.0, ease=ui::Ease::Out) })
+        let reveal = draw_in(holder, ms=850.0)
+        let rd_ref : signals::Ref[Option[Reader]] = ui::ref_new(None)
+        let _ = holder.box(fn(ring : view::View) -> Unit {
+          let _ = ring
+          .over(view::Live::Is(true))
+          .shrink(view::Live::Is(0.0))
+          // Sorted ribbon indices for a group, largest total pair flow first.
+          let group_ribbons = fn(gi : Int) -> Array[Int] {
+            let (_arcs, ribbons, _t) = layout_now()
+            let ids : Array[Int] = []
+            for ri, rb in ribbons {
+              if rb.from == gi || rb.to == gi {
+                ids.push(ri)
+              }
+            }
+            headless_core::array_sort_by(ids, fn(a : Int, b : Int) -> Int {
+              let va = ribbons[a].value_out + ribbons[a].value_in
+              let vb = ribbons[b].value_out + ribbons[b].value_in
+              if va > vb { -1 } else if va < vb { 1 } else { a - b }
+            })
+            ids
+          }
+          let pick_group = fn(x : Double, y : Double) -> Int {
+            let (c, r_in, r_out, _r_rib) = signals::untracked(geom)
+            let dx = x - c
+            let dy = y - c
+            let dist = (dx * dx + dy * dy).sqrt()
+            if dist < r_in - 16.0 || dist > r_out + 24.0 {
+              return -1
+            }
+            let th = angle_of(c, c, x, y)
+            let (arcs, _ribbons, total) = signals::untracked(layout_now)
+            if total <= 0.0 {
+              return -1
+            }
+            for i, a in arcs {
+              if th >= a.a0 && th <= a.a1 {
+                return i
+              }
+            }
+            -1
+          }
+          let rd = reader(
+            ring,
+            pick_group,
+            fn(s : ArcStep, _cur : Int, _shift : Bool) -> Option[Int] {
+              let gs = signals::untracked(groups)
+              let n = gs.length()
+              if n == 0 {
+                return None
+              }
+              let cur_id = signals::untracked(active_id)
+              let cur_gi = signals::untracked(fn() -> Int { group_index(cur_id) })
+              match s {
+                Prev | Next | First | Last => {
+                  focus_ribbon.set(-1)
+                  match walk(s, cur_gi, n, rest_start=0, wrap=true) {
+                    Some(ni) => {
+                      if ni >= 0 && ni < n {
+                        hover_id.set(gs[ni].id)
+                        set_active(gs[ni].id)
+                      }
+                      Some(ni)
+                    }
+                    None => None
+                  }
+                }
+                Down | Up => {
+                  let gi = if cur_gi >= 0 { cur_gi } else { 0 }
+                  hover_id.set(gs[gi].id)
+                  set_active(gs[gi].id)
+                  let ids = signals::untracked(fn() -> Array[Int] { group_ribbons(gi) })
+                  if ids.length() == 0 {
+                    return Some(gi)
+                  }
+                  let cur_rib = focus_ribbon.untracked()
+                  let mut pos = -1
+                  for k, rid in ids {
+                    if rid == cur_rib {
+                      pos = k
+                    }
+                  }
+                  let next_pos = if s == Down {
+                    if pos + 1 >= ids.length() { 0 } else { pos + 1 }
+                  } else {
+                    if pos <= 0 { ids.length() - 1 } else { pos - 1 }
+                  }
+                  focus_ribbon.set(ids[next_pos])
+                  Some(gi)
+                }
+                Act => {
+                  if cur_gi >= 0 && cur_gi < n {
+                    let gid = gs[cur_gi].id
+                    let next = if signals::untracked(pinned_id) == gid { "" } else { gid }
+                    set_active(next)
+                    if next == "" {
+                      focus_ribbon.set(-1)
+                    }
+                  }
+                  Some(cur_gi)
+                }
+                Clear | Back => {
+                  if focus_ribbon.untracked() >= 0 {
+                    focus_ribbon.set(-1)
+                    Some(cur_gi)
+                  } else {
+                    hover_id.set("")
+                    set_active("")
+                    Some(-1)
+                  }
+                }
+                _ => None
+              }
+            },
+            fn() -> view::Said {
+              let gs = groups()
+              let (arcs, ribbons, total) = layout_now()
+              let gi = active_idx()
+              let ri = focus_ribbon.get()
+              let value = if ri >= 0 && ri < ribbons.length() {
+                let rb = ribbons[ri]
+                gs[rb.from].label + " to " + gs[rb.to].label + ": " + format_value(rb.value_out) + ", " +
+                gs[rb.to].label + " to " + gs[rb.from].label + ": " + format_value(rb.value_in)
+              } else if gi >= 0 && gi < gs.length() && gi < arcs.length() {
+                let rcv = chord_received(matrix(), gs.length(), gi)
+                gs[gi].label + ", sends " + format_value(arcs[gi].value) + ", receives " + format_value(rcv)
+              } else if total <= 0.0 {
+                empty_label
+              } else {
+                ""
+              }
+              view::said(view::Role::Group, label=label(), description="Chord diagram. Arrow keys move between groups and ribbons. Enter isolates, Escape clears.", value=value)
+            },
+            radius=16.0,
+          )
+          rd_ref.v = Some(rd)
+          let ptr_hovered : signals::Ref[Bool] = ui::ref_new(false)
+          ring.reacts(fn() -> Int { if rd.by_pointer() { rd.at() } else { -2 } }, fn(i : Int) -> Unit {
+            if i == -2 {
+              if ptr_hovered.v {
+                ptr_hovered.v = false
+                hover_id.set("")
+              }
+              return
+            }
+            let gs = signals::untracked(groups)
+            if i >= 0 && i < gs.length() {
+              ptr_hovered.v = true
+              hover_id.set(gs[i].id)
+            } else {
+              ptr_hovered.v = false
+              hover_id.set("")
+            }
+          }, at_start=false)
+          // Outer arcs and inner pinched ribbons.
+          let _ = layer(ring, fn(sh : view::View) -> Unit {
+            let _ = sh.shapes(
+              view::Live::By(fn() -> Array[paint::Shape] {
+                let out : Array[paint::Shape] = []
+                let (c, r_in, r_out, r_rib) = geom()
+                let gs = groups()
+                let n = gs.length()
+                let (arcs, all_ribs, total) = slots_now()
+                if total <= 0.0 {
+                  let (pts, closed) = ring_piece(c, c, r_in, r_out, 0.0, arc_parts::tau - 0.0001)
+                  out.push(paint::shape_of([(pts, closed)], fill=p().surface_muted))
+                  return out
+                }
+                let flat = ang.now(sh)
+                let alf = opac.now(sh)
+                let rv = reveal()
+                let arc_rev = arc_parts::clamp01(rv / 0.55)
+                let rib_rev = arc_parts::clamp01((rv - 0.3) / 0.7)
+                let surface = p().surface
+                // Ribbons first (under arcs), keyed strictly by fixed unordered pair slot (i, j).
+                if rib_rev > 0.01 {
+                  for slot, rb in all_ribs {
+                    let base = n * 2 + slot * 4
+                    let s0 = if base < flat.length() { flat[base] } else { rb.s0 }
+                    let s1 = if base + 1 < flat.length() { flat[base + 1] } else { rb.s1 }
+                    let t0 = if base + 2 < flat.length() { flat[base + 2] } else { rb.t0 }
+                    let t1 = if base + 3 < flat.length() { flat[base + 3] } else { rb.t1 }
+                    if (s1 - s0).abs() + (t1 - t0).abs() > 0.0005 {
+                      let dom = if rb.value_out > 0.0 || rb.value_in > 0.0 {
+                        if rb.value_out >= rb.value_in { rb.from } else { rb.to }
+                      } else if slot < prev_dom.v.length() {
+                        prev_dom.v[slot]
+                      } else {
+                        rb.from
+                      }
+                      let ink = category_ink(p(), gs[dom], dom)
+                      let alpha = if n + slot < alf.length() { alf[n + slot] } else { 0.34 }
+                      out.push(paint::shape_of([ribbon_outline(c, c, r_rib, s0, s1, t0, t1)], fill=with_alpha(ink, alpha * rib_rev), stroke=with_alpha(surface, 0.35), width=0.6))
+                    }
+                  }
+                }
+                // Outer arcs.
+                for i, a in arcs {
+                  let a0 = if i * 2 < flat.length() { flat[i * 2] } else { a.a0 }
+                  let a1 = if i * 2 + 1 < flat.length() { flat[i * 2 + 1] } else { a.a1 }
+                  let sweep = (a1 - a0) * arc_rev
+                  if sweep > 0.002 {
+                    let ink = category_ink(p(), gs[i], i)
+                    let dim = if i < alf.length() { alf[i] } else { 1.0 }
+                    let (pts, closed) = ring_piece(c, c, r_in, r_out, a0, a0 + sweep)
+                    out.push(paint::shape_of([(pts, closed)], fill=with_alpha(ink, dim)))
+                  }
+                }
+                out
+              }),
+            )
+          })
+        })
+        // Tangent-rotated group labels strictly outside the outer rim (sibling of ring so outside its focus outline).
+        let _ = layer(holder, fn(lb : view::View) -> Unit {
+          let _ = lb.alpha(view::Live::By(fn() -> Double { arc_parts::clamp01((reveal() - 0.45) / 0.4) }))
+          lb.each(
+            fn() -> Array[ChordLabel] {
+              let out : Array[ChordLabel] = []
+              let (c, _r_in, r_out, _r_rib) = geom()
+              let gs = groups()
+              let (arcs, _ribbons, total) = layout_now()
+              if total <= 0.0 {
+                return out
+              }
+              let flat = ang.now(lb)
+              let r_lbl = r_out + 14.0 * (d() / 380.0)
+              for i, a in arcs {
+                let a0 = if i * 2 < flat.length() { flat[i * 2] } else { a.a0 }
+                let a1 = if i * 2 + 1 < flat.length() { flat[i * 2 + 1] } else { a.a1 }
+                let tw = arc_parts::text_w(gs[i].label, 12.0, weight=400, tracking=0.0)
+                if (a1 - a0) * r_out > 18.0 {
+                  let mid = (a0 + a1) * 0.5
+                  let (x, y) = polar(c, c, r_lbl, mid)
+                  let flip = mid > arc_parts::tau * 0.25 && mid < arc_parts::tau * 0.75
+                  let turn = if flip { mid - arc_parts::tau * 0.5 } else { mid }
+                  out.push(ChordLabel::{ key: gs[i].id, text: gs[i].label, x, y, turn, w: tw + 4.0 })
+                }
+              }
+              out
+            },
+            fn(l : ChordLabel) -> String { l.key },
+            fn(row : view::View, spot : signals::Signal[ChordLabel]) -> Unit {
+              let _ = row
+              .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+              .points(view::Live::Is(false))
+              .center()
+              .width(view::Live::By(fn() -> Option[Double] { Some(spot.get().w) }))
+              .height(view::Live::Is(Some(15.0)))
+              .offset(view::Live::By(fn() -> (Double, Double) {
+                let l = spot.get()
+                (l.x - l.w * 0.5, l.y - 7.5)
+              }))
+              ui::perspective_3d(row, fn() -> ui::Perspective3D {
+                ui::Perspective3D::of(rotate_z=spot.get().turn)
+              })
+              let _ = row.box(fn(t : view::View) -> Unit {
+                let _ = t
+                .shrink(view::Live::Is(0.0))
+                .points(view::Live::Is(false))
+                .words(view::Live::By(fn() -> String { spot.get().text }), look=view::WordsLook::of(12.0, weight=400, wrap=false))
+                .ink(view::Live::By(fn() -> Int64 { p().text_secondary }))
+              })
+            },
+          )
+        })
+        plot_message(holder, fn() -> Bool { layout_now().2 <= 0.0 }, fn() -> String { empty_label })
+        let _ = tooltip(
+          holder,
+          fn() -> Bool {
+            let bp = match rd_ref.v {
+              Some(r) => r.by_pointer()
+              None => false
+            }
+            active_idx() >= 0 && (bp || focus_ribbon.get() >= 0) && layout_now().2 > 0.0
+          },
+          fn() -> String {
+            let gs = groups()
+            let (_arcs, ribbons, _t) = layout_now()
+            let ri = focus_ribbon.get()
+            if ri >= 0 && ri < ribbons.length() {
+              gs[ribbons[ri].from].label + " \u{2194} " + gs[ribbons[ri].to].label
+            } else {
+              let gi = active_idx()
+              if gi >= 0 && gi < gs.length() { gs[gi].label } else { "" }
+            }
+          },
+          fn() -> Array[TipRow] {
+            let gs = groups()
+            let (arcs, ribbons, _t) = layout_now()
+            let ri = focus_ribbon.get()
+            if ri >= 0 && ri < ribbons.length() {
+              let rb = ribbons[ri]
+              [
+                tip_row(gs[rb.from].label + " \u{2192} " + gs[rb.to].label, format_value(rb.value_out), swatch=category_ink(p(), gs[rb.from], rb.from)),
+                tip_row(gs[rb.to].label + " \u{2192} " + gs[rb.from].label, format_value(rb.value_in), swatch=category_ink(p(), gs[rb.to], rb.to)),
+              ]
+            } else {
+              let gi = active_idx()
+              if gi < 0 || gi >= gs.length() || gi >= arcs.length() {
+                return []
+              }
+              [
+                tip_row("Sends", format_value(arcs[gi].value), swatch=category_ink(p(), gs[gi], gi)),
+                tip_row("Receives", format_value(chord_received(matrix(), gs.length(), gi))),
+              ]
+            }
+          },
+          fn(tw : Double, th : Double) -> (Double, Double) {
+            let (c, _ri, _ro, r_rib) = geom()
+            let (arcs, _ribbons, _t) = layout_now()
+            let gi = active_idx()
+            if gi < 0 || gi >= arcs.length() {
+              return (c - tw * 0.5, c - th * 0.5)
+            }
+            // Keep the tooltip strictly inside the inner ring, opposite the pointed arc so it never covers it.
+            let mid = (arcs[gi].a0 + arcs[gi].a1) * 0.5
+            let (px, py) = polar(0.0, 0.0, 1.0, mid)
+            let max_shift = arc_parts::dmax(0.0, r_rib - 10.0 - (tw * tw * 0.25 + th * th * 0.25).sqrt())
+            let shift = arc_parts::dmin(48.0 * (d() / 380.0), max_shift)
+            let cx = c - px * shift
+            let cy = c - py * shift
+            let tx = arc_parts::clampd(cx - tw * 0.5, c - r_rib + 8.0, c + r_rib - 8.0 - tw)
+            let ty = arc_parts::clampd(cy - th * 0.5, c - r_rib + 8.0, c + r_rib - 8.0 - th)
+            (tx, ty)
+          },
+        )
+      })
+    })
+    // Group legend (3 columns wide, 2 columns narrow).
+    if legend {
+      let _ = fig.by_room(fn(lg : view::View, room : view::Room) -> Unit {
+        let cols = if room.width() >= 420.0 { 3 } else { 2 }
+        let _ = lg.row(view::Live::Is(true)).wrap_on(line_gap=2.0).gap(view::Live::Is(8.0))
+        lg.each_of(
+          fn() -> Array[(Int, ArcChordGroup)] {
+            let out : Array[(Int, ArcChordGroup)] = []
+            for i, g in groups() {
+              out.push((i, g))
+            }
+            out
+          },
+          fn(slot : view::View, it : (Int, ArcChordGroup)) -> Unit {
+            let (i, g) = it
+            let cell_w = arc_parts::dmax(110.0, (room.width() - 8.0 * (cols - 1).to_double()) / cols.to_double())
+            let _ = slot.width(view::Live::Is(Some(cell_w))).shrink(view::Live::Is(0.0))
+            let _ = headless::toggle(
+              slot,
+              headless::ToggleKind::Button,
+              fn() -> String { g.label },
+              fn() -> Bool { pinned_id() == g.id },
+              fn(_on : Bool) -> Unit {
+                let next = if signals::untracked(pinned_id) == g.id { "" } else { g.id }
+                set_active(next)
+                focus_ribbon.set(-1)
+              },
+              fn(b : view::View, _t : headless::Toggle) -> Unit {
+                let on = fn() -> Bool { active_id() == g.id }
+                let _ = b
+                .row(view::Live::Is(true))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .gap(view::Live::Is(10.0))
+                .height(view::Live::Is(Some(36.0)))
+                .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
+                .radius(view::Live::Is(12.0))
+                .fills_across(view::Live::Is(true))
+                .ground(view::Live::By(fn() -> Int64 { if on() || b.pointed() { with_alpha(p().foreground, 0.05) } else { 0L } }))
+                .alpha(view::Live::By(fn() -> Double {
+                  let ai = active_id()
+                  if ai != "" && ai != g.id { 0.45 } else { 1.0 }
+                }))
+                arc_parts::press_scale(b, fn() -> Bool { true })
+                arc_parts::focus_outline(b, fn() -> Bool { b.focus_shown() }, fn() -> Double { 12.0 })
+                b.reacts(fn() -> Bool { b.pointed() }, fn(now : Bool) -> Unit {
+                  if now {
+                    hover_id.set(g.id)
+                  } else if hover_id.untracked() == g.id {
+                    hover_id.set("")
+                  }
+                }, at_start=false)
+                let _ = b.box(fn(sw : view::View) -> Unit {
+                  let _ = sw.size(10.0, 10.0).radius(view::Live::Is(3.0)).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() -> Int64 { category_ink(p(), g, i) }))
+                })
+                let _ = chart_words(b, fn() -> String { g.label }, 13.0, fn() -> Int64 { if on() { p().foreground } else { p().text_secondary } }, grow=true)
+                let _ = chart_words(b, fn() -> String {
+                  let (arcs, _ribbons, _t) = layout_now()
+                  if i < arcs.length() { format_value(arcs[i].value) } else { "0" }
+                }, 13.0, fn() -> Int64 { p().foreground }, tabular=true)
+              },
+            )
+          },
+        )
+      })
+    }
+    // Optional category family key centered beneath the group legend.
+    let _ = fig.show(fn() -> Bool { categories().length() > 0 }, fn(cl : view::View) -> Unit {
+      let _ = cl.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Middle)).wrap_on(line_gap=6.0).gap(view::Live::Is(16.0))
+      cl.each_of(
+        fn() -> Array[(Int, ArcChordCategory)] {
+          let out : Array[(Int, ArcChordCategory)] = []
+          for ci, c in categories() {
+            out.push((ci, c))
+          }
+          out
+        },
+        fn(row : view::View, it : (Int, ArcChordCategory)) -> Unit {
+          let (ci, c) = it
+          let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let _ = row.box(fn(sw : view::View) -> Unit {
+            let _ = sw.size(10.0, 10.0).radius(view::Live::Is(3.0)).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() -> Int64 { series_ink(p(), ci) }))
+          })
+          let _ = chart_words(row, fn() -> String { c.label }, 12.0, fn() -> Int64 { p().text_secondary })
+        },
+      )
+    })
+  })
+}
+
+/// `<ChordDiagram label="Team handoffs" groups={...} matrix={...} categories={...} />`
+pub fn ChordDiagram(
+  parent : view::View,
+  into groups~ : view::Live[Array[ArcChordGroup]] = .Is([]),
+  groups_by? : () -> Array[ArcChordGroup],
+  into matrix~ : view::Live[Array[Array[Double]]] = .Is([]),
+  matrix_by? : () -> Array[Array[Double]],
+  into label~ : view::Live[String] = .Is(""),
+  label_by? : () -> String,
+  into categories~ : view::Live[Array[ArcChordCategory]] = .Is([]),
+  categories_by? : () -> Array[ArcChordCategory],
+  format_value~ : (Double) -> String = fn(v : Double) -> String { fmt_grouped(v) },
+  size~ : Double = 380.0,
+  active_by? : () -> String,
+  default_active~ : String = "",
+  on_active_change~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  legend~ : Bool = true,
+  empty_label~ : String = "No flows yet",
+  loc~ : String = "",
+) -> view::View {
+  chord_diagram_node(
+    parent,
+    arc_parts::live_getter(groups, groups_by),
+    arc_parts::live_getter(matrix, matrix_by),
+    arc_parts::live_getter(label, label_by),
+    categories=arc_parts::live_getter(categories, categories_by),
+    format_value=format_value,
+    size=size,
+    active?=active_by,
+    default_active=default_active,
+    on_active_change=on_active_change,
+    legend=legend,
+    empty_label=empty_label,
+    loc=loc,
+  )
+}

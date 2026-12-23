@@ -66,9 +66,10 @@ pub struct ArcTickerMetric {
   pub positive : ArcTickerGood
   pub history : Array[Double]
   pub caption : String
+  pub rev : Int
 }
 
-/// A metric (`history` empty: the ticker keeps its own from the values it sees).
+/// A metric (`history` empty: the ticker keeps its own from the values it sees; bump `rev` to signal a same-value refresh).
 pub fn ArcTickerMetric::new(
   id : String,
   label : String,
@@ -78,8 +79,9 @@ pub fn ArcTickerMetric::new(
   positive~ : ArcTickerGood = ArcTickerGood::GoodUp,
   history~ : Array[Double] = [],
   caption~ : String = "",
+  rev~ : Int = 0,
 ) -> ArcTickerMetric {
-  ArcTickerMetric::{ id, label, value, format, delta, positive, history, caption }
+  ArcTickerMetric::{ id, label, value, format, delta, positive, history, caption, rev }
 }
 
 /// `x` written as `f` writes it.
@@ -154,7 +156,7 @@ pub fn spark_points(xs : Array[Double], w : Double, h : Double) -> Array[(Double
   out
 }
 
-/// What the ticker saw of one metric: its previous value, its own history, and how many changes it has seen.
+/// What the ticker saw of one metric: its previous value, its own history, numeric changes, and refresh state.
 #derive(Eq)
 struct TickerSeen {
   id : String
@@ -162,18 +164,47 @@ struct TickerSeen {
   now : Double
   own : Array[Double]
   changes : Int
+  rev : Int
+  refreshed : Bool
 }
 
 let ticker_pad_x : Double = 14.0
 let ticker_margin : Double = 4.0
 
+fn ticker_zero_delta_text(f : ArcTickerFormat, d : ArcTickerDelta) -> String {
+  match d {
+    ArcTickerDelta::DeltaPercent => "0.0%"
+    ArcTickerDelta::DeltaAbsolute =>
+    match f {
+      ArcTickerFormat::Percent(dd) => fixed_number(0.0, decimals=if dd < 1 { 1 } else { dd }) + " pts"
+      _ => ticker_value_text(0.0, f)
+    }
+  }
+}
+
+fn ticker_tabular_w(s : String, size : Double, weight~ : Int = 500) -> Double {
+  // Rolling figures use tabular-nums with zero tracking; substitute '0' for digits so
+  // proportional measurement matches the uniform tabular digit cell advance.
+  let mut buf = ""
+  for i in 0..<s.length() {
+    let ch = s.slice(i, i + 1)
+    if ch == "1" || ch == "2" || ch == "3" || ch == "4" || ch == "5" || ch == "6" || ch == "7" || ch == "8" || ch == "9" {
+      buf = buf + "0"
+    } else {
+      buf = buf + ch
+    }
+  }
+  arc_parts::text_w(buf, size, weight=weight, tracking=0.0)
+}
+
 /// How wide a metric is laid out at its own size (its label, or its value and change, whichever is wider).
 fn ticker_natural_w(m : ArcTickerMetric, s : arc_tokens::ArcScale, compact : Bool) -> Double {
   let vs = if compact { s.text_base } else { s.text_lg }
-  let lw = arc_parts::text_w(m.label, s.text_xs, weight=400)
-  let vw = arc_parts::text_w(ticker_value_text(m.value, m.format), vs, weight=500) + s.space_2 + 74.0
+  let lw = arc_parts::text_w(m.label, s.text_xs, weight=400, tracking=0.0)
+  let dw = ticker_tabular_w(ticker_zero_delta_text(m.format, m.delta), s.text_xs, weight=500) + 24.0
+  let vw = ticker_tabular_w(ticker_value_text(m.value, m.format), vs, weight=500) + s.space_2 + dw
   let pad = if compact { 10.0 } else { ticker_pad_x }
-  (if lw > vw { lw } else { vw }) + pad * 2.0 + ticker_margin * 2.0 + 1.0
+  (if lw > vw { lw } else { vw }) + pad * 2.0 + ticker_margin * 2.0
 }
 
 /// A metric ticker in `parent` of `metrics` (matched by id as they change).
@@ -184,35 +215,29 @@ pub fn metric_ticker_node(
   speed~ : Double = 32.0,
   flash_ms~ : Double = 1600.0,
   history_length~ : Int = 24,
+  paused~ : () -> Bool = fn() -> Bool { false },
   label~ : () -> String = fn() -> String { "Live metrics" },
   loc~ : String = "",
 ) -> view::View {
   // (a speed of 0 or less drifts at 1 pt/s rather than dividing by it)
   let speed = if speed > 0.0 { speed } else { 1.0 }
-  // What has been seen of each metric, kept as they change.
-  let seen0 : Array[TickerSeen] = []
-  for m in signals::untracked(metrics) {
-    seen0.push(TickerSeen::{ id: m.id, prev: m.value, now: m.value, own: [m.value], changes: 0 })
-  }
-  let seen : signals::Signal[Array[TickerSeen]] = signals::signal(seen0)
-  // One computed reading per metric, shared by its copies (the strip reads it from many places).
-  let seen_cs : Array[(String, signals::Computed[Option[TickerSeen]])] = []
-  let seen_of = fn(id : String) -> Option[TickerSeen] {
-    for c in seen_cs {
-      if c.0 == id {
-        return c.1.get()
+  // One signal per metric id so refreshing one metric never fans out to untouched metrics.
+  let seen_sigs : Array[(String, signals::Signal[Option[TickerSeen]])] = []
+  let seen_sig_of = fn(id : String) -> signals::Signal[Option[TickerSeen]] {
+    for entry in seen_sigs {
+      if entry.0 == id {
+        return entry.1
       }
     }
-    let c = signals::computed(fn(_p : Option[Option[TickerSeen]]) -> Option[TickerSeen] {
-      for x in seen.get() {
-        if x.id == id {
-          return Some(x)
-        }
-      }
-      None
-    })
-    seen_cs.push((id, c))
-    c.get()
+    let sig : signals::Signal[Option[TickerSeen]] = signals::signal(None)
+    seen_sigs.push((id, sig))
+    sig
+  }
+  for m in signals::untracked(metrics) {
+    seen_sig_of(m.id).set(Some(TickerSeen::{ id: m.id, prev: m.value, now: m.value, own: [m.value], changes: 0, rev: m.rev, refreshed: false }))
+  }
+  let seen_of = fn(id : String) -> Option[TickerSeen] {
+    seen_sig_of(id).get()
   }
   let metric_of = fn(id : String) -> Option[ArcTickerMetric] {
     for m in metrics() {
@@ -245,16 +270,9 @@ pub fn metric_ticker_node(
   let open_id = fn() -> String { open_c.get() }
   parent.box(loc=loc, fn(root : view::View) -> Unit {
     root.reacts(metrics, fn(ms : Array[ArcTickerMetric]) -> Unit {
-      let was = seen.untracked()
-      let out : Array[TickerSeen] = []
       for m in ms {
-        let mut found : Option[TickerSeen] = None
-        for x in was {
-          if x.id == m.id {
-            found = Some(x)
-          }
-        }
-        match found {
+        let sig = seen_sig_of(m.id)
+        match sig.untracked() {
           Some(x) =>
           if x.now != m.value {
             let own = x.own.copy()
@@ -265,14 +283,13 @@ pub fn metric_ticker_node(
               tail.push(own[i])
             }
             let kept = tail
-            out.push(TickerSeen::{ id: m.id, prev: x.now, now: m.value, own: kept, changes: x.changes + 1 })
-          } else {
-            out.push(x)
+            sig.set(Some(TickerSeen::{ id: m.id, prev: x.now, now: m.value, own: kept, changes: x.changes + 1, rev: m.rev, refreshed: true }))
+          } else if m.rev != x.rev {
+            sig.set(Some(TickerSeen::{ id: m.id, prev: x.now, now: m.value, own: x.own, changes: x.changes, rev: m.rev, refreshed: true }))
           }
-          None => out.push(TickerSeen::{ id: m.id, prev: m.value, now: m.value, own: [m.value], changes: 0 })
+          None => sig.set(Some(TickerSeen::{ id: m.id, prev: m.value, now: m.value, own: [m.value], changes: 0, rev: m.rev, refreshed: false }))
         }
       }
-      seen.set(out)
     }, at_start=false)
     let s = arc_parts::tokens_now(root).scale
     let _ = root
@@ -317,7 +334,7 @@ pub fn metric_ticker_node(
     let drift = motion::NodeWay::new(0.0)
     let dragging : signals::Signal[Bool] = signals::signal(false)
     let day = 86400000.0
-    let held = fn() -> Bool { root.pointed_in() || focused.get() != "" || open_id() != "" || dragging.get() }
+    let held = fn() -> Bool { paused() || root.pointed_in() || focused.get() != "" || open_id() != "" || dragging.get() }
     let open_k = fn() -> Int {
       if pinned.get() != "" {
         pinned_k.get()
@@ -332,7 +349,7 @@ pub fn metric_ticker_node(
     let run = fn() -> Unit {
       let cur = signals::untracked(fn() -> Double { drift.shown(root) })
       starting.v = true
-      drift.go_from(root, cur, cur + 250.0, motion::tween_to(duration=500.0, ease=motion::ease_in))
+      drift.go_from(root, cur, cur + 500.0, motion::tween(500.0, ease=ui::Ease::Linear))
     }
     root.reacts(fn() -> Bool { drift.goes(root) }, fn(on : Bool) -> Unit {
       if !on && starting.v {
@@ -653,7 +670,6 @@ pub fn metric_ticker_node(
 fn ticker_delta(parent : view::View, m : signals::Signal[ArcTickerMetric], seen : () -> Option[TickerSeen], flash_ms : Double) -> Unit {
   let s = arc_parts::tokens_now(parent).scale
   let flash = motion::NodeWay::new(0.0)
-  let pulse = motion::NodeWay::new(1.0)
   let changes = fn() -> Int {
     match seen() {
       Some(x) => x.changes
@@ -668,24 +684,31 @@ fn ticker_delta(parent : view::View, m : signals::Signal[ArcTickerMetric], seen 
   }
   let words = fn() -> String {
     match seen() {
-      Some(x) => ticker_delta_text(x.prev, x.now, m.get().format, m.get().delta)
+      Some(x) => {
+        let t = ticker_delta_text(x.prev, x.now, m.get().format, m.get().delta)
+        if t != "" {
+          t
+        } else if x.refreshed && x.now == x.prev {
+          ticker_zero_delta_text(m.get().format, m.get().delta)
+        } else {
+          ""
+        }
+      }
       None => ""
     }
   }
-  let up = fn() -> Bool {
+  let dir_kind = fn() -> Int {
     match seen() {
-      Some(x) => x.now > x.prev
-      None => true
+      Some(x) => if x.now > x.prev { 1 } else if x.now < x.prev { -1 } else { 0 }
+      None => 1
     }
   }
+  let up = fn() -> Bool { dir_kind() >= 0 }
   let _ = parent.box(fn(chip : view::View) -> Unit {
     chip.reacts(changes, fn(n : Int) -> Unit {
-      if n > 0 {
+      if n > 0 && signals::untracked(tone) != 0 {
         let mo = arc_parts::tokens_now(chip).motion
         flash.go_from(chip, 1.0, 0.0, motion::keyframes_to([1.0, 1.0, 0.0], duration=flash_ms + mo.standard_ms, times=[0.0, flash_ms / (flash_ms + mo.standard_ms), 1.0]))
-        if !mo.reduced {
-          pulse.go_from(chip, 0.0, 1.0, motion::tween(600.0, ease=ui::Ease::Out))
-        }
       }
     }, at_start=false)
     let ink = fn() -> Int64 {
@@ -697,7 +720,7 @@ fn ticker_delta(parent : view::View, m : signals::Signal[ArcTickerMetric], seen 
         _ => p.text_muted
       }
     }
-    let w = arc_parts::springs_to(chip, fn() -> Double { if words() == "" { 0.0 } else { arc_parts::text_w(words(), s.text_xs, weight=500) + 22.0 } })
+    let w = arc_parts::springs_to(chip, fn() -> Double { if words() == "" { 0.0 } else { ticker_tabular_w(words(), s.text_xs, weight=500) + 24.0 } })
     let _ = chip
     .row(view::Live::Is(true))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
@@ -718,25 +741,15 @@ fn ticker_delta(parent : view::View, m : signals::Signal[ArcTickerMetric], seen 
     }))
     let _ = chip.box(fn(ic : view::View) -> Unit {
       let _ = ic.size(12.0, 12.0).center().shrink(view::Live::Is(0.0)).clips(view::Live::Is(true))
-      ic.switch_by(up, fn(g : view::View, u : Bool) -> Unit {
+      ic.switch_by(dir_kind, fn(g : view::View, dk : Int) -> Unit {
         let p = arc_parts::presence(g, enter=fn(mo : arc_tokens::ArcMotion) -> motion::Spec { mo.snappy }, exit_ms=120.0)
-        let _ = g.offset(view::Live::By(fn() -> (Double, Double) { (0.0, (1.0 - p()) * (if u { 10.0 } else { -10.0 })) }))
-        let _ = data_icon(g, if u { "arrow-up" } else { "arrow-down" }, 12.0, ink)
+        let _ = g.offset(view::Live::By(fn() -> (Double, Double) {
+          (0.0, if dk == 0 { 0.0 } else { (1.0 - p()) * (if dk > 0 { 10.0 } else { -10.0 }) })
+        }))
+        let _ = data_icon(g, if dk > 0 { "arrow-up" } else if dk < 0 { "arrow-down" } else { "minus" }, 12.0, ink)
       }, leave=120.0)
     })
     let _ = arc_parts::rolling_text(chip, words, fn() -> Double { if up() { 1.0 } else { -1.0 } }, s.text_xs, ink, weight=500)
-    // The ring that expands and fades once.
-    let _ = chip.box(fn(ring : view::View) -> Unit {
-      let _ = ring
-      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
-      .points(view::Live::Is(false))
-      .radius(view::Live::Is(999.0))
-      .scale(view::Live::By(fn() -> Double { 1.0 + 0.3 * pulse.shown(ring) }))
-      .edge(view::Live::By(fn() -> (Double, Int64) {
-        let k = 1.0 - arc_parts::clamp01(pulse.shown(ring))
-        if k <= 0.001 { (0.0, 0L) } else { (1.0, arc_parts::fade_ink(ink(), k)) }
-      }))
-    })
   })
 }
 
@@ -770,6 +783,10 @@ fn ticker_panel(panel : view::View, from : view::View, x : () -> Double, m : () 
       let gx = springs_on(card, x, fn(mo : arc_tokens::ArcMotion) -> motion::Spec { mo.morph })
       let _ = card.offset(view::Live::By(fn() -> (Double, Double) { (gx(), 0.0) }))
       arc_parts::floating_surface(card, fn() -> Double { arc_tokens::tokens(card).scale.radius_control })
+      // Use a lighter, neutral shadow for the inline ticker trend popover.
+      let _ = card.shadow(view::Live::By(fn() -> (Double, Double, Int64) {
+        if arc_tokens::tokens(card).dark() { (24.0, 10.0, 0x00000040L) } else { (18.0, 8.0, 0x00000012L) }
+      }))
       let _ = card
       .width(view::Live::Is(Some(248.0)))
       .padding(view::Live::Is((14.0, s.space_3, 14.0, s.space_3)))
@@ -783,7 +800,8 @@ fn ticker_panel(panel : view::View, from : view::View, x : () -> Double, m : () 
           let _ = c.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
           let _ = arc_parts::body_text(c, fn() -> String {
             let mm = m()
-            if mm.caption != "" { mm.caption } else { "Last " + series().length().to_string() + " updates" }
+            let n = series().length()
+            if mm.caption != "" { mm.caption } else { "Last " + n.to_string() + (if n == 1 { " update" } else { " updates" }) }
           }, s.text_xs, ink_muted(c))
         })
         let _ = arc_parts::body_text(head, fn() -> String {
@@ -885,6 +903,8 @@ pub fn MetricTicker(
   speed~ : Double = 32.0,
   flash_duration~ : Double = 1600.0,
   history_length~ : Int = 24,
+  paused~ : Bool = false,
+  paused_by? : () -> Bool,
   into label~ : view::Live[String] = .Is("Live metrics"),
   label_by? : () -> String,
   loc~ : String = "",
@@ -899,6 +919,10 @@ pub fn MetricTicker(
     speed=speed,
     flash_ms=flash_duration,
     history_length=history_length,
+    paused=match paused_by {
+      Some(f) => f
+      None => fn() -> Bool { paused }
+    },
     label=arc_parts::live_getter(label, label_by),
     loc=loc,
   )
