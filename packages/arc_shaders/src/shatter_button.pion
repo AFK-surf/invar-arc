@@ -1,0 +1,869 @@
+// ShatterButton: a destructive button that breaks its enclosing `Shatter` row into Voronoi glass shards radiating
+// from the point of impact, collapses the gap on a critically damped spring, and reassembles along the reverse path on
+// undo (`shattered=false`). On GPU hosts, the intact row is captured via `ui::capture_frame_snapshot()` and one
+// portable fragment shader (`shatter_glsl`) cuts the real rendered pixels (avatar, text, dividers, button) into
+// tumbling Voronoi glass shards with hairline crack glow, specular bevels and soft drop shadows. Headless hosts
+// without GPU shaders use a clean polygon fallback with the same Voronoi partition.
+//
+// Outside a `Shatter`, `ShatterButton` acts as a standalone two-step confirm button whose resting and confirm labels
+// share one fixed width so the layout never jumps. Reduced motion skips cracks and shards, fading out and collapsing.
+
+import "arc_fx"
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// Shared handle letting a nested `ShatterButton` trigger its enclosing `Shatter` with an impact point.
+pub struct ArcShatterCtx {
+  trigger : (Double, Double) -> Unit
+}
+
+/// Context connecting `ShatterButton` to its enclosing `Shatter`.
+pub let shatter_ctx : ui::Context[Option[ArcShatterCtx]] = ui::Context::new(
+  fn() -> Option[ArcShatterCtx] { None },
+  same=fn(a, b) {
+    match (a, b) {
+      (Some(x), Some(y)) => physical_equal(x, y)
+      (None, None) => true
+      _ => false
+    }
+  },
+)
+
+/// Area of a simple polygon (shoelace formula, absolute value).
+pub fn shard_area(poly : Array[(Double, Double)]) -> Double {
+  let n = poly.length()
+  if n < 3 {
+    return 0.0
+  }
+  let mut s = 0.0
+  for i in 0..<n {
+    let a = poly[i]
+    let b = poly[(i + 1) % n]
+    s = s + (a.0 * b.1 - b.0 * a.1)
+  }
+  (s * 0.5).abs()
+}
+
+/// Centroid of a polygon.
+pub fn shard_centroid(poly : Array[(Double, Double)]) -> (Double, Double) {
+  let n = poly.length()
+  if n == 0 {
+    return (0.0, 0.0)
+  }
+  let mut sx = 0.0
+  let mut sy = 0.0
+  for p in poly {
+    sx = sx + p.0
+    sy = sy + p.1
+  }
+  (sx / n.to_double(), sy / n.to_double())
+}
+
+/// Clip convex polygon `poly` to the half-plane `(p - mid) . n <= 0` (Sutherland-Hodgman).
+fn clip_half_plane(
+  poly : Array[(Double, Double)],
+  mx : Double,
+  my : Double,
+  nx : Double,
+  ny : Double,
+) -> Array[(Double, Double)] {
+  let count = poly.length()
+  if count == 0 {
+    return []
+  }
+  let out : Array[(Double, Double)] = []
+  let mut a = poly[count - 1]
+  let mut da = (a.0 - mx) * nx + (a.1 - my) * ny
+  for i in 0..<count {
+    let b = poly[i]
+    let db = (b.0 - mx) * nx + (b.1 - my) * ny
+    let in_a = da <= 1.0e-7
+    let in_b = db <= 1.0e-7
+    if in_b {
+      if !in_a {
+        let denom = da - db
+        if denom.abs() > 1.0e-9 {
+          let t = da / denom
+          out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t))
+        }
+      }
+      out.push(b)
+    } else if in_a {
+      let denom = da - db
+      if denom.abs() > 1.0e-9 {
+        let t = da / denom
+        out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t))
+      }
+    }
+    a = b
+    da = db
+  }
+  out
+}
+
+/// Deterministic Voronoi partition of `[0, w] x [0, h]` into `pieces` convex polygons clustered near `(ix, iy)`.
+pub fn voronoi_shards(
+  w : Double,
+  h : Double,
+  ix : Double,
+  iy : Double,
+  pieces : Int,
+) -> Array[Array[(Double, Double)]] {
+  let ww = arc_parts::dmax(w, 1.0)
+  let hh = arc_parts::dmax(h, 1.0)
+  let n = if pieces < 4 { 4 } else if pieces > 18 { 18 } else { pieces }
+  let cx = arc_parts::clampd(ix, 0.0, ww)
+  let cy = arc_parts::clampd(iy, 0.0, hh)
+  let seeds = voronoi_seeds(ww, hh, cx, cy, n)
+  let rect : Array[(Double, Double)] = [(0.0, 0.0), (ww, 0.0), (ww, hh), (0.0, hh)]
+  let out : Array[Array[(Double, Double)]] = []
+  for i in 0..<n {
+    let mut cell = rect
+    let si = seeds[i]
+    for j in 0..<n {
+      if j == i {
+        continue
+      }
+      let sj = seeds[j]
+      let mx = (si.0 + sj.0) * 0.5
+      let my = (si.1 + sj.1) * 0.5
+      let nx = sj.0 - si.0
+      let ny = sj.1 - si.1
+      cell = clip_half_plane(cell, mx, my, nx, ny)
+      if cell.length() < 3 {
+        break
+      }
+    }
+    if cell.length() >= 3 {
+      out.push(cell)
+    }
+  }
+  out
+}
+
+/// Deterministic Voronoi shard seeds (x, y) in row-local points, clustered near `(ix, iy)`.
+pub fn voronoi_seeds(w : Double, h : Double, ix : Double, iy : Double, pieces : Int) -> Array[(Double, Double)] {
+  let ww = arc_parts::dmax(w, 1.0)
+  let hh = arc_parts::dmax(h, 1.0)
+  let n = if pieces < 4 { 4 } else if pieces > 18 { 18 } else { pieces }
+  let cx = arc_parts::clampd(ix, 0.0, ww)
+  let cy = arc_parts::clampd(iy, 0.0, hh)
+  let seeds : Array[(Double, Double)] = []
+  let base_n = if n > 10 { 10 } else { n }
+  let cols = (base_n + 1) / 2
+  for i in 0..<n {
+    if i < base_n {
+      let col = i / 2
+      let row = i % 2
+      let jx = (hash01(i, 19) - 0.5) * 0.08 * ww
+      let jy = (hash01(i, 41) - 0.5) * 0.16 * hh
+      let bx = ww * ((col.to_double() + 0.5) / cols.to_double()) + jx
+      let by = hh * (if row == 0 { 0.28 } else { 0.72 }) + jy
+      seeds.push((arc_parts::clampd(bx, 10.0, ww - 10.0), arc_parts::clampd(by, 8.0, hh - 8.0)))
+    } else {
+      let k = (i - base_n).to_double()
+      let cnt = arc_parts::dmax((n - base_n).to_double(), 1.0)
+      let ang = arc_parts::tau * (k + hash01(i, 23) * 0.5) / cnt
+      let r = 8.0 + hash01(i, 47) * 32.0
+      seeds.push((arc_parts::clampd(cx + ang.cos() * r, 8.0, ww - 8.0), arc_parts::clampd(cy + ang.sin() * r, 7.0, hh - 7.0)))
+    }
+  }
+  seeds
+}
+
+/// Portable GLSL Voronoi glass shatter shader sampling the captured row snapshot (`invar_tex0`).
+/// u0 = (row_w, row_h, impact_x_pt, impact_y_pt)
+/// u1 = (pad_x, pad_top, fall_k, crack_k)
+/// u2 = (win_x_pt, win_y_pt, snap_w_pt, snap_h_pt)
+/// u3 = (pieces, dark, corner_r, pad_bot)
+pub let shatter_glsl : String =
+#|float sh_rbox(vec2 p, vec2 b, float r) {
+#|  vec2 q = abs(p - b * 0.5) - b * 0.5 + r;
+#|  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+#|}
+#|vec2 sh_seed(int i, int n, float w, float h, float ix, float iy) {
+#|  float fi = float(i);
+#|  float h1 = iv_hash(vec2(fi * 1.37 + 3.1, 19.3));
+#|  float h2 = iv_hash(vec2(fi * 2.13 + 7.7, 41.7));
+#|  int base_n = n > 10 ? 10 : n;
+#|  if (i < base_n) {
+#|    float cols = float((base_n + 1) / 2);
+#|    float col = float(i / 2);
+#|    float row = float(i - (i / 2) * 2);
+#|    float bx = w * ((col + 0.5) / cols) + (h1 - 0.5) * 0.08 * w;
+#|    float by = h * (row < 0.5 ? 0.28 : 0.72) + (h2 - 0.5) * 0.16 * h;
+#|    return vec2(clamp(bx, 10.0, w - 10.0), clamp(by, 8.0, h - 8.0));
+#|  }
+#|  float fk = float(i - base_n);
+#|  float fcnt = max(float(n - base_n), 1.0);
+#|  float ang = 6.2831853 * (fk + h1 * 0.5) / fcnt;
+#|  float r = 8.0 + h2 * 32.0;
+#|  return vec2(clamp(ix + cos(ang) * r, 8.0, w - 8.0), clamp(iy + sin(ang) * r, 7.0, h - 7.0));
+#|}
+#|vec4 sh_sample(vec2 q, vec4 u2) {
+#|  vec2 suv = (u2.xy + q) / max(u2.zw, vec2(1.0));
+#|  return invar_tex0(clamp(suv, vec2(0.0), vec2(1.0)));
+#|}
+#|vec4 sh_over(vec4 acc, vec4 src) {
+#|  return src + acc * (1.0 - src.a);
+#|}
+#|vec4 invar_frag(vec2 uv) {
+#|  vec4 u0 = invar_u(0);
+#|  vec4 u1 = invar_u(1);
+#|  vec4 u2 = invar_u(2);
+#|  vec4 u3 = invar_u(3);
+#|  float rw = max(u0.x, 1.0);
+#|  float rh = max(u0.y, 1.0);
+#|  float ix = u0.z;
+#|  float iy = u0.w;
+#|  float pad_x = u1.x;
+#|  float pad_top = u1.y;
+#|  float fk = clamp(u1.z, 0.0, 1.0);
+#|  float ck = clamp(u1.w, 0.0, 1.0);
+#|  int n = int(clamp(u3.x, 4.0, 16.0));
+#|  float dk = u3.y;
+#|  float cr = u3.z;
+#|  float pad_bot = u3.w;
+#|  vec2 canvas_sz = vec2(rw + pad_x * 2.0, rh + pad_top + pad_bot);
+#|  vec2 p = uv * canvas_sz - vec2(pad_x, pad_top);
+#|  float max_d = max(sqrt(rw * rw + rh * rh), 1.0);
+#|  // Precompute deterministic Voronoi seeds.
+#|  vec2 sd[16];
+#|  for (int i = 0; i < 16; i++) {
+#|    sd[i] = sh_seed(i, n, rw, rh, ix, iy);
+#|  }
+#|  // Phase 1: crack draw over intact row (subtle shiver + luminous hairline Voronoi fractures).
+#|  if (fk < 0.002) {
+#|    float amp = (1.0 - ck) * 1.4;
+#|    vec2 j = vec2(sin(ck * 52.0) * amp, cos(ck * 64.0) * amp * 0.5);
+#|    vec2 q = p - j;
+#|    float box_d = sh_rbox(q, vec2(rw, rh), cr);
+#|    if (box_d > 0.0 || sh_rbox(p, vec2(rw, rh), cr) > 0.0) {
+#|      return vec4(0.0);
+#|    }
+#|    float cov = clamp(0.5 - box_d, 0.0, 1.0);
+#|    vec4 col = sh_sample(q, u2);
+#|    // Distance to closest Voronoi bisector for organic glass fracture lines.
+#|    int best = 0;
+#|    float d1 = 1e9;
+#|    for (int i = 0; i < 16; i++) {
+#|      if (i >= n) break;
+#|      float d = length(q - sd[i]);
+#|      if (d < d1) { d1 = d; best = i; }
+#|    }
+#|    float edge_d = 1e9;
+#|    for (int j = 0; j < 16; j++) {
+#|      if (j >= n || j == best) continue;
+#|      vec2 a = sd[best];
+#|      vec2 b = sd[j];
+#|      vec2 dir = normalize(b - a);
+#|      float hd = dot((a + b) * 0.5 - q, dir);
+#|      edge_d = min(edge_d, hd);
+#|    }
+#|    float imp_d = length(q - vec2(ix, iy));
+#|    float reach_c = ck * max_d * 0.92;
+#|    float inside_crack = smoothstep(reach_c + 12.0, max(reach_c - 6.0, 0.0), imp_d);
+#|    float crack = smoothstep(1.35, 0.15, edge_d) * inside_crack;
+#|    vec3 hi = mix(vec3(1.0), vec3(0.95, 0.98, 1.0), dk);
+#|    vec3 sh_c = mix(vec3(0.22, 0.24, 0.28), vec3(0.02, 0.03, 0.04), dk);
+#|    col.rgb = mix(col.rgb, sh_c, crack * 0.36);
+#|    float rim = smoothstep(2.4, 0.7, edge_d) * smoothstep(0.4, 1.2, edge_d) * inside_crack;
+#|    col.rgb = mix(col.rgb, hi, rim * 0.42);
+#|    // Soft impact spark glow at the click point.
+#|    float spark = exp(-(imp_d * imp_d) / 140.0) * (1.0 - ck * 0.5);
+#|    col.rgb = mix(col.rgb, hi, spark * 0.35);
+#|    return vec4(col.rgb * cov, cov);
+#|  }
+#|  // Phase 2: falling tumbling glass shards carrying real snapshot content!
+#|  vec4 acc = vec4(0.0);
+#|  for (int i = 0; i < 16; i++) {
+#|    if (i >= n) break;
+#|    vec2 c = sd[i];
+#|    float fi = float(i);
+#|    vec2 delta = c - vec2(ix, iy);
+#|    float dist = length(delta);
+#|    float near_k = 1.0 - clamp(dist / max_d, 0.0, 1.0);
+#|    float delay = (1.0 - near_k) * 0.16;
+#|    float u = clamp((fk - delay) / max(1.0 - delay, 0.01), 0.0, 1.0);
+#|    float alpha = 1.0 - clamp((u - 0.38) / 0.62, 0.0, 1.0);
+#|    if (alpha <= 0.01) continue;
+#|    float h_dir = iv_hash(vec2(fi * 3.1, 7.3));
+#|    float h_spd = iv_hash(vec2(fi * 1.9, 13.7));
+#|    float h_sgn = iv_hash(vec2(fi * 4.7, 29.1)) > 0.5 ? 1.0 : -1.0;
+#|    float h_spn = iv_hash(vec2(fi * 5.3, 31.3));
+#|    float h_tlt = iv_hash(vec2(fi * 2.9, 53.7));
+#|    vec2 dir = dist > 1.0 ? delta / dist : vec2((h_dir - 0.5) * 2.0, -0.5);
+#|    float spd = 42.0 + near_k * 82.0 + h_spd * 34.0;
+#|    vec2 trans = vec2(dir.x * spd * u, dir.y * spd * 0.45 * u - 18.0 * u * (1.0 - u) + 185.0 * u * u);
+#|    float spin = h_sgn * (0.35 + h_spn * 1.25) * u;
+#|    float sx = max(0.32, cos(u * (0.55 + h_tlt * 1.15)));
+#|    float sy = 1.0 - 0.08 * u;
+#|    // Inverse transform pixel p back to original row coordinates q.
+#|    vec2 rel = p - (c + trans);
+#|    float cs = cos(-spin);
+#|    float sn = sin(-spin);
+#|    vec2 rot = vec2(rel.x * cs - rel.y * sn, rel.x * sn + rel.y * cs);
+#|    vec2 q = c + vec2(rot.x / sx, rot.y / sy);
+#|    // Check row rounded rect bounds strictly (no dangling lines outside shard).
+#|    float bd = sh_rbox(q, vec2(rw, rh), cr);
+#|    if (bd > 0.0) continue;
+#|    // Exact Voronoi cell membership test + nearest bisector edge distance.
+#|    float edge_d = 1e9;
+#|    bool inside = true;
+#|    for (int j = 0; j < 16; j++) {
+#|      if (j >= n || j == i) continue;
+#|      vec2 sj = sd[j];
+#|      vec2 ab = sj - c;
+#|      float ab_len = max(length(ab), 0.001);
+#|      float hd = dot((c + sj) * 0.5 - q, ab / ab_len);
+#|      if (hd < 0.0) { inside = false; break; }
+#|      edge_d = min(edge_d, hd);
+#|    }
+#|    if (!inside) continue;
+#|    float cov = clamp(0.5 - max(bd, -edge_d), 0.0, 1.0) * alpha;
+#|    if (cov <= 0.005) continue;
+#|    // Soft drop shadow offset below the tumbling glass shard.
+#|    vec4 src = sh_sample(q, u2);
+#|    // Crisp glass edge bevel (bright top-left catchlight, faint dark refraction on bottom-right).
+#|    float rim = smoothstep(2.2, 0.2, edge_d);
+#|    float sheen = abs(sin(spin * 2.6 + h_tlt * 3.1)) * 0.24 * u;
+#|    vec3 glass_hi = vec3(1.0);
+#|    vec3 glass_edge = mix(vec3(0.42, 0.45, 0.50), vec3(0.82, 0.86, 0.92), dk);
+#|    vec3 rgb = mix(src.rgb, glass_hi, sheen + rim * 0.36);
+#|    rgb = mix(rgb, glass_edge, smoothstep(1.1, 0.0, edge_d) * 0.42);
+#|    acc = sh_over(acc, vec4(rgb * cov, cov));
+#|  }
+#|  return acc;
+#|}
+
+/// Convert polygon vertices to a `paint::Shape` with a flat fill color and optional stroke.
+fn poly_shape(pts : Array[(Double, Double)], fill : Int64, stroke~ : Int64 = 0L, width~ : Double = 0.0) -> paint::Shape {
+  let flat : Array[Double] = []
+  for p in pts {
+    flat.push(p.0)
+    flat.push(p.1)
+  }
+  paint::shape_of([(flat, true)], fill=fill, stroke=stroke, width=width)
+}
+
+/// Transform a shard polygon at animation progress `k` (0 intact -> 1 fallen away) for headless CPU fallback.
+fn thrown_shard(
+  pts : Array[(Double, Double)],
+  ix : Double,
+  iy : Double,
+  w : Double,
+  h : Double,
+  i : Int,
+  k : Double,
+) -> (Array[(Double, Double)], Double, Double) {
+  let (cx, cy) = shard_centroid(pts)
+  let dx = cx - ix
+  let dy = cy - iy
+  let dist = (dx * dx + dy * dy).sqrt()
+  let max_d = arc_parts::dmax((w * w + h * h).sqrt(), 1.0)
+  let near = 1.0 - arc_parts::clamp01(dist / max_d)
+  let delay = (1.0 - near) * 0.16
+  let u = arc_parts::clamp01((k - delay) / (1.0 - delay))
+  let dir_x = if dist > 1.0 { dx / dist } else { (hash01(i, 7) - 0.5) * 2.0 }
+  let dir_y = if dist > 1.0 { dy / dist } else { -0.5 }
+  let speed = 38.0 + near * 68.0 + hash01(i, 13) * 32.0
+  let tx = dir_x * speed * u
+  let ty = dir_y * speed * 0.55 * u + 190.0 * u * u
+  let spin = (if hash01(i, 29) > 0.5 { 1.0 } else { -1.0 }) * (0.4 + hash01(i, 31) * 1.4) * u
+  let cs = spin.cos()
+  let sn = spin.sin()
+  let sc = 1.0 - 0.12 * u
+  let out : Array[(Double, Double)] = []
+  for p in pts {
+    let lx = (p.0 - cx) * sc
+    let ly = (p.1 - cy) * sc
+    out.push((cx + tx + lx * cs - ly * sn, cy + ty + lx * sn + ly * cs))
+  }
+  let alpha = 1.0 - arc_parts::clamp01((u - 0.35) / 0.65)
+  let sheen = (spin * 2.4).sin().abs() * 0.45 * alpha
+  (out, alpha, sheen)
+}
+
+/// Build the `Shatter` wrapper node.
+pub fn shatter_node(
+  parent : view::View,
+  shattered? : () -> Bool,
+  default_shattered~ : Bool = false,
+  on_shattered_change~ : (Bool) -> Unit = fn(_b : Bool) -> Unit { () },
+  pieces~ : Int = 16,
+  collapse~ : Bool = true,
+  on_shatter_end~ : () -> Unit = fn() -> Unit { () },
+  on_restore_end~ : () -> Unit = fn() -> Unit { () },
+  children~ : (view::View) -> Unit = fn(_v : view::View) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let _ = loc
+  let (is_gone, set_gone) = arc_parts::owned_state(shattered, default_shattered, on_shattered_change)
+  let impact = ui::ref_new((0.82, 0.5))
+  let measured_h = ui::ref_new(68.0)
+  let measured_w = ui::ref_new(406.0)
+  let win_origin = ui::ref_new((0.0, 0.0))
+  let snap_ref : signals::Ref[Option[ui::FrameSnapshot]] = ui::ref_new(None)
+  let shards_ref : signals::Ref[Array[Array[(Double, Double)]]] = ui::ref_new([])
+  let crack_on = signals::signal(false)
+  let falling = signals::signal(false)
+  let alive = ui::ref_new(true)
+  let pad_x = 40.0
+  let pad_top = 24.0
+  let pad_bot = 210.0
+
+  let release_snap = fn() -> Unit {
+    match snap_ref.v {
+      Some(s) => s.release()
+      None => ()
+    }
+    snap_ref.v = None
+  }
+
+  let root = parent.box(fn(r : view::View) -> Unit {
+    let pass = gpu_pass(shatter_glsl)
+    let canvas = gpu_canvas(r, cap=3.0)
+    let gpu_on = signals::signal(false)
+    let _ = r.owns(fn() -> Unit {
+      alive.v = false
+      release_snap()
+    })
+    let _ = r.fills_across(view::Live::Is(true)).clips(view::Live::Is(false))
+
+    let capture_row = fn() -> Unit {
+      let (wx, wy, rw, rh) = r.laid_window_now()
+      let w = if rw > 4.0 { rw } else { 406.0 }
+      let h = if rh > 4.0 { rh } else { 68.0 }
+      win_origin.v = (wx, wy)
+      measured_w.v = w
+      measured_h.v = h
+      let ix = impact.v.0 * w
+      let iy = impact.v.1 * h
+      shards_ref.v = voronoi_shards(w, h, ix, iy, pieces)
+      match ui::capture_frame_snapshot() {
+        Some(s) => {
+          release_snap()
+          snap_ref.v = Some(s)
+        }
+        None => ()
+      }
+    }
+
+    let trigger_shatter = fn(rx : Double, ry : Double) -> Unit {
+      impact.v = (arc_parts::clamp01(rx), arc_parts::clamp01(ry))
+      if signals::untracked(is_gone) {
+        return
+      }
+      capture_row()
+      set_gone(true)
+    }
+
+    shatter_ctx.provide_is(r, Some(ArcShatterCtx::{ trigger: trigger_shatter }))
+
+    // Drive shatter/restore phases: 140 ms crack draw -> falling shards + collapse.
+    let crack_k = arc_parts::springs(r, fn() -> Double {
+      if crack_on.get() || is_gone() { 1.0 } else { 0.0 }
+    }, fn(m : arc_tokens::ArcMotion) -> motion::Spec {
+      if m.reduced { motion::tween(0.0, ease=ui::Ease::Out) } else { motion::tween(140.0, ease=ui::Ease::Out) }
+    })
+    let fall_k = arc_parts::springs(r, fn() -> Double {
+      if is_gone() { 1.0 } else { 0.0 }
+    }, fn(m : arc_tokens::ArcMotion) -> motion::Spec {
+      if m.reduced { motion::tween(180.0, ease=ui::Ease::Out) } else { motion::tween(720.0, ease=ui::Ease::InOut) }
+    })
+    let collapse_k = arc_parts::springs(r, fn() -> Double {
+      if collapse && is_gone() { 0.0 } else { 1.0 }
+    }, fn(m : arc_tokens::ArcMotion) -> motion::Spec {
+      if m.reduced { motion::tween(0.0, ease=ui::Ease::Out) } else { motion::spring(ratio=1.0, stiffness=240.0, threshold=0.001, delay=140.0) }
+    })
+
+    r.reacts(is_gone, fn(gone : Bool) -> Unit {
+      let reduced = arc_tokens::tokens(r).motion.reduced
+      if gone {
+        if shards_ref.v.length() == 0 {
+          capture_row()
+        }
+        if reduced {
+          crack_on.set(false)
+          falling.set(false)
+          let _ = r.at_moment(r.cause_at() + 200.0, fn() -> Unit {
+            if alive.v && signals::untracked(is_gone) {
+              on_shatter_end()
+            }
+          })
+        } else {
+          crack_on.set(true)
+          let _ = r.at_moment(r.cause_at() + 140.0, fn() -> Unit {
+            if alive.v && signals::untracked(is_gone) {
+              falling.set(true)
+            }
+          })
+          let _ = r.at_moment(r.cause_at() + 920.0, fn() -> Unit {
+            if alive.v && signals::untracked(is_gone) {
+              crack_on.set(false)
+              falling.set(false)
+              gpu_on.set(false)
+              on_shatter_end()
+            }
+          })
+        }
+      } else {
+        crack_on.set(false)
+        falling.set(!reduced)
+        let wait_ms = if reduced { 60.0 } else { 760.0 }
+        let _ = r.at_moment(r.cause_at() + wait_ms, fn() -> Unit {
+          if alive.v && !signals::untracked(is_gone) {
+            falling.set(false)
+            gpu_on.set(false)
+            release_snap()
+            on_restore_end()
+          }
+        })
+      }
+    }, at_start=false)
+
+    // Render GPU snapshot shards whenever cracking or falling with a live snapshot.
+    r.reacts(fn() -> (Bool, Bool, Double, Double, Bool) {
+      let c = crack_on.get()
+      let f = falling.get()
+      let active = (c || f) && !arc_tokens::tokens(r).motion.reduced
+      (active, f, if active { crack_k() } else { 0.0 }, if active { fall_k() } else { 0.0 }, arc_tokens::tokens(r).dark())
+    }, fn(s : (Bool, Bool, Double, Double, Bool)) -> Unit {
+      if !s.0 {
+        if gpu_on.untracked() {
+          gpu_on.set(false)
+        }
+        return
+      }
+      let snap = match snap_ref.v {
+        Some(sn) if sn.is_live() && sn.texture_id() != 0 => sn
+        _ => {
+          if gpu_on.untracked() { gpu_on.set(false) }
+          return
+        }
+      }
+      let w = measured_w.v
+      let h = measured_h.v
+      let ix = impact.v.0 * w
+      let iy = impact.v.1 * h
+      let cw = w + pad_x * 2.0
+      let ch = h + pad_top + pad_bot
+      let fk = if s.1 { arc_parts::clamp01(s.3) } else { 0.0 }
+      let ck = arc_parts::clamp01(s.2)
+      let n_p = (if pieces < 4 { 4 } else if pieces > 16 { 16 } else { pieces }).to_double()
+      let u = [
+        w, h, ix, iy,
+        pad_x, pad_top, fk, ck,
+        win_origin.v.0, win_origin.v.1, snap.width(), snap.height(),
+        n_p, if s.4 { 1.0 } else { 0.0 }, 0.0, pad_bot,
+      ]
+      let ok = match pass.get(r) {
+        Some(sh) => canvas.draw(sh, cw, ch, u, inputs=[snap.texture_id()])
+        None => false
+      }
+      if gpu_on.untracked() != ok {
+        gpu_on.set(ok)
+      }
+    }, at_start=false)
+
+    // Smoothly collapse row height while shards tumble freely over rows below.
+    let _ = r.height(view::Live::By(fn() -> Option[Double] {
+      if !collapse || (!is_gone() && collapse_k() > 0.995) {
+        None
+      } else {
+        Some(arc_parts::dmax(0.0, measured_h.v * arc_parts::clamp01(collapse_k())))
+      }
+    }))
+
+    // Original content (hidden immediately when GPU crack/fall shader takes over or reduced motion fades it).
+    let _ = r.box(fn(content : view::View) -> Unit {
+      let _ = content
+      .fills_across(view::Live::Is(true))
+      .alpha(view::Live::By(fn() -> Double {
+        let reduced = arc_tokens::tokens(content).motion.reduced
+        if reduced {
+          1.0 - arc_parts::clamp01(fall_k())
+        } else if gpu_on.get() || falling.get() || (is_gone() && fall_k() > 0.12) {
+          0.0
+        } else {
+          1.0
+        }
+      }))
+      .offset(view::Live::By(fn() -> (Double, Double) {
+        if arc_tokens::tokens(content).motion.reduced || !crack_on.get() || falling.get() || gpu_on.get() {
+          (0.0, 0.0)
+        } else {
+          let t = crack_k()
+          let amp = (1.0 - t) * 1.5
+          ((t * 48.0).sin() * amp, (t * 62.0).cos() * amp * 0.5)
+        }
+      }))
+      .points(view::Live::By(fn() -> Bool { !is_gone() }))
+      .says(view::Live::By(fn() -> Option[view::Said] { if is_gone() { Some(view::said(view::Role::Group, label="")) } else { None } }))
+      children(content)
+    })
+
+    // GPU textured shard overlay (extends outside row bounds so shards fall over rows below).
+    let _ = r.box(fn(gpu_layer : view::View) -> Unit {
+      let _ = gpu_layer
+      .over(view::Live::Is(true), edges=(Some(-pad_x), Some(-pad_top), None, None))
+      .width(view::Live::By(fn() -> Option[Double] { Some(measured_w.v + pad_x * 2.0) }))
+      .height(view::Live::By(fn() -> Option[Double] { Some(measured_h.v + pad_top + pad_bot) }))
+      .points(view::Live::Is(false))
+      .alpha(view::Live::By(fn() -> Double { if gpu_on.get() && (crack_on.get() || falling.get()) { 1.0 } else { 0.0 } }))
+      let _ = canvas.show_in(gpu_layer)
+    })
+
+    // Headless CPU fallback cracks (subtle luminous glass hairlines, NO dark corner spikes).
+    let _ = r.box(fn(cracks : view::View) -> Unit {
+      let _ = cracks
+      .over(view::Live::Is(true))
+      .clips(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .alpha(view::Live::By(fn() -> Double {
+        if gpu_on.get() || arc_tokens::tokens(cracks).motion.reduced || !crack_on.get() || falling.get() { 0.0 } else { 1.0 }
+      }))
+      .lines(view::Live::By(fn() -> Array[paint::Line] {
+        if gpu_on.get() || !crack_on.get() || falling.get() {
+          return []
+        }
+        let p = arc_tokens::tokens(cracks).palette
+        let (rw, rh) = arc_fx::laid(r)
+        let w = if rw > 4.0 { rw } else { measured_w.v }
+        let h = if rh > 4.0 { rh } else { measured_h.v }
+        let ix = impact.v.0 * w
+        let iy = impact.v.1 * h
+        let prog = arc_parts::clamp01(crack_k())
+        let out : Array[paint::Line] = []
+        let rays = 10
+        for i in 0..<rays {
+          let ang = arc_parts::tau * (i.to_double() / rays.to_double() + hash01(i, 73) * 0.08)
+          let len = (w * 0.16 + hash01(i, 89) * w * 0.34) * prog
+          let dx = ang.cos()
+          let dy = ang.sin()
+          // Clip cleanly against row boundaries along ray direction (no bent piled-up spikes!).
+          let tx = if dx > 0.001 { (w - 2.0 - ix) / dx } else if dx < -0.001 { (2.0 - ix) / dx } else { len }
+          let ty = if dy > 0.001 { (h - 2.0 - iy) / dy } else if dy < -0.001 { (2.0 - iy) / dy } else { len }
+          let seg = arc_parts::dmin(len, arc_parts::dmin(tx, ty))
+          if seg > 2.0 {
+            out.push(paint::line([(ix, iy), (ix + dx * seg, iy + dy * seg)], width=0.9, color=arc_tokens::faded(p.foreground, 0.22)))
+          }
+        }
+        out
+      }))
+    })
+
+    // Headless CPU fallback Voronoi polygon shards.
+    let _ = r.box(fn(shard_layer : view::View) -> Unit {
+      let _ = shard_layer
+      .over(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .alpha(view::Live::By(fn() -> Double {
+        if gpu_on.get() || arc_tokens::tokens(shard_layer).motion.reduced || !falling.get() { 0.0 } else { 1.0 }
+      }))
+      .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+        if gpu_on.get() || arc_tokens::tokens(shard_layer).motion.reduced || !falling.get() {
+          return []
+        }
+        let p = arc_tokens::tokens(shard_layer).palette
+        let w = measured_w.v
+        let h = measured_h.v
+        let ix = impact.v.0 * w
+        let iy = impact.v.1 * h
+        let fk = arc_parts::clamp01(fall_k())
+        let list = shards_ref.v
+        let out : Array[paint::Shape] = []
+        for i in 0..<list.length() {
+          let (moved, alpha, sheen) = thrown_shard(list[i], ix, iy, w, h, i, fk)
+          if alpha > 0.02 {
+            let base = ui::blend(p.surface_muted, p.border_strong, 0.35)
+            out.push(poly_shape(moved, arc_tokens::faded(base, alpha * 0.85), stroke=arc_tokens::faded(p.border_strong, alpha * 0.7), width=0.9))
+            if sheen > 0.02 {
+              out.push(poly_shape(moved, arc_tokens::faded(0xFFFFFFFFL, sheen)))
+            }
+          }
+        }
+        out
+      }))
+    })
+  })
+  root
+}
+
+/// Build the `ShatterButton` node (two-step confirm button; triggers enclosing `Shatter` if present).
+pub fn shatter_button_node(
+  parent : view::View,
+  label~ : String = "Delete",
+  confirm_label~ : String = "Confirm",
+  confirm~ : Bool = true,
+  timeout~ : Double = 3000.0,
+  on_confirm~ : () -> Unit = fn() -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let _ = loc
+  let armed = signals::signal(false)
+  let arm_epoch = ui::ref_new(0)
+  let note = signals::signal("")
+  let last_press_xy = ui::ref_new((0.86, 0.5))
+  let alive = ui::ref_new(true)
+
+  // Fixed width fits both resting and confirm labels so width never jumps.
+  let w_rest = arc_parts::text_w(label, 13.0, weight=500)
+  let w_conf = arc_parts::text_w(confirm_label, 13.0, weight=500)
+  let btn_w = arc_parts::dmax(arc_parts::dmax(w_rest, w_conf) + 24.0, 79.0)
+
+  let disarm = fn() -> Unit {
+    arm_epoch.v = arm_epoch.v + 1
+    if armed.untracked() {
+      armed.set(false)
+      note.set("")
+    }
+  }
+
+  let wrap = parent.box(fn(w : view::View) -> Unit {
+    let _ = w.owns(fn() -> Unit { alive.v = false })
+    let fire = fn() -> Unit {
+      disarm()
+      on_confirm()
+      match shatter_ctx.try_untracked(w) {
+        Some(Some(sc)) => (sc.trigger)(last_press_xy.v.0, last_press_xy.v.1)
+        _ => ()
+      }
+    }
+
+    let btn = headless::button(w, fn() -> String {
+      if armed.get() { confirm_label } else { label }
+    }, fn(_v : view::View) -> Unit {
+      if !confirm || armed.untracked() {
+        fire()
+      } else {
+        armed.set(true)
+        note.set("Press again to confirm.")
+        arm_epoch.v = arm_epoch.v + 1
+        let ep = arm_epoch.v
+        let _ = w.at_moment(w.cause_at() + timeout, fn() -> Unit {
+          if alive.v && arm_epoch.v == ep {
+            disarm()
+          }
+        })
+      }
+    }, fn(b : view::View, st : headless::Button) -> Unit {
+      let _ = b
+      .width(view::Live::Is(Some(btn_w)))
+      .height(view::Live::Is(Some(36.0)))
+      .center()
+      let _ = b.box(fn(pill : view::View) -> Unit {
+        let _ = pill
+        .width(view::Live::Is(Some(btn_w)))
+        .height(view::Live::Is(Some(32.0)))
+        .center()
+        .radius(view::Live::Is(14.0))
+        .points(view::Live::Is(false))
+        .ground(view::Live::By(fn() -> Int64 {
+          let p = arc_tokens::tokens(pill).palette
+          if armed.get() {
+            p.danger
+          } else if st.hovered() {
+            p.surface_muted
+          } else {
+            p.surface
+          }
+        }))
+        .edge(view::Live::By(fn() -> (Double, Int64) {
+          let p = arc_tokens::tokens(pill).palette
+          if armed.get() {
+            (1.0, p.danger)
+          } else {
+            (1.0, p.border)
+          }
+        }))
+        let _ = pill.box(fn(lbl : view::View) -> Unit {
+          let _ = lbl.points(view::Live::Is(false)).words(view::Live::By(fn() -> String {
+            if armed.get() { confirm_label } else { label }
+          }), look=view::WordsLook::of(13.0, weight=500)).ink(view::Live::By(fn() -> Int64 {
+            let p = arc_tokens::tokens(lbl).palette
+            if armed.get() { 0xFFFFFFFFL } else { p.foreground }
+          }))
+        })
+      })
+      let _ = b
+      .on_key(fn(k : view::Key) -> Bool {
+        if k.code == ui::key_escape && k.mods == 0 && armed.untracked() {
+          disarm()
+          return true
+        }
+        false
+      })
+      .on_pointer_moved(fn() -> Unit {
+        match b.pointer_here() {
+          Some((px, py)) => {
+            let (bw, bh) = arc_fx::laid(b)
+            last_press_xy.v = (
+              arc_parts::clampd(0.75 + (px / arc_parts::dmax(bw, 1.0)) * 0.2, 0.72, 0.96),
+              arc_parts::clampd(0.35 + (py / arc_parts::dmax(bh, 1.0)) * 0.3, 0.25, 0.75),
+            )
+          }
+          None => ()
+        }
+      })
+      // Disarm if keyboard focus leaves while armed.
+      b.reacts(fn() -> Bool { arc_parts::focus_in(b) }, fn(foc : Bool) -> Unit {
+        if !foc && armed.untracked() {
+          disarm()
+        }
+      }, at_start=false)
+      arc_parts::press_scale(b, fn() -> Bool { st.pressed() })
+      arc_parts::focus_outline(b, fn() -> Bool { b.focus_shown() }, fn() -> Double { 14.0 })
+    })
+    let _ = btn
+    arc_fx::status_line(w, fn() -> String { note.get() })
+  })
+  wrap
+}
+
+/// `<Shatter shattered={gone} on_shattered_change={...}>` … `</Shatter>`
+pub fn Shatter(
+  parent : view::View,
+  shattered? : Bool,
+  shattered_by? : () -> Bool,
+  default_shattered~ : Bool = false,
+  on_shattered_change~ : (Bool) -> Unit = fn(_b : Bool) -> Unit { () },
+  pieces~ : Int = 16,
+  collapse~ : Bool = true,
+  on_shatter_end~ : () -> Unit = fn() -> Unit { () },
+  on_restore_end~ : () -> Unit = fn() -> Unit { () },
+  loc~ : String = "",
+  children~ : (view::View) -> Unit = fn(_v : view::View) -> Unit { () },
+) -> view::View {
+  shatter_node(
+    parent,
+    shattered?=arc_parts::opt_getter(shattered, shattered_by),
+    default_shattered~,
+    on_shattered_change~,
+    pieces~,
+    collapse~,
+    on_shatter_end~,
+    on_restore_end~,
+    children~,
+    loc~,
+  )
+}
+
+/// `<ShatterButton label="Remove" confirm_label="Confirm" on_confirm={...} />`
+pub fn ShatterButton(
+  parent : view::View,
+  label~ : String = "Delete",
+  confirm_label~ : String = "Confirm",
+  confirm~ : Bool = true,
+  timeout~ : Double = 3000.0,
+  on_confirm~ : () -> Unit = fn() -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  shatter_button_node(parent, label~, confirm_label~, confirm~, timeout~, on_confirm~, loc~)
+}
