@@ -1,0 +1,1087 @@
+// ObservabilityTrace: an animated distributed trace waterfall paired with a service map. A playhead sweeps across the
+// trace (4.6 s build within a 9.5 s loop at speed 1): rows reveal as each span starts, bars grow in the accent while
+// running and settle neutral once complete, the slow span (explicit `slow` or highest self-time) carries a text chip
+// with its duration, and a failed span turns danger with an error badge. Beside the waterfall (from 640 pt) or stacked
+// beneath it (below 640 pt), cubic Bézier edges carry traveling packet dots between services and light the path to the
+// slow span. Hovering a span or a service highlights both with a short detail tag. The diagram is one `Role::Image`
+// node (nothing enters Tab order); paused, speed 0, or reduced motion reads no clock.
+
+import "arc_parts"
+import "arc_tokens"
+import "paint"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+/// One span of a distributed trace (`start` and `duration` in ms; `error` is "" or short badge text like "503").
+#derive(Eq)
+pub struct ArcTraceSpan {
+  pub id : String
+  pub name : String
+  pub service : String
+  pub parent : String
+  pub start : Double
+  pub duration : Double
+  pub error : String
+  pub slow : Bool
+}
+
+/// A span of a trace (see `ArcTraceSpan`).
+pub fn ArcTraceSpan::new(
+  id : String,
+  name : String,
+  service : String,
+  start : Double,
+  duration : Double,
+  parent~ : String = "",
+  error~ : String = "",
+  slow~ : Bool = false,
+) -> ArcTraceSpan {
+  ArcTraceSpan::{ id, name, service, parent, start, duration, error, slow }
+}
+
+/// One service shown in the service map.
+#derive(Eq)
+pub struct ArcTraceService {
+  pub id : String
+  pub label : String
+  pub icon : String
+  pub color : Int64
+  pub detail : String
+}
+
+/// A service map entry (see `ArcTraceService`).
+pub fn ArcTraceService::new(
+  id : String,
+  label : String,
+  icon~ : String = "",
+  color~ : Int64 = 0L,
+  detail~ : String = "",
+) -> ArcTraceService {
+  ArcTraceService::{ id, label, icon, color, detail }
+}
+
+/// Customizable labels for the trace header and badges.
+#derive(Eq)
+pub struct ArcTraceLabels {
+  pub slow : String
+  pub error : String
+  pub spans : String
+  pub services : String
+}
+
+/// Labels with the default English copy.
+pub fn ArcTraceLabels::new(
+  slow~ : String = "Slow",
+  error~ : String = "Error",
+  spans~ : String = "spans",
+  services~ : String = "services",
+) -> ArcTraceLabels {
+  ArcTraceLabels::{ slow, error, spans, services }
+}
+
+/// Default 7-span checkout trace.
+pub fn sample_trace_spans() -> Array[ArcTraceSpan] {
+  [
+    ArcTraceSpan::new("root", "GET /checkout", "gateway", 0.0, 842.0),
+    ArcTraceSpan::new("auth", "auth.verify", "auth", 14.0, 46.0, parent="root"),
+    ArcTraceSpan::new("order", "checkout.create", "checkout", 68.0, 770.0, parent="root"),
+    ArcTraceSpan::new("inv", "inventory.reserve", "inventory", 82.0, 108.0, parent="order"),
+    ArcTraceSpan::new("db", "SELECT stock", "postgres", 96.0, 64.0, parent="inv"),
+    ArcTraceSpan::new("charge", "payments.charge", "payments", 202.0, 520.0, parent="order"),
+    ArcTraceSpan::new("email", "email.send", "email", 736.0, 78.0, parent="order", error="503"),
+  ]
+}
+
+/// Default 7 services matching `sample_trace_spans()`.
+pub fn sample_trace_services() -> Array[ArcTraceService] {
+  [
+    ArcTraceService::new("gateway", "Gateway", detail="Edge router · 842 ms"),
+    ArcTraceService::new("auth", "Auth", detail="Session token check · 46 ms"),
+    ArcTraceService::new("checkout", "Checkout", detail="Order coordinator · 770 ms"),
+    ArcTraceService::new("inventory", "Inventory", detail="Stock reservation · 108 ms"),
+    ArcTraceService::new("postgres", "Postgres", detail="Primary replica · 64 ms"),
+    ArcTraceService::new("payments", "Payments", icon="S", color=0x635BFFFFL, detail="Card processor · 520 ms"),
+    ArcTraceService::new("email", "Email", detail="Receipt mailer · HTTP 503"),
+  ]
+}
+
+/// One loop period of the trace illustration, in ms.
+let ot_period : Double = 9500.0
+
+/// Portion of `ot_period` spent sweeping the trace playhead, in ms.
+let ot_build_ms : Double = 4600.0
+
+/// Order spans depth-first as a tree by `parent`, then by `start`. Returns `(span, depth)`.
+pub fn trace_ordered_spans(spans : Array[ArcTraceSpan]) -> Array[(ArcTraceSpan, Int)] {
+  let out : Array[(ArcTraceSpan, Int)] = []
+  let used : Array[Bool] = []
+  let ids : Array[String] = []
+  for s in spans {
+    used.push(false)
+    ids.push(s.id)
+  }
+  let has_id = fn(id : String) -> Bool {
+    if id == "" {
+      return false
+    }
+    for x in ids {
+      if x == id {
+        return true
+      }
+    }
+    false
+  }
+  let visit : signals::Ref[(String, Int) -> Unit] = signals::ref_new(fn(_p : String, _d : Int) -> Unit { () })
+  visit.v = fn(parent_id : String, depth : Int) -> Unit {
+    let children : Array[Int] = []
+    for i in 0..<spans.length() {
+      if !used[i] {
+        let p = spans[i].parent
+        let is_match = if parent_id == "" { p == "" || !has_id(p) } else { p == parent_id }
+        if is_match {
+          children.push(i)
+        }
+      }
+    }
+    // Insertion sort children by start time ascending.
+    for i in 1..<children.length() {
+      let key = children[i]
+      let mut j = i - 1
+      while j >= 0 && spans[children[j]].start > spans[key].start {
+        children[j + 1] = children[j]
+        j = j - 1
+      }
+      children[j + 1] = key
+    }
+    for idx in children {
+      if !used[idx] {
+        used[idx] = true
+        out.push((spans[idx], depth))
+        (visit.v)(spans[idx].id, depth + 1)
+      }
+    }
+  }
+  (visit.v)("", 0)
+  // Include any cyclic leftovers safely.
+  for i in 0..<spans.length() {
+    if !used[i] {
+      out.push((spans[i], 0))
+    }
+  }
+  out
+}
+
+/// Self-time of a span (duration minus merged child intervals).
+fn ot_self_time(span : ArcTraceSpan, spans : Array[ArcTraceSpan]) -> Double {
+  let end = span.start + span.duration
+  let segs : Array[(Double, Double)] = []
+  for c in spans {
+    if c.parent == span.id {
+      let s0 = arc_parts::dmax(c.start, span.start)
+      let e0 = arc_parts::dmin(c.start + c.duration, end)
+      if e0 > s0 {
+        segs.push((s0, e0))
+      }
+    }
+  }
+  if segs.length() == 0 {
+    return arc_parts::dmax(span.duration, 0.0)
+  }
+  for i in 1..<segs.length() {
+    let key = segs[i]
+    let mut j = i - 1
+    while j >= 0 && segs[j].0 > key.0 {
+      segs[j + 1] = segs[j]
+      j = j - 1
+    }
+    segs[j + 1] = key
+  }
+  let mut covered = 0.0
+  let mut cur_s = segs[0].0
+  let mut cur_e = segs[0].1
+  for i in 1..<segs.length() {
+    if segs[i].0 <= cur_e {
+      cur_e = arc_parts::dmax(cur_e, segs[i].1)
+    } else {
+      covered = covered + (cur_e - cur_s)
+      cur_s = segs[i].0
+      cur_e = segs[i].1
+    }
+  }
+  covered = covered + (cur_e - cur_s)
+  arc_parts::dmax(span.duration - covered, 0.0)
+}
+
+/// Returns the ID of the span highlighted as slow: first explicit `slow == true`, else max self-time.
+pub fn trace_slow_span_id(spans : Array[ArcTraceSpan]) -> String {
+  for s in spans {
+    if s.slow {
+      return s.id
+    }
+  }
+  let mut best_id = ""
+  let mut best_t = -1.0
+  for s in spans {
+    if s.error == "" {
+      let st = ot_self_time(s, spans)
+      if st > best_t {
+        best_t = st
+        best_id = s.id
+      }
+    }
+  }
+  best_id
+}
+
+fn ot_total_ms(spans : Array[ArcTraceSpan]) -> Double {
+  let mut mx = 0.0
+  for s in spans {
+    let e = s.start + s.duration
+    if e > mx {
+      mx = e
+    }
+  }
+  arc_parts::dmax(mx, 100.0)
+}
+
+fn ot_find_service(services : Array[ArcTraceService], id : String) -> ArcTraceService {
+  for sv in services {
+    if sv.id == id {
+      return sv
+    }
+  }
+  ArcTraceService::new(id, id)
+}
+
+fn ot_nice_tick_step(total : Double) -> Double {
+  if total <= 300.0 {
+    50.0
+  } else if total <= 600.0 {
+    100.0
+  } else if total <= 1500.0 {
+    250.0
+  } else {
+    500.0
+  }
+}
+
+fn ot_ease_in_out(t : Double) -> Double {
+  let x = arc_parts::clamp01(t)
+  if x < 0.5 { 2.0 * x * x } else { 1.0 - ((-2.0 * x + 2.0) * (-2.0 * x + 2.0)) * 0.5 }
+}
+
+/// True once a span with an error has finished executing (`now_ms >= start + duration`).
+pub fn trace_error_revealed(now_ms : Double, sp : ArcTraceSpan) -> Bool {
+  sp.error != "" && now_ms >= sp.start + sp.duration
+}
+
+/// One line of monospace text (for span names and request headers).
+fn mono_line_text(
+  parent : view::View,
+  text_fn : () -> String,
+  size : Double,
+  ink : () -> Int64,
+  weight~ : Int = 400,
+  cut~ : Bool = false,
+) -> view::View {
+  parent.box(fn(t : view::View) -> Unit {
+    let look = view::WordsLook::of(size, weight=weight, wrap=false, tracking=view::Spacing::Points(0.0))
+    let _ = t.words_runs(view::Live::By(fn() -> Array[text::Run] { [text::span(text_fn(), mono=true)] }), look=look).ink(view::Live::By(ink))
+    if cut {
+      let _ = t.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).ellipsis_past(view::Live::Is(true))
+    } else {
+      let _ = t.shrink(view::Live::Is(0.0))
+    }
+  })
+}
+
+/// An observability trace waterfall and service map in `parent`.
+pub fn observability_trace_node(
+  parent : view::View,
+  spans~ : Array[ArcTraceSpan] = sample_trace_spans(),
+  services~ : Array[ArcTraceService] = sample_trace_services(),
+  title~ : String = "",
+  labels~ : ArcTraceLabels = ArcTraceLabels::new(),
+  speed~ : () -> Double = fn() -> Double { 1.0 },
+  paused~ : () -> Bool = fn() -> Bool { false },
+  accent~ : Int64 = 0L,
+  hide_map~ : Bool = false,
+  label~ : String = "",
+  caption~ : String = "",
+  loc~ : String = "",
+) -> view::View {
+  let ordered = trace_ordered_spans(spans)
+  let total = ot_total_ms(spans)
+  let slow_id = trace_slow_span_id(spans)
+  let tick_step = ot_nice_tick_step(total)
+  let root_title = if title != "" {
+    title
+  } else if ordered.length() > 0 {
+    (ordered[0].0).name
+  } else {
+    "Trace"
+  }
+  // Collect unique service IDs in appearance order, along with their tree depth and parent edge.
+  let svc_ids : Array[String] = []
+  let svc_depth : Array[Int] = []
+  let svc_start : Array[Double] = []
+  let svc_err : Array[String] = []
+  let svc_err_end : Array[Double] = []
+  let svc_edges : Array[(Int, Int, Double, Double, Bool, Bool)] = []
+  let index_of_svc = fn(sid : String) -> Int {
+    for i in 0..<svc_ids.length() {
+      if svc_ids[i] == sid {
+        return i
+      }
+    }
+    -1
+  }
+  let find_span = fn(id : String) -> Option[ArcTraceSpan] {
+    for s in spans {
+      if s.id == id {
+        return Some(s)
+      }
+    }
+    None
+  }
+  // Map slow span ancestor chain for lighting the service path once built.
+  let slow_svcs : Array[String] = []
+  let mut walk_id = slow_id
+  let mut guard_n = 0
+  while walk_id != "" && guard_n < spans.length() {
+    guard_n = guard_n + 1
+    match find_span(walk_id) {
+      Some(sp) => {
+        slow_svcs.push(sp.service)
+        walk_id = sp.parent
+      }
+      None => break
+    }
+  }
+  let is_slow_svc = fn(sid : String) -> Bool {
+    for x in slow_svcs {
+      if x == sid {
+        return true
+      }
+    }
+    false
+  }
+  for item in ordered {
+    let (sp, depth) = item
+    let existing = index_of_svc(sp.service)
+    if existing < 0 {
+      svc_ids.push(sp.service)
+      svc_depth.push(depth)
+      svc_start.push(sp.start)
+      svc_err.push(sp.error)
+      svc_err_end.push(if sp.error != "" { sp.start + sp.duration } else { 0.0 })
+    } else if sp.error != "" {
+      svc_err[existing] = sp.error
+      let end_ms = sp.start + sp.duration
+      if svc_err_end[existing] == 0.0 || end_ms < svc_err_end[existing] {
+        svc_err_end[existing] = end_ms
+      }
+    }
+  }
+  for item in ordered {
+    let (sp, _) = item
+    if sp.parent != "" {
+      match find_span(sp.parent) {
+        Some(par) => {
+          let a = index_of_svc(par.service)
+          let b = index_of_svc(sp.service)
+          if a >= 0 && b >= 0 && a != b {
+            let slow_edge = is_slow_svc(par.service) && is_slow_svc(sp.service)
+            let err_edge = sp.error != ""
+            svc_edges.push((a, b, sp.start, sp.duration, slow_edge, err_edge))
+          }
+        }
+        None => ()
+      }
+    }
+  }
+  // Assign unified tree-based rows so parent/child branches stay level:
+  // e.g. 2 children spread ±1 around parent (Auth / Checkout), 3 spread -1, 0, +1 (Inventory / Payments / Email),
+  // and a single child continues straight across (Inventory -> Postgres).
+  let mut max_depth = 0
+  for d in svc_depth {
+    if d > max_depth {
+      max_depth = d
+    }
+  }
+  let svc_row : Array[Double] = []
+  let svc_row_set : Array[Bool] = []
+  for _i in 0..<svc_ids.length() {
+    svc_row.push(0.0)
+    svc_row_set.push(false)
+  }
+  // Collect primary children of each service in edge order (earliest start first).
+  let svc_children : Array[Array[Int]] = []
+  let has_parent : Array[Bool] = []
+  for _i in 0..<svc_ids.length() {
+    svc_children.push([])
+    has_parent.push(false)
+  }
+  for e in svc_edges {
+    let (a, b, _st, _dur, _slow_e, _err_e) = e
+    if !has_parent[b] {
+      has_parent[b] = true
+      svc_children[a].push(b)
+    }
+  }
+  let assign_rows : signals::Ref[(Int, Double) -> Unit] = signals::ref_new(fn(_i : Int, _r : Double) -> Unit { () })
+  assign_rows.v = fn(idx : Int, row : Double) -> Unit {
+    if svc_row_set[idx] {
+      return
+    }
+    svc_row[idx] = row
+    svc_row_set[idx] = true
+    let ch = svc_children[idx]
+    let n = ch.length()
+    if n == 1 {
+      (assign_rows.v)(ch[0], row)
+    } else if n == 2 {
+      (assign_rows.v)(ch[0], row - 1.0)
+      (assign_rows.v)(ch[1], row + 1.0)
+    } else if n > 2 {
+      let half = (n - 1).to_double() * 0.5
+      for k in 0..<n {
+        (assign_rows.v)(ch[k], row + k.to_double() - half)
+      }
+    }
+  }
+  let mut root_row = 0.0
+  for i in 0..<svc_ids.length() {
+    if !has_parent[i] {
+      (assign_rows.v)(i, root_row)
+      root_row = root_row + 2.0
+    }
+  }
+  // Ensure any cyclic or unvisited node gets placed.
+  for i in 0..<svc_ids.length() {
+    if !svc_row_set[i] {
+      (assign_rows.v)(i, root_row)
+      root_row = root_row + 1.0
+    }
+  }
+  // Normalize rows so min is 0.0 and compute span.
+  let mut min_row = 0.0
+  let mut max_row = 0.0
+  if svc_row.length() > 0 {
+    min_row = svc_row[0]
+    max_row = svc_row[0]
+    for r in svc_row {
+      if r < min_row { min_row = r }
+      if r > max_row { max_row = r }
+    }
+  }
+  for i in 0..<svc_row.length() {
+    svc_row[i] = svc_row[i] - min_row
+  }
+  let row_span = arc_parts::dmax(max_row - min_row, 1.0)
+  // Build accessible description naming request, services, total duration, slow span and errors.
+  let a11y_label = if label != "" {
+    label
+  } else {
+    let svc_names : Array[String] = []
+    for sid in svc_ids {
+      svc_names.push(ot_find_service(services, sid).label)
+    }
+    let mut desc = "Distributed trace of " + root_title + " across " + svc_ids.length().to_string() + " " + labels.services + ", " + total.round().to_int().to_string() + " ms in total."
+    if svc_names.length() > 0 {
+      desc = desc + " Services: " + svc_names.join(", ") + "."
+    }
+    match find_span(slow_id) {
+      Some(sp) => {
+        desc = desc + " " + sp.name + " in " + ot_find_service(services, sp.service).label + " is the slow span at " + sp.duration.round().to_int().to_string() + " ms."
+      }
+      None => ()
+    }
+    for sp in spans {
+      if sp.error != "" {
+        desc = desc + " " + sp.name + " in " + ot_find_service(services, sp.service).label + " fails with " + sp.error + "."
+      }
+    }
+    desc
+  }
+  parent.box(loc=loc, fn(outer : view::View) -> Unit {
+    let _ = outer.fills_across(view::Live::Is(true)).gap(view::Live::Is(10.0))
+    let _ = outer.by_room(fn(card : view::View, room : view::Room) -> Unit {
+      let s = arc_parts::tokens_now(card).scale
+      let ph = playhead(card, ot_period, fn() -> Bool { !paused() }, speed=speed, start=0.0)
+      let hover_svc = signals::signal("")
+      let hover_span = signals::signal("")
+      let wide = fn() -> Bool { !hide_map && room.width() >= 760.0 }
+      let accent_ink = fn(v : view::View) -> Int64 {
+        if accent != 0L { accent } else { pal(v).accent }
+      }
+      // Sweep time inside the trace timeline (0..total). Under reduced motion, hold finished.
+      let head_ms = fn() -> Double {
+        if reduced_of(card) {
+          total
+        } else {
+          let t = ph.at() % ot_period
+          if t <= ot_build_ms {
+            ot_ease_in_out(t / ot_build_ms) * total
+          } else {
+            total
+          }
+        }
+      }
+      let trace_done = fn() -> Bool {
+        if reduced_of(card) {
+          true
+        } else {
+          let t = ph.at() % ot_period
+          t >= ot_build_ms
+        }
+      }
+      let row_fade = fn() -> Double {
+        if reduced_of(card) {
+          1.0
+        } else {
+          let t = ph.at() % ot_period
+          if t > ot_period - 700.0 {
+            arc_parts::clamp01((ot_period - t) / 700.0)
+          } else {
+            1.0
+          }
+        }
+      }
+      let _ = panel(card, radius=22.0).fills_across(view::Live::Is(true)).clips(view::Live::Is(true))
+      says_image(card, fn() -> String { a11y_label })
+      // Header bar (44 pt).
+      let _ = card.box(fn(hdr : view::View) -> Unit {
+        let _ = hdr
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(8.0))
+        .height(view::Live::Is(Some(44.0)))
+        .padding(view::Live::Is((16.0, 0.0, 16.0, 0.0)))
+        rule(hdr, fn() -> Int64 { pal(hdr).border_subtle }, foot=true)
+        let _ = hdr.box(fn(dot : view::View) -> Unit {
+          let _ = dot
+          .size(6.0, 6.0)
+          .radius(view::Live::Is(3.0))
+          .shrink(view::Live::Is(0.0))
+          .ground(view::Live::By(fn() -> Int64 { accent_ink(dot) }))
+        })
+        let _ = mono_line_text(hdr, fn() -> String { root_title }, s.text_sm, fn() -> Int64 { pal(hdr).foreground }, weight=500, cut=true)
+        let _ = line_text(hdr, fn() -> String {
+          ordered.length().to_string() + " " + labels.spans + ", " + svc_ids.length().to_string() + " " + labels.services
+        }, s.text_xs + 1.0, fn() -> Int64 { pal(hdr).text_muted }, cut=true)
+        let _ = hdr.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+        let _ = line_text(hdr, fn() -> String {
+          head_ms().round().to_int().to_string() + " ms"
+        }, s.text_sm, fn() -> Int64 { pal(hdr).text_secondary }, weight=500, tabular=true)
+      })
+      // Main body: waterfall alone, side-by-side (>= 640 pt), or stacked (< 640 pt).
+      let wf_build = fn(wf : view::View) -> Unit {
+        let _ = wf.padding(view::Live::Is((14.0, 10.0, 16.0, 12.0))).gap(view::Live::Is(0.0))
+        let _ = wf.by_room(fn(inner : view::View, wroom : view::Room) -> Unit {
+          let plot_w = fn() -> Double { arc_parts::dmax(wroom.width(), 120.0) }
+          let row_h = 42.0
+          let rows_h = ordered.length().to_double() * row_h
+          // Tick header row (opaque background prevents playhead/grid from touching tick text).
+          let _ = inner.box(fn(axis : view::View) -> Unit {
+            let _ = axis.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(22.0))).margin(view::Live::Is((0.0, 0.0, 0.0, 4.0)))
+            let mut tick = 0.0
+            while tick <= total {
+              let tv = tick
+              let _ = axis.box(fn(tk : view::View) -> Unit {
+                let tick_w = 36.0
+                let _ = tk
+                .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
+                  let raw_x = tv / total * plot_w()
+                  let x = if tv <= 0.0 { raw_x } else { arc_parts::dmin(raw_x - tick_w * 0.5, plot_w() - tick_w) }
+                  (Some(x), Some(2.0), None, None)
+                }))
+                .width(view::Live::By(fn() -> Option[Double] { if tv <= 0.0 { None } else { Some(tick_w) } }))
+                .center()
+                .padding(view::Live::Is((2.0, 0.0, 2.0, 0.0)))
+                .radius(view::Live::Is(2.0))
+                .ground(view::Live::By(fn() -> Int64 { pal(tk).surface }))
+                let _ = line_text(tk, fn() -> String { tv.round().to_int().to_string() }, s.text_xs, fn() -> Int64 { pal(tk).text_muted }, tabular=true)
+              })
+              tick = tick + tick_step
+            }
+          })
+          // Waterfall rows over vertical gridlines and sweeping playhead.
+          let _ = inner.box(fn(plot : view::View) -> Unit {
+            let _ = plot
+            .fills_across(view::Live::Is(true))
+            .height(view::Live::Is(Some(rows_h)))
+            .alpha(view::Live::By(row_fade))
+            // Gridlines + playhead line (rendered behind rows; text pills & badges mask it cleanly).
+            let _ = plot.box(fn(grid : view::View) -> Unit {
+              let _ = grid.over(view::Live::Is(true)).points(view::Live::Is(false)).lines(view::Live::By(fn() -> Array[paint::Line] {
+                let p = pal(grid)
+                let out : Array[paint::Line] = []
+                let w = plot_w()
+                let grid_ink = arc_tokens::mix(p.border_strong, 0.25, p.surface)
+                let mut tick = 0.0
+                while tick <= total {
+                  let x = tick / total * w
+                  let mut y = 0.0
+                  while y < rows_h {
+                    out.push(paint::line([(x, y), (x, arc_parts::dmin(y + 2.5, rows_h))], width=1.0, color=grid_ink))
+                    y = y + 5.5
+                  }
+                  tick = tick + tick_step
+                }
+                if !trace_done() {
+                  let px = head_ms() / total * w
+                  out.push(paint::line([(px, -4.0), (px, rows_h + 2.0)], width=1.0, color=p.text_muted))
+                }
+                out
+              })).shapes(view::Live::By(fn() -> Array[paint::Shape] {
+                if trace_done() {
+                  []
+                } else {
+                  let px = head_ms() / total * plot_w()
+                  [disc(px, -4.0, 3.0, accent_ink(grid))]
+                }
+              }))
+            })
+            // Span rows.
+            for item in ordered {
+              let (sp, depth) = item
+              let is_slow = sp.id == slow_id
+              let has_err = sp.error != ""
+              let indent = depth.to_double() * 12.0
+              let _ = plot.box(fn(row : view::View) -> Unit {
+                let started = fn() -> Bool { head_ms() >= sp.start }
+                let running = fn() -> Bool { head_ms() >= sp.start && head_ms() < sp.start + sp.duration }
+                let err_done = fn() -> Bool { trace_error_revealed(head_ms(), sp) }
+                let lit = fn() -> Bool {
+                  let hs = hover_svc.get()
+                  let hp = hover_span.get()
+                  (hs != "" && hs == sp.service) || (hp != "" && hp == sp.id)
+                }
+                let dimmed = fn() -> Bool {
+                  let hs = hover_svc.get()
+                  let hp = hover_span.get()
+                  (hs != "" && hs != sp.service) || (hp != "" && hp != sp.id)
+                }
+                let _ = row
+                .fills_across(view::Live::Is(true))
+                .height(view::Live::Is(Some(row_h)))
+                .gap(view::Live::Is(4.0))
+                .padding(view::Live::Is((0.0, 4.0, 0.0, 4.0)))
+                .alpha(view::Live::By(fn() -> Double {
+                  if !started() { 0.0 } else if dimmed() { 0.4 } else { 1.0 }
+                }))
+                row.reacts(fn() -> Bool { row.pointed_in() }, fn(on : Bool) -> Unit {
+                  if on {
+                    hover_span.set(sp.id)
+                    hover_svc.set(sp.service)
+                  } else if hover_span.untracked() == sp.id {
+                    hover_span.set("")
+                    hover_svc.set("")
+                  }
+                }, at_start=false)
+                // Label row: dot, monospace span name (masked pill), right-aligned chip/badge/duration (masked pills).
+                let _ = row.box(fn(lbl : view::View) -> Unit {
+                  let _ = lbl
+                  .row(view::Live::Is(true))
+                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  .gap(view::Live::Is(6.0))
+                  .padding(view::Live::Is((indent, 0.0, 0.0, 0.0)))
+                  let _ = lbl.box(fn(name_pill : view::View) -> Unit {
+                    let _ = name_pill
+                    .row(view::Live::Is(true))
+                    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                    .gap(view::Live::Is(6.0))
+                    .shrink(view::Live::Is(1.0))
+                    .min_width(view::Live::Is(Some(0.0)))
+                    .padding(view::Live::Is((2.0, 0.0, 4.0, 0.0)))
+                    .radius(view::Live::Is(3.0))
+                    .ground(view::Live::By(fn() -> Int64 { pal(name_pill).surface }))
+                    let _ = name_pill.box(fn(sd : view::View) -> Unit {
+                      let _ = sd
+                      .size(6.0, 6.0)
+                      .radius(view::Live::Is(3.0))
+                      .shrink(view::Live::Is(0.0))
+                      .ground(view::Live::By(fn() -> Int64 {
+                        let p = pal(sd)
+                        if err_done() {
+                          p.danger
+                        } else if running() || lit() || (is_slow && trace_done()) {
+                          accent_ink(sd)
+                        } else {
+                          p.text_muted
+                        }
+                      }))
+                    })
+                    let _ = mono_line_text(name_pill, fn() -> String { sp.name }, s.text_xs + 1.0, fn() -> Int64 {
+                      let p = pal(name_pill)
+                      if err_done() { p.danger } else if running() || lit() { p.foreground } else { p.text_secondary }
+                    }, weight=400, cut=true)
+                  })
+                  let _ = lbl.box(fn(gap : view::View) -> Unit { let _ = gap.grow(view::Live::Is(1.0)) })
+                  // Right readout: opaque error badge, opaque slow chip, or opaque duration pill.
+                  if has_err {
+                    let _ = lbl.show(err_done, fn(bd : view::View) -> Unit {
+                      let _ = bd
+                      .padding(view::Live::Is((6.0, 1.0, 6.0, 1.0)))
+                      .radius(view::Live::Is(999.0))
+                      .ground(view::Live::By(fn() -> Int64 { arc_tokens::mix(pal(bd).danger, 0.14, pal(bd).surface) }))
+                      let _ = line_text(bd, fn() -> String { sp.error + " · " + sp.duration.round().to_int().to_string() + " ms" }, s.text_xs, fn() -> Int64 { pal(bd).danger }, weight=500, tabular=true)
+                    })
+                  } else if is_slow {
+                    let _ = lbl.show(trace_done, fn(ch : view::View) -> Unit {
+                      let _ = ch
+                      .padding(view::Live::Is((6.0, 1.0, 6.0, 1.0)))
+                      .radius(view::Live::Is(999.0))
+                      .ground(view::Live::By(fn() -> Int64 { arc_tokens::mix(accent_ink(ch), 0.12, pal(ch).surface) }))
+                      let _ = line_text(ch, fn() -> String { labels.slow + " " + sp.duration.round().to_int().to_string() + " ms" }, s.text_xs, fn() -> Int64 { accent_ink(ch) }, weight=500, tabular=true)
+                    })
+                    let _ = lbl.show(fn() -> Bool { !trace_done() && head_ms() >= sp.start + sp.duration }, fn(dur : view::View) -> Unit {
+                      let _ = dur
+                      .padding(view::Live::Is((4.0, 0.0, 2.0, 0.0)))
+                      .radius(view::Live::Is(3.0))
+                      .ground(view::Live::By(fn() -> Int64 { pal(dur).surface }))
+                      let _ = line_text(dur, fn() -> String { sp.duration.round().to_int().to_string() + " ms" }, s.text_xs, fn() -> Int64 { pal(dur).text_muted }, tabular=true)
+                    })
+                  } else {
+                    let _ = lbl.show(fn() -> Bool { head_ms() >= sp.start + sp.duration }, fn(dur : view::View) -> Unit {
+                      let _ = dur
+                      .padding(view::Live::Is((4.0, 0.0, 2.0, 0.0)))
+                      .radius(view::Live::Is(3.0))
+                      .ground(view::Live::By(fn() -> Int64 { pal(dur).surface }))
+                      let _ = line_text(dur, fn() -> String { sp.duration.round().to_int().to_string() + " ms" }, s.text_xs, fn() -> Int64 { pal(dur).text_muted }, tabular=true)
+                    })
+                  }
+                })
+                // Bar track.
+                let _ = row.box(fn(track : view::View) -> Unit {
+                  let _ = track.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(10.0)))
+                  let _ = track.box(fn(bar : view::View) -> Unit {
+                    let bw = fn() -> Double {
+                      let elapsed = arc_parts::clampd(head_ms() - sp.start, 0.0, sp.duration)
+                      arc_parts::dmax(elapsed / total * plot_w(), 4.0)
+                    }
+                    let bx = fn() -> Double { sp.start / total * plot_w() }
+                    let _ = bar
+                    .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) { (Some(bx()), Some(0.0), None, None) }))
+                    .width(view::Live::By(fn() -> Option[Double] { Some(bw()) }))
+                    .height(view::Live::Is(Some(10.0)))
+                    .radius(view::Live::Is(3.0))
+                    .ground(view::Live::By(fn() -> Int64 {
+                      let p = pal(bar)
+                      if err_done() {
+                        p.danger
+                      } else if running() || lit() {
+                        accent_ink(bar)
+                      } else if is_slow && trace_done() {
+                        arc_tokens::mix(accent_ink(bar), 0.72, p.surface)
+                      } else {
+                        p.border_strong
+                      }
+                    }))
+                  })
+                })
+              })
+            }
+          })
+        })
+      }
+      // Service map panel.
+      let map_build = fn(mp : view::View) -> Unit {
+        let _ = mp.padding(view::Live::Is((16.0, 12.0, 16.0, 12.0)))
+        let _ = mp.by_room(fn(area : view::View, mroom : view::Room) -> Unit {
+          let map_w = fn() -> Double { arc_parts::dmax(mroom.width(), 180.0) }
+          let map_h = fn() -> Double { if wide() { 248.0 } else { 228.0 } }
+          let node_r = 12.0
+          let rim = 13.0
+          let _ = area.fills_across(view::Live::Is(true)).height(view::Live::By(fn() -> Option[Double] { Some(map_h()) }))
+          let node_pos = fn(idx : Int) -> (Double, Double) {
+            let d = svc_depth[idx]
+            let r = svc_row[idx]
+            let pad_x = 27.0
+            let cols = arc_parts::dmax(max_depth.to_double(), 1.0)
+            let x = pad_x + (d.to_double() / cols) * (map_w() - pad_x * 2.0)
+            let row_step = arc_parts::dmin(52.0, (map_h() - 58.0) / row_span)
+            let total_y = row_span * row_step
+            let y0 = (map_h() - 22.0 - total_y) * 0.5 + 4.0
+            let y = y0 + r * row_step
+            (x, y)
+          }
+          let edge_pts = fn(a : Int, b : Int) -> Array[(Double, Double)] {
+            let (ax, ay) = node_pos(a)
+            let (bx, by) = node_pos(b)
+            if bx - ax > rim * 2.0 + 4.0 {
+              link((ax + rim, ay), (bx - rim, by), vertical=false)
+            } else {
+              link((ax, ay), (bx, by), vertical=false)
+            }
+          }
+          // Cubic edges clipped to node outer rims + traveling packet dots.
+          let _ = area.box(fn(edges_lay : view::View) -> Unit {
+            let _ = edges_lay.over(view::Live::Is(true)).points(view::Live::Is(false)).lines(view::Live::By(fn() -> Array[paint::Line] {
+              let p = pal(edges_lay)
+              let now = head_ms()
+              let done = trace_done()
+              let out : Array[paint::Line] = []
+              for e in svc_edges {
+                let (a, b, st, dur, is_slow_e, is_err_e) = e
+                let pts = edge_pts(a, b)
+                let visited = now >= st
+                let finished = now >= st + dur
+                let err_now = is_err_e && finished
+                let color = if err_now {
+                  p.danger
+                } else if done && is_slow_e {
+                  accent_ink(edges_lay)
+                } else if visited {
+                  p.border_strong
+                } else {
+                  arc_tokens::mix(p.border_strong, 0.58, p.surface)
+                }
+                if !visited && !done {
+                  // Dashed edge before request arrives (trimmed slightly clear of node rims).
+                  let mut i = 2
+                  while i + 2 < pts.length() - 2 {
+                    out.push(paint::line([pts[i], pts[i + 2]], width=1.0, color=color))
+                    i = i + 4
+                  }
+                } else {
+                  out.push(paint::line(pts, width=if done && is_slow_e { 1.5 } else { 1.0 }, color=color))
+                }
+              }
+              out
+            })).shapes(view::Live::By(fn() -> Array[paint::Shape] {
+              let p = pal(edges_lay)
+              let now = head_ms()
+              let out : Array[paint::Shape] = []
+              if !reduced_of(edges_lay) {
+                for e in svc_edges {
+                  let (a, b, st, dur, _is_slow_e, is_err_e) = e
+                  let leg = arc_parts::dmax(arc_parts::dmin(dur, 180.0), 40.0)
+                  if now >= st && now <= st + leg {
+                    let u = ot_ease_in_out((now - st) / leg)
+                    let pt = along(edge_pts(a, b), u)
+                    let dot_ink = if is_err_e && now >= st + dur { p.danger } else { accent_ink(edges_lay) }
+                    out.push(disc(pt.0, pt.1, 3.0, dot_ink))
+                  }
+                }
+              }
+              out
+            }))
+          })
+          // Circular service nodes (24 pt) with labels.
+          for i in 0..<svc_ids.length() {
+            let sid = svc_ids[i]
+            let svc = ot_find_service(services, sid)
+            let st = svc_start[i]
+            let err_txt = svc_err[i]
+            let err_end = svc_err_end[i]
+            let on_slow_path = is_slow_svc(sid)
+            let _ = area.box(fn(node : view::View) -> Unit {
+              let visited = fn() -> Bool { head_ms() >= st }
+              let err_shown = fn() -> Bool { err_txt != "" && head_ms() >= err_end }
+              let lit = fn() -> Bool { hover_svc.get() == sid }
+              let dimmed = fn() -> Bool { hover_svc.get() != "" && hover_svc.get() != sid }
+              let _ = node
+              .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
+                let (nx, ny) = node_pos(i)
+                (Some(nx - 32.0), Some(ny - node_r), None, None)
+              }))
+              .width(view::Live::Is(Some(64.0)))
+              .gap(view::Live::Is(5.0))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .alpha(view::Live::By(fn() -> Double {
+                if dimmed() { 0.35 } else if visited() || trace_done() { 1.0 } else { 0.45 }
+              }))
+              node.reacts(fn() -> Bool { node.pointed_in() }, fn(on : Bool) -> Unit {
+                if on {
+                  hover_svc.set(sid)
+                  hover_span.set("")
+                } else if hover_svc.untracked() == sid && hover_span.untracked() == "" {
+                  hover_svc.set("")
+                }
+              }, at_start=false)
+              let _ = node.box(fn(circ : view::View) -> Unit {
+                let _ = circ
+                .size(24.0, 24.0)
+                .center()
+                .radius(view::Live::Is(12.0))
+                .ground(view::Live::By(fn() -> Int64 {
+                  let p = pal(circ)
+                  if err_shown() {
+                    arc_tokens::mix(p.danger, 0.14, p.surface)
+                  } else if svc.icon != "" && svc.color != 0L {
+                    if dark_of(circ) { 0x2F3030FFL } else { p.surface }
+                  } else if lit() || (on_slow_path && trace_done()) {
+                    arc_tokens::mix(p.foreground, 0.08, p.surface)
+                  } else if on_slow_path && visited() {
+                    arc_tokens::mix(p.foreground, 0.06, p.surface)
+                  } else {
+                    p.surface
+                  }
+                }))
+                .edge(view::Live::By(fn() -> (Double, Int64) {
+                  let p = pal(circ)
+                  if err_shown() {
+                    (1.5, p.danger)
+                  } else if lit() || (on_slow_path && visited()) {
+                    (1.25, accent_ink(circ))
+                  } else {
+                    (1.0, p.border_strong)
+                  }
+                }))
+                if svc.icon == "S" {
+                  let _ = circ.box(fn(smk : view::View) -> Unit {
+                    let _ = smk.size(14.0, 14.0).points(view::Live::Is(false)).lines(view::Live::By(fn() -> Array[paint::Line] {
+                      let ink = if svc.color != 0L {
+                        svc.color
+                      } else {
+                        pal(smk).foreground
+                      }
+                      // Bold italic Stripe-style S mark (slanted thick S curve).
+                      [
+                        paint::line([
+                          (10.8, 3.6),
+                          (8.6, 2.7),
+                          (6.1, 2.9),
+                          (4.8, 4.1),
+                          (5.1, 5.7),
+                          (7.3, 6.7),
+                          (9.6, 7.7),
+                          (10.0, 9.4),
+                          (8.5, 10.9),
+                          (5.7, 11.2),
+                          (3.2, 10.1),
+                        ], width=2.8, color=ink),
+                      ]
+                    }))
+                  })
+                } else if svc.icon != "" {
+                  let _ = line_text(circ, fn() -> String { svc.icon }, s.text_sm + 1.0, fn() -> Int64 {
+                    if svc.color != 0L {
+                      svc.color
+                    } else {
+                      pal(circ).foreground
+                    }
+                  }, weight=700)
+                } else {
+                  let _ = circ.box(fn(cdot : view::View) -> Unit {
+                    let _ = cdot
+                    .size(5.0, 5.0)
+                    .radius(view::Live::Is(2.5))
+                    .ground(view::Live::By(fn() -> Int64 {
+                      let p = pal(cdot)
+                      if err_shown() {
+                        p.danger
+                      } else if visited() {
+                        accent_ink(cdot)
+                      } else {
+                        p.text_muted
+                      }
+                    }))
+                  })
+                }
+                // Small error dot on failed service corner (synced strictly with span completion).
+                if err_txt != "" {
+                  let _ = circ.show(err_shown, fn(ed : view::View) -> Unit {
+                    let _ = ed
+                    .over_at(view::Live::Is((Some(16.0), Some(-2.0), None, None)))
+                    .size(9.0, 9.0)
+                    .radius(view::Live::Is(4.5))
+                    .ground(view::Live::By(fn() -> Int64 { pal(ed).danger }))
+                    .edge(view::Live::By(fn() -> (Double, Int64) { (1.5, pal(ed).surface) }))
+                  })
+                }
+              })
+              let _ = line_text(node, fn() -> String { svc.label }, s.text_xs, fn() -> Int64 {
+                let p = pal(node)
+                if err_shown() {
+                  p.danger
+                } else if lit() || (on_slow_path && trace_done()) {
+                  p.foreground
+                } else {
+                  p.text_secondary
+                }
+              }, weight=400)
+            })
+          }
+          // Hover detail tag.
+          let _ = area.show(fn() -> Bool { hover_svc.get() != "" }, fn(tag : view::View) -> Unit {
+            let _ = tag
+            .over_at(view::Live::Is((Some(0.0), Some(0.0), None, None)))
+            .padding(view::Live::Is((8.0, 3.0, 8.0, 3.0)))
+            .radius(view::Live::Is(999.0))
+            .ground(view::Live::By(fn() -> Int64 { pal(tag).surface_raised }))
+            .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(tag).border) }))
+            .points(view::Live::Is(false))
+            let _ = line_text(tag, fn() -> String {
+              let sv = ot_find_service(services, hover_svc.get())
+              if sv.detail != "" { sv.label + " · " + sv.detail } else { sv.label }
+            }, s.text_xs, fn() -> Int64 { pal(tag).foreground }, weight=500)
+          })
+        })
+      }
+      if hide_map {
+        wf_build(card)
+      } else {
+        let _ = card.box(fn(body : view::View) -> Unit {
+          let _ = body.fills_across(view::Live::Is(true)).row(view::Live::By(wide))
+          let _ = body.box(fn(left : view::View) -> Unit {
+            let _ = left.grow(view::Live::By(fn() -> Double { if wide() { 1.15 } else { 0.0 } })).fills_across(view::Live::By(fn() -> Bool { !wide() }))
+            wf_build(left)
+          })
+          let _ = body.box(fn(div : view::View) -> Unit {
+            let _ = div
+            .width(view::Live::By(fn() -> Option[Double] { if wide() { Some(1.0) } else { None } }))
+            .height(view::Live::By(fn() -> Option[Double] { if wide() { Some(ordered.length().to_double() * 42.0 + 42.0) } else { Some(1.0) } }))
+            .fills_across(view::Live::By(fn() -> Bool { !wide() }))
+            .ground(view::Live::By(fn() -> Int64 { pal(div).border_subtle }))
+          })
+          let _ = body.box(fn(right : view::View) -> Unit {
+            let _ = right.grow(view::Live::By(fn() -> Double { if wide() { 0.85 } else { 0.0 } })).fills_across(view::Live::By(fn() -> Bool { !wide() }))
+            map_build(right)
+          })
+        })
+      }
+    })
+    if caption != "" {
+      let cs = arc_parts::tokens_now(outer).scale.text_sm
+      let _ = line_text(outer, fn() -> String { caption }, cs, fn() -> Int64 { pal(outer).text_secondary })
+    }
+  })
+}
+
+/// `<ObservabilityTrace spans={...} services={...} caption="Every request is traced end to end." />`
+pub fn ObservabilityTrace(
+  parent : view::View,
+  spans~ : Array[ArcTraceSpan] = sample_trace_spans(),
+  services~ : Array[ArcTraceService] = sample_trace_services(),
+  title~ : String = "",
+  labels~ : ArcTraceLabels = ArcTraceLabels::new(),
+  into speed~ : view::Live[Double] = .Is(1.0),
+  speed_by? : () -> Double,
+  into paused~ : view::Live[Bool] = .Is(false),
+  paused_by? : () -> Bool,
+  accent~ : Int64 = 0L,
+  hide_map~ : Bool = false,
+  label~ : String = "",
+  caption~ : String = "",
+  loc~ : String = "",
+) -> view::View {
+  observability_trace_node(
+    parent,
+    spans=spans,
+    services=services,
+    title=title,
+    labels=labels,
+    speed=arc_parts::live_getter(speed, speed_by),
+    paused=arc_parts::live_getter(paused, paused_by),
+    accent=accent,
+    hide_map=hide_map,
+    label=label,
+    caption=caption,
+    loc=loc,
+  )
+}

@@ -73,6 +73,12 @@ pub fn ArcTimelineSpan::new(
   ArcTimelineSpan::{ id, agent_id, kind, start, end, label, tool, tokens, cost, failed, retry }
 }
 
+/// Dollars rounded to two decimals for live running/paused readouts (`$0.01`, `$0.02`).
+fn tl_money(x : Double) -> String {
+  let n = (arc_parts::dmax(x, 0.0) * 100.0).round().to_int64()
+  "$" + grouped(n / 100L) + "." + two((n % 100L).to_int())
+}
+
 /// Work handed from agent `from` to agent `to` at `at` seconds.
 #derive(Eq)
 pub struct ArcHandoff {
@@ -166,6 +172,94 @@ let bar_h : Double = 16.0
 
 let label_w : Double = 128.0
 
+let tl_draw_ms : Double = 370.0
+
+let tl_port_ms : Double = 150.0
+
+/// Where a handoff's vertical drop anchors: when a dispatch leaves from the end of a non-waiting
+/// span of `from` shortly before `h.at`, anchor at that span's end so the drop aligns with it.
+fn tl_handoff_x_time(spans : Array[ArcTimelineSpan], h : ArcHandoff, dispatch : Bool) -> Double {
+  if dispatch {
+    let mut best = -1.0
+    for s in spans {
+      if s.agent_id == h.from && s.kind != Waiting && s.end >= 0.0 && s.end <= h.at && h.at - s.end <= 0.5 {
+        if s.end > best {
+          best = s.end
+        }
+      }
+    }
+    if best >= 0.0 {
+      return best
+    }
+  }
+  h.at
+}
+
+fn tl_cubic_pt(p1 : Double, p2 : Double, u : Double) -> Double {
+  let inv = 1.0 - u
+  3.0 * inv * inv * u * p1 + 3.0 * inv * u * u * p2 + u * u * u
+}
+
+/// Evaluate CSS `cubic-bezier(x1, y1, x2, y2)` at normalized time `t` in [0, 1].
+fn tl_cubic_bezier(x1 : Double, y1 : Double, x2 : Double, y2 : Double, t : Double) -> Double {
+  if t <= 0.0 {
+    return 0.0
+  }
+  if t >= 1.0 {
+    return 1.0
+  }
+  let mut lo = 0.0
+  let mut hi = 1.0
+  let mut i = 0
+  while i < 18 {
+    let mid = (lo + hi) * 0.5
+    if tl_cubic_pt(x1, x2, mid) < t {
+      lo = mid
+    } else {
+      hi = mid
+    }
+    i = i + 1
+  }
+  tl_cubic_pt(y1, y2, (lo + hi) * 0.5)
+}
+
+fn tl_handoff_key(h : ArcHandoff) -> String {
+  h.from + ">" + h.to + "@" + h.at.to_string()
+}
+
+fn tl_handoffs_sig(hs : Array[ArcHandoff]) -> String {
+  let parts : Array[String] = []
+  for h in hs {
+    parts.push(tl_handoff_key(h))
+  }
+  parts.join(";")
+}
+
+/// Diagonal hatch segments clipped analytically to `[inset, wide - inset] x [inset, height - inset]`.
+fn tl_hatch_lines(wide : Double, height : Double, inset : Double, step : Double, color : Int64) -> Array[paint::Line] {
+  let out : Array[paint::Line] = []
+  let min_x = inset
+  let max_x = wide - inset
+  let min_y = inset
+  let max_y = height - inset
+  if max_x <= min_x || max_y <= min_y {
+    return out
+  }
+  let span_y = max_y - min_y
+  let mut x = -height
+  while x < wide {
+    let t0 = arc_parts::dmax(x, min_x)
+    let t1 = arc_parts::dmin(x + span_y, max_x)
+    if t1 > t0 {
+      let y0 = max_y - (t0 - x)
+      let y1 = max_y - (t1 - x)
+      out.push(paint::line([(t0, y0), (t1, y1)], width=1.0, color=color))
+    }
+    x = x + step
+  }
+  out
+}
+
 /// An agent timeline in `parent`.
 pub fn agent_timeline_node(
   parent : view::View,
@@ -191,15 +285,25 @@ pub fn agent_timeline_node(
       now.put(signals::untracked(duration))
     }
     let done_due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let play_wall_ms : signals::Ref[Double] = ui::ref_new(0.0)
+    let play_from_s : signals::Ref[Double] = ui::ref_new(0.0)
+    let play_speed : signals::Ref[Double] = ui::ref_new(1.0)
+    let play_gen = signals::signal(0)
+    let seek_gen = signals::signal(0)
     let _ = root.owns(fn() -> Unit { (done_due.v)() })
     let play = fn() -> Unit {
       let d = signals::untracked(duration)
       let at = signals::untracked(fn() -> Double { now.shown(root) })
       let from = if at >= d - 0.0001 { 0.0 } else { at }
+      let sp = signals::untracked(fn() -> Double { speed.get() })
       now.put(from)
-      let ms = (d - from) * 1000.0 / signals::untracked(fn() -> Double { speed.get() })
+      play_wall_ms.v = root.cause_at()
+      play_from_s.v = from
+      play_speed.v = sp
+      let ms = (d - from) * 1000.0 / sp
       now.go(root, d, motion::tween(ms, ease=ui::Ease::Linear))
       playing.set(true)
+      play_gen.set(play_gen.untracked() + 1)
       (done_due.v)()
       done_due.v = after(root, ms, fn() -> Unit {
         playing.set(false)
@@ -216,6 +320,7 @@ pub fn agent_timeline_node(
       let was = signals::untracked(fn() -> Bool { playing.get() })
       pause()
       now.put(arc_parts::clampd(t, 0.0, signals::untracked(duration)))
+      seek_gen.set(seek_gen.untracked() + 1)
       if was {
         play()
       }
@@ -235,16 +340,16 @@ pub fn agent_timeline_node(
     let xs = arc_parts::tokens_now(root).scale.text_xs
     let _ = root
     .fills_across(view::Live::Is(true))
-    .gap(view::Live::Is(16.0))
-    .padding(view::Live::Is((16.0, 18.0, 16.0, 24.0)))
+    .gap(view::Live::Is(12.0))
+    .padding(view::Live::Is((17.0, 20.0, 17.0, 20.0)))
     .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(root).scale.radius_surface }))
     .ground(view::Live::By(fn() -> Int64 { pal(root).surface }))
     .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(root).border) }))
     .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Region, label=title())) }))
     // Header: the title and the status line.
     let _ = root.box(fn(head : view::View) -> Unit {
-      let _ = head.gap(view::Live::Is(2.0))
-      let _ = words(head, title, arc_parts::tokens_now(head).scale.text_base, fn() -> Int64 { pal(head).foreground }, weight=500, wrap=true)
+      let _ = head.gap(view::Live::Is(0.0))
+      let _ = words(head, title, arc_parts::tokens_now(head).scale.text_base, fn() -> Int64 { pal(head).foreground }, weight=500, wrap=true, line=20.0)
       let _ = mid_row(head, 0.0, fn(st : view::View) -> Unit {
         let _ = st.wraps(view::Live::Is(Some(0.0)))
         st.show(finished, fn(ic : view::View) -> Unit {
@@ -270,7 +375,10 @@ pub fn agent_timeline_node(
               grouped(timeline_tokens(spans(), t()).round().to_int64()) + " tokens"
             }, sm)
             let _ = words(line, fn() -> String { " · " }, sm, fn() -> Int64 { pal(line).text_secondary })
-            reserved(line, fn() -> String { money_text(timeline_cost(agents(), spans(), duration())) }, fn() -> String { money_text(timeline_cost(agents(), spans(), t())) }, sm)
+            reserved(line, fn() -> String {
+              let total = tl_money(timeline_cost(agents(), spans(), duration()))
+              if total.length() < 5 { "$0.00" } else { total }
+            }, fn() -> String { tl_money(timeline_cost(agents(), spans(), t())) }, sm)
           }
         })
       })
@@ -279,9 +387,9 @@ pub fn agent_timeline_node(
     let rove = headless::RovingFocus::new(axis=headless::GroupAxis::Both, roving=true)
     let span_nodes : Array[(String, view::View)] = []
     let _ = root.box(fn(body : view::View) -> Unit {
-      let _ = body.row(view::Live::Is(true))
+      let _ = body.row(view::Live::Is(true)).margin(view::Live::Is((0.0, 3.0, 0.0, 0.0)))
       let _ = body.box(fn(labels : view::View) -> Unit {
-        let _ = labels.width(view::Live::Is(Some(label_w))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 6.0, 0.0, 0.0)))
+        let _ = labels.width(view::Live::Is(Some(label_w))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 6.5, 0.0, 0.0)))
         labels.each(agents, fn(a : ArcTimelineAgent) -> String { a.id }, fn(l : view::View, a : signals::Signal[ArcTimelineAgent]) -> Unit {
           let index = fn() -> Int {
             for i, x in agents() {
@@ -298,9 +406,6 @@ pub fn agent_timeline_node(
             })
             let _ = grow_col(r, 0.0, fn(c : view::View) -> Unit {
               let _ = words(c, fn() -> String { a.get().name }, sm, fn() -> Int64 { pal(c).foreground }, max_lines=1)
-              c.show(fn() -> Bool { a.get().model != "" }, fn(m : view::View) -> Unit {
-                let _ = words(m, fn() -> String { a.get().model }, xs, fn() -> Int64 { pal(m).text_muted }, max_lines=1)
-              })
             })
           })
         })
@@ -308,27 +413,140 @@ pub fn agent_timeline_node(
       let plot_box = body.by_room(fn(plot : view::View, room : view::Room) -> Unit {
         let w = fn() -> Double { arc_parts::dmax(room.width(), 40.0) }
         let x_of = fn(s : Double) -> Double { s / duration() * w() }
-        let rows = fn() -> Double { agents().length().to_double() * row_h + 6.0 }
+        let rows = fn() -> Double { agents().length().to_double() * row_h + 7.0 }
         let _ = plot.min_width(view::Live::Is(Some(0.0)))
         let _ = plot.box(fn(area : view::View) -> Unit {
           let _ = area.height(view::Live::By(fn() -> Option[Double] { Some(rows() + 1.0) })).width(view::Live::By(fn() -> Option[Double] { Some(w()) }))
-          // Grid lines every five seconds and the axis.
+          // Axis left rule and bottom baseline (no distracting inner vertical lines).
           let _ = area.lines(view::Live::By(fn() -> Array[paint::Line] {
             let p = pal(area)
-            let out : Array[paint::Line] = []
-            let mut s = 0.0
-            while s <= duration() + 0.001 {
-              let x = x_of(s)
-              out.push(paint::line([(x, 0.0), (x, rows())], width=1.0, color=if s == 0.0 { p.border } else { p.border_subtle }))
-              s = s + 5.0
-            }
-            out.push(paint::line([(0.0, rows() + 0.5), (w(), rows() + 0.5)], width=1.0, color=p.border))
-            out
+            [
+              paint::line([(0.0, 0.0), (0.0, rows())], width=1.0, color=p.border),
+              paint::line([(0.0, rows() + 0.5), (w(), rows() + 0.5)], width=1.0, color=p.border),
+            ]
           }))
+          let h_ways : signals::Ref[Array[(String, motion::NodeWay, motion::NodeWay, signals::Ref[Bool], signals::Ref[() -> Unit])]] = ui::ref_new([])
+          let find_way = fn(key : String) -> Option[(motion::NodeWay, motion::NodeWay)] {
+            for e in h_ways.v {
+              if e.0 == key {
+                return Some((e.1, e.2))
+              }
+            }
+            None
+          }
           // Connectors: a dispatch drops from its source at `at` into the target's next span; a result rises from
           // the end of the source's last span into the target.
           let _ = area.box(fn(links : view::View) -> Unit {
-            let _ = links.over(view::Live::Is(true)).points(view::Live::Is(false)).lines(view::Live::By(fn() -> Array[paint::Line] {
+            let way_for = fn(key : String) -> (motion::NodeWay, motion::NodeWay, signals::Ref[Bool], signals::Ref[() -> Unit]) {
+              for e in h_ways.v {
+                if e.0 == key {
+                  return (e.1, e.2, e.3, e.4)
+                }
+              }
+              let dw = motion::NodeWay::new(0.0)
+              let pw = motion::NodeWay::new(0.0)
+              let trig = ui::ref_new(false)
+              let due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+              h_ways.v.push((key, dw, pw, trig, due))
+              (dw, pw, trig, due)
+            }
+            let _ = links.owns(fn() -> Unit {
+              for e in h_ways.v {
+                (e.4.v)()
+              }
+            })
+            let _ = links.over(view::Live::Is(true)).points(view::Live::Is(false)).alpha(view::Live::By(fn() -> Double {
+              if pinned.get() != "" { 0.28 } else { 1.0 }
+            }))
+            // Prune removed handoff state only when the handoff list changes.
+            links.reacts(fn() -> String { tl_handoffs_sig(handoffs()) }, fn(_hsig : String) -> Unit {
+              let hs = signals::untracked(handoffs)
+              let kept : Array[(String, motion::NodeWay, motion::NodeWay, signals::Ref[Bool], signals::Ref[() -> Unit])] = []
+              for e in h_ways.v {
+                let mut alive = false
+                for h in hs {
+                  if tl_handoff_key(h) == e.0 {
+                    alive = true
+                  }
+                }
+                if alive {
+                  kept.push(e)
+                } else {
+                  (e.4.v)()
+                }
+              }
+              h_ways.v = kept
+            })
+            // Schedule handoff reveals on playback/seek/speed/list changes (never on every clock tick).
+            // Once triggered, running draw-down and port-in animations finish even if playback pauses,
+            // matching real-clock uiarc.dev behavior where only the playhead stops on Pause.
+            links.reacts(fn() -> (Bool, Int, Int, Double, String) {
+              (playing.get(), play_gen.get(), seek_gen.get(), speed.get(), tl_handoffs_sig(handoffs()))
+            }, fn(cur : (Bool, Int, Int, Double, String)) -> Unit {
+              let (is_pl, _pgen, _sgen, _sp_sig, _hsig) = cur
+              let hs = signals::untracked(handoffs)
+              let now_t = signals::untracked(t)
+              let sp = if play_speed.v > 0.0 { play_speed.v } else { 1.0 }
+              for h in hs {
+                let key = tl_handoff_key(h)
+                let (dw, pw, trig, due) = way_for(key)
+                let reached = now_t >= h.at
+                if !reached {
+                  (due.v)()
+                  due.v = fn() -> Unit { () }
+                  trig.v = false
+                  dw.put(0.0)
+                  pw.put(0.0)
+                  if is_pl && !reduced_of(links) {
+                    let hit_ms = play_wall_ms.v + (h.at - play_from_s.v) * 1000.0 / sp
+                    due.v = links.at_moment(hit_ms, fn() -> Unit {
+                      due.v = fn() -> Unit { () }
+                      if !signals::untracked(fn() -> Bool { playing.get() }) {
+                        return
+                      }
+                      trig.v = true
+                      dw.go_from(links, 0.0, 1.0, motion::tween(tl_draw_ms, ease=ui::Ease::Linear))
+                      pw.go_from(links, 0.0, 1.0, motion::tween(tl_port_ms, ease=ui::Ease::Linear))
+                    })
+                  }
+                } else {
+                  (due.v)()
+                  due.v = fn() -> Unit { () }
+                  if reduced_of(links) {
+                    trig.v = true
+                    dw.put(1.0)
+                    pw.put(1.0)
+                  } else if !trig.v {
+                    trig.v = true
+                    if !is_pl {
+                      if play_gen.untracked() == 0 || seek_gen.untracked() > 0 {
+                        dw.put(1.0)
+                        pw.put(1.0)
+                      } else {
+                        let elapsed_ms = arc_parts::dmax((now_t - h.at) * 1000.0 / sp, 0.0)
+                        dw.put(arc_parts::clamp01(elapsed_ms / tl_draw_ms))
+                        pw.put(arc_parts::clamp01(elapsed_ms / tl_port_ms))
+                      }
+                    } else {
+                      let elapsed_ms = arc_parts::dmax((now_t - h.at) * 1000.0 / sp, 0.0)
+                      let dp0 = arc_parts::clamp01(elapsed_ms / tl_draw_ms)
+                      let pp0 = arc_parts::clamp01(elapsed_ms / tl_port_ms)
+                      if dp0 >= 1.0 {
+                        dw.put(1.0)
+                      } else {
+                        dw.go_from(links, dp0, 1.0, motion::tween((1.0 - dp0) * tl_draw_ms, ease=ui::Ease::Linear))
+                      }
+                      if pp0 >= 1.0 {
+                        pw.put(1.0)
+                      } else {
+                        pw.go_from(links, pp0, 1.0, motion::tween((1.0 - pp0) * tl_port_ms, ease=ui::Ease::Linear))
+                      }
+                    }
+                  }
+                }
+              }
+            })
+            let _ = links.lines(view::Live::By(fn() -> Array[paint::Line] {
               let p = pal(links)
               let ags = agents()
               let row_of = fn(id : String) -> Int {
@@ -346,12 +564,24 @@ pub fn agent_timeline_node(
                 if fi < 0 || ti < 0 || h.at > t() {
                   continue
                 }
+                let key = tl_handoff_key(h)
+                let (draw_p, port_p) = if reduced_of(links) {
+                  (1.0, 1.0)
+                } else {
+                  match find_way(key) {
+                    Some((dw, pw)) => (arc_parts::clamp01(dw.shown(links)), arc_parts::clamp01(pw.shown(links)))
+                    None => if !playing.get() { (1.0, 1.0) } else { (0.0, 0.0) }
+                  }
+                }
+                if draw_p <= 0.001 && port_p <= 0.001 {
+                  continue
+                }
                 let dispatch = fi < ti || fi == 0
                 let c_row = if dispatch { ti } else { fi }
                 let ink = agent_ink(p, ags[c_row], c_row)
-                let fy = 6.0 + fi.to_double() * row_h + row_h * 0.5
-                let ty = 6.0 + ti.to_double() * row_h + row_h * 0.5
-                let x = x_of(h.at)
+                let fy = 7.0 + fi.to_double() * row_h + row_h * 0.5
+                let ty = 7.0 + ti.to_double() * row_h + row_h * 0.5
+                let x = x_of(tl_handoff_x_time(spans(), h, dispatch))
                 // where it enters: the target's first span starting at or after `at`
                 let mut enter = h.at
                 for s in spans() {
@@ -360,16 +590,28 @@ pub fn agent_timeline_node(
                   }
                 }
                 let ex = x_of(enter)
+                let cur_x = x_of(t())
+                let draw_ex = arc_parts::dmin(ex, cur_x)
                 let from_y = fy + (if ty > fy { bar_h * 0.5 } else { -bar_h * 0.5 })
-                out.push(paint::line([(x, from_y), (x, ty - (if ty > fy { 4.0 } else { -4.0 })), (x + 4.0, ty), (ex, ty)], width=1.25, color=ink))
-                out.push(paint::line(paint::arc(x, from_y, 2.5, from=0.0, sweep=arc_parts::tau), width=5.0, color=ink))
+                if draw_p > 0.001 {
+                  let drop_e = tl_cubic_bezier(0.15, 1.0, 0.70, 1.0, draw_p)
+                  let drop_y = from_y + (ty - from_y) * drop_e
+                  let dir = if ty > fy { 4.0 } else { -4.0 }
+                  let past_corner = if ty > fy { drop_y >= ty - 4.0 } else { drop_y <= ty + 4.0 }
+                  if !past_corner {
+                    out.push(paint::line([(x, from_y), (x, drop_y)], width=1.0, color=ink))
+                  } else {
+                    let end_x = if draw_p >= 0.999 { arc_parts::dmax(x + 4.0, draw_ex) } else { x + 4.0 }
+                    out.push(paint::line([(x, from_y), (x, ty - dir), (x + 4.0, ty), (end_x, ty)], width=1.0, color=ink))
+                  }
+                }
               }
               out
             }))
           })
           // The rows of spans.
           let _ = area.box(fn(lanes : view::View) -> Unit {
-            let _ = lanes.over(view::Live::Is(true)).padding(view::Live::Is((0.0, 6.0, 0.0, 0.0)))
+            let _ = lanes.over(view::Live::Is(true)).padding(view::Live::Is((0.0, 7.0, 0.0, 0.0)))
             let _ = lanes.on_key(fn(k : view::Key) -> Bool {
               if !signals::untracked(fn() -> Bool { arc_parts::focus_in(lanes) }) {
                 return false
@@ -416,7 +658,7 @@ pub fn agent_timeline_node(
                 let visible = fn() -> Bool { t() > s.get().start }
                 let _ = cell.over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
                   (Some(x_of(s.get().start) + 0.75), Some((row_h - arc_parts::hit_least) * 0.5), None, None)
-                }))
+                })).hides(view::Live::By(fn() -> Bool { !visible() }))
                 let _ = headless::toggle(cell, headless::ToggleKind::Button, fn() -> String {
                   let sp = s.get()
                   a.get().name + ", " + kind_word(sp.kind) + (if sp.tool == "" { "" } else { ", " + sp.tool }) + (if sp.failed { ", failed" } else { "" }) + ": " + sp.label + ", " + fixed(sp.start, 1) + "s to " + fixed(
@@ -427,7 +669,6 @@ pub fn agent_timeline_node(
                   pinned.set(if on { sid } else { "" })
                   on_span_select(if on { Some(signals::untracked(fn() -> ArcTimelineSpan { s.get() })) } else { None })
                 }, fn(b : view::View, tg : headless::Toggle) -> Unit {
-                  span_nodes.push((sid, b))
                   let wide = fn() -> Double { arc_parts::dmax(x_of(end_of()) - x_of(s.get().start) - 1.5, 0.0) }
                   let _ = b
                   .height(view::Live::Is(Some(arc_parts::hit_least)))
@@ -435,15 +676,23 @@ pub fn agent_timeline_node(
                   .lines_up(view::Live::Is(Some(view::Along::Start)))
                   .lies_along(view::Live::Is(view::Lies::Middle))
                   .points(view::Live::Is(true))
-                  .hides(view::Live::By(fn() -> Bool { !visible() }))
                   let _ = b.box(fn(bar : view::View) -> Unit {
+                    span_nodes.push((sid, bar))
                     let ink = fn() -> Int64 { agent_ink(pal(bar), a.get(), index()) }
                     let _ = bar
                     .height(view::Live::Is(Some(bar_h)))
                     .width(view::Live::By(fn() -> Option[Double] { Some(wide()) }))
                     .radius(view::Live::By(fn() -> Double { if active() { 1.5 } else { 5.0 } }))
                     .clips(view::Live::Is(true))
-                    .alpha(view::Live::By(fn() -> Double { if pinned.get() != "" && pinned.get() != sid { 0.28 } else { 1.0 } }))
+                    .alpha(view::Live::By(fn() -> Double {
+                      if !visible() {
+                        0.0
+                      } else if pinned.get() != "" && pinned.get() != sid {
+                        0.28
+                      } else {
+                        1.0
+                      }
+                    }))
                     .ground(view::Live::By(fn() -> Int64 {
                       let p = pal(bar)
                       let sp = s.get()
@@ -452,8 +701,8 @@ pub fn agent_timeline_node(
                       } else {
                         match sp.kind {
                           Tool => if b.pointed() { arc_tokens::mix(ink(), 0.86, p.foreground) } else { ink() }
-                          Thinking => arc_tokens::mix(ink(), if b.pointed() { 0.38 } else { 0.28 }, p.surface)
-                          Waiting => arc_tokens::mix(ink(), 0.05, p.surface)
+                          Thinking => arc_tokens::faded(ink(), if b.pointed() { 0.36 } else if active() { 0.282 } else { 0.27 })
+                          Waiting => arc_tokens::mix(ink(), 0.08, p.surface)
                         }
                       }
                     }))
@@ -471,17 +720,15 @@ pub fn agent_timeline_node(
                     .lines(view::Live::By(fn() -> Array[paint::Line] {
                       let sp = s.get()
                       let out : Array[paint::Line] = []
-                      if sp.kind == Waiting && !sp.failed {
-                        let c = fade(ink(), 0.3)
-                        let mut x = -bar_h
-                        while x < wide() {
-                          out.push(paint::line([(x, bar_h), (x + bar_h, 0.0)], width=1.0, color=c))
-                          x = x + 5.0
+                      if wide() > 2.0 && sp.kind == Waiting && !sp.failed {
+                        let c = fade(ink(), 0.20)
+                        for ln in tl_hatch_lines(wide(), bar_h, 1.0, 8.0, c) {
+                          out.push(ln)
                         }
                       }
                       if active() {
                         let c = if sp.kind == Tool { arc_tokens::mix(ink(), 0.7, pal(bar).foreground) } else { ink() }
-                        out.push(paint::line([(wide() - 1.0, 0.0), (wide() - 1.0, bar_h)], width=2.0, color=c))
+                        out.push(paint::line([(wide() - 1.25, 0.0), (wide() - 1.25, bar_h)], width=2.5, color=c))
                       }
                       if sp.failed && wide() > 14.0 {
                         let c = pal(bar).danger
@@ -507,10 +754,110 @@ pub fn agent_timeline_node(
             .ground(view::Live::By(fn() -> Int64 { fade(pal(ph).foreground, 0.5) }))
             .points(view::Live::Is(false))
           })
+          // Handoff port surface halos (filled discs, separate from dot lines) and port dots,
+          // drawn above lanes and playhead so they never clip.
+          let _ = area.box(fn(halos : view::View) -> Unit {
+            let _ = halos.over(view::Live::Is(true)).points(view::Live::Is(false)).alpha(view::Live::By(fn() -> Double {
+              if pinned.get() != "" { 0.28 } else { 1.0 }
+            })).shapes(view::Live::By(fn() -> Array[paint::Shape] {
+              let p = pal(halos)
+              let ags = agents()
+              let row_of = fn(id : String) -> Int {
+                for i, a in ags {
+                  if a.id == id {
+                    return i
+                  }
+                }
+                -1
+              }
+              let out : Array[paint::Shape] = []
+              for h in handoffs() {
+                let fi = row_of(h.from)
+                let ti = row_of(h.to)
+                if fi < 0 || ti < 0 || h.at > t() {
+                  continue
+                }
+                let key = tl_handoff_key(h)
+                let port_p = if reduced_of(halos) {
+                  1.0
+                } else {
+                  match find_way(key) {
+                    Some((_, pw)) => arc_parts::clamp01(pw.shown(halos))
+                    None => if !playing.get() { 1.0 } else { 0.0 }
+                  }
+                }
+                if port_p <= 0.001 {
+                  continue
+                }
+                let fy = 7.0 + fi.to_double() * row_h + row_h * 0.5
+                let ty = 7.0 + ti.to_double() * row_h + row_h * 0.5
+                let x = x_of(tl_handoff_x_time(spans(), h, fi < ti || fi == 0))
+                let from_y = fy + (if ty > fy { bar_h * 0.5 } else { -bar_h * 0.5 })
+                let port_e = tl_cubic_bezier(0.16, 1.0, 0.3, 1.0, port_p)
+                let port_scale = 0.4 + 0.6 * port_e
+                let hr = 4.5 * port_scale
+                let pts : Array[Double] = []
+                for pxy in [(1.0, 0.0), (0.866025, 0.5), (0.5, 0.866025), (0.0, 1.0), (-0.5, 0.866025), (-0.866025, 0.5), (-1.0, 0.0), (-0.866025, -0.5), (-0.5, -0.866025), (0.0, -1.0), (0.5, -0.866025), (0.866025, -0.5)] {
+                  pts.push(x + hr * pxy.0)
+                  pts.push(from_y + hr * pxy.1)
+                }
+                out.push(paint::shape_of([(pts, true)], fill=p.surface))
+              }
+              out
+            }))
+          })
+          let _ = area.box(fn(ports : view::View) -> Unit {
+            let _ = ports.over(view::Live::Is(true)).points(view::Live::Is(false)).alpha(view::Live::By(fn() -> Double {
+              if pinned.get() != "" { 0.28 } else { 1.0 }
+            })).lines(view::Live::By(fn() -> Array[paint::Line] {
+              let p = pal(ports)
+              let ags = agents()
+              let row_of = fn(id : String) -> Int {
+                for i, a in ags {
+                  if a.id == id {
+                    return i
+                  }
+                }
+                -1
+              }
+              let out : Array[paint::Line] = []
+              for h in handoffs() {
+                let fi = row_of(h.from)
+                let ti = row_of(h.to)
+                if fi < 0 || ti < 0 || h.at > t() {
+                  continue
+                }
+                let key = tl_handoff_key(h)
+                let port_p = if reduced_of(ports) {
+                  1.0
+                } else {
+                  match find_way(key) {
+                    Some((_, pw)) => arc_parts::clamp01(pw.shown(ports))
+                    None => if !playing.get() { 1.0 } else { 0.0 }
+                  }
+                }
+                if port_p <= 0.001 {
+                  continue
+                }
+                let dispatch = fi < ti || fi == 0
+                let c_row = if dispatch { ti } else { fi }
+                let ink = agent_ink(p, ags[c_row], c_row)
+                let fy = 7.0 + fi.to_double() * row_h + row_h * 0.5
+                let ty = 7.0 + ti.to_double() * row_h + row_h * 0.5
+                let x = x_of(tl_handoff_x_time(spans(), h, dispatch))
+                let from_y = fy + (if ty > fy { bar_h * 0.5 } else { -bar_h * 0.5 })
+                let port_e = tl_cubic_bezier(0.16, 1.0, 0.3, 1.0, port_p)
+                let port_scale = 0.4 + 0.6 * port_e
+                let port_ink = arc_tokens::faded(ink, port_e)
+                out.push(paint::line(paint::arc(x, from_y, 1.75 * port_scale, from=0.0, sweep=arc_parts::tau), width=3.5 * port_scale, color=port_ink))
+              }
+              out
+            }))
+          })
         })
         // The time axis: a scrubber over the second marks.
         let _ = plot.box(fn(axis : view::View) -> Unit {
-          let _ = axis.height(view::Live::Is(Some(28.0))).width(view::Live::By(fn() -> Option[Double] { Some(w()) })).margin(view::Live::Is((0.0, 0.0, 0.0, 0.0)))
+          let _ = axis.height(view::Live::Is(Some(22.0))).width(view::Live::By(fn() -> Option[Double] { Some(w()) })).margin(view::Live::Is((0.0, 0.0, 0.0, 0.0)))
           let _ = axis.box(fn(marks : view::View) -> Unit {
             let _ = marks.over(view::Live::Is(true)).points(view::Live::Is(false))
             marks.each(fn() -> Array[Int] {
@@ -525,16 +872,16 @@ pub fn agent_timeline_node(
               let label = fn() -> String { s.get().to_string() + "s" }
               let _ = m.over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
                 let lw = arc_parts::text_w(label(), xs, weight=400)
-                (Some(arc_parts::clampd(x_of(s.get().to_double()) - lw * 0.5, -lw * 0.5, w() - lw)), Some(14.0), None, None)
+                (Some(arc_parts::clampd(x_of(s.get().to_double()) - lw * 0.5, -lw * 0.5, w() - lw)), Some(6.0), None, None)
               }))
               let _ = words(m, label, xs, fn() -> Int64 { pal(m).text_muted }, tabular=true)
             })
           })
           let _ = headless::slider(axis, fn() -> String { "Time" }, t, min=0.0, max=signals::untracked(duration), step=0.5, seek, fn(sv : view::View, sl : headless::Slider) -> Unit {
-            let _ = sv.fill().height(view::Live::Is(Some(28.0)))
+            let _ = sv.fill().height(view::Live::Is(Some(36.0))).margin(view::Live::Is((0.0, -4.0, 0.0, -10.0)))
             sv.show(fn() -> Bool { true }, fn(thumb : view::View) -> Unit {
               let _ = thumb
-              .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) { (Some(x_of(t()) - 4.5), Some(2.0), None, None) }))
+              .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) { (Some(x_of(t()) - 4.5), Some(-0.5), None, None) }))
               .size(9.0, 9.0)
               .radius(view::Live::Is(4.5))
               .ground(view::Live::By(fn() -> Int64 { pal(thumb).foreground }))
@@ -564,46 +911,101 @@ pub fn agent_timeline_node(
           }
           None
         }
-        let shown = arc_parts::fades_in(card, ms=150.0)
-        let a = arc_parts::float_surface(card, shown, fn() -> Double { arc_tokens::tokens(card).scale.radius_control })
-        let _ = card.float_beside(anchor, side=view::Side::Bottom, along=view::Along::Start, offset=6.0, padding=8.0)
-        let _ = card.width(view::Live::Is(Some(280.0))).padding(view::Live::Is((14.0, 12.0, 14.0, 12.0))).gap(view::Live::Is(3.0)).alpha(view::Live::By(a)).points(view::Live::Is(false))
-        let _ = words(card, fn() -> String {
-          match sp() {
-            Some(s) => {
-              let mut who = ""
-              for ag in agents() {
-                if ag.id == s.agent_id {
-                  who = ag.name
+        let shown = arc_parts::fades_in(card, ms=120.0)
+        let _ = card.float_beside(anchor, side=view::Side::Bottom, along=view::Along::Start, offset=10.0, padding=8.0).points(view::Live::Is(false))
+        let _ = card.box(fn(panel : view::View) -> Unit {
+          let a = arc_parts::float_surface(panel, shown, fn() -> Double { arc_tokens::tokens(panel).scale.radius_control })
+          let _ = panel.width(view::Live::Is(Some(280.0))).padding(view::Live::Is((14.0, 12.0, 14.0, 15.0))).gap(view::Live::Is(3.5)).offset(view::Live::Is((-12.0, 0.0))).alpha(view::Live::By(a)).points(view::Live::Is(false))
+          let _ = mid_row(panel, 6.0, fn(ph : view::View) -> Unit {
+            let _ = ph.box(fn(pd : view::View) -> Unit {
+              let _ = pd.size(7.0, 7.0).radius(view::Live::Is(3.5)).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() -> Int64 {
+                match sp() {
+                  Some(s) => {
+                    for i, ag in agents() {
+                      if ag.id == s.agent_id {
+                        return agent_ink(pal(pd), ag, i)
+                      }
+                    }
+                    pal(pd).foreground
+                  }
+                  None => pal(pd).foreground
                 }
+              }))
+            })
+            let _ = words(ph, fn() -> String {
+              match sp() {
+                Some(s) => {
+                  for ag in agents() {
+                    if ag.id == s.agent_id {
+                      return ag.name
+                    }
+                  }
+                  ""
+                }
+                None => ""
               }
-              who + " · " + kind_word(s.kind) + (if s.tool == "" { "" } else { " · " + s.tool })
+            }, xs, fn() -> Int64 { pal(ph).foreground }, weight=500)
+            let _ = words(ph, fn() -> String {
+              match sp() {
+                Some(s) => {
+                  for ag in agents() {
+                    if ag.id == s.agent_id {
+                      return ag.model
+                    }
+                  }
+                  ""
+                }
+                None => ""
+              }
+            }, xs, fn() -> Int64 { pal(ph).text_muted })
+          })
+          let _ = words(panel, fn() -> String {
+            match sp() {
+              Some(s) => s.label
+              None => ""
             }
-            None => ""
-          }
-        }, xs, fn() -> Int64 { pal(card).foreground }, weight=500)
-        let _ = words(card, fn() -> String {
-          match sp() {
-            Some(s) => s.label
-            None => ""
-          }
-        }, sm, fn() -> Int64 { pal(card).foreground }, wrap=true)
-        let _ = words(card, fn() -> String {
-          match sp() {
-            Some(s) =>
-            (if s.failed { "Failed · " } else if s.retry { "Retry · " } else { "" }) + fixed(s.start, 1) + "s – " + fixed(if s.end < 0.0 { t() } else { s.end }, 1) + "s" + (if s.tokens > 0.0 { " · " + grouped(s.tokens.round().to_int64()) + " tokens" } else { "" })
-            None => ""
-          }
-        }, xs, fn() -> Int64 { pal(card).text_secondary }, wrap=true)
+          }, sm, fn() -> Int64 { pal(panel).foreground }, wrap=true)
+          let _ = words(panel, fn() -> String {
+            match sp() {
+              Some(s) => {
+                let running = s.end < 0.0 || t() < s.end - 0.12
+                let dur = fixed(arc_parts::dmax((if running { t() } else { s.end }) - s.start, 0.0), 1) + (if running { "s so far" } else { "s" })
+                (if s.failed { "Failed · " } else if s.retry { "Retry · " } else { "" }) + kind_word(s.kind) + (if s.tool == "" { "" } else { " · " + s.tool }) + " · " + dur + (if s.tokens > 0.0 { " · " + grouped(s.tokens.round().to_int64()) + " tokens" } else { "" })
+              }
+              None => ""
+            }
+          }, xs, fn() -> Int64 { pal(panel).text_secondary }, wrap=true)
+        })
       })
     })
     // Footer: play / pause, restart, the speed; the legend.
     let _ = root.box(fn(foot : view::View) -> Unit {
-      let _ = foot.gap(view::Live::Is(12.0)).margin(view::Live::Is((0.0, 10.0, 0.0, 0.0)))
+      let _ = foot.gap(view::Live::Is(11.5)).margin(view::Live::Is((0.0, 11.0, 0.0, 0.0)))
       let _ = mid_row(foot, 6.0, fn(ctl : view::View) -> Unit {
-        let _ = chip_button(ctl, fn() -> String { if playing.get() { "Pause" } else { "Play" } }, fn() -> Unit {
+        let _ = headless::button(ctl, fn() -> String { if playing.get() { "Pause" } else { "Play" } }, fn(_v : view::View) -> Unit {
           if signals::untracked(fn() -> Bool { playing.get() }) { pause() } else { play() }
-        }, kind=Outline, icon_only=true, corner=12.0, icon_by=fn() -> String { if playing.get() { "pause" } else { "play" } })
+        }, fn(bv : view::View, bt : headless::Button) -> Unit {
+          let _ = bv.size(arc_parts::hit_least, arc_parts::hit_least).margin(view::Live::Is((-2.0, -2.0, -2.0, -2.0))).center().shrink(view::Live::Is(0.0))
+          let _ = bv.box(fn(pill : view::View) -> Unit {
+            let _ = pill
+            .size(32.0, 32.0)
+            .center()
+            .shrink(view::Live::Is(0.0))
+            .radius(view::Live::Is(10.0))
+            .ground(view::Live::By(fn() -> Int64 { if bt.pressed() || bt.hovered() { pal(pill).surface_muted } else { pal(pill).surface } }))
+            .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(pill).border) }))
+            pill.switch_by(fn() -> Bool { playing.get() }, fn(ic : view::View, is_pl : Bool) -> Unit {
+              if is_pl {
+                let _ = glyph(ic, "pause", 16.0, fn() -> Int64 { pal(ic).foreground })
+              } else {
+                let _ = ic.size(16.0, 16.0).shapes(view::Live::By(fn() -> Array[paint::Shape] {
+                  [paint::shape_of([([3.0, 1.0, 14.5, 8.0, 3.0, 15.0], true)], fill=pal(ic).foreground)]
+                }))
+              }
+            })
+            arc_parts::focus_outline(pill, fn() -> Bool { bt.focus_shown() }, fn() -> Double { 12.0 })
+          })
+        })
         let _ = icon_button(ctl, fn() -> String { "rotate-ccw" }, fn() -> String { "Restart" }, fn() -> Unit {
           seek(0.0)
           play()
@@ -612,7 +1014,7 @@ pub fn agent_timeline_node(
           let _ = ctl.box(fn(seg : view::View) -> Unit {
             let _ = seg
             .row(view::Live::Is(true))
-            .padding(view::Live::Is((3.0, 3.0, 3.0, 3.0)))
+            .padding(view::Live::Is((3.0, 4.0, 3.0, 4.0)))
             .gap(view::Live::Is(2.0))
             .radius(view::Live::Is(14.0))
             .ground(view::Live::By(fn() -> Int64 { pal(seg).surface_muted }))
@@ -625,16 +1027,19 @@ pub fn agent_timeline_node(
                 tg : headless::Toggle,
               ) -> Unit {
                 let on = fn() -> Bool { speed.get() == sp }
-                let _ = v
-                .min_width(view::Live::Is(Some(arc_parts::hit_least)))
-                .height(view::Live::Is(Some(30.0)))
-                .padding(view::Live::Is((12.0, 0.0, 12.0, 0.0)))
-                .center()
-                .radius(view::Live::Is(11.0))
-                .ground(view::Live::By(fn() -> Int64 { if on() { pal(v).surface } else { 0L } }))
-                .edge(view::Live::By(fn() -> (Double, Int64) { if on() { (1.0, pal(v).border) } else { (0.0, 0L) } }))
-                let _ = words(v, fn() -> String { label }, sm, fn() -> Int64 { if on() { pal(v).foreground } else { pal(v).text_muted } }, tabular=true)
-                arc_parts::focus_outline(v, fn() -> Bool { tg.focus_shown() }, fn() -> Double { 11.0 }, inset=true)
+                let _ = v.min_width(view::Live::Is(Some(arc_parts::hit_least))).height(view::Live::Is(Some(arc_parts::hit_least))).margin(view::Live::Is((0.0, -2.0, 0.0, -2.0))).center()
+                let _ = v.box(fn(pill : view::View) -> Unit {
+                  let _ = pill
+                  .min_width(view::Live::Is(Some(arc_parts::hit_least)))
+                  .height(view::Live::Is(Some(32.0)))
+                  .padding(view::Live::Is((12.0, 0.0, 12.0, 0.0)))
+                  .center()
+                  .radius(view::Live::Is(11.0))
+                  .ground(view::Live::By(fn() -> Int64 { if on() { pal(pill).surface } else { 0L } }))
+                  .edge(view::Live::By(fn() -> (Double, Int64) { if on() { (1.0, pal(pill).border) } else { (0.0, 0L) } }))
+                  let _ = words(pill, fn() -> String { label }, sm, fn() -> Int64 { if on() { pal(pill).foreground } else { pal(pill).text_muted } }, tabular=true)
+                  arc_parts::focus_outline(pill, fn() -> Bool { tg.focus_shown() }, fn() -> Double { 11.0 }, inset=true)
+                })
               })
             }
           })
@@ -667,13 +1072,7 @@ pub fn agent_timeline_node(
               if kind != Waiting {
                 return []
               }
-              let out : Array[paint::Line] = []
-              let mut x = -8.0
-              while x < 14.0 {
-                out.push(paint::line([(x, 8.0), (x + 8.0, 0.0)], width=1.0, color=fade(c(), 0.4)))
-                x = x + 4.0
-              }
-              out
+              tl_hatch_lines(14.0, 8.0, 0.0, 4.0, fade(c(), 0.4))
             }))
           })
         }
