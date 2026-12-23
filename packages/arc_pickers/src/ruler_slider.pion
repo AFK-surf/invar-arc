@@ -17,6 +17,24 @@ import "ui"
 import "view"
 
 let ruler_h : Double = 72.0
+let readout_glyph_bias_y : Double = -1.5
+let readout_unit_margin_bottom : Double = 1.5
+
+/// Index of the ones digit (last ASCII digit of the leading number, before any decimal point or unit suffix) in `s`, or -1.
+pub fn ones_digit_index(s : String) -> Int {
+  let mut started = false
+  let mut last_digit = -1
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 48 && c <= 57 {
+      started = true
+      last_digit = i
+    } else if started {
+      break
+    }
+  }
+  last_digit
+}
 
 /// A ruler slider in `parent` called `label`: `value` (controlled) or its own from `default_value`.
 pub fn ruler_slider_node(
@@ -46,18 +64,27 @@ pub fn ruler_slider_node(
   let held = signals::signal(false)
   // The last value the tape itself wrote (a tick passing the needle), not taken as one from outside.
   let from_tape = ui::ref_new(signals::untracked(cur))
+  // While gliding to an external value (owner set or key), ignore stale pre-glide ticks under the needle.
+  let from_external = ui::ref_new(false)
+  let external_target = ui::ref_new(signals::untracked(cur))
   let px_per = spacing / step
   parent.box(loc=loc, fn(root : view::View) -> Unit {
     let reduced = fn() -> Bool { arc_tokens::tokens(root).motion.reduced }
     let shown = fn() -> Double { pos.shown(root) }
-    let glide = fn(to : Double) -> Unit {
+    let glide_with = fn(to : Double, spec : motion::Spec, velocity : Option[Double]) -> Unit {
       let target = snap_to(to, min, max, step)
       if arc_parts::tokens_now(root).motion.reduced {
         pos.put(target)
         set_value(target)
       } else {
-        pos.go(root, target, arc_parts::tokens_now(root).motion.responsive)
+        match velocity {
+          Some(v) => pos.go(root, target, spec, velocity=v)
+          None => pos.go(root, target, spec)
+        }
       }
+    }
+    let glide = fn(to : Double) -> Unit {
+      glide_with(to, arc_parts::tokens_now(root).motion.responsive, None)
     }
     let _ = root
     .center()
@@ -69,6 +96,12 @@ pub fn ruler_slider_node(
     root.reacts(
       fn() -> Double { snap_to(shown(), min, max, step) },
       fn(v : Double) -> Unit {
+        if from_external.v {
+          if v == external_target.v {
+            from_external.v = false
+          }
+          return
+        }
         if v != signals::untracked(cur) {
           from_tape.v = v
           set_raw(v)
@@ -90,6 +123,12 @@ pub fn ruler_slider_node(
       cur,
       fn(v : Double) -> Unit {
         if v != from_tape.v && !held.untracked() && (pos.target() - v).abs() >= step * 0.5 {
+          let target = snap_to(v, min, max, step)
+          from_tape.v = target
+          if !arc_parts::tokens_now(root).motion.reduced {
+            from_external.v = true
+            external_target.v = target
+          }
           glide(v)
         }
       },
@@ -108,18 +147,135 @@ pub fn ruler_slider_node(
       .gap(view::Live::Is(6.0))
       .margin(view::Live::Is((0.0, 0.0, 0.0, 12.0)))
       .says(view::Live::Is(None))
+      let last_val = ui::ref_new(signals::untracked(cur))
+      let roll_up = ui::ref_new(true)
+      r.reacts(cur, fn(v : Double) -> Unit {
+        roll_up.v = v >= last_val.v
+        last_val.v = v
+      }, at_start=false)
+      let lh = s.text_2xl * 1.1
+      let look = view::WordsLook::of(s.text_2xl, weight=500, line=lh, wrap=false, tabular=Some(true))
+      let cols_of = fn(t : String) -> Array[(String, String)] {
+        let out : Array[(String, String)] = []
+        let n = t.length()
+        for i in 0..<n {
+          out.push((i.to_string(), t.view(i, i + 1).to_string()))
+        }
+        out
+      }
       let _ = r.box(fn(n : view::View) -> Unit {
-        let came = arc_parts::arrives(n, fn() -> String { format(cur()) }, ms=150.0)
-        let _ = n
-        .words(view::Live::By(fn() -> String { format(cur()) }), look=view::WordsLook::of(s.text_2xl, weight=500, line=s.text_2xl * 1.1, wrap=false))
-        .words_tabular(view::Live::Is(Some(true)))
-        .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(n).palette.foreground }))
-        .alpha(view::Live::By(fn() -> Double { 0.4 + 0.6 * came() }))
+        let _ = n.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).says(view::Live::Is(None))
+        n.each(fn() -> Array[(String, String)] { cols_of(format(cur())) }, fn(c : (String, String)) -> String { c.0 }, fn(cell : view::View, sig : signals::Signal[(String, String)]) -> Unit {
+          let ch = fn() -> String { sig.get().1 }
+          let col_key = sig.untracked().0
+          let is_ones = fn() -> Bool {
+            let s = signals::untracked(fn() -> String { format(cur()) })
+            let idx = ones_digit_index(s)
+            idx >= 0 && col_key == idx.to_string()
+          }
+          let _ = cell
+          .width(view::Live::By(fn() -> Option[Double] {
+            let c = ch()
+            let probe = if c.length() == 1 && c.code_unit_at(0) >= 48 && c.code_unit_at(0) <= 57 { "0" } else { c }
+            Some(ui::measure_text_width(probe, s.text_2xl, weight=500))
+          }))
+          .height(view::Live::Is(Some(lh)))
+          .shrink(view::Live::Is(0.0))
+          .clips(view::Live::Is(true))
+          // Discrete single-clock dual-glyph roll triggered on integer digit changes (200ms Ease::Out on ones).
+          let prev_ch = signals::signal("")
+          let cur_ch = signals::signal(signals::untracked(ch))
+          let col_dir = signals::signal(1.0)
+          let start_phase = signals::signal(0.0)
+          let way = motion::NodeWay::new(1.0)
+          let travel = lh * 0.92
+          cell.reacts(
+            ch,
+            fn(now : String) -> Unit {
+              let old = cur_ch.untracked()
+              if now != old {
+                let s = arc_parts::clamp01(way.value_at(cell.cause_at()))
+                let was_rolling = s > 0.01 && s < 0.99
+                let dir = if roll_up.v { 1.0 } else { -1.0 }
+                let old_dir = col_dir.untracked()
+                let prev_y_now = if was_rolling && dir != old_dir {
+                  arc_parts::clampd((start_phase.untracked() + old_dir * travel) * (1.0 - s), -travel * 0.45, travel * 0.45)
+                } else {
+                  0.0
+                }
+                prev_ch.set(old)
+                cur_ch.set(now)
+                start_phase.set(prev_y_now)
+                col_dir.set(dir)
+                if arc_parts::tokens_now(cell).motion.reduced {
+                  start_phase.set(0.0)
+                  way.put(1.0)
+                } else {
+                  way.put(0.0)
+                  let dur = if is_ones() { 200.0 } else { 140.0 }
+                  way.go(cell, 1.0, motion::tween(dur, ease=ui::Ease::Out))
+                }
+              }
+            },
+            at_start=false,
+          )
+          let k = fn() -> Double { arc_parts::clamp01(way.shown(cell)) }
+          let new_offset_y = fn() -> Double {
+            (start_phase.get() + col_dir.get() * travel) * (1.0 - k())
+          }
+          let _ = cell.box(fn(old_g : view::View) -> Unit {
+            let _ = old_g
+            .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+            .center()
+            .words(view::Live::By(fn() -> String { prev_ch.get() }), look=look)
+            .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(old_g).palette.foreground }))
+            .alpha(view::Live::By(fn() -> Double {
+              let t = k()
+              if t >= 0.999 || prev_ch.get() == "" || prev_ch.get() == cur_ch.get() {
+                0.0
+              } else if arc_tokens::tokens(old_g).motion.reduced {
+                1.0 - t
+              } else {
+                arc_parts::clamp01(1.15 - t * 0.85)
+              }
+            }))
+            .offset(view::Live::By(fn() -> (Double, Double) {
+              if arc_tokens::tokens(old_g).motion.reduced {
+                (0.0, readout_glyph_bias_y)
+              } else {
+                (0.0, readout_glyph_bias_y + new_offset_y() - col_dir.get() * travel)
+              }
+            }))
+          })
+          let _ = cell.box(fn(new_g : view::View) -> Unit {
+            let _ = new_g
+            .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+            .center()
+            .words(view::Live::By(fn() -> String { cur_ch.get() }), look=look)
+            .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(new_g).palette.foreground }))
+            .alpha(view::Live::By(fn() -> Double {
+              let t = k()
+              if arc_tokens::tokens(new_g).motion.reduced {
+                t
+              } else {
+                arc_parts::clamp01(0.35 + 0.65 * t)
+              }
+            }))
+            .offset(view::Live::By(fn() -> (Double, Double) {
+              if arc_tokens::tokens(new_g).motion.reduced {
+                (0.0, readout_glyph_bias_y)
+              } else {
+                (0.0, readout_glyph_bias_y + new_offset_y())
+              }
+            }))
+          })
+        })
       })
       if unit != "" {
         let _ = r.box(fn(u : view::View) -> Unit {
           let _ = u
-          .words(view::Live::Is(unit), look=view::WordsLook::of(s.text_base, line=s.text_2xl * 1.1, wrap=false))
+          .margin(view::Live::Is((0.0, 0.0, 0.0, readout_unit_margin_bottom)))
+          .words(view::Live::Is(unit), look=view::WordsLook::of(s.text_base, line=s.text_base * 1.1, wrap=false))
           .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(u).palette.text_secondary }))
         })
       }
@@ -148,11 +304,17 @@ pub fn ruler_slider_node(
         .height(view::Live::Is(Some(ruler_h)))
         .radius(view::Live::By(r))
         .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(vp).palette.surface }))
-        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(vp).palette.border) }))
+        .edge(
+          view::Live::By(fn() -> (Double, Int64) {
+            let p = arc_tokens::tokens(vp).palette
+            (1.0, if held.get() || vp.focused() { p.border_strong } else { p.border })
+          }),
+        )
         .on_wheel(fn(wh : view::Wheel) -> Unit {
           if disabled() || wh.dx == 0.0 {
             return
           }
+          from_external.v = false
           pos.put(arc_parts::clampd(shown() + wh.dx / px_per, min, max))
           glide(shown())
         })
@@ -235,13 +397,14 @@ pub fn ruler_slider_node(
             .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(nd).palette.accent }))
           })
         })
-        arc_parts::focus_outline(vp, fn() -> Bool { sl.focus_shown() }, r)
+        arc_parts::focus_outline(vp, fn() -> Bool { held.get() || vp.focused() || sl.focus_shown() }, r)
       },
       disabled=disabled,
       value_text=fn(v : Double) -> String { if unit == "" { format(v) } else { format(v) + " " + unit } },
       drag=fn(d : view::Drag) -> Unit {
         match d.kind {
           .Down => {
+            from_external.v = false
             held.set(true)
             pos.put(shown())
             start_x.v = d.x
@@ -264,8 +427,11 @@ pub fn ruler_slider_node(
             } else if reduced() {
               glide(shown())
             } else {
-              // A flick coasts (projected as a scroll decelerates) and lands on a tick.
-              glide(shown() - d.vx() * 220.0 / px_per)
+              // A flick coasts with exact tau=260ms exponential decay (b = v + w*(from - target) = 0 at w=1000/260 rad/s).
+              let from = shown()
+              let target = snap_to(from - d.vx() * 450.0 / px_per, min, max, step)
+              let w = 1000.0 / 260.0
+              glide_with(target, motion::spring(ratio=1.0, stiffness=w * w, threshold=0.5 / px_per), Some((target - from) * w))
             }
           }
           _ => {
