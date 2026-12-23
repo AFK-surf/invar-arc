@@ -157,10 +157,10 @@ let ts_keywords : Array[String] = [
 /// One line of code tinted: keywords, strings, numbers and called names apart (a small TypeScript-ish reading).
 pub fn code_runs(line : String, p : arc_tokens::ArcPalette, base : Int64) -> Array[text::Run] {
   let out : Array[text::Run] = []
-  let kw = arc_tokens::mix(p.tone_violet, 0.85, p.foreground)
-  let str = arc_tokens::mix(p.tone_amber, 0.75, p.foreground)
-  let num = arc_tokens::mix(p.tone_sky, 0.8, p.foreground)
-  let call = arc_tokens::mix(p.tone_sky, 0.8, p.foreground)
+  let kw = p.tone_violet
+  let str = p.tone_amber
+  let num = p.tone_sky
+  let call = p.tone_sky
   let n = line.length()
   let mut i = 0
   let mut plain = 0
@@ -218,6 +218,115 @@ pub fn code_runs(line : String, p : arc_tokens::ArcPalette, base : Int64) -> Arr
   out
 }
 
+fn hunk_total_lines(hs : Array[ArcHunk]) -> Int {
+  let mut n = 0
+  for h in hs {
+    n = n + h.remove + h.insert.length()
+  }
+  n
+}
+
+fn slice_hunks_by_lines(hs : Array[ArcHunk], limit : Int) -> Array[ArcHunk] {
+  let out : Array[ArcHunk] = []
+  let mut rem = limit
+  for h in hs {
+    if rem <= 0 {
+      break
+    }
+    let take_rm = if h.remove < rem { h.remove } else { rem }
+    rem = rem - take_rm
+    let take_ins = if h.insert.length() < rem { h.insert.length() } else { rem }
+    rem = rem - take_ins
+    let ins : Array[String] = []
+    for i in 0..<take_ins {
+      ins.push(h.insert[i])
+    }
+    out.push(ArcHunk::{ id: h.id, start: h.start, remove: take_rm, insert: ins, summary: h.summary })
+  }
+  out
+}
+
+fn diff_rows_streaming(code : String, shown_h : Array[ArcHunk], full_h : Array[ArcHunk], decided : (String) -> ArcDecision) -> Array[ArcDiffRow] {
+  let rows = diff_rows(code, shown_h, decided, false)
+  let lines = code.split("\n")
+  let out : Array[ArcDiffRow] = []
+  let mut i = 0
+  let mut n = 1
+  let mut h_idx = 0
+  let mut row_idx = 0
+  while h_idx < shown_h.length() && row_idx < rows.length() {
+    let sh = shown_h[h_idx]
+    if sh.start < i {
+      h_idx = h_idx + 1
+      continue
+    }
+    while i < sh.start && i < lines.length() && row_idx < rows.length() {
+      let r = rows[row_idx]
+      out.push(ArcDiffRow::{ kind: r.kind, num: n, line: r.line, hunk: r.hunk })
+      n = n + 1
+      i = i + 1
+      row_idx = row_idx + 1
+    }
+    let mut full_ins = sh.insert.length()
+    for fh in full_h {
+      if fh.id == sh.id {
+        full_ins = fh.insert.length()
+        break
+      }
+    }
+    match decided(sh.id) {
+      Accepted => {
+        for _l in sh.insert {
+          if row_idx < rows.length() {
+            let r = rows[row_idx]
+            out.push(ArcDiffRow::{ kind: r.kind, num: n, line: r.line, hunk: r.hunk })
+            n = n + 1
+            row_idx = row_idx + 1
+          }
+        }
+      }
+      Rejected => {
+        for k in 0..<sh.remove {
+          if i + k < lines.length() && row_idx < rows.length() {
+            let r = rows[row_idx]
+            out.push(ArcDiffRow::{ kind: r.kind, num: n, line: r.line, hunk: r.hunk })
+            n = n + 1
+            row_idx = row_idx + 1
+          }
+        }
+      }
+      Undecided => {
+        for k in 0..<sh.remove {
+          if i + k < lines.length() && row_idx < rows.length() {
+            out.push(rows[row_idx])
+            row_idx = row_idx + 1
+          }
+        }
+        for _l in sh.insert {
+          if row_idx < rows.length() {
+            let r = rows[row_idx]
+            out.push(ArcDiffRow::{ kind: r.kind, num: n, line: r.line, hunk: r.hunk })
+            n = n + 1
+            row_idx = row_idx + 1
+          }
+        }
+        if full_ins > sh.insert.length() {
+          n = n + (full_ins - sh.insert.length())
+        }
+      }
+    }
+    i = i + sh.remove
+    h_idx = h_idx + 1
+  }
+  while row_idx < rows.length() {
+    let r = rows[row_idx]
+    out.push(ArcDiffRow::{ kind: r.kind, num: n, line: r.line, hunk: r.hunk })
+    n = n + 1
+    row_idx = row_idx + 1
+  }
+  out
+}
+
 /// A code suggestion in `parent`.
 pub fn code_suggestion_node(
   parent : view::View,
@@ -236,6 +345,7 @@ pub fn code_suggestion_node(
   on_resolve~ : (String, Array[String], Array[String]) -> Unit = fn(_c : String, _a : Array[String], _r : Array[String]) -> Unit { () },
   on_stop? : () -> Unit,
   on_regenerate? : () -> Unit,
+  on_stream_complete~ : () -> Unit = fn() -> Unit { () },
   shortcuts~ : Bool = true,
   max_code_height~ : Double = 0.0,
   loc~ : String = "",
@@ -304,11 +414,85 @@ pub fn code_suggestion_node(
     }
     ids
   }
+  let stream_lines = signals::signal(0)
   parent.box(loc=loc, fn(root : view::View) -> Unit {
-    // Drafting again forgets earlier decisions.
-    root.reacts(status, fn(st : ArcSuggestStatus) -> Unit {
+    let stream_due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let stream_active : signals::Ref[Bool] = ui::ref_new(false)
+    let stream_finishing : signals::Ref[Bool] = ui::ref_new(false)
+    let stream_completed : signals::Ref[Bool] = ui::ref_new(false)
+    let cancel_stream = fn() -> Unit {
+      (stream_due.v)()
+      stream_due.v = fn() -> Unit { () }
+      stream_active.v = false
+      stream_finishing.v = false
+    }
+    let _ = root.owns(cancel_stream)
+    let step_stream = ui::ref_new(fn() -> Unit { () })
+    step_stream.v = fn() -> Unit {
+      cancel_stream()
+      if signals::untracked(status) != Streaming {
+        return
+      }
+      let hs = signals::untracked(hunks)
+      let total = hunk_total_lines(hs)
+      let cur = stream_lines.untracked()
+      if cur < total {
+        let next = cur + 1
+        stream_lines.set(next)
+        if next < total {
+          // Pause longer (150ms) when crossing a hunk boundary vs 60ms intra-hunk.
+          let mut wait_ms = 60.0
+          let mut acc = 0
+          for h in hs {
+            acc = acc + h.remove + h.insert.length()
+            if acc == next {
+              wait_ms = 150.0
+              break
+            }
+          }
+          stream_active.v = true
+          stream_due.v = after(root, wait_ms, fn() -> Unit {
+            stream_active.v = false
+            (step_stream.v)()
+          })
+        } else if !stream_completed.v {
+          // Let the final line paint in Streaming state before completing once.
+          stream_finishing.v = true
+          stream_active.v = true
+          stream_due.v = after(root, 150.0, fn() -> Unit {
+            stream_active.v = false
+            stream_finishing.v = false
+            if signals::untracked(status) != Streaming || stream_completed.v {
+              return
+            }
+            stream_completed.v = true
+            on_stream_complete()
+          })
+        }
+      }
+    }
+    // Drafting or Streaming again forgets earlier decisions; Streaming reveals hunk lines progressively.
+    let on_status = fn(st : ArcSuggestStatus) -> Unit {
+      cancel_stream()
       if st == Drafting {
         decisions.set([])
+        stream_lines.set(0)
+        stream_completed.v = false
+      } else if st == Streaming {
+        decisions.set([])
+        stream_lines.set(0)
+        stream_completed.v = false
+        (step_stream.v)()
+      }
+    }
+    if signals::untracked(status) == Streaming {
+      on_status(Streaming)
+    }
+    root.reacts(status, on_status, at_start=false)
+    root.reacts(fn() -> Int { hunk_total_lines(hunks()) }, fn(total : Int) -> Unit {
+      if signals::untracked(status) == Streaming && (!stream_active.v || stream_finishing.v) && stream_lines.untracked() < total {
+        stream_completed.v = false
+        (step_stream.v)()
       }
     }, at_start=false)
     let sm = arc_parts::tokens_now(root).scale.text_sm
@@ -317,7 +501,7 @@ pub fn code_suggestion_node(
     let _ = root
     .fills_across(view::Live::Is(true))
     .padding(view::Live::Is((6.0, 6.0, 6.0, 6.0)))
-    .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(root).scale.radius_surface }))
+    .radius(view::Live::Is(20.0))
     .ground(view::Live::By(fn() -> Int64 { pal(root).surface }))
     .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(root).border) }))
     .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Region, label="Suggested edit: " + instruction(), value=if status() == Drafting || status() == Streaming { "busy" } else { "" })) }))
@@ -340,7 +524,7 @@ pub fn code_suggestion_node(
     }
     // Header.
     let _ = root.box(fn(head : view::View) -> Unit {
-      let _ = head.row(view::Live::Is(true)).gap(view::Live::Is(10.0)).padding(view::Live::Is((12.0, 10.0, 12.0, 12.0)))
+      let _ = head.row(view::Live::Is(true)).gap(view::Live::Is(9.0)).padding(view::Live::Is((7.0, 11.0, 12.0, 12.0)))
       let _ = head.box(fn(m : view::View) -> Unit {
         let _ = m.size(16.0, 20.0).center().shrink(view::Live::Is(0.0))
         let _ = glyph(m, model_mark, 18.0, fn() -> Int64 { if mark_ink != 0L { mark_ink } else { pal(m).foreground } }, stroke=2.2)
@@ -361,7 +545,7 @@ pub fn code_suggestion_node(
       .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(panel).border) }))
       // The tab.
       let _ = mid_row(panel, 8.0, fn(tab : view::View) -> Unit {
-        let _ = tab.height(view::Live::Is(Some(38.0))).padding(view::Live::Is((18.0, 0.0, 14.0, 0.0)))
+        let _ = tab.height(view::Live::Is(Some(38.0))).padding(view::Live::Is((7.0, 0.0, 14.0, 0.0)))
         if file_mark != "" {
           let _ = tab.box(fn(fm : view::View) -> Unit {
             let _ = fm.size(14.0, 14.0).center().radius(view::Live::Is(2.0)).ground(view::Live::By(fn() -> Int64 { pal(fm).tone_sky }))
@@ -376,7 +560,15 @@ pub fn code_suggestion_node(
         let counts = fn() -> (Int, Int) {
           let mut a = 0
           let mut r = 0
-          for h in pending() {
+          let st = status()
+          if st == Drafting || st == Errored {
+            return (0, 0)
+          }
+          let hs = if st == Streaming { slice_hunks_by_lines(hunks(), stream_lines.get()) } else { pending() }
+          for h in hs {
+            if st == Streaming && decided(h.id) != Undecided {
+              continue
+            }
             a = a + h.insert.length()
             r = r + h.remove
           }
@@ -393,21 +585,40 @@ pub fn code_suggestion_node(
           let _ = area.max_height(view::Live::Is(Some(max_code_height)))
         }
         area.show(fn() -> Bool { status() == Drafting }, fn(sh : view::View) -> Unit {
-          let _ = sh.padding(view::Live::Is((54.0, 4.0, 0.0, 4.0)))
+          let _ = sh.padding(view::Live::Is((56.0, 4.0, 0.0, 4.0)))
           let _ = arc_text::text_shimmer_node(sh, fn() -> String { "Thinking" }, size=sm, weight=400)
         })
         let rows = fn() -> Array[ArcDiffRow] {
           let st = status()
           if st == Drafting || st == Errored {
             diff_rows(code(), [], fn(_id : String) -> ArcDecision { Undecided }, false)
+          } else if st == Streaming {
+            let all_h = hunks()
+            let shown_h = slice_hunks_by_lines(all_h, stream_lines.get())
+            diff_rows_streaming(code(), shown_h, all_h, decided)
           } else {
             diff_rows(code(), hunks(), decided, st == Reviewing)
           }
         }
         area.each(fn() -> Array[(Int, ArcDiffRow)] {
           let out : Array[(Int, ArcDiffRow)] = []
-          for i, r in rows() {
-            out.push((i, r))
+          let seen : Array[(String, Int)] = []
+          for r in rows() {
+            let base_k = r.kind.to_string() + ":" + r.hunk + ":" + r.line
+            let mut occ = 0
+            let mut found = false
+            for idx, kv in seen {
+              if kv.0 == base_k {
+                occ = kv.1 + 1
+                seen[idx] = (base_k, occ)
+                found = true
+                break
+              }
+            }
+            if !found {
+              seen.push((base_k, 0))
+            }
+            out.push((occ, r))
           }
           out
         }, fn(k : (Int, ArcDiffRow)) -> String { k.1.kind.to_string() + ":" + k.1.hunk + ":" + k.1.line + ":" + k.0.to_string() }, fn(row : view::View, k : signals::Signal[(Int, ArcDiffRow)]) -> Unit {
@@ -416,45 +627,63 @@ pub fn code_suggestion_node(
             // A hunk's summary with Reject and Accept.
             let h = r.hunk
             let _ = mid_row(row, 6.0, fn(a : view::View) -> Unit {
-              let _ = a.min_height(view::Live::Is(Some(40.0))).padding(view::Live::Is((58.0, 2.0, 10.0, 2.0)))
+              let _ = a.height(view::Live::Is(Some(40.0))).padding(view::Live::Is((60.0, 0.0, 8.0, 0.0))).gap(view::Live::Is(12.0))
               let _ = words(a, fn() -> String { r.line }, xs + 1.0, fn() -> Int64 { pal(a).text_secondary }, grow=true, max_lines=1)
-              let _ = chip_button(a, fn() -> String { "Reject" }, fn() -> Unit { decide([h], Rejected) }, kind=Quiet, height=28.0, corner=10.0, small=true)
-              let _ = chip_button(a, fn() -> String { "Accept" }, fn() -> Unit { decide([h], Accepted) }, kind=Solid, height=28.0, corner=10.0, small=true)
+              let rej = chip_button(a, fn() -> String { "Reject" }, fn() -> Unit { decide([h], Rejected) }, kind=Quiet, height=28.0, corner=10.0, small=true)
+              let _ = rej.margin(view::Live::Is((0.0, -8.0, 0.0, -8.0)))
+              let acc = chip_button(a, fn() -> String { "Accept" }, fn() -> Unit { decide([h], Accepted) }, kind=Solid, height=28.0, corner=10.0, small=true)
+              let _ = acc.margin(view::Live::Is((0.0, -8.0, 0.0, -8.0)))
             })
             return
           }
-          let came = arc_parts::fades_in(row, ms=150.0)
+          let came = if r.kind == 0 || r.kind == 2 { fn() -> Double { 1.0 } } else { arc_parts::fades_in(row, ms=150.0) }
           let _ = row
           .row(view::Live::Is(true))
+          .clips(view::Live::Is(true))
           .height(view::Live::Is(Some(20.0)))
           .alpha(view::Live::By(came))
           .ground(view::Live::By(fn() -> Int64 {
             let p = pal(row)
             match r.kind {
-              1 => arc_tokens::mix(p.success, if dark_of(row) { 0.16 } else { 0.1 }, p.surface)
-              2 => arc_tokens::mix(p.danger, if dark_of(row) { 0.16 } else { 0.09 }, p.surface)
+              1 => arc_tokens::mix(p.success, 0.10, p.background)
+              2 => arc_tokens::mix(p.danger, 0.09, p.background)
               _ => 0L
             }
           }))
-          let _ = row.box(fn(nb : view::View) -> Unit {
-            let _ = nb.width(view::Live::Is(Some(40.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::End))).padding(view::Live::Is((0.0, 0.0, 10.0, 0.0)))
-            let _ = words(nb, fn() -> String { if r.num > 0 { r.num.to_string() } else { "" } }, mono, fn() -> Int64 { fade(pal(nb).text_muted, 0.8) }, mono=true, tabular=true, line=20.0)
-          })
-          let _ = row.box(fn(sg : view::View) -> Unit {
-            let _ = sg.width(view::Live::Is(Some(18.0))).shrink(view::Live::Is(0.0))
-            let _ = words(sg, fn() -> String {
+          let _ = row.box(fn(gutter : view::View) -> Unit {
+            let _ = gutter
+            .row(view::Live::Is(true))
+            .width(view::Live::Is(Some(60.0)))
+            .height(view::Live::Is(Some(20.0)))
+            .shrink(view::Live::Is(0.0))
+            .ground(view::Live::By(fn() -> Int64 {
+              let p = pal(gutter)
               match r.kind {
-                1 => "+"
-                2 => "−"
-                _ => ""
+                1 => arc_tokens::mix(p.success, 0.16, p.background)
+                2 => arc_tokens::mix(p.danger, 0.15, p.background)
+                _ => 0L
               }
-            }, mono, fn() -> Int64 { if r.kind == 1 { pal(sg).success } else { pal(sg).danger } }, mono=true, line=20.0)
+            }))
+            let _ = gutter.box(fn(nb : view::View) -> Unit {
+              let _ = nb.width(view::Live::Is(Some(47.5))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::End))).padding(view::Live::Is((0.0, 0.0, 15.5, 0.0))).margin(view::Live::Is((0.0, -1.0, 0.0, 0.0)))
+              let _ = words(nb, fn() -> String { let num = k.get().1.num; if num > 0 { num.to_string() } else { "" } }, mono, fn() -> Int64 { fade(pal(nb).text_muted, 0.8) }, mono=true, tabular=true, line=20.0)
+            })
+            let _ = gutter.box(fn(sg : view::View) -> Unit {
+              let _ = sg.width(view::Live::Is(Some(12.5))).shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, -1.0, 0.0, 0.0)))
+              let _ = words(sg, fn() -> String {
+                match r.kind {
+                  1 => "+"
+                  2 => "−"
+                  _ => ""
+                }
+              }, mono, fn() -> Int64 { if r.kind == 1 { pal(sg).success } else { pal(sg).danger } }, mono=true, line=20.0)
+            })
           })
-          let _ = row.clips(view::Live::Is(true))
           let _ = row.box(fn(c : view::View) -> Unit {
             // (a long line runs on past the panel's edge, cut there as an editor's is, with no ellipsis)
             let _ = c
             .shrink(view::Live::Is(0.0))
+            .margin(view::Live::Is((0.0, -1.0, 0.0, 0.0)))
             .allow_ellipsis(view::Live::Is(false))
             .ellipsis_past(view::Live::Is(false))
             .min_width(view::Live::Is(Some(1600.0)))
@@ -478,8 +707,8 @@ pub fn code_suggestion_node(
       })
     })
     // Footer.
-    let _ = mid_row(root, 6.0, fn(foot : view::View) -> Unit {
-      let _ = foot.min_height(view::Live::Is(Some(42.0))).padding(view::Live::Is((12.0, 6.0, 0.0, 0.0)))
+    let _ = mid_row(root, 12.0, fn(foot : view::View) -> Unit {
+      let _ = foot.min_height(view::Live::Is(Some(48.0))).padding(view::Live::Is((12.0, 6.0, 0.0, 0.0)))
       let n_left = fn() -> Int { pending().length() }
       let _ = mid_row(foot, 8.0, fn(st : view::View) -> Unit {
         let _ = st.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
@@ -497,30 +726,53 @@ pub fn code_suggestion_node(
             }
           }
         })
-        let _ = words(st, fn() -> String { footer_words(status(), n_left(), hunks().length()) }, sm, fn() -> Int64 { pal(st).text_secondary }, grow=true, max_lines=1)
+        st.switch_by(fn() -> Bool { status() == Streaming }, fn(w : view::View, streaming : Bool) -> Unit {
+          let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+          if streaming {
+            let _ = arc_text::text_shimmer_node(w, fn() -> String { "Writing changes" }, duration_ms=1600.0, size=sm, weight=400)
+          } else {
+            let _ = words(w, fn() -> String { footer_words(status(), n_left(), hunks().length()) }, sm, fn() -> Int64 { pal(w).text_secondary }, grow=true, max_lines=1)
+          }
+        })
       })
       foot.switch_by(fn() -> (ArcSuggestStatus, Bool) { (status(), n_left() == 0) }, fn(acts : view::View, k : (ArcSuggestStatus, Bool)) -> Unit {
         let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
         match k.0 {
           Drafting | Streaming =>
           match on_stop {
-            Some(f) => { let _ = chip_button(acts, fn() -> String { "Stop" }, f, kind=Outline, height=36.0, corner=18.0, icon="stop-square") }
+            Some(f) => {
+              let _ = headless::button(acts, fn() -> String { "Stop" }, fn(_v : view::View) -> Unit { f() }, fn(bv : view::View, d : headless::Button) -> Unit {
+                let _ = bv
+                .row(view::Live::Is(true))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .gap(view::Live::Is(7.0))
+                .height(view::Live::Is(Some(36.0)))
+                .padding(view::Live::Is((14.0, 0.0, 14.0, 0.0)))
+                .radius(view::Live::Is(14.0))
+                .ground(view::Live::By(fn() -> Int64 { if d.pressed() || d.hovered() { pal(bv).surface_muted } else { pal(bv).surface } }))
+                .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(bv).border) }))
+                let _ = bv.box(fn(sq : view::View) -> Unit {
+                  let _ = sq.size(8.0, 8.0).shrink(view::Live::Is(0.0)).radius(view::Live::Is(1.5)).ground(view::Live::By(fn() -> Int64 { pal(sq).foreground }))
+                })
+                let _ = words(bv, fn() -> String { "Stop" }, sm, fn() -> Int64 { pal(bv).foreground }, weight=500)
+              })
+            }
             None => ()
           }
           Errored =>
           match on_regenerate {
-            Some(f) => { let _ = chip_button(acts, fn() -> String { "Retry" }, f, kind=Outline, height=36.0, corner=18.0, icon="refresh") }
+            Some(f) => { let _ = chip_button(acts, fn() -> String { "Retry" }, f, kind=Outline, height=36.0, corner=14.0, icon="refresh") }
             None => ()
           }
           Reviewing =>
           if k.1 {
             match on_regenerate {
-              Some(f) => { let _ = chip_button(acts, fn() -> String { "Regenerate" }, f, kind=Outline, height=36.0, corner=18.0, icon="refresh") }
+              Some(f) => { let _ = chip_button(acts, fn() -> String { "Regenerate" }, f, kind=Outline, height=36.0, corner=14.0, icon="refresh") }
               None => ()
             }
           } else {
-            let _ = chip_button(acts, fn() -> String { "Reject all" }, fn() -> Unit { decide(all_pending(), Rejected) }, kind=Outline, height=36.0, corner=18.0)
-            let _ = chip_button(acts, fn() -> String { if shortcuts { "Accept all ⌘↵" } else { "Accept all" } }, fn() -> Unit { decide(all_pending(), Accepted) }, kind=Solid, height=36.0, corner=18.0)
+            let _ = chip_button(acts, fn() -> String { "Reject all" }, fn() -> Unit { decide(all_pending(), Rejected) }, kind=Outline, height=36.0, corner=14.0)
+            let _ = chip_button(acts, fn() -> String { if shortcuts { "Accept all ⌘↵" } else { "Accept all" } }, fn() -> Unit { decide(all_pending(), Accepted) }, kind=Solid, height=36.0, corner=14.0)
           }
         }
       })
@@ -532,7 +784,7 @@ pub fn code_suggestion_node(
 fn footer_words(st : ArcSuggestStatus, left : Int, all : Int) -> String {
   match st {
     Drafting => "Thinking about the change"
-    Streaming => "Writing the change"
+    Streaming => "Writing changes"
     Errored => "Nothing was changed"
     Reviewing =>
     if all == 0 {
@@ -571,6 +823,7 @@ pub fn CodeSuggestion(
   on_resolve~ : (String, Array[String], Array[String]) -> Unit = fn(_c : String, _a : Array[String], _r : Array[String]) -> Unit { () },
   on_stop? : () -> Unit,
   on_regenerate? : () -> Unit,
+  on_stream_complete~ : () -> Unit = fn() -> Unit { () },
   shortcuts~ : Bool = true,
   max_code_height~ : Double = 0.0,
   loc~ : String = "",
@@ -595,6 +848,7 @@ pub fn CodeSuggestion(
     on_resolve=on_resolve,
     on_stop?=on_stop,
     on_regenerate?=on_regenerate,
+    on_stream_complete=on_stream_complete,
     shortcuts=shortcuts,
     max_code_height=max_code_height,
     loc=loc,

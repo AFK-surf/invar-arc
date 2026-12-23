@@ -9,6 +9,7 @@ import "arc_text"
 import "arc_tokens"
 import "headless"
 import "signals"
+import "text"
 import "ui"
 import "view"
 
@@ -81,14 +82,20 @@ pub fn detect_language(text : String) -> String {
 
 /// What a translator answers: the text so far (call again as it grows), done, or a failure.
 pub struct ArcTranslateReply {
-  on_write : (String) -> Unit
-  on_done : () -> Unit
-  on_fail : (String) -> Unit
+  priv on_write : (String) -> Unit
+  priv on_write_consumed : (String, Int) -> Unit
+  priv on_done : () -> Unit
+  priv on_fail : (String) -> Unit
 }
 
-/// The translation so far.
+/// The translation so far, with unknown source alignment (no guessed source tail).
 pub fn ArcTranslateReply::write(self : ArcTranslateReply, s : String) -> Unit {
   (self.on_write)(s)
+}
+
+/// The translation so far together with the source code-unit offset already translated.
+pub fn ArcTranslateReply::write_consumed(self : ArcTranslateReply, s : String, source_consumed : Int) -> Unit {
+  (self.on_write_consumed)(s, source_consumed)
 }
 
 /// The translation is whole.
@@ -121,11 +128,14 @@ pub fn ai_translate_node(
   loc~ : String = "",
 ) -> view::View {
   let source = fn() -> String { if source_language != "" { source_language } else { detect_language(text()) } }
+  let _ = model_name
   let lang = signals::signal(default_value)
+  let last_target = signals::signal(default_value)
   let cache : signals::Signal[Array[(String, String)]] = signals::signal([])
   let status = signals::signal(0) // 0 idle, 1 translating, 2 failed
   let failure = signals::signal("")
   let live = signals::signal("")
+  let live_consumed = signals::signal(-1)
   let epoch = ui::ref_new(0)
   parent.box(loc=loc, fn(root : view::View) -> Unit {
     let sm = arc_parts::tokens_now(root).scale.text_sm
@@ -133,7 +143,18 @@ pub fn ai_translate_node(
     let base = sm + 2.0
     let due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
     let _ = root.owns(fn() -> Unit { (due.v)() })
-    root.reacts(text, fn(_t : String) -> Unit { cache.set([]) }, at_start=false)
+    root.reacts(text, fn(_t : String) -> Unit {
+      (due.v)()
+      due.v = fn() -> Unit { () }
+      epoch.v = epoch.v + 1
+      lang.set("")
+      last_target.set("")
+      cache.set([])
+      live.set("")
+      live_consumed.set(-1)
+      failure.set("")
+      status.set(0)
+    }, at_start=false)
     let cached = fn(code : String) -> Option[String] {
       for kv in cache.get() {
         if kv.0 == code {
@@ -149,14 +170,29 @@ pub fn ai_translate_node(
       lang.set(code)
       on_value_change(code)
       let src = signals::untracked(source)
+      if code != "" && code != src {
+        last_target.set(code)
+      }
       if code == "" || code == src || signals::untracked(fn() -> Option[String] { cached(code) }) is Some(_) {
         status.set(0)
         return
       }
       status.set(1)
       live.set("")
+      live_consumed.set(-1)
       let reply = ArcTranslateReply::{
-        on_write: fn(s : String) -> Unit { if epoch.v == mine { live.set(s) } },
+        on_write: fn(s : String) -> Unit {
+          if epoch.v == mine {
+            live_consumed.set(-1)
+            live.set(s)
+          }
+        },
+        on_write_consumed: fn(s : String, source_consumed : Int) -> Unit {
+          if epoch.v == mine {
+            live_consumed.set(source_consumed)
+            live.set(s)
+          }
+        },
         on_done: fn() -> Unit {
           if epoch.v == mine {
             let out : Array[(String, String)] = []
@@ -179,7 +215,7 @@ pub fn ai_translate_node(
       match translate {
         Some(f) => f(signals::untracked(text), src, code, reply)
         None => {
-          // Given translations stream in a few words at a time.
+          // Given translations stream in a word at a time with sentence-boundary source handoff.
           let mut given = ""
           for kv in translations {
             if kv.0 == code {
@@ -189,24 +225,29 @@ pub fn ai_translate_node(
           if given == "" {
             due.v = after(root, 400.0, fn() -> Unit { reply.fail("No translation into " + language_english(code) + " is available") })
           } else {
+            let src_text = signals::untracked(text)
+            let src_sents = split_sentences(src_text)
+            let tgt_sents = split_sentences(given)
             let ws = given.split(" ")
             let at = ui::ref_new(0)
             let step : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
             step.v = fn() -> Unit {
-              at.v = at.v + 5
+              at.v = at.v + 1
               let n = if at.v > ws.length() { ws.length() } else { at.v }
               let part : Array[String] = []
               for i in 0..<n {
                 part.push(ws[i])
               }
-              reply.write(part.join(" "))
+              let prefix = part.join(" ")
+              let consumed = consumed_for_prefix(src_sents, tgt_sents, prefix.length(), src_text.length())
+              reply.write_consumed(prefix, consumed)
               if n >= ws.length() {
                 reply.done()
               } else {
-                due.v = after(root, 60.0, fn() -> Unit { (step.v)() })
+                due.v = after(root, 44.0, fn() -> Unit { (step.v)() })
               }
             }
-            due.v = after(root, 240.0, fn() -> Unit { (step.v)() })
+            due.v = after(root, 480.0, fn() -> Unit { (step.v)() })
           }
         }
       }
@@ -227,15 +268,49 @@ pub fn ai_translate_node(
     }
     let _ = root
     .fills_across(view::Live::Is(true))
-    .gap(view::Live::Is(12.0))
-    .padding(view::Live::Is((24.0, 20.0, 24.0, 24.0)))
+    .gap(view::Live::Is(13.0))
+    .padding(view::Live::Is((22.0, 21.0, 20.0, 21.0)))
     .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(root).scale.radius_surface }))
     .ground(view::Live::By(fn() -> Int64 { pal(root).surface }))
     .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(root).border) }))
     // Byline and the language chip.
     let _ = mid_row(root, 12.0, fn(by : view::View) -> Unit {
       if author_name != "" {
-        avatar(by, author_name, size=36.0)
+        let orb = arc_tokens::palette_of(.Dark, .Neutral)
+        let _ = by.box(fn(a : view::View) -> Unit {
+          let _ = a
+          .size(34.0, 34.0)
+          .shrink(view::Live::Is(0.0))
+          .radius(view::Live::Is(17.0))
+          .clips(view::Live::Is(true))
+          .ground(view::Live::Is(arc_tokens::mix(orb.series_4, 0.42, orb.tone_amber)))
+          .points(view::Live::Is(false))
+          let _ = a.box(fn(g1 : view::View) -> Unit {
+            let _ = g1
+            .over_at(view::Live::Is((Some(-4.0), Some(-6.0), None, None)))
+            .size(32.0, 26.0)
+            .radius(view::Live::Is(13.0))
+            .points(view::Live::Is(false))
+            .ground(view::Live::Is(arc_tokens::faded(arc_tokens::mix(orb.tone_sky, 0.14, orb.text_muted), 0.88)))
+          })
+          let _ = a.box(fn(g2 : view::View) -> Unit {
+            let _ = g2
+            .over_at(view::Live::Is((Some(-5.0), Some(10.0), None, None)))
+            .size(33.0, 32.0)
+            .radius(view::Live::Is(16.0))
+            .points(view::Live::Is(false))
+            .ground(view::Live::Is(arc_tokens::faded(arc_tokens::mix(orb.series_4, 0.52, orb.tone_amber), 0.92)))
+          })
+          let _ = a.box(fn(g3 : view::View) -> Unit {
+            let _ = g3
+            .over_at(view::Live::Is((Some(17.5), Some(9.0), None, None)))
+            .size(25.0, 25.0)
+            .radius(view::Live::Is(12.5))
+            .points(view::Live::Is(false))
+            .ground(view::Live::Is(arc_tokens::faded(arc_tokens::mix(orb.tone_amber, 0.58, orb.tone_green), 0.84)))
+          })
+          let _ = a.says(view::Live::Is(Some(view::said(view::Role::Image, label=author_name))))
+        })
         let _ = grow_col(by, 0.0, fn(c : view::View) -> Unit {
           let _ = words(c, fn() -> String { author_name }, sm, fn() -> Int64 { pal(c).foreground }, weight=500)
           let _ = words(c, fn() -> String { author_role + (if timestamp == "" { "" } else { " · " + timestamp }) }, xs + 0.5, fn() -> Int64 { pal(c).text_secondary }, max_lines=1)
@@ -249,13 +324,51 @@ pub fn ai_translate_node(
         let _ = words(chip, fn() -> String { language_english(source()) }, xs + 0.5, fn() -> Int64 { pal(chip).foreground })
       })
     })
-    // The text, crossfading as the language changes.
+    // The text, crossfading as the language changes and keeping full height while streaming inline.
     let _ = root.box(fn(tx : view::View) -> Unit {
       let came = arc_parts::arrives(tx, fn() -> String { lang.get() }, ms=200.0)
       let _ = tx.alpha(view::Live::By(came)).says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Text, label=shown_text(), value=if status.get() == 1 { "busy" } else { "" })) }))
-      let _ = words(tx, shown_text, base, fn() -> Int64 { pal(tx).foreground }, wrap=true, line=base * 1.6)
+      let _ = tx.words_runs(view::Live::By(fn() -> Array[text::Run] {
+        let p = pal(tx)
+        if !on_original() && status.get() == 1 {
+          let prefix = live.get()
+          let consumed = live_consumed.get()
+          let src_now = text()
+          let out : Array[text::Run] = []
+          if consumed < 0 {
+            if prefix == "" {
+              out.push(text::span(src_now, color=p.text_muted))
+            } else {
+              out.push(text::span(prefix, color=p.foreground))
+            }
+          } else {
+            let tail = source_tail_after(src_now, consumed)
+            if prefix != "" {
+              out.push(text::span(prefix, color=p.foreground))
+            }
+            if tail != "" {
+              let sep = if prefix != "" { " " } else { "" }
+              out.push(text::span(sep + tail, color=p.text_muted))
+            }
+            if out.length() == 0 {
+              out.push(text::span(src_now, color=p.text_muted))
+            }
+          }
+          out
+        } else {
+          [text::span(shown_text(), color=p.foreground)]
+        }
+      }), look=view::WordsLook::of(base, line=base * 1.6, wrap=true))
     })
     // The toolbar.
+    let mut picker_label_w = arc_parts::text_w("Translate", sm, weight=400, tracking=sm * -0.01)
+    for code in languages {
+      picker_label_w = arc_parts::dmax(picker_label_w, arc_parts::text_w(language_own(code), sm, weight=400, tracking=sm * -0.01))
+    }
+    let toggle_min_w = arc_parts::dmax(
+      arc_parts::text_w("Show original", sm, weight=500, tracking=sm * -0.01),
+      arc_parts::text_w("Show translation", sm, weight=500, tracking=sm * -0.01),
+    ) + 24.0
     let _ = mid_row(root, 8.0, fn(bar : view::View) -> Unit {
       let _ = bar.wraps(view::Live::Is(Some(6.0)))
       let _ = select_menu(bar, fn() -> String { "Translate to" }, fn() -> Array[Choice] {
@@ -266,38 +379,62 @@ pub fn ai_translate_node(
         out
       }, fn() -> String { if lang.get() == "" { source() } else { lang.get() } }, show, fn(v : view::View, open : () -> Bool, d : headless::Disclosure) -> Unit {
         let _ = v
-        .row(view::Live::Is(true))
-        .lines_up(view::Live::Is(Some(view::Along::Middle)))
-        .gap(view::Live::Is(8.0))
-        .height(view::Live::Is(Some(36.0)))
-        .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
-        .radius(view::Live::Is(14.0))
-        .ground(view::Live::By(fn() -> Int64 { if open() || d.hovered() { pal(v).surface_muted } else { pal(v).surface } }))
-        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(v).border) }))
-        let _ = glyph(v, "languages", 16.0, fn() -> Int64 { pal(v).text_secondary })
-        let _ = words(v, fn() -> String { language_own(if lang.get() == "" { source() } else { lang.get() }) }, sm, fn() -> Int64 { pal(v).foreground })
-        let _ = glyph(v, "chevron-down", 14.0, fn() -> Int64 { pal(v).text_muted })
-        arc_parts::focus_outline(v, fn() -> Bool { d.focus_shown() }, fn() -> Double { 14.0 })
+        .height(view::Live::Is(Some(arc_parts::hit_least)))
+        .margin(view::Live::Is((0.0, -2.0, 0.0, -2.0)))
+        .center()
+        let _ = v.box(fn(pill : view::View) -> Unit {
+          let _ = pill
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(6.0))
+          .height(view::Live::Is(Some(32.0)))
+          .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
+          .radius(view::Live::Is(14.0))
+          .points(view::Live::Is(false))
+          .ground(view::Live::By(fn() -> Int64 { if open() || d.hovered() { pal(pill).surface_muted } else { pal(pill).surface } }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(pill).border) }))
+          let _ = glyph(pill, "languages", 16.0, fn() -> Int64 { pal(pill).text_secondary })
+          let _ = pill.box(fn(lbl : view::View) -> Unit {
+            let _ = lbl.min_width(view::Live::Is(Some(picker_label_w))).shrink(view::Live::Is(0.0))
+            let _ = words(lbl, fn() -> String { if on_original() { "Translate" } else { language_own(lang.get()) } }, sm, fn() -> Int64 { pal(pill).foreground })
+          })
+          let _ = glyph(pill, "chevron-down", 14.0, fn() -> Int64 { pal(pill).text_muted })
+          arc_parts::focus_outline(pill, fn() -> Bool { d.focus_shown() }, fn() -> Double { 14.0 })
+        })
       }, align=view::Along::Start)
-      bar.show(fn() -> Bool { !on_original() }, fn(so : view::View) -> Unit {
-        let _ = chip_button(so, fn() -> String { "Show original" }, fn() -> Unit { show(signals::untracked(source)) }, kind=Outline, height=36.0, corner=14.0)
+      bar.show(fn() -> Bool { !on_original() || (last_target.get() != "" && last_target.get() != source()) }, fn(btn_slot : view::View) -> Unit {
+        let _ = chip_button(
+          btn_slot,
+          fn() -> String { if on_original() { "Show translation" } else { "Show original" } },
+          fn() -> Unit {
+            if on_original() {
+              show(last_target.untracked())
+            } else {
+              show(signals::untracked(source))
+            }
+          },
+          kind=Outline,
+          height=32.0,
+          corner=14.0,
+          min_width=toggle_min_w,
+        )
       })
       spring(bar)
       let _ = mid_row(bar, 6.0, fn(st : view::View) -> Unit {
         let _ = st.says(view::Live::By(fn() -> Option[view::Said] {
           Some(view::said(view::Role::Status, label=match status.get() {
-            1 => "Translating"
+            1 => "Translating to " + language_english(lang.get())
             2 => failure.get()
-            _ => if on_original() { model_name } else { "Translated from " + language_english(source()) }
+            _ => if on_original() { "Showing original" } else { "Translated from " + language_english(source()) }
           }))
         }))
         let _ = glyph(st, model_mark, 14.0, fn() -> Int64 { if mark_ink != 0L { mark_ink } else { pal(st).foreground } }, stroke=2.2)
         st.switch_by(fn() -> Int { status.get() }, fn(w : view::View, s : Int) -> Unit {
           match s {
-            1 => { let _ = arc_text::text_shimmer_node(w, fn() -> String { "Translating" }, size=xs + 0.5, weight=400) }
+            1 => { let _ = arc_text::text_shimmer_node(w, fn() -> String { "Translating to " + language_english(lang.get()) }, size=xs + 0.5, weight=400) }
             2 => { let _ = words(w, fn() -> String { failure.get() }, xs + 0.5, fn() -> Int64 { pal(w).danger }, max_lines=1) }
             _ => {
-              let _ = words(w, fn() -> String { if on_original() { model_name } else { "Translated from " + language_english(source()) } }, xs + 0.5, fn() -> Int64 { pal(w).text_secondary }, max_lines=1)
+              let _ = words(w, fn() -> String { if on_original() { "Showing original" } else { "Translated from " + language_english(source()) } }, xs + 0.5, fn() -> Int64 { pal(w).text_secondary }, max_lines=1)
             }
           }
         })
@@ -344,6 +481,79 @@ pub fn AiTranslate(
     mark_ink=mark_ink,
     loc=loc,
   )
+}
+
+fn is_ascii_ws(c : Int) -> Bool {
+  c == 32 || c == 9 || c == 10 || c == 13
+}
+
+fn is_sentence_end(c : Int) -> Bool {
+  c == 46 || c == 33 || c == 63 || c == 0x3002 || c == 0xFF01 || c == 0xFF1F
+}
+
+/// Splits `s` into `(start, end)` spans at sentence-ending punctuation followed by whitespace or end of string.
+/// Decimal numbers like `4.2` are never split.
+pub fn split_sentences(s : String) -> Array[(Int, Int)] {
+  let n = s.length()
+  let out : Array[(Int, Int)] = []
+  let mut start = 0
+  while start < n && is_ascii_ws(s.code_unit_at(start)) {
+    start = start + 1
+  }
+  let mut i = start
+  while i < n {
+    let c = s.code_unit_at(i)
+    if is_sentence_end(c) && (i + 1 >= n || is_ascii_ws(s.code_unit_at(i + 1))) {
+      let end = i + 1
+      if end > start {
+        out.push((start, end))
+      }
+      let mut next = end
+      while next < n && is_ascii_ws(s.code_unit_at(next)) {
+        next = next + 1
+      }
+      start = next
+      i = next
+    } else {
+      i = i + 1
+    }
+  }
+  if start < n {
+    out.push((start, n))
+  }
+  out
+}
+
+/// Returns the source code-unit offset already covered when `prefix_len` code units of the target have streamed.
+/// Returns `-1` when sentence counts do not match so callers do not guess alignment.
+pub fn consumed_for_prefix(
+  src_sents : Array[(Int, Int)],
+  tgt_sents : Array[(Int, Int)],
+  prefix_len : Int,
+  src_len : Int,
+) -> Int {
+  if src_sents.length() == 0 || src_sents.length() != tgt_sents.length() {
+    return -1
+  }
+  if prefix_len <= 0 {
+    return 0
+  }
+  for k in 0..<tgt_sents.length() {
+    if prefix_len <= tgt_sents[k].1 {
+      return src_sents[k].1
+    }
+  }
+  src_len
+}
+
+/// The remaining source tail after `consumed` code units, with leading ASCII whitespace removed.
+fn source_tail_after(source : String, consumed : Int) -> String {
+  let n = source.length()
+  let mut start = if consumed < 0 { 0 } else if consumed > n { n } else { consumed }
+  while start < n && is_ascii_ws(source.code_unit_at(start)) {
+    start = start + 1
+  }
+  if start >= n { "" } else { source.slice(start, n) }
 }
 
 /// `s` with its ASCII capitals lowered.
