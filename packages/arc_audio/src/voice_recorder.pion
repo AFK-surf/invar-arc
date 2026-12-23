@@ -42,13 +42,23 @@ pub enum ArcRecorderPhase {
   Review
 }
 
-/// `levels` resampled to `n` bars (each the loudest of what it covers).
+/// `levels` resampled to `n` bars (loudest per bucket when downsampling, linearly interpolated when upsampling).
 fn resample(levels : Array[Double], n : Int) -> Array[Double] {
   let out : Array[Double] = []
   let m = levels.length()
   if m == 0 || n <= 0 {
     for _i in 0..<arc_parts::imax(n, 0) {
       out.push(0.0)
+    }
+    return out
+  }
+  if m < n && m >= 2 {
+    for i in 0..<n {
+      let pos = i.to_double() * (m - 1).to_double() / arc_parts::dmax((n - 1).to_double(), 1.0)
+      let i0 = pos.floor().to_int()
+      let i1 = if i0 + 1 < m { i0 + 1 } else { m - 1 }
+      let frac = pos - i0.to_double()
+      out.push(levels[i0] + (levels[i1] - levels[i0]) * frac)
     }
     return out
   }
@@ -182,11 +192,11 @@ fn wave(parent : view::View, peaks : () -> Array[Double], player : Player, secon
         if m == 0 {
           return []
         }
-        let fits = ((w + 2.0) / 3.5).floor().to_int()
+        let fits = ((w + 2.0) / 4.45).floor().to_int()
         // (the take stretched or squeezed to as many bars as the width holds)
         let shown = resample(ps, arc_parts::imax(fits, 1))
         let k = shown.length()
-        let bw = arc_parts::clampd((w - (k - 1).to_double() * 2.0) / k.to_double(), 1.5, 3.0)
+        let bw = arc_parts::clampd((w - (k - 1).to_double() * 2.0) / k.to_double(), 2.2, 3.0)
         let pitch = if k > 1 { (w - bw) / (k - 1).to_double() } else { 0.0 }
         let out : Array[paint::Rect] = []
         for i in 0..<k {
@@ -214,6 +224,28 @@ fn play_disk(parent : view::View, label : () -> String, player : Player, seconds
     fill=ground,
     ink=mark,
   )
+}
+
+/// Speech-like multi-peak envelope for simulated voice-note recording: brief onset, articulated mid-phrase swells
+/// separated by syllabic valleys, and aperiodic cadence across phrases so longer recordings do not repeat rigidly.
+pub fn voice_note_simulated_level(ms : Double) -> Double {
+  let p = arc_parts::dmax(ms, 0.0)
+  // Aperiodic phrase stride: base 1080 ms modulated per phrase by deterministic noise so peaks never lock to a fixed period.
+  let cyc = (p / 1080.0).floor().to_int()
+  let stride = 1040.0 + 140.0 * noise(17 + cyc * 7, 1.3)
+  let ph = p - cyc.to_double() * stride
+  let shift = if cyc == 0 { 0.0 } else { (noise(31 + cyc * 11, 2.7) - 0.5) * 90.0 }
+  let onset = arc_parts::clamp01((ph - (244.70 + shift)) / 0.04)
+  let g = fn(center : Double, width : Double, amp : Double) -> Double {
+    let d = (ph - (center + shift)) / width
+    amp * (-d * d).exp()
+  }
+  let p1 = g(251.0, 20.0, 0.52) + g(292.0, 34.0, 0.36)
+  let p2 = g(412.0, 46.0, 0.38) + g(480.0, 38.0, 0.38)
+  let p3 = g(594.0, 18.0, 0.29) + g(625.0, 10.0, 0.19) + g(649.0, 10.0, 0.22) + g(669.0, 7.0, 0.38)
+  let tail = g(756.0, 20.0, 0.110) + g(860.0, 42.0, 0.05)
+  let jitter = 0.92 + 0.16 * noise(4 + cyc * 13, ph / 55.0)
+  arc_parts::clamp01(0.11 + onset * (p1 + p2 + p3 + tail) * jitter)
 }
 
 /// The voice recorder in `parent`.
@@ -263,7 +295,7 @@ pub fn voice_recorder_node(
         None => ()
       }
       if !mic {
-        return simulated_level(took_ms.untracked(), seed=4)
+        return voice_note_simulated_level(took_ms.untracked())
       }
       signals::untracked(fn() -> Double {
         if !stream.is_active() {
@@ -294,10 +326,24 @@ pub fn voice_recorder_node(
         return
       }
       stream.stop()
-      let secs = took_ms.untracked() / 1000.0
+      let ms = took_ms.untracked()
+      let secs = ms / 1000.0
       let h = history.untracked()
+      let n = arc_parts::imax(42, 14 + (secs * 4.0 / 3.0).floor().to_int())
+      let peaks = match level {
+        None if !mic && h.length() > 0 => {
+          let out : Array[Double] = []
+          let span = arc_parts::dmax(ms - 30.0, 0.0)
+          let denom = arc_parts::dmax(n.to_double(), 1.0)
+          for i in 0..<n {
+            out.push(voice_note_simulated_level(span * i.to_double() / denom))
+          }
+          out
+        }
+        _ => resample(h, n)
+      }
       signals::batch(fn() -> Unit {
-        take_peaks.set(h)
+        take_peaks.set(peaks)
         phase.set(ArcRecorderPhase::Review)
         told.set("Recorded " + voice_spoken(secs) + ". Review your voice message.")
       })
@@ -352,9 +398,9 @@ pub fn voice_recorder_node(
       // The thread to its foot once the new bubble is laid out.
       let _ = after(root, 32.0, fn() -> Unit { sc.put(sc.most()) })
     }
-    // While recording: a sample every 60 ms (the time counted from them), the take stopping itself at the limit.
-    every(root, fn() -> Bool { phase.get() == ArcRecorderPhase::Recording }, 60.0, fn() -> Unit {
-      let next = took_ms.untracked() + 60.0
+    // While recording: a sample every 30 ms (the time counted from them), the take stopping itself at the limit.
+    every(root, fn() -> Bool { phase.get() == ArcRecorderPhase::Recording }, 30.0, fn() -> Unit {
+      let next = took_ms.untracked() + 30.0
       let h = history.untracked().copy()
       h.push(level_now())
       signals::batch(fn() -> Unit {
@@ -421,7 +467,7 @@ pub fn voice_recorder_node(
       .fills_across(view::Live::Is(true))
       .shrink(view::Live::Is(0.0))
       .height(view::Live::Is(Some(61.0)))
-      .padding(view::Live::Is((0.0, 13.0, 0.0, 0.0)))
+      .padding(view::Live::Is((0.0, 12.0, 0.0, 1.0)))
       let _ = cp.box(fn(line : view::View) -> Unit {
         let _ = line.over(view::Live::Is(true)).height(view::Live::Is(Some(1.0))).fills_across(view::Live::Is(true)).points(view::Live::Is(false))
         .ground(view::Live::By(fn() -> Int64 { pal(line).border }))
@@ -486,6 +532,14 @@ pub fn voice_recorder_node(
               .padding(view::Live::Is((16.0, 0.0, 14.0, 0.0)))
               .radius(view::Live::Is(24.0))
               .clips(view::Live::Is(true))
+              .alpha(view::Live::By(fn() -> Double {
+                if reduced_of(cap) {
+                  1.0
+                } else {
+                  let u = arc_parts::clamp01(took_ms.get() / 480.0)
+                  u * u
+                }
+              }))
               .ground(view::Live::By(fn() -> Int64 { arc_tokens::mix(pal(cap).accent, 0.07, pal(cap).surface_muted) }))
               // The dot: blinking while it records (still where motion is reduced).
               let _ = cap.box(fn(dot : view::View) -> Unit {
@@ -524,7 +578,7 @@ pub fn voice_recorder_node(
             }, disk=48.0, glyph_size=20.0, fill=fn(v : view::View) -> Int64 { pal(v).accent }, ink=fn(v : view::View) -> Int64 { pal(v).accent_foreground }, made=focus_here("stop"))
           }
           ArcRecorderPhase::Review => {
-            let secs = fn() -> Double { took_ms.get() / 1000.0 }
+            let secs = fn() -> Double { arc_parts::dmax(1.0, (took_ms.get() / 1000.0).round()) }
             let _ = round_button(face, fn() -> String { "Discard recording" }, fn() -> String { "trash-2" }, fn() -> Unit {
               keyed("mic")
               discard()
@@ -533,7 +587,7 @@ pub fn voice_recorder_node(
               let _ = cap
               .row(view::Live::Is(true))
               .lines_up(view::Live::Is(Some(view::Along::Middle)))
-              .gap(view::Live::Is(10.0))
+              .gap(view::Live::Is(12.0))
               .height(view::Live::Is(Some(48.0)))
               .grow(view::Live::Is(1.0))
               .basis(view::Live::Is(Some(0.0)))
@@ -575,7 +629,7 @@ fn bubble_row(row : view::View, m : ArcVoiceMessage, playing : signals::Signal[S
           let _ = img.size(28.0, 28.0).image(view::Live::Is(Some((m.avatar, "", 256)))).image_covers(view::Live::Is(true))
         })
       } else {
-        let _ = words(av, fn() -> String { arc_parts::initials(m.from) }, 11.0, fn() -> Int64 { pal(av).text_secondary }, weight=500)
+        let _ = av.gradient(view::Live::Is(Some(paint::linear_gradient(from=0x7BE082FFL, to=0xD85AC8FFL, angle=150.0))))
       }
     })
   }

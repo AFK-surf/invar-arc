@@ -38,8 +38,17 @@ struct TrailSlot {
 
 /// The look of a photo `t` ms after it was dropped (life `life` ms): (scale, alpha, drift share).
 pub fn trail_look(t : Double, life : Double, reduced : Bool) -> (Double, Double, Double) {
-  let fade = 320.0
-  let alpha = if t < 0.0 { 0.0 } else if t < 120.0 { t / 120.0 } else if t < life { 1.0 } else { arc_parts::clamp01(1.0 - (t - life) / fade) }
+  let hold = life * 0.86
+  let fade = 340.0
+  let alpha = if t < 0.0 {
+    0.0
+  } else if t < 120.0 {
+    t / 120.0
+  } else if t < hold {
+    1.0
+  } else {
+    arc_parts::clamp01(1.0 - (t - hold) / fade).pow(1.25)
+  }
   if reduced {
     return (1.0, alpha, 0.0)
   }
@@ -48,14 +57,71 @@ pub fn trail_look(t : Double, life : Double, reduced : Bool) -> (Double, Double,
   (pop * shrink, alpha, arc_parts::clamp01(t / (life + fade)))
 }
 
+let it_layer_tex_base : Int = 12582912
+
+/// Portable GLSL ES 3.00 adaptive difference-contrast overlay for `ImageTrail`.
+/// Reads the static headline capture (`tex0`) to obtain exact anti-aliased glyph coverage without duplicating
+/// `children`, samples non-text neighbours from the live frame (`tex1`) for zero-feedback local photo luminance,
+/// and composites high-contrast difference ink over every photo card.
+pub let image_trail_diff_glsl : String =
+#|vec2 it_src(vec2 px, vec4 u0) {
+#|  return (u0.xy + px) / max(u0.zw, vec2(1.0));
+#|}
+#|float it_mask(vec2 px, vec4 u0, vec3 gnd, float fg_span) {
+#|  vec3 c = invar_tex0(it_src(px, u0)).rgb;
+#|  vec3 d = abs(c - gnd);
+#|  return clamp(max(d.x, max(d.y, d.z)) / max(fg_span, 0.15), 0.0, 1.0);
+#|}
+#|vec4 invar_frag(vec2 uv) {
+#|  vec4 u0 = invar_u(0);
+#|  vec4 u1 = invar_u(1);
+#|  vec2 px = uv * invar_res;
+#|  vec3 gnd = invar_tex0(it_src(vec2(4.0, 4.0), u0)).rgb;
+#|  vec3 fg = iv_unpack(u1.y);
+#|  vec3 fd = abs(fg - gnd);
+#|  float fg_span = max(fd.x, max(fd.y, fd.z));
+#|  float m = it_mask(px, u0, gnd, fg_span);
+#|  if (m < 0.08) {
+#|    return vec4(0.0, 0.0, 0.0, 0.0);
+#|  }
+#|  vec3 bg_sum = vec3(0.0);
+#|  float w_sum = 0.0;
+#|  for (int i = 0; i < 8; i++) {
+#|    float a = float(i) * 0.78539816;
+#|    vec2 dir = vec2(cos(a), sin(a));
+#|    for (int j = 0; j < 2; j++) {
+#|      float rad = j == 0 ? 5.0 : 9.0;
+#|      vec2 q = px + dir * rad;
+#|      float qm = it_mask(q, u0, gnd, fg_span);
+#|      float w = 1.0 - smoothstep(0.04, 0.14, qm);
+#|      if (w > 0.01) {
+#|        vec3 qc = invar_tex1(it_src(q, u0)).rgb;
+#|        bg_sum = bg_sum + qc * w;
+#|        w_sum = w_sum + w;
+#|      }
+#|    }
+#|  }
+#|  if (w_sum < 0.01) {
+#|    return vec4(0.0, 0.0, 0.0, 0.0);
+#|  }
+#|  vec3 bg = bg_sum / w_sum;
+#|  float lum = dot(bg, vec3(0.299, 0.587, 0.114));
+#|  vec3 inv_c = abs(vec3(1.0) - bg);
+#|  float pol = smoothstep(0.32, 0.48, 1.0 - lum);
+#|  vec3 hi_c = mix(vec3(0.02), vec3(0.97), pol);
+#|  vec3 col = mix(inv_c, hi_c, 0.74);
+#|  return vec4(col * m, m);
+#|}
+#|
+
 /// An image trail in `parent`.
 pub fn image_trail_node(
   parent : view::View,
   images : Array[ArcTrailImage],
   children~ : (view::View) -> Unit = fn(_v : view::View) -> Unit { () },
   spacing~ : Double = 90.0,
-  lifetime~ : Double = 700.0,
-  size~ : Double = 168.0,
+  lifetime~ : Double = 460.0,
+  size~ : Double = 161.0,
   aspect_ratio~ : Double = 0.8,
   max_tilt~ : Double = 10.0,
   pool_size~ : Int = 14,
@@ -75,10 +141,57 @@ pub fn image_trail_node(
   let ph = size / arc_parts::dmax(aspect_ratio, 0.1)
   parent.box(loc=loc, fn(area : view::View) -> Unit {
     let reduced_now = fn() -> Bool { arc_parts::tokens_now(area).motion.reduced }
+    let diff_pass = arc_parts::gpu_pass(image_trail_diff_glsl)
+    let diff_canvas = arc_parts::gpu_canvas(area, alternate=true)
+    let text_snap : signals::Ref[Option[ui::FrameSnapshot]] = ui::ref_new(None)
+    let live_snap : signals::Ref[Option[ui::FrameSnapshot]] = ui::ref_new(None)
+    let snap_at = ui::ref_new((0.0, 0.0, 1.0, 1.0))
+    let snap_size = ui::ref_new((0.0, 0.0))
+    let active_until = signals::signal(-1.0)
+    let clear_text_snap = fn() -> Unit {
+      match text_snap.v {
+        Some(s) => s.release()
+        None => ()
+      }
+      text_snap.v = None
+      snap_size.v = (0.0, 0.0)
+    }
+    let _ = area.owns(fn() -> Unit {
+      clear_text_snap()
+      match live_snap.v {
+        Some(s) => s.release()
+        None => ()
+      }
+      live_snap.v = None
+    })
+    area.reacts(fn() -> (Double, Double) { laid(area) }, fn(sz : (Double, Double)) -> Unit {
+      let (sw, sh) = snap_size.v
+      if text_snap.v is Some(_) && ((sz.0 - sw).abs() > 0.5 || (sz.1 - sh).abs() > 0.5) {
+        clear_text_snap()
+      }
+    }, at_start=false)
+    let any_active = fn() -> Bool { active_until.get() > 0.0 }
     // Drop the next photo at (x, y) moving at (vx, vy) points a ms.
     let drop = fn(x : Double, y : Double, vx : Double, vy : Double, at : Double) -> Unit {
       if images.length() == 0 || signals::untracked(disabled) {
         return
+      }
+      let (cw, ch) = signals::untracked(fn() -> (Double, Double) { laid(area) })
+      let (sw, sh) = snap_size.v
+      if text_snap.v is Some(_) && ((cw - sw).abs() > 0.5 || (ch - sh).abs() > 0.5) {
+        clear_text_snap()
+      }
+      if text_snap.v is None && diff_pass.get(area) is Some(_) {
+        match ui::capture_frame_snapshot() {
+          Some(s) => {
+            let k = s.scale()
+            let (ax, ay, _, _) = area.laid_window_now()
+            snap_at.v = (ax * k, ay * k, s.width() * k, s.height() * k)
+            snap_size.v = (cw, ch)
+            text_snap.v = Some(s)
+          }
+          None => ()
+        }
       }
       let s = slots[next_slot.v]
       next_slot.v = (next_slot.v + 1) % slots.length()
@@ -87,34 +200,59 @@ pub fn image_trail_node(
       let k = next_image.v
       next_image.v = (k + 1) % images.length()
       let vary = (noise01(k, 31) - 0.5) * 4.0
-      s.tilt = arc_parts::clampd(vx * 6.0 + vary, -max_tilt, max_tilt) * arc_parts::tau / 360.0
+      s.tilt = arc_parts::clampd(vx * 5.0 + vary, -max_tilt, max_tilt) * arc_parts::tau / 360.0
       s.vx = arc_parts::clampd(vx, -2.0, 2.0)
       s.vy = arc_parts::clampd(vy, -2.0, 2.0)
       s.image.set(k)
       s.life.put(0.0)
       s.life.go(area, span, motion::tween(span, ease=ui::Ease::Linear))
+      let until = area.cause_at() + span + 32.0
+      if until > active_until.untracked() {
+        active_until.set(until)
+        let _ = area.at_moment(until, fn() -> Unit {
+          if active_until.untracked() <= until {
+            active_until.set(-1.0)
+            clear_text_snap()
+            match live_snap.v {
+              Some(ls) => ls.release()
+              None => ()
+            }
+            live_snap.v = None
+          }
+        })
+      }
       last.v = (x, y, at)
     }
     let _ = area.fill().min_height(view::Live::Is(Some(200.0))).clips(view::Live::Is(true))
+    let _ = area.box(fn(over : view::View) -> Unit {
+      let _ = over.fill()
+      children(over)
+    })
     // The pool: each slot a photo that pops in, leans, drifts and fades.
     for s in slots {
       let _ = area.box(fn(ph_box : view::View) -> Unit {
         let look = fn() -> (Double, Double, Double) { trail_look(s.life.shown(ph_box), lifetime, arc_tokens::tokens(ph_box).motion.reduced) }
+        let card_pos = fn() -> (Double, Double) {
+          let (_, _, d) = look()
+          let _ = s.image.get()
+          (s.x - size * 0.5 + s.vx * 11.5 * d, s.y - ph * 0.5 + s.vy * 6.0 * d)
+        }
         let _ = ph_box
         .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
         .points(view::Live::Is(false))
         .size(size, ph)
         .shakes_while(fn(t : Double) -> Bool { s.life.goes_at(t) })
-        .offset(view::Live::By(fn() -> (Double, Double) {
-          let (_, _, d) = look()
-          let _ = s.image.get()
-          (s.x - size * 0.5 + s.vx * 90.0 * d, s.y - ph * 0.5 + s.vy * 90.0 * d)
-        }))
+        .offset(view::Live::By(card_pos))
         .scale(view::Live::By(fn() -> Double { let (sc, _, _) = look(); sc }))
         .alpha(view::Live::By(fn() -> Double { let (_, a, _) = look(); if s.image.get() < 0 { 0.0 } else { a } }))
         .radius(view::Live::Is(14.0))
         .shadow_outside(view::Live::Is(true))
-        .shadow(view::Live::Is((18.0, 8.0, 0x00000033L)))
+        .shadow(view::Live::Is((10.0, 4.0, 0x00000022L)))
+        let tilt_angle = fn() -> Double {
+          let _ = s.image.get()
+          if arc_tokens::tokens(ph_box).motion.reduced { 0.0 } else { s.tilt }
+        }
+        let _ = ph_box.turn(view::Live::By(tilt_angle))
         let _ = ph_box.switch_by(fn() -> Int { s.image.get() }, fn(pic : view::View, k : Int) -> Unit {
           let _ = pic.fill().radius(view::Live::Is(14.0)).clips(view::Live::Is(true)).points(view::Live::Is(false))
           if k >= 0 && k < images.length() {
@@ -124,25 +262,73 @@ pub fn image_trail_node(
                 let _ = pic.image(view::Live::Is(Some((images[k].src, "", 512))))
               }
             }
+            turn_all(pic, tilt_angle)
           }
-          turn_all(pic, fn() -> Double { if arc_tokens::tokens(pic).motion.reduced { 0.0 } else { s.tilt } })
-        })
-        turn_all(ph_box, fn() -> Double {
-          let _ = s.image.get()
-          if arc_tokens::tokens(ph_box).motion.reduced { 0.0 } else { s.tilt }
         })
       })
     }
+    // Adaptive difference-contrast headline overlay over active trail photos (GPU path; no children duplication).
+    let _ = area.show(any_active, at_once=true, fn(cv : view::View) -> Unit {
+      let _ = cv
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      .points(view::Live::Is(false))
+      .says(view::Live::Is(None))
+      let _ = diff_canvas.show_in(cv)
+      cv.reacts(fn() -> Double { if any_active() { clock_ms(cv) } else { -1.0 } }, fn(now : Double) -> Unit {
+        if now < 0.0 {
+          return
+        }
+        let (w, h) = laid(area)
+        if w < 2.0 || h < 2.0 {
+          return
+        }
+        let t_snap = match text_snap.v {
+          Some(s) if s.is_live() => s
+          _ => return
+        }
+        let sh = match diff_pass.get(area) {
+          Some(s) => s
+          None => return
+        }
+        match ui::capture_frame_snapshot() {
+          Some(ls) => {
+            match live_snap.v {
+              Some(old) => old.release()
+              None => ()
+            }
+            live_snap.v = Some(ls)
+            let p = arc_parts::tokens_now(area).palette
+            let (ax, ay, sw, sh_px) = snap_at.v
+            let u = [
+              ax,
+              ay,
+              sw,
+              sh_px,
+              arc_parts::pack_rgb(p.surface),
+              arc_parts::pack_rgb(p.foreground),
+              0.0,
+              0.0,
+            ]
+            let _ = diff_canvas.draw(sh, w, h, u, inputs=[it_layer_tex_base + t_snap.layer_id(), it_layer_tex_base + ls.layer_id()])
+          }
+          None => ()
+        }
+      }, at_start=true)
+    })
     // The pointer's travel drops the photos.
     let gap = fn() -> Double { if reduced_now() { spacing * 1.6 } else { spacing } }
     let travel = fn(x : Double, y : Double, at : Double) -> Unit {
       let (lx, ly, lt) = last.v
+      if lt < -1.0e8 {
+        last.v = (x, y, at)
+        return
+      }
       let dx = x - lx
       let dy = y - ly
       let d = (dx * dx + dy * dy).sqrt()
       if d >= gap() && at - lt >= 40.0 {
         let dt = arc_parts::dmax(at - lt, 16.0)
-        drop(x, y, if lt < -1.0e8 { 0.0 } else { dx / dt }, if lt < -1.0e8 { 0.0 } else { dy / dt }, at)
+        drop(x, y, dx / dt, dy / dt, at)
       }
     }
     let _ = area.on_pointer_moved(fn() -> Unit {
@@ -175,10 +361,6 @@ pub fn image_trail_node(
         }
       })
     }
-    let _ = area.box(fn(over : view::View) -> Unit {
-      let _ = over.fill()
-      children(over)
-    })
   })
 }
 
@@ -188,8 +370,8 @@ pub fn ImageTrail(
   images~ : Array[ArcTrailImage] = [],
   children~ : (view::View) -> Unit = fn(_v : view::View) -> Unit { () },
   spacing~ : Double = 90.0,
-  lifetime~ : Double = 700.0,
-  size~ : Double = 168.0,
+  lifetime~ : Double = 460.0,
+  size~ : Double = 161.0,
   aspect_ratio~ : Double = 0.8,
   max_tilt~ : Double = 10.0,
   pool_size~ : Int = 14,

@@ -1,0 +1,537 @@
+// FolderStack: a folder with photos peeking over the rim that falls open (`ui::perspective_3d` on the frosted front flap)
+// and fans up to `max_visible` cards outward like a hand of cards on springs, with a fly-out preview dialog. Hover
+// (pointer) or press opens the folder; pressing a fanned card flies it to stage centre over a dim scrim while the others
+// tuck back. Keyboard: Enter / Space toggles the folder, ArrowLeft / ArrowRight step across fanned cards, Enter / Space
+// on a card opens its preview (Close focused), Escape closes the preview (returning focus to the card) and a second Escape
+// closes the folder. Closed peeking files are non-focusable. Reduced motion swaps poses immediately with fades only.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// One file shown in a folder stack: id, image source (empty uses `tone` gradient), alt text, short title, and tone.
+#derive(Eq)
+pub struct ArcFolderStackItem {
+  pub id : String
+  pub src : String
+  pub alt : String
+  pub title : String
+  pub tone : Int64
+}
+
+/// Builds a folder stack item (see `ArcFolderStackItem`).
+pub fn folder_stack_item(
+  id : String,
+  src~ : String = "",
+  alt~ : String = "",
+  title~ : String = "",
+  tone~ : Int64 = 0x8FA3B8FFL,
+) -> ArcFolderStackItem {
+  ArcFolderStackItem::{ id, src, alt, title, tone }
+}
+
+fn item_title(it : ArcFolderStackItem) -> String {
+  if it.title != "" { it.title } else if it.alt != "" { it.alt } else { it.id }
+}
+
+fn item_pair_tone(it : ArcFolderStackItem) -> (Int64, Int64) {
+  (ui::blend(it.tone, 0xFFFFFFFFL, 0.24) | 0xFFL, ui::blend(it.tone, 0x000000FFL, 0.18) | 0xFFL)
+}
+
+/// A folder stack stage in `parent` over `items`.
+pub fn folder_stack_node(
+  parent : view::View,
+  items : () -> Array[ArcFolderStackItem],
+  label : () -> String,
+  open? : () -> Bool,
+  default_open~ : Bool = false,
+  on_open_change~ : (Bool) -> Unit = fn(_o : Bool) -> Unit { () },
+  open_on_hover~ : Bool = true,
+  on_preview~ : (Option[ArcFolderStackItem]) -> Unit = fn(_it : Option[ArcFolderStackItem]) -> Unit { () },
+  max_visible~ : Int = 5,
+  loc~ : String = "",
+) -> view::View {
+  let (is_open, set_open_raw) = arc_parts::owned_state(open, default_open, on_open_change)
+  let pinned = signals::signal(default_open)
+  let preview_idx = signals::signal(-1)
+  let hovered_card = signals::signal(-1)
+  let focused_card = signals::signal(-1)
+  let all = signals::untracked(items)
+  let total = all.length()
+  let cap = arc_parts::imax(1, max_visible)
+  let shown_n = if total < cap { total } else { cap }
+  let folder_w = 204.0
+  let folder_h = 122.0
+  let deck_h = folder_h + 24.0
+  let stage_pad_b = 4.0
+  let set_open = fn(o : Bool) -> Unit {
+    set_open_raw(o)
+    if !o {
+      pinned.set(false)
+      hovered_card.set(-1)
+      focused_card.set(-1)
+    }
+  }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let stage_w = fn() -> Double {
+      match root.laid_size_told() {
+        Some((w, _)) => if w > 0.0 { w } else { 520.0 }
+        None => 520.0
+      }
+    }
+    let scale_k = fn() -> Double {
+      arc_parts::clampd(stage_w() / 520.0, 0.55, 1.0)
+    }
+    let folder_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+    let card_refs : Array[Option[view::View]] = []
+    for _i in 0..<shown_n {
+      card_refs.push(None)
+    }
+    let preview_origin_x = signals::signal(0.0)
+    let preview_origin_y = signals::signal(-43.0)
+    let preview_origin_w = signals::signal(88.0)
+    let preview_origin_h = signals::signal(110.0)
+    let preview_origin_rot = signals::signal(0.0)
+    let cap_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+    let open_way = motion::NodeWay::new(if signals::untracked(is_open) { 1.0 } else { 0.0 })
+    let card_ways : Array[motion::NodeWay] = []
+    let card_lift_ways : Array[motion::NodeWay] = []
+    let card_nudge_ways : Array[motion::NodeWay] = []
+    for _i in 0..<shown_n {
+      card_ways.push(motion::NodeWay::new(if signals::untracked(is_open) { 1.0 } else { 0.0 }))
+      card_lift_ways.push(motion::NodeWay::new(0.0))
+      card_nudge_ways.push(motion::NodeWay::new(0.0))
+    }
+    let mid = (shown_n - 1).to_double() * 0.5
+    let card_dims = fn(i : Int) -> (Double, Double, Double, Double) {
+      let rel = i.to_double() - mid
+      let dist = rel.abs()
+      let cw = if dist < 0.25 { 88.0 } else if dist < 1.25 { 95.5 } else { 102.5 }
+      let ch = if dist < 0.25 { 110.0 } else if dist < 1.25 { 115.9 } else { 121.2 }
+      (rel, dist, cw, ch)
+    }
+    // Single source of truth for a fanned card's offset, rotation and scale (shared by render & preview launch).
+    let card_pose = fn(
+      i : Int,
+      k_raw : Double,
+      tuck : Double,
+      lift_v : Double,
+      nudge_v : Double,
+      sc : Double,
+      reduced : Bool,
+    ) -> (Double, Double, Double, Double) {
+      let (rel, dist, _cw, _ch) = card_dims(i)
+      let k = k_raw * (1.0 - arc_parts::clamp01(tuck))
+      let lift = if reduced { 0.0 } else { lift_v * 18.0 }
+      let nudge = if reduced { 0.0 } else { nudge_v }
+      let rest_x = rel * 10.0
+      let rest_y = -9.0 + dist * 11.0
+      let fan_x = rel * 102.0 * sc + nudge
+      let fan_y = -98.0 * sc + dist * dist * 10.0 * sc - lift
+      let ox = lerp(rest_x, fan_x, k)
+      let oy = lerp(rest_y, fan_y, k)
+      let rot = lerp(rel * 0.045, rel * 0.17, k)
+      let sc_base = lerp(0.90, sc, arc_parts::clamp01(k_raw))
+      let sc_lift = if reduced { 0.0 } else { lift_v * 0.06 }
+      (ox, oy, rot, sc_base + sc_lift)
+    }
+    let close_preview = fn() -> Unit {
+      let prev = preview_idx.untracked()
+      if prev < 0 {
+        return
+      }
+      view::transition(fn() -> Unit { preview_idx.set(-1) })
+      on_preview(None)
+      if prev < card_refs.length() {
+        match card_refs[prev] {
+          Some(v) => focus_soon(v, visible=true)
+          None => ()
+        }
+      }
+    }
+    let open_preview = fn(i : Int) -> Unit {
+      if i < 0 || i >= shown_n {
+        return
+      }
+      let (_rel, _dist, cw, ch) = card_dims(i)
+      let sc = signals::untracked(scale_k)
+      let reduced = arc_parts::tokens_now(root).motion.reduced
+      let ku_now = card_ways[i].shown(root)
+      let lift_now = card_lift_ways[i].shown(root)
+      let nudge_now = card_nudge_ways[i].shown(root)
+      let (ox, oy, rot, cur_sc) = card_pose(i, ku_now, 0.0, lift_now, nudge_now, sc, reduced)
+      let root_h = match root.laid_size_told() { Some((_, hh)) => if hh > 0.0 { hh } else { 400.0 }; None => 400.0 }
+      let cap_h = match cap_ref.v {
+        Some(cv) => match cv.laid_size_told() { Some((_, hh)) => if hh > 0.0 { hh } else { 38.0 }; None => 38.0 }
+        None => 38.0
+      }
+      let deck_top = root_h - stage_pad_b - cap_h - 14.0 - deck_h
+      let card_cy = deck_top + (deck_h - ch * 0.5 - 12.0) + oy
+      preview_origin_x.set(ox)
+      preview_origin_y.set(card_cy - root_h * 0.5)
+      preview_origin_w.set(cw * cur_sc)
+      preview_origin_h.set(ch * cur_sc)
+      preview_origin_rot.set(rot)
+      view::transition(fn() -> Unit { preview_idx.set(i) })
+      on_preview(Some(all[i]))
+    }
+    for idx_l in 0..<shown_n {
+      let li = idx_l
+      root.reacts(fn() -> Bool { hovered_card.get() == li || focused_card.get() == li }, fn(up : Bool) -> Unit {
+        let m = arc_parts::tokens_now(root).motion
+        let target = if up && signals::untracked(is_open) { 1.0 } else { 0.0 }
+        if m.reduced {
+          card_lift_ways[li].put(target)
+        } else {
+          card_lift_ways[li].go(root, target, m.snappy)
+        }
+      }, at_start=false)
+      root.reacts(fn() -> Double {
+        let active = if hovered_card.get() >= 0 { hovered_card.get() } else { focused_card.get() }
+        if active >= 0 && active != li && is_open() && preview_idx.get() < 0 {
+          if li < active { -12.0 } else { 12.0 }
+        } else {
+          0.0
+        }
+      }, fn(target : Double) -> Unit {
+        let m = arc_parts::tokens_now(root).motion
+        if m.reduced {
+          card_nudge_ways[li].put(target)
+        } else {
+          card_nudge_ways[li].go(root, target, m.snappy)
+        }
+      }, at_start=false)
+    }
+    root.reacts(is_open, fn(o : Bool) -> Unit {
+      let m = arc_parts::tokens_now(root).motion
+      if m.reduced {
+        open_way.put(if o { 1.0 } else { 0.0 })
+        for i in 0..<shown_n {
+          card_ways[i].put(if o { 1.0 } else { 0.0 })
+          if !o {
+            card_lift_ways[i].put(0.0)
+          }
+        }
+      } else {
+        open_way.go(root, if o { 1.0 } else { 0.0 }, if o { motion::motion_spring(0.42, bounce=0.28, threshold=0.001) } else { motion::spring(ratio=1.0, stiffness=280.0, threshold=0.001) })
+        for i in 0..<shown_n {
+          let dist = (i.to_double() - mid).abs()
+          let delay = if o { dist * 35.0 } else { 0.0 }
+          let sp = if o { motion::motion_spring(0.44, bounce=0.24, threshold=0.001, delay=delay) } else { motion::spring(ratio=1.0, stiffness=280.0, threshold=0.001) }
+          card_ways[i].go(root, if o { 1.0 } else { 0.0 }, sp)
+          if !o {
+            card_lift_ways[i].go(root, 0.0, m.snappy)
+          }
+        }
+      }
+    }, at_start=false)
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .height(view::Live::Is(Some(400.0)))
+    .center()
+    .lies_along(view::Live::Is(view::Lies::End))
+    .padding(view::Live::Is((16.0, 24.0, 16.0, stage_pad_b)))
+    .clips(view::Live::Is(true))
+    .on_key(fn(k : view::Key) -> Bool {
+      if !arc_parts::focus_in(root) {
+        return false
+      }
+      if k.code == ui::key_escape && k.mods == 0 {
+        if preview_idx.untracked() >= 0 {
+          close_preview()
+          return true
+        }
+        if signals::untracked(is_open) {
+          set_open(false)
+          match folder_ref.v {
+            Some(f) => focus_soon(f, visible=true)
+            None => ()
+          }
+          return true
+        }
+      }
+      false
+    })
+    // Hover-open zone (pointer only; click pins open).
+    if open_on_hover {
+      root.reacts(fn() -> Bool { root.pointed_in() }, fn(inside : Bool) -> Unit {
+        if preview_idx.untracked() >= 0 {
+          return
+        }
+        if inside {
+          if !signals::untracked(is_open) {
+            set_open(true)
+          }
+        } else if !pinned.untracked() && signals::untracked(is_open) {
+          set_open(false)
+        }
+      }, at_start=false)
+    }
+    let count_word = if total == 1 { "1 file" } else { "\{total} files" }
+    let folder_name = fn() -> String { "\{label()}, \{count_word}" }
+    // The folder assembly anchored at the bottom of the stage.
+    let _ = root.box(fn(col : view::View) -> Unit {
+      let _ = col.center().gap(view::Live::Is(14.0))
+      let _ = col.box(fn(deck : view::View) -> Unit {
+        let _ = deck.size(folder_w, deck_h).center().lies_along(view::Live::Is(view::Lies::End))
+        // Rear folder tab & back plate (tall rounded left ear matching ref proportions, clearly visible in dark mode).
+        let _ = deck.box(fn(back : view::View) -> Unit {
+          let _ = back.over(view::Live::Is(true), edges=(Some(8.0), Some(0.0), Some(8.0), Some(0.0))).points(view::Live::Is(false))
+          // Upper-left rounded folder ear (no bottom border seam).
+          let _ = back.box(fn(tab : view::View) -> Unit {
+            let _ = tab.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).size(72.0, 26.0).corners(view::Live::Is(Some((12.0, 12.0, 0.0, 0.0)))).radius(view::Live::Is(12.0))
+            .ground(view::Live::By(fn() -> Int64 { let t = arc_tokens::tokens(tab); if t.dark() { 0x58585CFFL } else { 0xCACACEFFL } }))
+          })
+          // Back body.
+          let _ = back.box(fn(body : view::View) -> Unit {
+            let _ = body.over(view::Live::Is(true), edges=(Some(0.0), Some(14.0), Some(0.0), Some(0.0))).corners(view::Live::Is(Some((0.0, 18.0, 18.0, 18.0)))).radius(view::Live::Is(18.0))
+            .ground(view::Live::By(fn() -> Int64 { let t = arc_tokens::tokens(body); if t.dark() { 0x58585CFFL } else { 0xCACACEFFL } }))
+          })
+        })
+        // Fanned photo cards: interactive buttons only when open; plain non-pressable cards while closed.
+        for idx in 0..<shown_n {
+          let i = idx
+          let it = all[i]
+          let (_rel, _dist, cw, ch) = card_dims(i)
+          let (tone_a, tone_b) = item_pair_tone(it)
+          let ku = fn() -> Double { card_ways[i].shown(root) }
+          let tucked_for_preview = fn() -> Bool { preview_idx.get() >= 0 && preview_idx.get() != i }
+          let dress_card = fn(b : view::View, focus_shown : () -> Bool) -> Unit {
+            let tuck_k = arc_parts::follows(b, tucked_for_preview, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.morph })
+            let cur_pose = fn() -> (Double, Double, Double, Double) {
+              let reduced = arc_tokens::tokens(b).motion.reduced
+              card_pose(i, ku(), tuck_k(), card_lift_ways[i].shown(root), card_nudge_ways[i].shown(root), scale_k(), reduced)
+            }
+            let _ = b
+            .over(view::Live::Is(true), edges=(Some((folder_w - cw) * 0.5), Some(deck_h - ch - 12.0), None, None))
+            .size(cw, ch)
+            .radius(view::Live::Is(22.0))
+            .offset(view::Live::By(fn() -> (Double, Double) {
+              let p = cur_pose()
+              (p.0, p.1)
+            }))
+            .turn(view::Live::By(fn() -> Double { cur_pose().2 }))
+            .scale(view::Live::By(fn() -> Double { cur_pose().3 }))
+            .alpha(view::Live::By(fn() -> Double { if preview_idx.get() == i { 0.0 } else { 1.0 } }))
+            .edge(view::Live::By(fn() -> (Double, Int64) {
+              let t = arc_tokens::tokens(b)
+              if focus_shown() {
+                (t.scale.focus_width, t.palette.focus_outline)
+              } else {
+                (1.0, arc_tokens::faded(t.palette.foreground, 0.08))
+              }
+            }))
+            .shadow(view::Live::By(fn() -> (Double, Double, Int64) { (12.0, 6.0, if arc_tokens::tokens(b).dark() { 0x00000066L } else { 0x0000001FL }) }))
+            picture_fill(b, fn() -> ArcPicture { picture(it.src, alt=it.alt, tone=(tone_a, tone_b), angle=140.0 + i.to_double() * 24.0) })
+          }
+          deck.pick(is_open, fn(slot : view::View, open : Bool) -> Unit {
+            let _ = slot.over(view::Live::Is(true)).points(view::Live::By(fn() -> Bool { open && preview_idx.get() < 0 }))
+            if !open {
+              card_refs[i] = None
+              let _ = slot.box(fn(card : view::View) -> Unit {
+                let _ = card.points(view::Live::Is(false))
+                dress_card(card, fn() -> Bool { false })
+              })
+            } else {
+              let btn = headless::button(slot, fn() -> String { "Preview " + item_title(it) }, fn(_v : view::View) -> Unit {
+                open_preview(i)
+              }, fn(b : view::View, hb : headless::Button) -> Unit {
+                dress_card(b, fn() -> Bool { hb.focus_shown() })
+                b.reacts(fn() -> Bool { hb.hovered() }, fn(h : Bool) -> Unit {
+                  if h { hovered_card.set(i) } else if hovered_card.untracked() == i { hovered_card.set(-1) }
+                }, at_start=false)
+                b.reacts(fn() -> Bool { hb.focus_shown() }, fn(f : Bool) -> Unit {
+                  if f { focused_card.set(i) } else if focused_card.untracked() == i { focused_card.set(-1) }
+                }, at_start=false)
+                let _ = b
+                .tab_stop(view::Live::By(fn() -> Bool { preview_idx.get() < 0 }))
+                .points(view::Live::By(fn() -> Bool { preview_idx.get() < 0 }))
+                .on_key(fn(k : view::Key) -> Bool {
+                  if !b.focused() || k.mods != 0 {
+                    return false
+                  }
+                  if k.code == ui::key_code_left && i > 0 {
+                    match card_refs[i - 1] {
+                      Some(v) => {
+                        let _ = v.ask_focus(visible=true)
+                        return true
+                      }
+                      None => ()
+                    }
+                  } else if k.code == ui::key_code_right && i + 1 < card_refs.length() {
+                    match card_refs[i + 1] {
+                      Some(v) => {
+                        let _ = v.ask_focus(visible=true)
+                        return true
+                      }
+                      None => ()
+                    }
+                  }
+                  false
+                })
+              })
+              card_refs[i] = Some(btn)
+            }
+          })
+        }
+        // Front frosted glass flap (keeps Glass::frosted live without an offscreen 3D pass) + main folder toggle button.
+        let trigger = headless::disclosure(deck, folder_name, is_open, fn(_v : view::View) -> Unit {
+          let next = !signals::untracked(is_open)
+          pinned.set(next)
+          set_open(next)
+        }, fn(b : view::View, d : headless::Disclosure) -> Unit {
+          let _ = b
+          .over(view::Live::Is(true), edges=(Some(4.0), Some(42.0), Some(4.0), Some(0.0)))
+          .corners(view::Live::Is(Some((14.0, 14.0, 18.0, 18.0))))
+          .radius(view::Live::Is(18.0))
+          .offset(view::Live::By(fn() -> (Double, Double) {
+            let k = arc_parts::clamp01(open_way.shown(root))
+            if arc_tokens::tokens(b).motion.reduced { (0.0, 0.0) } else { (0.0, k * 6.0) }
+          }))
+          .glass(view::Live::By(fn() -> Option[paint::Glass] {
+            let t = arc_tokens::tokens(b)
+            let dk = t.dark()
+            Some(paint::Glass::frosted(
+              blur=10.5,
+              tint=if dk { 0x26262A80L } else { 0xFFFFFF74L },
+              solid=if dk { 0x202024CCL } else { 0xF2F2F4C2L },
+              saturation=1.25,
+            ))
+          }))
+          .edge(view::Live::By(fn() -> (Double, Int64) {
+            let dk = arc_tokens::tokens(b).dark()
+            (1.0, if dk { 0xFFFFFF38L } else { 0xFFFFFFD8L })
+          }))
+          .shadow(view::Live::By(fn() -> (Double, Double, Int64) {
+            let dk = arc_tokens::tokens(b).dark()
+            if dk { (10.0, 6.0, 0x00000038L) } else { (8.0, 4.0, 0x00000014L) }
+          }))
+          let _ = b.box(fn(rim : view::View) -> Unit {
+            let _ = rim.over(view::Live::Is(true)).corners(view::Live::Is(Some((14.0, 14.0, 18.0, 18.0)))).radius(view::Live::Is(18.0)).points(view::Live::Is(false))
+            .gradient(view::Live::By(fn() -> Option[paint::LinearGradient] {
+              let dk = arc_tokens::tokens(rim).dark()
+              Some(paint::linear_gradient(
+                from=if dk { 0xFFFFFF1EL } else { 0xFFFFFF55L },
+                to=0xFFFFFF00L,
+                angle=180.0,
+              ))
+            }))
+          })
+          arc_parts::focus_outline(b, fn() -> Bool { d.focus_shown() }, fn() -> Double { 18.0 }, inset=true)
+        })
+        folder_ref.v = Some(trigger)
+      })
+      // Caption directly under the folder.
+      let cap_v = col.box(fn(cap : view::View) -> Unit {
+        let _ = cap.center().gap(view::Live::Is(1.5)).points(view::Live::Is(false))
+        let _ = line_text(cap, label, 13.0, fg_ink(cap), weight=500)
+        let _ = line_text(cap, fn() -> String { count_word }, 12.0, muted_ink(cap))
+      })
+      cap_ref.v = Some(cap_v)
+    })
+    // Fly-out preview modal dialog: continuous morph from the fanned card's position & rotation over a solid blurred scrim.
+    let _ = root.box(fn(layer : view::View) -> Unit {
+      let _ = layer.over(view::Live::Is(true)).points(view::Live::By(fn() -> Bool { preview_idx.get() >= 0 }))
+      layer.show(fn() -> Bool { preview_idx.get() >= 0 }, fn(vw : view::View) -> Unit {
+        let idx = preview_idx.untracked()
+        if idx < 0 || idx >= shown_n {
+          return
+        }
+        let it = all[idx]
+        let (ta, tb) = item_pair_tone(it)
+        let k = arc_parts::presence(vw, enter=fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.morph }, exit_ms=220.0)
+        let kk = fn() -> Double { arc_parts::clamp01(k()) }
+        let _ = vw.over(view::Live::Is(true)).center().padding(view::Live::Is((20.0, 20.0, 20.0, 20.0)))
+        .points(view::Live::By(fn() -> Bool { !vw.leaving() }))
+        // Full-coverage translucent blurred backdrop covering underlying folder caption completely.
+        let _ = vw.box(fn(scrim : view::View) -> Unit {
+          let _ = scrim.over(view::Live::Is(true))
+          .glass(view::Live::By(fn() -> Option[paint::Glass] {
+            let t = arc_tokens::tokens(scrim)
+            Some(paint::Glass::frosted(blur=22.0 * kk(), tint=arc_tokens::faded(t.palette.surface_muted, 0.90 * kk()), solid=arc_tokens::faded(t.palette.surface_muted, 0.96 * kk()), saturation=1.1))
+          }))
+          .ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(arc_tokens::tokens(scrim).palette.background, 0.92 * kk()) }))
+          .on_press(close_preview)
+        })
+        let _ = headless::dialog(vw, fn() -> String { item_title(it) }, fn() -> Bool { preview_idx.get() >= 0 }, close_preview, fn(dl : view::View, _hd : headless::Dialog) -> Unit {
+          let reduced = fn() -> Bool { arc_tokens::tokens(dl).motion.reduced }
+          let start_rot = preview_origin_rot.untracked()
+          let start_w = preview_origin_w.untracked()
+          let start_h = preview_origin_h.untracked()
+          let sx = preview_origin_x.untracked()
+          let sy = preview_origin_y.untracked()
+          let target_w = 264.0
+          let target_h = 316.0
+          let _ = dl
+          .width(view::Live::By(fn() -> Option[Double] { Some(if reduced() { target_w } else { lerp(start_w, target_w, kk()) }) }))
+          .height(view::Live::By(fn() -> Option[Double] { Some(if reduced() { target_h } else { lerp(start_h, target_h, kk()) }) }))
+          .radius(view::Live::Is(22.0))
+          .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(dl).palette.surface_raised }))
+          .edge(view::Live::By(fn() -> (Double, Int64) {
+            let t = arc_tokens::tokens(dl)
+            (1.0, ui::blend(arc_tokens::faded(t.palette.foreground, 0.08), t.palette.border, kk()))
+          }))
+          .shadow(view::Live::By(fn() -> (Double, Double, Int64) {
+            let dk = arc_tokens::tokens(dl).dark()
+            (14.0, 10.0, arc_tokens::faded(0x000000FFL, (if dk { 0.38 } else { 0.18 }) * kk()))
+          }))
+          // Full-bleed photo attached directly to the rotating card node so photo, radius, and border stay rigidly locked.
+          .alpha(view::Live::By(fn() -> Double { if reduced() { kk() } else { 1.0 } }))
+          .offset(view::Live::By(fn() -> (Double, Double) {
+            if reduced() { (0.0, 0.0) } else { (lerp(sx, 0.0, kk()), lerp(sy, 0.0, kk())) }
+          }))
+          .turn(view::Live::By(fn() -> Double { if reduced() { 0.0 } else { lerp(start_rot, 0.0, kk()) } }))
+          picture_fill(dl, fn() -> ArcPicture { picture(it.src, alt=it.alt, tone=(ta, tb), angle=140.0 + idx.to_double() * 24.0) })
+          // Overlay bottom caption bar fades in only once card reaches center (never reserves white space mid-flight).
+          let _ = dl.box(fn(bar : view::View) -> Unit {
+            let _ = bar.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0)))
+            .corners(view::Live::Is(Some((0.0, 0.0, 22.0, 22.0))))
+            .row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).padding(view::Live::Is((12.0, 8.0, 6.0, 8.0)))
+            .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(bar).palette.surface_raised }))
+            .alpha(view::Live::By(fn() -> Double { if vw.leaving() { 1.0 - arc_parts::clamp01((1.0 - kk()) * 2.5) } else { arc_parts::clamp01((kk() - 0.65) / 0.35) } }))
+            .points(view::Live::By(fn() -> Bool { kk() > 0.65 }))
+            let _ = bar.box(fn(tt : view::View) -> Unit {
+              let _ = tt.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let _ = line_text(tt, fn() -> String { item_title(it) }, 13.0, fg_ink(tt), weight=500)
+            })
+            let cl = icon_button(bar, fn() -> String { "Close preview" }, fn() -> String { "x" }, close_preview, side=32.0)
+            focus_soon(cl, visible=true)
+          })
+        })
+      }, leave=220.0)
+    })
+  })
+}
+
+/// `<FolderStack label="Moodboard" items={[folder_stack_item("chair", alt="Oak lounge chair", title="lounge-chair.jpg")]} />`
+pub fn FolderStack(
+  parent : view::View,
+  items~ : Array[ArcFolderStackItem] = [],
+  into label~ : view::Live[String] = .Is("Folder"),
+  open? : Bool,
+  open_by? : () -> Bool,
+  default_open~ : Bool = false,
+  on_open_change~ : (Bool) -> Unit = fn(_o : Bool) -> Unit { () },
+  open_on_hover~ : Bool = true,
+  on_preview~ : (Option[ArcFolderStackItem]) -> Unit = fn(_it : Option[ArcFolderStackItem]) -> Unit { () },
+  max_visible~ : Int = 5,
+  loc~ : String = "",
+) -> view::View {
+  folder_stack_node(
+    parent,
+    fn() -> Array[ArcFolderStackItem] { items },
+    label.to_getter(),
+    open?=arc_parts::opt_getter(open, open_by),
+    default_open=default_open,
+    on_open_change=on_open_change,
+    open_on_hover=open_on_hover,
+    on_preview=on_preview,
+    max_visible=max_visible,
+    loc=loc,
+  )
+}
