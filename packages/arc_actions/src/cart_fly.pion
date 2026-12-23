@@ -1,0 +1,828 @@
+// CartFly: an add-to-cart interaction that lifts a rounded chip copy off the product source along a cubic Bezier arc
+// and drops it into the cart from above. The real count and `on_count_change` update immediately on press; the visible
+// cart badge and accessible name update only when the copy lands (~93% of flight), with additive bag dip/squash/rock
+// impulses and odometer digit wheels. The button shares one fixed cell between rest and confirmation labels so width
+// never jumps. Reduced motion skips the flight, updates the badge at once, and swaps the label with a plain fade.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "icons"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// Metadata passed to `on_add` when a copy leaves its source.
+pub struct ArcCartFlyAddOptions {
+  pub name : String
+  pub quantity : Int
+}
+
+/// Active flying chip state.
+struct CartFlight {
+  id : Int
+  sx : Double
+  sy : Double
+  sw : Double
+  sh : Double
+  tx : Double
+  ty : Double
+  duration_ms : Double
+  tone : Int64
+  image : String
+  radius : Double
+}
+
+/// Shared runtime coordination provided by `CartFly` to nested `CartFlyCart` and `CartFlyButton` nodes.
+pub struct ArcCartFlyContext {
+  real_count : () -> Int
+  landed_count : () -> Int
+  count_label : (Int) -> String
+  cart_node : signals::Ref[Option[view::View]]
+  cart_catch : () -> Unit
+  catch_seq : () -> Int
+  catch_dir : () -> Double
+  launch : (String, Int, Option[view::View], view::View, Int64, String, Double, () -> Unit) -> Unit
+}
+
+fn same_cart_ctx(_a : Option[ArcCartFlyContext], _b : Option[ArcCartFlyContext]) -> Bool {
+  false
+}
+
+/// Context carrying the enclosing `CartFly` controller.
+pub let cart_fly_ctx : ui::Context[Option[ArcCartFlyContext]] = ui::Context::new(fn() -> Option[ArcCartFlyContext] { None }, same=same_cart_ctx)
+
+/// Default spoken item count: `"empty"`, `"1 item"`, `"3 items"`.
+pub fn cart_fly_default_count_label(n : Int) -> String {
+  if n <= 0 {
+    "empty"
+  } else if n == 1 {
+    "1 item"
+  } else {
+    "\{n} items"
+  }
+}
+
+/// Default polite live-region announcement fired immediately on add.
+pub fn cart_fly_default_announce(name : String, count : Int) -> String {
+  let items = cart_fly_default_count_label(count)
+  if name == "" {
+    "Added to cart. \{items} in cart."
+  } else {
+    "\{name} added to cart. \{items} in cart."
+  }
+}
+
+/// Cubic Bezier evaluation at scalar `t` (0..1).
+pub fn cart_fly_cubic(p0 : Double, p1 : Double, p2 : Double, p3 : Double, t : Double) -> Double {
+  let u = 1.0 - t
+  u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3
+}
+
+/// Smooth cubic ease-in-out curve on `0..1`.
+pub fn cart_fly_ease_in_out(t : Double) -> Double {
+  let k = arc_parts::clamp01(t)
+  if k < 0.5 {
+    4.0 * k * k * k
+  } else {
+    let u = -2.0 * k + 2.0
+    1.0 - u * u * u * 0.5
+  }
+}
+
+/// Flying chip `(width, height, radius)` at linear flight progress `t_lin` (0..1).
+/// Quickly contracts into a compact square early in flight so the rotated chip never crowds the top edge or header copy.
+pub fn cart_fly_chip_size(sw : Double, sh : Double, source_radius : Double, t_lin : Double) -> (Double, Double, Double) {
+  let t = arc_parts::clamp01(t_lin)
+  let compact = arc_parts::dmin(48.0, arc_parts::dmin(sw, sh))
+  let end_size = 24.0
+  // Fast cubic ease-out collapse from full photo rect to compact square by ~34% of flight.
+  let u1 = 1.0 - arc_parts::clamp01(t / 0.34)
+  let collapse = 1.0 - u1 * u1 * u1
+  // Gentle secondary taper from compact square to landing chip across the remaining arc.
+  let taper = arc_parts::clamp01((t - 0.34) / 0.66)
+  let target_sq = compact + (end_size - compact) * taper
+  let w = sw + (target_sq - sw) * collapse
+  let h = sh + (target_sq - sh) * collapse
+  let r_compact = arc_parts::dmin(14.0, compact * 0.3)
+  let r = source_radius + (r_compact - source_radius) * collapse + (end_size * 0.45 - r_compact) * taper
+  (arc_parts::dmax(end_size, w), arc_parts::dmax(end_size, h), r)
+}
+
+/// Flying chip rotation angle (radians) at linear progress `t_lin`.
+pub fn cart_fly_chip_turn(tx : Double, cx0 : Double, t_lin : Double) -> Double {
+  let k = cart_fly_ease_in_out(t_lin)
+  let dir = if tx >= cx0 { 1.0 } else { -1.0 }
+  (k * arc_parts::tau * 0.5).sin() * 0.14 * dir
+}
+
+/// Flying chip center `(x, y)` at linear progress `t_lin` (0..1), keeping comfortable headroom above the bag.
+pub fn cart_fly_arc_point(sx : Double, sy : Double, sw : Double, sh : Double, tx : Double, ty : Double, t_lin : Double) -> (Double, Double) {
+  let k = cart_fly_ease_in_out(t_lin)
+  let cx0 = sx + sw * 0.5
+  let cy0 = sy + sh * 0.5
+  let lift = arc_parts::clampd((tx - cx0).abs() * 0.16 + 44.0, 44.0, 80.0)
+  let c1x = cx0
+  let c1y = arc_parts::dmax(cy0 - lift, arc_parts::dmax(ty - 14.0, 34.0))
+  let c2x = tx
+  let c2y = arc_parts::dmax(ty - 16.0, 34.0)
+  let x = cart_fly_cubic(cx0, c1x, c2x, tx, k)
+  let y = cart_fly_cubic(cy0, c1y, c2y, ty, k)
+  (x, y)
+}
+
+/// Flying chip opacity at linear progress `t_lin` (0..1): stays fully opaque through the 93% catch, then fades out cleanly.
+pub fn cart_fly_chip_alpha(t_lin : Double) -> Double {
+  let t = arc_parts::clamp01(t_lin)
+  if t <= 0.93 {
+    1.0
+  } else {
+    arc_parts::clamp01((1.0 - t) / 0.07)
+  }
+}
+
+/// Rest/Added button face opacities at transition progress `t_added` (0..1).
+/// Strictly mutually exclusive so faces never overlap, never slice mid-glyph, and always show one complete readable face.
+pub fn cart_fly_face_alphas(t_added : Double) -> (Double, Double) {
+  if t_added < 0.5 {
+    (1.0, 0.0)
+  } else {
+    (0.0, 1.0)
+  }
+}
+
+/// Flight duration in ms scaling gently with distance (`580..860 ms`).
+pub fn cart_fly_duration_ms(dist : Double) -> Double {
+  arc_parts::clampd(580.0 + dist * 0.45, 580.0, 860.0)
+}
+
+/// Shared root container holding real/landed counts, live announcement, and the floating flight overlay.
+pub fn cart_fly_node(
+  parent : view::View,
+  body : (view::View) -> Unit,
+  count? : () -> Int,
+  default_count~ : Int = 0,
+  on_count_change~ : (Int) -> Unit = fn(_n : Int) -> Unit { () },
+  on_add~ : (ArcCartFlyAddOptions) -> Unit = fn(_o : ArcCartFlyAddOptions) -> Unit { () },
+  announce~ : (String, Int) -> String = cart_fly_default_announce,
+  count_label~ : (Int) -> String = cart_fly_default_count_label,
+  loc~ : String = "",
+) -> view::View {
+  let start = match count {
+    Some(f) => signals::untracked(f)
+    None => default_count
+  }
+  let own_count = signals::signal(start)
+  let real_count = match count {
+    Some(f) => f
+    None => fn() -> Int { own_count.get() }
+  }
+  let landed = signals::signal(start)
+  let said = signals::signal("")
+  let catch_seq = signals::signal(0)
+  let catch_dir = ui::ref_new(1.0)
+  let cart_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  let flight_ids : signals::Signal[Array[Int]] = signals::signal([])
+  let flights_ref : signals::Ref[Array[CartFlight]] = ui::ref_new([])
+  let next_id = ui::ref_new(0)
+  let timers : signals::Ref[Array[() -> Unit]] = ui::ref_new([])
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let _ = root.owns(fn() -> Unit {
+      for stop in timers.v {
+        stop()
+      }
+    })
+    // Keep landed count in sync when a controlled count decreases or resets externally.
+    root.reacts(
+      real_count,
+      fn(n : Int) -> Unit {
+        if n < landed.untracked() {
+          landed.set(n)
+        }
+      },
+      at_start=false,
+    )
+    let trigger_catch = fn() -> Unit {
+      catch_dir.v = -catch_dir.v
+      catch_seq.set(catch_seq.untracked() + 1)
+    }
+    let find_flight = fn(fid : Int) -> Option[CartFlight] {
+      for f in flights_ref.v {
+        if f.id == fid {
+          return Some(f)
+        }
+      }
+      None
+    }
+    let remove_flight = fn(fid : Int) -> Unit {
+      let kept_f : Array[CartFlight] = []
+      let kept_ids : Array[Int] = []
+      for f in flights_ref.v {
+        if f.id != fid {
+          kept_f.push(f)
+          kept_ids.push(f.id)
+        }
+      }
+      flights_ref.v = kept_f
+      flight_ids.set(kept_ids)
+    }
+    let launch = fn(
+      name : String,
+      quantity : Int,
+      source_node : Option[view::View],
+      button_node : view::View,
+      tone : Int64,
+      image : String,
+      radius : Double,
+      on_btn_add : () -> Unit,
+    ) -> Unit {
+      let qty = arc_parts::imax(1, quantity)
+      let prev = signals::untracked(real_count)
+      let next_total = prev + qty
+      if count is None {
+        own_count.set(next_total)
+      }
+      on_count_change(next_total)
+      on_add(ArcCartFlyAddOptions::{ name, quantity: qty })
+      on_btn_add()
+      said.set("")
+      said.set(announce(name, next_total))
+      let reduced = arc_parts::tokens_now(root).motion.reduced
+      let src_view = match source_node {
+        Some(sv) => sv
+        None => button_node
+      }
+      let src_rect = src_view.laid_window_now()
+      let cart_rect = match cart_ref.v {
+        Some(cv) if cv.alive() => cv.laid_window_now()
+        _ => (0.0, 0.0, 0.0, 0.0)
+      }
+      let has_geom = src_rect.2 > 0.0 && src_rect.3 > 0.0 && cart_rect.2 > 0.0 && cart_rect.3 > 0.0
+      if reduced || !has_geom {
+        landed.set(landed.untracked() + qty)
+        if !reduced {
+          trigger_catch()
+        }
+        return
+      }
+      let sx = src_rect.0
+      let sy = src_rect.1
+      let sw = src_rect.2
+      let sh = src_rect.3
+      let tx = cart_rect.0 + 18.0
+      let ty = cart_rect.1 + cart_rect.3 * 0.5
+      let dx = tx - (sx + sw * 0.5)
+      let dy = ty - (sy + sh * 0.5)
+      let dist = (dx * dx + dy * dy).sqrt()
+      let dur = cart_fly_duration_ms(dist)
+      next_id.v = next_id.v + 1
+      let fid = next_id.v
+      let fl = CartFlight::{ id: fid, sx, sy, sw, sh, tx, ty, duration_ms: dur, tone, image, radius }
+      flights_ref.v.push(fl)
+      let cur_ids : Array[Int] = []
+      for id in flight_ids.untracked() {
+        cur_ids.push(id)
+      }
+      cur_ids.push(fid)
+      flight_ids.set(cur_ids)
+      let now = root.cause_at()
+      let catch_at = dur * 0.93
+      let stop_catch = root.at_moment(now + catch_at, fn() -> Unit {
+        landed.set(landed.untracked() + qty)
+        trigger_catch()
+      })
+      let stop_end = root.at_moment(now + dur, fn() -> Unit {
+        remove_flight(fid)
+      })
+      timers.v.push(stop_catch)
+      timers.v.push(stop_end)
+    }
+    let ctx = ArcCartFlyContext::{
+      real_count,
+      landed_count: fn() -> Int { landed.get() },
+      count_label,
+      cart_node: cart_ref,
+      cart_catch: trigger_catch,
+      catch_seq: fn() -> Int { catch_seq.get() },
+      catch_dir: fn() -> Double { catch_dir.v },
+      launch,
+    }
+    cart_fly_ctx.provide_is(root, Some(ctx))
+    // Polite live region announcing immediately on add without waiting for flight landing.
+    let _ = root.box(fn(sr : view::View) -> Unit {
+      let _ = sr
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+      .size(1.0, 1.0)
+      .points(view::Live::Is(false))
+      .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Status, label=said.get())) }))
+    })
+    body(root)
+    // Root-level overlay layer above scrolling content so flying copies never clip.
+    arc_parts::float_layer(root, fn(layer : view::View) -> Unit {
+      layer.each(
+        fn() -> Array[Int] { flight_ids.get() },
+        fn(fid : Int) -> Int { fid },
+        fn(slot : view::View, fid_sig : signals::Signal[Int]) -> Unit {
+          let f = match find_flight(fid_sig.untracked()) {
+            Some(x) => x
+            None => return
+          }
+          let p_way = motion::NodeWay::new(0.0)
+          p_way.go(slot, 1.0, motion::tween(f.duration_ms, ease=ui::Ease::Linear))
+          let t_lin = fn() -> Double { arc_parts::clamp01(p_way.shown(slot)) }
+          let cx0 = f.sx + f.sw * 0.5
+          let size_now = fn() -> (Double, Double, Double) {
+            cart_fly_chip_size(f.sw, f.sh, f.radius, t_lin())
+          }
+          let chip_w = fn() -> Double { size_now().0 }
+          let chip_h = fn() -> Double { size_now().1 }
+          let chip_r = fn() -> Double { size_now().2 }
+          // Mount image, radius, shadow, and rotation on the single `slot` node so image transforms rigidly (zero hollow border outline).
+          let _ = slot
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+          .points(view::Live::Is(false))
+          .offset(
+            view::Live::By(fn() -> (Double, Double) {
+              let (x, y) = cart_fly_arc_point(f.sx, f.sy, f.sw, f.sh, f.tx, f.ty, t_lin())
+              let (w, h, _) = size_now()
+              (x - w * 0.5, y - h * 0.5)
+            }),
+          )
+          .width(view::Live::By(fn() -> Option[Double] { Some(chip_w()) }))
+          .height(view::Live::By(fn() -> Option[Double] { Some(chip_h()) }))
+          .radius(view::Live::By(chip_r))
+          .turn(view::Live::By(fn() -> Double { cart_fly_chip_turn(f.tx, cx0, t_lin()) }))
+          .alpha(view::Live::By(fn() -> Double { cart_fly_chip_alpha(t_lin()) }))
+          .ground(view::Live::Is(f.tone))
+          .shadow_outside(view::Live::Is(true))
+          .shadow(
+            view::Live::By(fn() -> (Double, Double, Int64) {
+              let k = cart_fly_ease_in_out(t_lin())
+              let a = arc_parts::clamp01(0.22 + 0.14 * (1.0 - k))
+              (16.0 * (0.35 + 0.65 * (1.0 - k)), 8.0 * (1.0 - k), arc_tokens::faded(0x000000FFL, a))
+            }),
+          )
+          if f.image != "" {
+            let _ = slot.image(view::Live::Is(Some((f.image, "", 0)))).image_covers(view::Live::Is(true))
+          }
+        },
+      )
+    })
+  })
+}
+
+/// Vector shopping bag icon (24x24 grid, matching the reference tapered bag with fold seam and curved handle).
+fn shopping_bag_icon(parent : view::View, size : Double, ink : () -> Int64) -> view::View {
+  parent.box(fn(ic : view::View) -> Unit {
+    let k = size / 24.0
+    let _ = ic
+    .size(size, size)
+    .shrink(view::Live::Is(0.0))
+    .points(view::Live::Is(false))
+    .lines(
+      view::Live::By(fn() -> Array[paint::Line] {
+        let c = ink()
+        let sw = 1.5 * k
+        // Smooth rounded shopping-bag contour (tapered shoulders, rounded base corners)
+        let body = [
+          (6.6 * k, 2.0 * k),
+          (5.8 * k, 2.15 * k),
+          (5.1 * k, 2.6 * k),
+          (3.45 * k, 4.9 * k),
+          (3.1 * k, 5.6 * k),
+          (3.0 * k, 6.4 * k),
+          (3.0 * k, 19.6 * k),
+          (3.2 * k, 20.6 * k),
+          (3.7 * k, 21.35 * k),
+          (4.45 * k, 21.82 * k),
+          (5.4 * k, 22.0 * k),
+          (18.6 * k, 22.0 * k),
+          (19.55 * k, 21.82 * k),
+          (20.3 * k, 21.35 * k),
+          (20.8 * k, 20.6 * k),
+          (21.0 * k, 19.6 * k),
+          (21.0 * k, 6.4 * k),
+          (20.9 * k, 5.6 * k),
+          (20.55 * k, 4.9 * k),
+          (18.9 * k, 2.6 * k),
+          (18.2 * k, 2.15 * k),
+          (17.4 * k, 2.0 * k),
+          (6.6 * k, 2.0 * k),
+        ]
+        let seam = [(3.25 * k, 6.0 * k), (20.75 * k, 6.0 * k)]
+        let handle = paint::arc(12.0 * k, 10.0 * k, 4.0 * k, from=0.0, sweep=arc_parts::tau * 0.5)
+        [paint::line(body, width=sw, color=c), paint::line(seam, width=sw, color=c), paint::line(handle, width=sw, color=c)]
+      }),
+    )
+  })
+}
+
+/// The destination bag/cart pill catching flying copies with additive squash/dip/rock springs and rolling badge.
+pub fn cart_fly_cart_node(
+  parent : view::View,
+  label~ : String = "",
+  aria_label~ : String = "",
+  on_click? : () -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  let ctx = cart_fly_ctx.untracked(parent)
+  let count = fn() -> Int {
+    match ctx {
+      Some(c) => (c.landed_count)()
+      None => 0
+    }
+  }
+  let spoke = fn() -> String {
+    if aria_label != "" {
+      aria_label
+    } else {
+      let cl = match ctx {
+        Some(c) => (c.count_label)(count())
+        None => cart_fly_default_count_label(count())
+      }
+      "Cart, \{cl}"
+    }
+  }
+  let make_face = fn(v : view::View, hovered : () -> Bool, focused : () -> Bool) -> Unit {
+    match ctx {
+      Some(c) => { c.cart_node.v = Some(v) }
+      None => ()
+    }
+    let dip = motion::NodeWay::new(0.0)
+    let rock = motion::NodeWay::new(0.0)
+    let badge_pop = motion::NodeWay::new(if signals::untracked(count) > 0 { 1.0 } else { 0.0 })
+    let last_count = ui::ref_new(signals::untracked(count))
+    let dir = ui::ref_new(1.0)
+    match ctx {
+      Some(c) => {
+        v.reacts(
+          c.catch_seq,
+          fn(seq : Int) -> Unit {
+            if seq == 0 {
+              return
+            }
+            let m = arc_parts::tokens_now(v).motion
+            if m.reduced {
+              badge_pop.put(if signals::untracked(count) > 0 { 1.0 } else { 0.0 })
+              return
+            }
+            // Additive impulse: stack onto current displacement so bursts feel lively.
+            dip.put(arc_parts::dmin(dip.value_at(v.cause_at()) + 1.0, 1.8))
+            dip.go(v, 0.0, motion::motion_spring(0.32, threshold=0.001))
+            rock.put(arc_parts::clampd(rock.value_at(v.cause_at()) + (c.catch_dir)() * 0.14, -0.22, 0.22))
+            rock.go(v, 0.0, motion::motion_spring(0.38, threshold=0.001))
+            if signals::untracked(count) > 0 {
+              badge_pop.put(0.4)
+              badge_pop.go(v, 1.0, m.snappy)
+            }
+          },
+          at_start=false,
+        )
+        v.reacts(
+          count,
+          fn(n : Int) -> Unit {
+            dir.v = if n >= last_count.v { 1.0 } else { -1.0 }
+            last_count.v = n
+            if n > 0 && badge_pop.target() < 0.5 {
+              let m = arc_parts::tokens_now(v).motion
+              if m.reduced {
+                badge_pop.put(1.0)
+              } else {
+                badge_pop.put(0.4)
+                badge_pop.go(v, 1.0, m.snappy)
+              }
+            }
+          },
+          at_start=false,
+        )
+      }
+      None => ()
+    }
+    let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(v).palette }
+    let _ = v
+    .row(view::Live::Is(true))
+    .center()
+    .height(view::Live::Is(Some(arc_parts::hit_least)))
+    .shrink(view::Live::Is(0.0))
+    let _ = v.box(fn(pill : view::View) -> Unit {
+      let _ = pill
+      .row(view::Live::Is(true))
+      .center()
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(if label == "" { 0.0 } else { 14.0 }))
+      .height(view::Live::Is(Some(32.0)))
+      .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
+      .radius(view::Live::Is(16.0))
+      .points(view::Live::Is(false))
+      .ground(view::Live::By(fn() -> Int64 { if hovered() { p().surface_muted } else { 0L } }))
+      let _ = pill.box(fn(bag_slot : view::View) -> Unit {
+        let d = fn() -> Double { arc_parts::clampd(dip.shown(bag_slot), 0.0, 1.8) }
+        let _ = bag_slot
+        .center()
+        .size(22.0, 22.0)
+        .shrink(view::Live::Is(0.0))
+        .offset(view::Live::By(fn() -> (Double, Double) { (0.0, d() * 3.0) }))
+        .scale(view::Live::By(fn() -> Double { 1.0 - d() * 0.08 }))
+        .turn(view::Live::By(fn() -> Double { rock.shown(bag_slot) }))
+        let _ = shopping_bag_icon(bag_slot, 21.0, fn() -> Int64 { p().foreground })
+        // Landed count badge pinned to top-right corner of the bag.
+        let _ = bag_slot.show(fn() -> Bool { count() > 0 }, fn(badge : view::View) -> Unit {
+          let _ = badge
+          .over(view::Live::Is(true), edges=(None, Some(-4.0), Some(-4.0), None))
+          .center()
+          .min_width(view::Live::Is(Some(16.0)))
+          .height(view::Live::Is(Some(16.0)))
+          .padding(view::Live::Is((4.0, 0.0, 4.0, 0.0)))
+          .radius(view::Live::Is(8.0))
+          .ground(view::Live::By(fn() -> Int64 { p().foreground }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.5, p().surface) }))
+          .scale(
+            view::Live::By(fn() -> Double {
+              if arc_tokens::tokens(badge).motion.reduced { 1.0 } else { arc_parts::clampd(badge_pop.shown(badge), 0.4, 1.15) }
+            }),
+          )
+          .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(badge_pop.shown(badge) * 2.0) }))
+          let _ = motion::rolling_slots_node(
+            badge,
+            fn() -> String { count().to_string() },
+            fn() -> Double { dir.v },
+            fn() -> ui::TextStyle { ui::text_style(size=ui::TextSize::Exact(10.0, 12.0), weight=ui::Weight::Semibold, tabular=true) },
+            fn() -> Int64 { p().background },
+            rolls=fn() -> Bool { !arc_tokens::tokens(badge).motion.reduced },
+          )
+        })
+      })
+      if label != "" {
+        let _ = pill.box(fn(w : view::View) -> Unit {
+          let _ = w
+          .words(view::Live::Is(label), look=arc_parts::label_look(13.0, weight=500))
+          .ink(view::Live::By(fn() -> Int64 { p().foreground }))
+          .shrink(view::Live::Is(0.0))
+        })
+      }
+      arc_parts::focus_outline(pill, focused, fn() -> Double { 16.0 })
+    })
+  }
+  match on_click {
+    Some(cb) =>
+    headless::button(
+      parent,
+      spoke,
+      fn(_v : view::View) -> Unit { cb() },
+      fn(v : view::View, b : headless::Button) -> Unit {
+        arc_parts::press_scale(v, fn() -> Bool { true })
+        make_face(v, fn() -> Bool { b.hovered() }, fn() -> Bool { b.focus_shown() })
+      },
+      loc=loc,
+    )
+    None =>
+    parent.box(loc=loc, fn(v : view::View) -> Unit {
+      let _ = v.says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Image, label=spoke())) }))
+      make_face(v, fn() -> Bool { false }, fn() -> Bool { false })
+    })
+  }
+}
+
+/// Add-to-cart button that confirms in place without width change and launches a flying copy from `source_node`.
+pub fn cart_fly_button_node(
+  parent : view::View,
+  name~ : String = "",
+  quantity~ : Int = 1,
+  label~ : String = "Add to cart",
+  added_label~ : String = "Added",
+  confirm_for~ : Double = 1600.0,
+  variant~ : ArcButtonVariant = Secondary,
+  source_node? : view::View,
+  source_tone? : Int64,
+  source_image~ : String = "",
+  source_radius~ : Double = 18.0,
+  on_add~ : () -> Unit = fn() -> Unit { () },
+  disabled~ : () -> Bool = fn() -> Bool { false },
+  full_width~ : Bool = true,
+  loc~ : String = "",
+) -> view::View {
+  let ctx = cart_fly_ctx.untracked(parent)
+  let added = signals::signal(false)
+  let confirm_seq = signals::signal(0)
+  let timer : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+  let accessible = if name == "" { label } else { "\{label}, \{name}" }
+  headless::button(
+    parent,
+    fn() -> String { accessible },
+    fn(btn : view::View) -> Unit {
+      if signals::untracked(disabled) {
+        return
+      }
+      (timer.v)()
+      confirm_seq.set(confirm_seq.untracked() + 1)
+      added.set(true)
+      timer.v = btn.at_moment(btn.cause_at() + arc_parts::dmax(confirm_for, 200.0), fn() -> Unit {
+        added.set(false)
+      })
+      let chip_tone = match source_tone {
+        Some(c) => c
+        None => arc_parts::tokens_now(btn).palette.surface_muted
+      }
+      match ctx {
+        Some(c) => (c.launch)(name, quantity, source_node, btn, chip_tone, source_image, source_radius, on_add)
+        None => on_add()
+      }
+    },
+    fn(v : view::View, b : headless::Button) -> Unit {
+      let _ = v.owns(fn() -> Unit { (timer.v)() })
+      let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(v).palette }
+      let is_added = fn() -> Bool { added.get() }
+      let t_added = arc_parts::eases_to(v, is_added, ms=160.0)
+      let hover_t = arc_parts::eases_to(v, fn() -> Bool { b.hovered() && !disabled() }, ms=150.0)
+      let stroke = arc_parts::stroke_drawn(v, arc_parts::arrives(v, fn() -> String { if is_added() { "ok-\{confirm_seq.get()}" } else { "idle" } }, ms=260.0))
+      let cell_w = arc_parts::dmax(
+        arc_parts::text_w(label, 13.0, weight=500),
+        arc_parts::text_w(added_label, 13.0, weight=500),
+      ) + 16.0 + 6.0
+      let min_pill_w = 13.0 + cell_w + 16.0
+      let ground = fn() -> Int64 {
+        let pp = p()
+        let ht = hover_t()
+        match variant {
+          Primary => {
+            if disabled() {
+              ui::blend(pp.background, pp.foreground, 0.52)
+            } else {
+              ui::blend(pp.foreground, ui::blend(pp.background, pp.foreground, 0.91), ht)
+            }
+          }
+          _ => {
+            if disabled() {
+              pp.surface_muted
+            } else {
+              ui::blend(pp.surface, pp.surface_muted, ht)
+            }
+          }
+        }
+      }
+      let ink = fn() -> Int64 {
+        let pp = p()
+        match variant {
+          Primary => pp.background
+          _ => if disabled() { pp.text_muted } else { pp.foreground }
+        }
+      }
+      arc_parts::press_scale(v, fn() -> Bool { !disabled() })
+      let _ = v
+      .center()
+      .height(view::Live::Is(Some(arc_parts::hit_least)))
+      .shrink(view::Live::Is(0.0))
+      let _ = if full_width {
+        v.fills_across(view::Live::Is(true))
+      } else {
+        v.min_width(view::Live::Is(Some(min_pill_w)))
+      }
+      let _ = v.box(fn(pill : view::View) -> Unit {
+        let _ = pill
+        .center()
+        .height(view::Live::Is(Some(32.0)))
+        .padding(view::Live::Is((13.0, 0.0, 16.0, 0.0)))
+        .radius(view::Live::Is(16.0))
+        .ground(view::Live::By(ground))
+        .edge(
+          view::Live::By(fn() -> (Double, Int64) {
+            match variant {
+              Primary => (0.0, 0L)
+              _ => (1.0, p().border)
+            }
+          }),
+        )
+        .points(view::Live::Is(false))
+        let _ = if full_width {
+          pill.fills_across(view::Live::Is(true))
+        } else {
+          pill.min_width(view::Live::Is(Some(min_pill_w)))
+        }
+        // Fixed cell width shared by rest and added faces so button width never jumps.
+        // Strictly mutually exclusive unclipped swap keeps one complete full-opacity face visible on every frame (zero clipping, zero stray dots, zero overlap).
+        let _ = pill.box(fn(cell : view::View) -> Unit {
+          let _ = cell.center().width(view::Live::Is(Some(cell_w))).height(view::Live::Is(Some(20.0))).shrink(view::Live::Is(0.0))
+          let reduced = fn() -> Bool { arc_tokens::tokens(cell).motion.reduced }
+          let rest_alpha = fn() -> Double { cart_fly_face_alphas(t_added()).0 }
+          let ok_alpha = fn() -> Double { cart_fly_face_alphas(t_added()).1 }
+          let _ = cell.box(fn(rest_face : view::View) -> Unit {
+            let _ = rest_face
+            .over(view::Live::Is(true))
+            .row(view::Live::Is(true))
+            .center()
+            .gap(view::Live::Is(6.0))
+            .alpha(view::Live::By(rest_alpha))
+            .offset(
+              view::Live::By(fn() -> (Double, Double) {
+                if reduced() { (0.0, 0.0) } else { (0.0, -1.5 * arc_parts::clamp01(t_added() * 2.0)) }
+              }),
+            )
+            let _ = icons::icon_node(rest_face, "plus", size=16.0, ink=ink)
+            let _ = rest_face.box(fn(w : view::View) -> Unit {
+              let _ = w.words(view::Live::Is(label), look=arc_parts::label_look(13.0, weight=500)).ink(view::Live::By(ink)).shrink(view::Live::Is(0.0))
+            })
+          })
+          let _ = cell.box(fn(ok_face : view::View) -> Unit {
+            let _ = ok_face
+            .over(view::Live::Is(true))
+            .row(view::Live::Is(true))
+            .center()
+            .gap(view::Live::Is(6.0))
+            .alpha(view::Live::By(ok_alpha))
+            .offset(
+              view::Live::By(fn() -> (Double, Double) {
+                if reduced() { (0.0, 0.0) } else { (0.0, 1.5 * (1.0 - arc_parts::clamp01((t_added() - 0.5) * 2.0))) }
+              }),
+            )
+            let _ = arc_parts::check_mark(ok_face, 16.0, ink, fn() -> Double { if is_added() { stroke() } else { 1.0 } })
+            let _ = ok_face.box(fn(w : view::View) -> Unit {
+              let _ = w.words(view::Live::Is(added_label), look=arc_parts::label_look(13.0, weight=500)).ink(view::Live::By(ink)).shrink(view::Live::Is(0.0))
+            })
+          })
+        })
+        arc_parts::focus_outline(pill, fn() -> Bool { b.focus_shown() }, fn() -> Double { 16.0 })
+      })
+    },
+    disabled=disabled,
+    loc=loc,
+  )
+}
+
+/// `<CartFly default_count={0} on_count_change={...}>...</CartFly>`
+pub fn CartFly(
+  parent : view::View,
+  count_by? : () -> Int,
+  default_count~ : Int = 0,
+  on_count_change~ : (Int) -> Unit = fn(_n : Int) -> Unit { () },
+  on_add~ : (ArcCartFlyAddOptions) -> Unit = fn(_o : ArcCartFlyAddOptions) -> Unit { () },
+  announce~ : (String, Int) -> String = cart_fly_default_announce,
+  count_label~ : (Int) -> String = cart_fly_default_count_label,
+  children? : (view::View) -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  cart_fly_node(
+    parent,
+    match children {
+      Some(c) => c
+      None => fn(_v : view::View) -> Unit { () }
+    },
+    count?=count_by,
+    default_count=default_count,
+    on_count_change=on_count_change,
+    on_add=on_add,
+    announce=announce,
+    count_label=count_label,
+    loc=loc,
+  )
+}
+
+/// `<CartFlyCart label="Bag" on_click={open_drawer} />`
+pub fn CartFlyCart(
+  parent : view::View,
+  label~ : String = "",
+  aria_label~ : String = "",
+  on_click? : () -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  cart_fly_cart_node(parent, label=label, aria_label=aria_label, on_click?=on_click, loc=loc)
+}
+
+/// `<CartFlyButton name="Dome table lamp" variant={.Secondary} on_add={...} />`
+pub fn CartFlyButton(
+  parent : view::View,
+  name~ : String = "",
+  quantity~ : Int = 1,
+  label~ : String = "Add to cart",
+  added_label~ : String = "Added",
+  confirm_for~ : Double = 1600.0,
+  variant~ : ArcButtonVariant = .Secondary,
+  source_node? : view::View,
+  source_tone? : Int64,
+  source_image~ : String = "",
+  source_radius~ : Double = 18.0,
+  on_add~ : () -> Unit = fn() -> Unit { () },
+  into disabled~ : view::Live[Bool] = .Is(false),
+  disabled_by? : () -> Bool,
+  full_width~ : Bool = true,
+  loc~ : String = "",
+) -> view::View {
+  cart_fly_button_node(
+    parent,
+    name=name,
+    quantity=quantity,
+    label=label,
+    added_label=added_label,
+    confirm_for=confirm_for,
+    variant=variant,
+    source_node?=source_node,
+    source_tone?=source_tone,
+    source_image=source_image,
+    source_radius=source_radius,
+    on_add=on_add,
+    disabled=arc_parts::live_getter(disabled, disabled_by),
+    full_width=full_width,
+    loc=loc,
+  )
+}
