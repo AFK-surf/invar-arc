@@ -1,0 +1,463 @@
+// FormField: wraps any control with a label, a Required or Optional marker, a reserved message line (hint / error /
+// success swapping in place without shifting the form below; wrapped lines expand on the smooth spring), and a soft
+// character count (`count / max_length`, tabular numerals, rolling on change; exceeding `max_length` tints count and
+// flags `invalid=true` via `form_field_ctx` without truncating input). Errors and success notes pair an icon with text
+// inside a polite `Role::Status` live region. Reduced motion snaps height and crossfades messages in place.
+
+import "arc_parts"
+import "arc_tokens"
+import "icons"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+/// Control accessibility and validation props provided to nested controls via `form_field_ctx`.
+#derive(Eq)
+pub struct ArcFormFieldControlProps {
+  pub id : String
+  pub described_by : String
+  pub invalid : Bool
+  pub required : Bool
+  pub disabled : Bool
+}
+
+fn no_form_field_ctx() -> Option[ArcFormFieldControlProps] {
+  None
+}
+
+/// Context returning the enclosing `FormField`'s control props, or `None` outside one.
+pub let form_field_ctx : ui::Context[Option[ArcFormFieldControlProps]] = ui::Context::new(no_form_field_ctx)
+
+fn focus_first_control(root : view::View) -> Bool {
+  for kid in root.kids() {
+    let _ = kid.ask_focus(visible=true)
+    if signals::untracked(fn() -> Bool { kid.focused() }) {
+      return true
+    }
+    if focus_first_control(kid) {
+      return true
+    }
+  }
+  false
+}
+
+/// Trim leading and trailing ASCII whitespace.
+pub fn form_trim(s : String) -> String {
+  let n = s.length()
+  let mut lo = 0
+  while lo < n && s.code_unit_at(lo) <= 32 {
+    lo = lo + 1
+  }
+  let mut hi = n
+  while hi > lo && s.code_unit_at(hi - 1) <= 32 {
+    hi = hi - 1
+  }
+  s.view(lo, hi).to_string()
+}
+
+fn is_ascii_alnum(c : Int) -> Bool {
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn is_ascii_alpha(c : Int) -> Bool {
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+/// Strict email check: single `@`, no whitespace or control characters, non-empty local and domain labels,
+/// no leading/trailing/consecutive dots, valid hostname characters, and a TLD of at least 2 ASCII letters.
+pub fn form_valid_email(s : String) -> Bool {
+  let n = s.length()
+  if n < 5 {
+    return false
+  }
+  let mut at = -1
+  for i in 0..<n {
+    let c = s.code_unit_at(i)
+    if c <= 32 || c == 127 {
+      return false
+    }
+    if c == 64 {
+      if at >= 0 {
+        return false
+      }
+      at = i
+    }
+  }
+  if at <= 0 || at >= n - 1 {
+    return false
+  }
+  // Local part: no leading/trailing dot, no consecutive dots.
+  if s.code_unit_at(0) == 46 || s.code_unit_at(at - 1) == 46 {
+    return false
+  }
+  for i in 1..<at {
+    if s.code_unit_at(i) == 46 && s.code_unit_at(i - 1) == 46 {
+      return false
+    }
+  }
+  // Domain part: dotted labels, alphanumeric or `-` (not at label edge), TLD >= 2 letters.
+  let d0 = at + 1
+  let dlen = n - d0
+  if dlen < 4 || s.code_unit_at(d0) == 46 || s.code_unit_at(n - 1) == 46 {
+    return false
+  }
+  let mut last_dot = -1
+  let mut label_start = d0
+  for i in d0..<n {
+    let c = s.code_unit_at(i)
+    if c == 46 {
+      if i == label_start || s.code_unit_at(i - 1) == 45 {
+        return false
+      }
+      last_dot = i
+      label_start = i + 1
+    } else if c == 45 {
+      if i == label_start {
+        return false
+      }
+    } else if !is_ascii_alnum(c) {
+      return false
+    }
+  }
+  if last_dot < 0 || s.code_unit_at(n - 1) == 45 {
+    return false
+  }
+  let tld_start = last_dot + 1
+  if n - tld_start < 2 {
+    return false
+  }
+  for i in tld_start..<n {
+    if !is_ascii_alpha(s.code_unit_at(i)) {
+      return false
+    }
+  }
+  true
+}
+
+/// Shared account-form validation returning `(name_err, email_err, username_err, role_err)`.
+pub fn validate_account_form(name : String, email : String, username : String, role : String) -> (String, String, String, String) {
+  let n = form_trim(name)
+  let e = form_trim(email)
+  let u = form_trim(username)
+  let r = form_trim(role)
+  (
+    if n == "" { "Enter your full name" } else { "" },
+    if e == "" || !form_valid_email(e) { "Enter a valid email address" } else { "" },
+    if u == "" { "Choose a username" } else { "" },
+    if r == "" { "Choose a role" } else { "" },
+  )
+}
+
+/// A labelled form field wrapper in `parent` (see the file's head). Its column root.
+pub fn form_field_node(
+  parent : view::View,
+  label : () -> String,
+  content : (view::View) -> Unit,
+  hint~ : () -> String = fn() -> String { "" },
+  error~ : () -> String = fn() -> String { "" },
+  success~ : () -> String = fn() -> String { "" },
+  required~ : Bool = false,
+  optional~ : Bool = false,
+  max_length? : Int,
+  count? : () -> Int,
+  id~ : String = "field",
+  disabled~ : () -> Bool = fn() -> Bool { false },
+  loc~ : String = "",
+) -> view::View {
+  let up = ui::ref_new(true)
+  let last_count = ui::ref_new(
+    match count {
+      Some(f) => signals::untracked(f)
+      None => 0
+    },
+  )
+  let cur_count = fn() -> Int {
+    match count {
+      Some(f) => f()
+      None => 0
+    }
+  }
+  let over_limit = fn() -> Bool {
+    match max_length {
+      Some(lim) if lim > 0 => cur_count() > lim
+      _ => false
+    }
+  }
+  let is_invalid = fn() -> Bool { error() != "" || over_limit() }
+  let described_by = id + "-message"
+
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let sc = arc_parts::tokens_now(root).scale
+    let msg_lh = body_line(sc.text_xs)
+    let _ = root.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(0.0))
+
+    // Reactive control props context for nested controls.
+    form_field_ctx.provide_by(
+      root,
+      fn() -> Option[ArcFormFieldControlProps] {
+        Some(ArcFormFieldControlProps::{
+          id: id,
+          described_by: described_by,
+          invalid: is_invalid(),
+          required: required,
+          disabled: disabled(),
+        })
+      },
+    )
+
+    let slot_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+
+    // Label row with optional Required/Optional marker. Pressing the label focuses the nested control.
+    let _ = root.box(fn(lrow : view::View) -> Unit {
+      let _ = lrow
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Start)))
+      .gap(view::Live::Is(12.0))
+      .fills_across(view::Live::Is(true))
+      .min_height(view::Live::Is(Some(18.8)))
+      .margin(view::Live::Is((0.0, 0.0, 0.0, label_gap)))
+      .presses(view::Live::By(fn() -> Bool { !disabled() }))
+      .on_press(fn() -> Unit {
+        if signals::untracked(disabled) {
+          return
+        }
+        match slot_ref.v {
+          Some(s) => {
+            let _ = focus_first_control(s)
+          }
+          None => ()
+        }
+      })
+      .says(view::Live::Is(None))
+      let _ = lrow.box(fn(lt : view::View) -> Unit {
+        let _ = lt
+        .words(view::Live::By(label), look=view::WordsLook::of(sc.text_sm, weight=500, line=body_line(sc.text_sm), wrap=false, tracking=view::Spacing::Points(-0.15)))
+        .ink(
+          view::Live::By(fn() -> Int64 {
+            let p = arc_tokens::tokens(lt).palette
+            if disabled() { p.text_muted } else { p.foreground }
+          }),
+        )
+        .grow(view::Live::Is(1.0))
+        .shrink(view::Live::Is(1.0))
+        .min_width(view::Live::Is(Some(0.0)))
+      })
+      if required {
+        // Hidden from assistive tech because the control itself carries `required`.
+        let _ = lrow.box(fn(mk : view::View) -> Unit {
+          let _ = mk
+          .words(view::Live::Is("Required"), look=view::WordsLook::of(sc.text_xs, weight=400, line=body_line(sc.text_xs), wrap=false))
+          .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(mk).palette.text_muted }))
+          .margin(view::Live::Is((0.0, 2.0, 0.0, 0.0)))
+          .shrink(view::Live::Is(0.0))
+          .says(view::Live::Is(None))
+        })
+      } else if optional {
+        let _ = lrow.box(fn(mk : view::View) -> Unit {
+          let _ = mk
+          .words(view::Live::Is("Optional"), look=view::WordsLook::of(sc.text_xs, weight=400, line=body_line(sc.text_xs), wrap=false))
+          .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(mk).palette.text_muted }))
+          .margin(view::Live::Is((0.0, 2.0, 0.0, 0.0)))
+          .shrink(view::Live::Is(0.0))
+        })
+      }
+    })
+
+    // Control slot.
+    let slot = root.box(fn(s : view::View) -> Unit {
+      let _ = s.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+      content(s)
+    })
+    slot_ref.v = Some(slot)
+
+    // Message + character count row: ALWAYS reserves at least one line so swapping hint <-> error <-> success never shifts layout.
+    let kind = fn() -> Int {
+      if error() != "" {
+        2
+      } else if success() != "" {
+        1
+      } else if hint() != "" {
+        0
+      } else {
+        -1
+      }
+    }
+    let msg_text = fn() -> String {
+      match kind() {
+        2 => error()
+        1 => success()
+        0 => hint()
+        _ => ""
+      }
+    }
+    let _ = root.box(fn(mrow : view::View) -> Unit {
+      let _ = mrow
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Start)))
+      .gap(view::Live::Is(12.0))
+      .fills_across(view::Live::Is(true))
+      .padding(view::Live::Is((0.0, message_gap, 0.0, 0.0)))
+      .min_height(view::Live::Is(Some(msg_lh + message_gap)))
+
+      let _ = mrow.box(fn(msg_cell : view::View) -> Unit {
+        let _ = msg_cell.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(msg_lh)))
+        msg_cell.pick(fn() -> (Int, String) { (kind(), msg_text()) }, fn(w : view::View, pair : (Int, String)) -> Unit {
+          let (k, text) = pair
+          let enter = motion::NodeWay::new(0.0)
+          if arc_parts::tokens_now(w).motion.reduced {
+            enter.put(1.0)
+          } else {
+            enter.go(w, 1.0, motion::tween(240.0, ease=ui::Ease::Out))
+          }
+          let e = fn() -> Double { arc_parts::clamp01(enter.shown(w)) }
+          let _ = w
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(6.0))
+          .fills_across(view::Live::Is(true))
+          .alpha(view::Live::By(fn() -> Double {
+            let gone = arc_parts::clamp01(w.going())
+            e() * (1.0 - gone)
+          }))
+          .offset(
+            view::Live::By(fn() -> (Double, Double) {
+              if arc_tokens::tokens(w).motion.reduced {
+                (0.0, 0.0)
+              } else {
+                let gone = arc_parts::clamp01(w.going())
+                (0.0, 4.0 * (1.0 - e()) + 3.0 * gone)
+              }
+            }),
+          )
+          .says(
+            view::Live::By(fn() -> Option[view::Said] {
+              if k == 2 || k == 1 {
+                Some(view::said(view::Role::Status, label=text))
+              } else if k == 0 {
+                Some(view::said(view::Role::Text, label=text))
+              } else {
+                None
+              }
+            }),
+          )
+          if k == 2 {
+            let _ = icons::icon_node(w, "alert-circle", size=13.0, ink=fn() -> Int64 { arc_tokens::tokens(w).palette.danger })
+          } else if k == 1 {
+            let _ = icons::icon_node(w, "check", size=13.0, ink=fn() -> Int64 { arc_tokens::tokens(w).palette.success })
+          }
+          if k >= 0 {
+            let _ = w.box(fn(tw : view::View) -> Unit {
+              let _ = tw
+              .words(view::Live::Is(text), look=view::WordsLook::of(sc.text_xs, weight=400, line=msg_lh, wrap=true, tracking=view::Spacing::Points(-0.12)))
+              .ink(
+                view::Live::By(fn() -> Int64 {
+                  let p = arc_tokens::tokens(tw).palette
+                  if k == 2 {
+                    p.danger
+                  } else if k == 1 {
+                    p.success
+                  } else {
+                    p.text_muted
+                  }
+                }),
+              )
+              .grow(view::Live::Is(1.0))
+              .shrink(view::Live::Is(1.0))
+              .min_width(view::Live::Is(Some(0.0)))
+            })
+          }
+        }, leave=120.0)
+      })
+
+      // Soft character count on the right edge of the message line (tabular rolling digits).
+      match max_length {
+        Some(lim) if lim > 0 => {
+          root.reacts(
+            cur_count,
+            fn(n : Int) -> Unit {
+              up.v = n >= last_count.v
+              last_count.v = n
+            },
+            at_start=false,
+          )
+          let _ = mrow.box(fn(cnt : view::View) -> Unit {
+            let _ = cnt
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .shrink(view::Live::Is(0.0))
+            .says(
+              view::Live::By(fn() -> Option[view::Said] {
+                let n = cur_count()
+                let desc = if n > lim {
+                  "\{n} of \{lim} characters, \{n - lim} over limit"
+                } else {
+                  "\{n} of \{lim} characters"
+                }
+                Some(view::said(view::Role::Text, label=desc))
+              }),
+            )
+            let cnt_ink = fn() -> Int64 {
+              let p = arc_tokens::tokens(cnt).palette
+              if cur_count() > lim { p.danger } else { p.text_muted }
+            }
+            let _ = rolling_words(cnt, fn() -> String { cur_count().to_string() }, sc.text_xs, cnt_ink, up=fn() -> Bool { up.v }, weight=400, line=msg_lh)
+            let _ = cnt.box(fn(sl : view::View) -> Unit {
+              let _ = sl
+              .words(view::Live::Is("/\{lim}"), look=view::WordsLook::of(sc.text_xs, weight=400, line=msg_lh, wrap=false, tabular=Some(true)))
+              .ink(view::Live::By(cnt_ink))
+            })
+          })
+        }
+        _ => ()
+      }
+    })
+  })
+}
+
+/// `<FormField label="Work email" required hint="We send a confirmation link" error_by=>{ err.get() } children={fn(c) { ... }} />`
+pub fn FormField(
+  parent : view::View,
+  into label~ : view::Live[String] = .Is(""),
+  label_by? : () -> String,
+  into hint~ : view::Live[String] = .Is(""),
+  hint_by? : () -> String,
+  into error~ : view::Live[String] = .Is(""),
+  error_by? : () -> String,
+  into success~ : view::Live[String] = .Is(""),
+  success_by? : () -> String,
+  required~ : Bool = false,
+  optional~ : Bool = false,
+  max_length? : Int,
+  count? : Int,
+  count_by? : () -> Int,
+  id~ : String = "field",
+  into disabled~ : view::Live[Bool] = .Is(false),
+  disabled_by? : () -> Bool,
+  children~ : (view::View) -> Unit = fn(_v : view::View) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let count_getter : Option[() -> Int] = match count_by {
+    Some(g) => Some(g)
+    None =>
+    match count {
+      Some(c) => Some(fn() -> Int { c })
+      None => None
+    }
+  }
+  form_field_node(
+    parent,
+    arc_parts::live_getter(label, label_by),
+    children,
+    hint=arc_parts::live_getter(hint, hint_by),
+    error=arc_parts::live_getter(error, error_by),
+    success=arc_parts::live_getter(success, success_by),
+    required=required,
+    optional=optional,
+    max_length?=max_length,
+    count?=count_getter,
+    id=id,
+    disabled=arc_parts::live_getter(disabled, disabled_by),
+    loc=loc,
+  )
+}

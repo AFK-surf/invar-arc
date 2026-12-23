@@ -17,13 +17,15 @@ import "view"
 pub let morph_out_ms : Double = 150.0
 
 /// The gap between new letters' starts (ms).
-pub let morph_letter_stagger_ms : Double = 40.0
+pub let morph_letter_stagger_ms : Double = 32.0
 
-/// When the first new letter starts (ms) and how long each takes to arrive (ms): from 0.8 of its size and 0.14 em
-/// low, sharpening as it comes (uiarc.dev's letters measure so).
-pub let morph_in_delay_ms : Double = 60.0
+/// When the first new letter starts (ms) and how long each takes to arrive (ms): from 0.8 of its size, 0.08 em low,
+/// and 3.5 pt blur, sharpening smoothly across the staggered entering letters.
+pub let morph_in_delay_ms : Double = 75.0
 
-pub let morph_in_ms : Double = 330.0
+pub let morph_in_ms : Double = 215.0
+
+pub let morph_in_blur : Double = 3.5
 
 /// What a change was worked out to: for each glyph of the new label, how far it starts from its place (dx, points)
 /// and whether it was there before (matched), its turn among the new ones; for each glyph of the old label whether it
@@ -111,10 +113,17 @@ fn morph_in_look(plan : MorphPlan, j : Int, k : Double, t : Double, size : Doubl
   if plan.matched[j] {
     view::GlyphLook::{ ..still, dx: plan.from_dx[j] * (1.0 - k) }
   } else {
-    let q = arc_parts::clamp01((t - morph_in_delay_ms - morph_letter_stagger_ms * plan.turn[j].to_double()) / morph_in_ms)
-    let e = (arc_tokens::ease_enter)(q)
-    view::GlyphLook::{ ..still, alpha: e, dy: size * 0.14 * (1.0 - e), scale: 0.8 + 0.2 * e }
+    // Entering glyphs are rendered as blurred child View nodes while morphing (GlyphLook has no blur field).
+    view::GlyphLook::{ ..still, alpha: 0.0 }
   }
+}
+
+/// Progress, opacity, rise (pt), scale, and blur (pt) for entering glyph turn `turn` at `t` ms.
+fn morph_in_state(turn : Int, t : Double, size : Double) -> (Double, Double, Double, Double, Double) {
+  let q = arc_parts::clamp01((t - morph_in_delay_ms - morph_letter_stagger_ms * turn.to_double()) / morph_in_ms)
+  let r = 1.0 - q
+  let e = 1.0 - r * r
+  (q, e, size * 0.08 * (1.0 - e), 0.8 + 0.2 * e, morph_in_blur * (1.0 - e))
 }
 
 /// How going letter `g` is drawn with `plan` `t` ms into the change: back where it was, shrinking and fading.
@@ -133,15 +142,23 @@ pub fn text_morph_node(
   as_~ : ArcTextAs = Span,
   size? : Double,
   weight? : Int,
+  tracking? : Double,
   loc~ : String = "",
 ) -> view::View {
   let _ = loc
   parent.box(fn(v : view::View) -> Unit {
-    let face = fn() -> TextFace { face_of(arc_tokens::tokens(v), as_, size, weight) }
+    let face = fn() -> TextFace {
+      let f = face_of(arc_tokens::tokens(v), as_, size, weight)
+      match tracking {
+        Some(tr) => TextFace::{ ..f, tracking: tr }
+        None => f
+      }
+    }
     let first = signals::untracked(text)
     let now_text = signals::signal(first)
     let plan = ui::ref_new(MorphPlan::still(glyph_chars(first).length()))
     let version = signals::signal(0)
+    let entering : signals::Signal[Array[(Int, String, Double, Int)]] = signals::signal([])
     let glide = motion::NodeWay::new(1.0)
     let run = RunClock::new()
     let cells = fn(s : String) -> Array[(Double, Double)] {
@@ -191,6 +208,17 @@ pub fn text_morph_node(
           }
         }
         plan.v = MorphPlan::{ ..base, going: if going_dx.length() > 0 { going_s } else { "" }, going_dx }
+        // Build per-glyph overlay entries for unmatched entering glyphs so each receives real GPU blur.
+        let new_chars = glyph_chars(next)
+        let ent : Array[(Int, String, Double, Int)] = []
+        if !m.reduced {
+          for j in 0..<new_chars.length() {
+            if j < base.matched.length() && !base.matched[j] && j < new_cells.length() {
+              ent.push((j, new_chars[j], new_cells[j].0 - new_cells[j].1 * 0.5, base.turn[j]))
+            }
+          }
+        }
+        entering.set(ent)
         now_text.set(next)
         version.set(version.untracked() + 1)
         if m.reduced {
@@ -215,7 +243,21 @@ pub fn text_morph_node(
       let f = face()
       arc_parts::dmax(motion::TextMorph::cells_width(ui::glyph_cells(s, face_look(f), v.words_scale())), face_w(s, f))
     }
-    let width = arc_parts::springs_to(v, target_w)
+    // Synchronize frame width spring with matched-letter glide on the exact same m.morph spring.
+    let width_way = motion::NodeWay::new(signals::untracked(target_w))
+    v.reacts(
+      target_w,
+      fn(w : Double) -> Unit {
+        let m = arc_parts::tokens_now(v).motion
+        if m.reduced {
+          width_way.put(w)
+        } else {
+          width_way.go(v, w, m.morph)
+        }
+      },
+      at_start=false,
+    )
+    let width = fn() -> Double { width_way.shown(v) }
     let _ = v
     .says(view::Live::By(fn() -> Option[view::Said] { Some(said_as(as_, now_text.get())) }))
     .width(view::Live::By(fn() -> Option[Double] { Some(width().ceil()) }))
@@ -239,18 +281,50 @@ pub fn text_morph_node(
       .words_look(view::Live::By(fn() -> view::WordsLook { face_look(face()) }))
       .ink(view::Live::By(ink))
       .glyphs_by(
-        view::Live::By(fn() -> (Int, Double, Double, Double) { (version.get(), arc_parts::clamp01(glide.shown(n)), run.ms(n), face().size) }),
-        fn(s : (Int, Double, Double, Double), at : view::GlyphAt) -> view::GlyphLook {
+        view::Live::By(fn() -> (Int, Double, Double, Double, Bool) { (version.get(), arc_parts::clamp01(glide.shown(n)), run.ms(n), face().size, run.runs(n)) }),
+        fn(s : (Int, Double, Double, Double, Bool), at : view::GlyphAt) -> view::GlyphLook {
           let p = plan.v
           let kept = p.matched.length()
           if at.index < kept {
-            morph_in_look(p, at.index, s.1, s.2, s.3)
+            if !s.4 {
+              view::GlyphLook::{ alpha: 1.0, dx: 0.0, dy: 0.0, scale: 1.0, sx: 1.0, turn: 0.0, color: None, color_right: None }
+            } else {
+              morph_in_look(p, at.index, s.1, s.2, s.3)
+            }
           } else {
             morph_out_look(p, at.index - kept, s.2)
           }
         },
       )
     })
+    // Blurred entering-glyph nodes: active only while run.runs(v) is true, matching main node positions exactly.
+    v.each(
+      fn() -> Array[(Int, String, Double, Int)] {
+        if run.runs(v) { entering.get() } else { [] }
+      },
+      fn(item : (Int, String, Double, Int)) -> String { "\{version.untracked()}:\{item.0}" },
+      fn(ev : view::View, sig : signals::Signal[(Int, String, Double, Int)]) -> Unit {
+        let info = signals::untracked(fn() -> (Int, String, Double, Int) { sig.get() })
+        // Keep one subscription on run.way per entering glyph (avoids 4x fan-out on long label morphs).
+        let cur = signals::signal(morph_in_state(info.3, 0.0, signals::untracked(face).size))
+        ev.reacts(
+          fn() -> (Double, Double) { (run.ms(ev), face().size) },
+          fn(p : (Double, Double)) -> Unit { cur.set(morph_in_state(info.3, p.0, p.1)) },
+          at_start=true,
+        )
+        let _ = ev
+        .over(view::Live::Is(true), edges=(Some(info.2), Some(0.0), None, None))
+        .hides(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .words(view::Live::Is(info.1))
+        .words_look(view::Live::By(fn() -> view::WordsLook { face_look(face()) }))
+        .ink(view::Live::By(ink))
+        .alpha(view::Live::By(fn() -> Double { cur.get().1 }))
+        .offset(view::Live::By(fn() -> (Double, Double) { (0.0, cur.get().2) }))
+        .scale(view::Live::By(fn() -> Double { cur.get().3 }), about=view::Pivot::At(0.5, 0.6))
+        .blur(view::Live::By(fn() -> Double { cur.get().4 }))
+      },
+    )
   })
 }
 
@@ -262,9 +336,10 @@ pub fn TextMorph(
   as_~ : ArcTextAs = .Span,
   size? : Double,
   weight? : Int,
+  tracking? : Double,
   loc~ : String = "",
 ) -> view::View {
   text_morph_node(parent, arc_parts::live_getter(text, text_by), as_=as_,
     size?=size,
-    weight?=weight, loc=loc)
+    weight?=weight, tracking?=tracking, loc=loc)
 }
