@@ -7,6 +7,9 @@
 
 import "arc_parts"
 import "arc_tokens"
+import "motion"
+import "paint"
+import "signals"
 import "ui"
 import "view"
 
@@ -50,12 +53,229 @@ pub fn scroll_area_node(
       Some(h) => { let _ = root.max_height(view::Live::Is(Some(h))).fills_across(view::Live::Is(true)) }
       None => { let _ = root.fill() }
     }
+    let vp_size = signals::signal((0.0, 0.0))
     let vp = root.box(fn(port : view::View) -> Unit {
-      let _ = port.scrolls(s, content, slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), fill=false)
+      // Disable the built-in bar so horizontal edge inset and vertical end clearance do not couple or shrink the thumb
+      // inside rounded clipping ancestors; the component renders its own overlay thumb over the viewport below.
+      let _ = port.scrolls(s, content, slop=ui::touch_slop(), bar={ ..ui::tree_scroll_bar(), drawn: fn() -> Bool { false } }, fill=false)
+      let _ = port.on_layout(fn(_x : Double, _y : Double, w : Double, h : Double) -> Unit {
+        vp_size.set((w, h))
+      })
       match max_height {
         Some(h) => { let _ = port.max_height(view::Live::Is(Some(h))).fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(0.0))) }
         None => { let _ = port.fill() }
       }
+    })
+    let bar_way = motion::NodeWay::new(0.0)
+    let bar_shown_on = signals::signal(false)
+    let track_over = signals::signal(false)
+    let bar_held = signals::signal(false)
+    let bar_epoch = ui::ref_new(0)
+    let bar_timer : signals::Ref[Option[() -> Unit]] = ui::ref_new(None)
+    let cancel_bar_timer = fn() -> Unit {
+      match bar_timer.v {
+        Some(cancel) => {
+          cancel()
+          bar_timer.v = None
+        }
+        None => ()
+      }
+    }
+    let _ = root.owns(cancel_bar_timer)
+    let bar_size = 5.0
+    let bar_edge_inset = 5.0
+    let bar_end_inset = 2.0
+    let bar_min_len = 28.0
+    let bar_hit_cross = 14.0
+    let bar_hold_ms = 650.0
+    let bar_in_ms = 140.0
+    let bar_out_ms = 360.0
+    let bar_hovering = fn() -> Bool { track_over.get() }
+    // Shared geometry for both the drawn thumb and its drag hit target: (x, y, w, h, room).
+    let thumb_geom = fn() -> (Double, Double, Double, Double, Double) {
+      let (vw, vh) = vp_size.get()
+      let most = s.most()
+      let span = if across { vw } else { vh }
+      let cross = if across { vh } else { vw }
+      if most <= 1.0 || span <= bar_end_inset * 2.0 {
+        return (0.0, 0.0, 0.0, 0.0, 0.0)
+      }
+      let content = span + most
+      let raw_len = arc_parts::dmax(bar_min_len, span * span / arc_parts::dmax(content, 1.0))
+      let len = arc_parts::dmax(0.0, arc_parts::dmin(span, raw_len) - bar_end_inset * 2.0)
+      let room = arc_parts::dmax(0.0, span - bar_end_inset * 2.0 - len)
+      let p = arc_parts::clamp01(s.drawn(root.tree) / most)
+      let along = bar_end_inset + p * room
+      let side = arc_parts::dmax(0.0, cross - bar_edge_inset - bar_size)
+      if across { (along, side, len, bar_size, room) } else { (side, along, bar_size, len, room) }
+    }
+    let has_overflow = fn() -> Bool {
+      let (_, _, w, h, _) = thumb_geom()
+      w > 0.0 && h > 0.0
+    }
+    let bar_is_active = fn() -> Bool { bar_hovering() || bar_held.get() }
+    let show_bar = fn() -> Unit {
+      bar_shown_on.set(true)
+      if arc_parts::tokens_now(root).motion.reduced {
+        bar_way.put(1.0)
+      } else {
+        bar_way.go(root, 1.0, motion::tween_to(duration=bar_in_ms, ease=motion::ease_in_out))
+      }
+    }
+    let hide_bar = fn() -> Unit {
+      bar_shown_on.set(false)
+      if arc_parts::tokens_now(root).motion.reduced {
+        bar_way.put(0.0)
+      } else {
+        bar_way.go(root, 0.0, motion::tween_to(duration=bar_out_ms, ease=motion::ease_out))
+      }
+    }
+    let schedule_hide = fn() -> Unit {
+      cancel_bar_timer()
+      bar_epoch.v = bar_epoch.v + 1
+      let ep = bar_epoch.v
+      if signals::untracked(bar_is_active) {
+        return
+      }
+      bar_timer.v = Some(
+        root.at_moment(root.cause_at() + bar_hold_ms, fn() -> Unit {
+          if bar_epoch.v == ep && !signals::untracked(bar_is_active) {
+            bar_timer.v = None
+            hide_bar()
+          }
+        }),
+      )
+    }
+    let wake_bar = fn() -> Unit {
+      if !signals::untracked(has_overflow) {
+        return
+      }
+      show_bar()
+      schedule_hide()
+    }
+    let _ = root.reacts(
+      fn() -> Double { s.drawn(root.tree) },
+      fn(_pos : Double) -> Unit { wake_bar() },
+      at_start=false,
+    )
+    let _ = root.reacts(
+      bar_hovering,
+      fn(over : Bool) -> Unit {
+        if over {
+          if signals::untracked(has_overflow) {
+            cancel_bar_timer()
+            bar_epoch.v = bar_epoch.v + 1
+            show_bar()
+          }
+        } else if !signals::untracked(fn() -> Bool { bar_held.get() }) && signals::untracked(fn() -> Bool { bar_shown_on.get() }) {
+          schedule_hide()
+        }
+      },
+      at_start=false,
+    )
+    // Stationary track overlay handles hover reveal, drag hit-testing, and pill drawing via shared `thumb_geom`
+    // so dragging into scroll clamps never moves a layout box (avoiding false `sizes_steady` trips on thumb settle).
+    let drag_start_ptr = ui::ref_new(0.0)
+    let drag_start_pos = ui::ref_new(0.0)
+    let track_geom = fn() -> (Double, Double, Double, Double) {
+      let (vw, vh) = vp_size.get()
+      if !has_overflow() {
+        return (0.0, 0.0, 0.0, 0.0)
+      }
+      if across {
+        (0.0, arc_parts::dmax(0.0, vh - bar_hit_cross), vw, arc_parts::dmin(vh, bar_hit_cross))
+      } else {
+        (arc_parts::dmax(0.0, vw - bar_hit_cross), 0.0, arc_parts::dmin(vw, bar_hit_cross), vh)
+      }
+    }
+    let _ = root.box(fn(track : view::View) -> Unit {
+      let r = bar_size * 0.5
+      let _ = track
+      .over(view::Live::Is(true))
+      .offset(view::Live::By(fn() -> (Double, Double) {
+        let (x, y, _, _) = track_geom()
+        (x, y)
+      }))
+      .width(view::Live::By(fn() -> Option[Double] {
+        let (_, _, w, _) = track_geom()
+        if w > 0.0 { Some(w) } else { None }
+      }))
+      .height(view::Live::By(fn() -> Option[Double] {
+        let (_, _, _, h) = track_geom()
+        if h > 0.0 { Some(h) } else { None }
+      }))
+      .alpha(view::Live::By(fn() -> Double {
+        if has_overflow() { arc_parts::clamp01(bar_way.shown(track)) } else { 0.0 }
+      }))
+      .rects(view::Live::By(fn() -> Array[paint::Rect] {
+        let (tx, ty, tw, th, _) = thumb_geom()
+        if tw <= 0.0 || th <= 0.0 {
+          return []
+        }
+        let (rx, ry, _, _) = track_geom()
+        let color = arc_parts::fade_ink(arc_tokens::tokens(track).palette.foreground, 0.29)
+        [paint::rect(tx - rx, ty - ry, tw, th, color=color, corners=(r, r, r, r))]
+      }))
+      .presses(view::Live::By(fn() -> Bool {
+        has_overflow() && bar_way.shown(track) > 0.01
+      }))
+      // Hit-test only the visible thumb rectangle so clicks on blank track above/below (or on a hidden thumb)
+      // pass through to underlying controls while the stationary track box keeps hover reveals via `pointer_within()`.
+      .takes(fn(_w : Double, _h : Double, _at : Double) -> Array[(Double, Double, Double, Double)] {
+        if !signals::untracked(has_overflow) || bar_way.shown(track) <= 0.01 {
+          return []
+        }
+        let (tx, ty, tw, th, _) = signals::untracked(thumb_geom)
+        if tw <= 0.0 || th <= 0.0 {
+          return []
+        }
+        let (rx, ry, _, _) = signals::untracked(track_geom)
+        [(tx - rx, ty - ry, tx - rx + tw, ty - ry + th)]
+      })
+      .on_drag(
+        fn(d : view::Drag) -> Unit {
+          match d.kind {
+            .Down => {
+              let (tx, ty, tw, th, _) = signals::untracked(thumb_geom)
+              let (rx, ry, _, _) = signals::untracked(track_geom)
+              let ptr_along = if across { d.x } else { d.y }
+              let a0 = if across { tx - rx } else { ty - ry }
+              let alen = if across { tw } else { th }
+              let visible = bar_way.shown(track) > 0.01
+              if signals::untracked(has_overflow) && visible && alen > 0.0 && ptr_along >= a0 && ptr_along <= a0 + alen {
+                bar_held.set(true)
+                cancel_bar_timer()
+                bar_epoch.v = bar_epoch.v + 1
+                show_bar()
+                drag_start_ptr.v = if across { d.wx } else { d.wy }
+                drag_start_pos.v = s.at(root.tree)
+              }
+            }
+            .Moved => {
+              if signals::untracked(fn() -> Bool { bar_held.get() }) {
+                let (_, _, _, _, room) = signals::untracked(thumb_geom)
+                let most = s.most()
+                if room > 0.0 && most > 0.0 {
+                  let delta = (if across { d.wx } else { d.wy }) - drag_start_ptr.v
+                  s.put(arc_parts::clampd(drag_start_pos.v + delta * (most / room), 0.0, most))
+                }
+              }
+            }
+            _ => {
+              if signals::untracked(fn() -> Bool { bar_held.get() }) {
+                bar_held.set(false)
+                schedule_hide()
+              }
+            }
+          }
+        },
+        captures=true,
+      )
+      let _ = track.reacts(
+        fn() -> Bool { track.pointer_within() },
+        fn(over : Bool) -> Unit { track_over.set(over) },
+        at_start=true,
+      )
     })
     let at = fn() -> Double { s.drawn(vp.tree) }
     let before = fn() -> Double { arc_parts::dmax(0.0, at()) }

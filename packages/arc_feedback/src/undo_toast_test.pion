@@ -32,6 +32,7 @@ fn mail_row(row : view::View, m : Mail, ctx : ArcUndoRow) -> Unit {
 fn inbox_page(
   changes : Array[Array[Mail]],
   dark~ : Bool = false,
+  on_undo? : (Array[ArcUndoEntry[Mail]], arc_parts::ArcTask) -> Unit,
   on_commit? : (Array[ArcUndoEntry[Mail]], arc_parts::ArcTask) -> Unit,
   handle? : ArcUndoHandle,
 ) -> (view::View) -> Unit {
@@ -48,6 +49,7 @@ fn inbox_page(
         default_items=inbox(),
         noun=("conversation", "conversations"),
         on_items_change=fn(x : Array[Mail]) -> Unit { changes.push(x) },
+        on_undo?=on_undo,
         on_commit?=on_commit,
         handle?=handle,
       )
@@ -63,6 +65,12 @@ test "undo_toast_tag_renders" {
   })
   debug_assert(t.drawn_by_name("Conversations", role=view::Role::Group).is_some(), "the tag renders")
   t.dispose()
+  let ts = ui::Tester::tree(fn(root : view::View) -> Unit {
+    arc_tokens::provide_tokens(root, mode=fn() -> arc_tokens::ArcThemeMode { .Light })
+    let _ = undo_toast_row_node(root, "Sender", title_secondary="Subject", unread=true)
+  })
+  debug_assert(words_node(ts, "Sender").is_some() && words_node(ts, "Subject").is_some(), "title_secondary renders sender and subject separately")
+  ts.dispose()
 }
 
 /// Point at the first button called `name` (its row shows its actions) and tap it.
@@ -82,18 +90,55 @@ test "undo_message_words" {
   debug_assert(undo_message(["archive", "delete", "archive"], acts, noun).1 == "2 archived, 1 deleted", "mixed")
 }
 
+/// Return `(inner_row, outer_handoff_container)` grounds for the specific `Role::Row` node with `label`.
+fn row_grounds(t : ui::Tester, label : String) -> (Int64, Int64) {
+  let row = need(t, label, role=view::Role::Row)
+  let tree = match ui::view_tree() {
+    Some(tr) => tr
+    None => {
+      debug_assert(false, "view_tree missing while checking row grounds")
+      return (-1L, -1L)
+    }
+  }
+  let held = tree.drawn_held()
+  for i in 0..<held.length() {
+    let d = held[i].0
+    if d.id == row.id {
+      let parent_i = held[i].1
+      debug_assert(parent_i >= 0, "successor row has outer container parent")
+      let outer = held[parent_i].0
+      return (d.ground, outer.ground)
+    }
+  }
+  debug_assert(false, "row node id not found in drawn_held: \{label}")
+  (-1L, -1L)
+}
+
 test "undo_toast_remove_merge_undo_restores_in_place" {
   for dark in [false, true] {
     let changes : Array[Array[Mail]] = []
     let t = ui::Tester::tree(inbox_page(changes, dark~))
     run_ms(t, 300.0)
     t.assert_ui_craft(label="inbox rest dark=\{dark}")
+    let pal = arc_tokens::palette_of(if dark { .Dark } else { .Light }, .Neutral)
     let y_daniel = words_y(t, "Daniel Kim")
     let first = need(t, "Archive")
     press_first(t, "Archive")
-    run_ms(t, 700.0)
+    run_ms(t, 140.0)
+    debug_assert((words_y(t, "Daniel Kim") - y_daniel).abs() <= 1.0, "collapse delayed at 140ms so row below holds position: before=\{y_daniel} mid=\{words_y(t, "Daniel Kim")}")
+    let (mid_in, mid_out) = row_grounds(t, "Daniel Kim, Invoice 2041 for September")
+    debug_assert(mid_out == pal.surface_muted, "successor row Daniel outer container receives handoff highlight at 140ms: inner=\{mid_in} outer=\{mid_out}")
+    run_ms(t, 400.0)
+    let (m540_in, m540_out) = row_grounds(t, "Daniel Kim, Invoice 2041 for September")
+    debug_assert(m540_out == pal.surface_muted || m540_in == pal.surface_muted, "successor row Daniel keeps highlight at 540ms while collapsing: inner=\{m540_in} outer=\{m540_out}")
+    run_ms(t, 660.0)
     debug_assert(words_node(t, "Conversation archived").is_some(), "the toast rises\n\{dump(t)}")
     debug_assert(words_y(t, "Daniel Kim") < y_daniel, "the gap closes")
+    // Stationary pointer over removed Emma's slot highlights Daniel via inner row once collapse settles (outer handoff cleared).
+    let (d1200_in, d1200_out) = row_grounds(t, "Daniel Kim, Invoice 2041 for September")
+    let (s1200_in, s1200_out) = row_grounds(t, "Sofia Ramirez, Offsite rooms are confirmed")
+    debug_assert(d1200_in == pal.surface_muted && d1200_out == 0L, "stationary pointer hands off to inner Daniel row and clears outer handoff container at 1200ms: inner=\{d1200_in} outer=\{d1200_out}")
+    debug_assert(s1200_in == 0L && s1200_out == 0L, "unhovered Sofia row keeps transparent ground: inner=\{s1200_in} outer=\{s1200_out}")
     t.assert_ui_craft(label="inbox one archived dark=\{dark}")
     // Daniel's row has moved up into Emma's place: its Archive is where hers was.
     t.move_to(first.x + first.w / 2.0, first.y + first.h / 2.0)
@@ -174,5 +219,550 @@ test "undo_toast_escape_in_the_toast_commits_now" {
   t.press("Escape")
   run_ms(t, 400.0)
   debug_assert(changes.length() == 1 && changes[0].length() == 2, "Escape commits at once")
+  t.dispose()
+}
+
+test "undo_toast_mid_collapse_undo_consecutive_and_reduced_motion" {
+  // Mid-collapse fast undo restores cleanly back to original position.
+  let changes1 : Array[Array[Mail]] = []
+  let h1 = ArcUndoHandle::new()
+  let t1 = ui::Tester::tree(inbox_page(changes1, handle=h1))
+  run_ms(t1, 300.0)
+  let y_emma1 = words_y(t1, "Emma Collins")
+  let y_daniel1 = words_y(t1, "Daniel Kim")
+  let row_h1 = y_daniel1 - y_emma1
+  h1.remove("1")
+  run_ms(t1, 560.0)
+  let y_mid1 = words_y(t1, "Daniel Kim")
+  debug_assert(y_mid1 <= y_daniel1 - 5.0 && y_mid1 > y_daniel1 - row_h1 + 1.0, "row collapse is actively in progress at 560ms: start=\{y_daniel1} mid=\{y_mid1} floor=\{y_daniel1 - row_h1}")
+  h1.undo()
+  run_ms(t1, 700.0)
+  debug_assert(words_node(t1, "1 conversation restored").is_some(), "mid-collapse undo restores")
+  debug_assert((words_y(t1, "Daniel Kim") - y_daniel1).abs() < 0.5, "mid-collapse undo puts Daniel back in place")
+  debug_assert(changes1.length() == 0, "mid-collapse undo commits nothing")
+  t1.dispose()
+
+  // Consecutive removals merge into one toast and restore both in place.
+  let changes2 : Array[Array[Mail]] = []
+  let h2 = ArcUndoHandle::new()
+  let t2 = ui::Tester::tree(inbox_page(changes2, handle=h2))
+  run_ms(t2, 300.0)
+  let y_emma2 = words_y(t2, "Emma Collins")
+  let y_daniel2 = words_y(t2, "Daniel Kim")
+  let y_sofia = words_y(t2, "Sofia Ramirez")
+  h2.remove("1", kind="archive")
+  run_ms(t2, 120.0)
+  h2.remove("2", kind="archive")
+  run_ms(t2, 500.0)
+  let mut emma_seen = 0
+  let mut daniel_seen = 0
+  let mut sofia_seen = 0
+  let mut emma_a = 0.0
+  let mut daniel_a = 0.0
+  let mut sofia_a = 0.0
+  for d in t2.drawn() {
+    if d.words == "Emma Collins" {
+      emma_seen = emma_seen + 1
+      if d.alpha > emma_a { emma_a = d.alpha }
+    }
+    if d.words == "Daniel Kim" {
+      daniel_seen = daniel_seen + 1
+      if d.alpha > daniel_a { daniel_a = d.alpha }
+    }
+    if d.words == "Sofia Ramirez" {
+      sofia_seen = sofia_seen + 1
+      if d.alpha > sofia_a { sofia_a = d.alpha }
+    }
+  }
+  debug_assert(emma_seen == 1 && daniel_seen == 1 && sofia_seen == 1, "all row nodes still present during fold: emma=\{emma_seen} daniel=\{daniel_seen} sofia=\{sofia_seen}")
+  debug_assert(emma_a <= 0.001 && daniel_a <= 0.001 && sofia_a > 0.9, "exact removed identities hidden while Sofia stays visible: emma=\{emma_a} daniel=\{daniel_a} sofia=\{sofia_a}")
+  let sem2 = t2.semantics_dump()
+  let mut toast_groups = 0
+  let mut expected_toast = 0
+  for line in sem2.split("\n") {
+    let s = line.to_string()
+    if s.contains("Group \"") && (s.contains("archived") || s.contains("deleted") || s.contains("restored")) {
+      toast_groups = toast_groups + 1
+      if s.contains("Group \"2 conversations archived. Press Command Z or the Undo button to undo\"") {
+        expected_toast = expected_toast + 1
+      }
+    }
+  }
+  debug_assert(toast_groups == 1 && expected_toast == 1, "consecutive removals produce exactly one expected toast: total=\{toast_groups} expected=\{expected_toast}\n\{sem2}")
+  debug_assert(words_node(t2, "conversations archived").is_some(), "consecutive removals merge into one toast")
+  h2.undo()
+  run_ms(t2, 900.0)
+  debug_assert(words_node(t2, "2 conversations restored").is_some(), "consecutive undo restores both")
+  debug_assert(words_node(t2, "Emma Collins").is_some() && words_node(t2, "Daniel Kim").is_some() && words_node(t2, "Sofia Ramirez").is_some(), "all exact identities restored")
+  let mut r_emma_a = 0.0
+  let mut r_daniel_a = 0.0
+  let mut r_sofia_a = 0.0
+  for d in t2.drawn() {
+    if d.words == "Emma Collins" && d.alpha > r_emma_a { r_emma_a = d.alpha }
+    if d.words == "Daniel Kim" && d.alpha > r_daniel_a { r_daniel_a = d.alpha }
+    if d.words == "Sofia Ramirez" && d.alpha > r_sofia_a { r_sofia_a = d.alpha }
+  }
+  debug_assert(r_emma_a > 0.9 && r_daniel_a > 0.9 && r_sofia_a > 0.9, "restored rows return to full opacity: emma=\{r_emma_a} daniel=\{r_daniel_a} sofia=\{r_sofia_a}")
+  debug_assert((words_y(t2, "Emma Collins") - y_emma2).abs() < 0.5 && (words_y(t2, "Daniel Kim") - y_daniel2).abs() < 0.5 && (words_y(t2, "Sofia Ramirez") - y_sofia).abs() < 0.5, "all restored rows return to exact original y")
+  debug_assert(changes2.length() == 0, "consecutive undo commits nothing")
+  t2.dispose()
+
+  // Reduced motion collapses immediately on the next frame with zero 470ms delay.
+  let changes3 : Array[Array[Mail]] = []
+  let h3 = ArcUndoHandle::new()
+  let t3 = ui::Tester::tree(fn(root : view::View) -> Unit {
+    arc_tokens::provide_tokens(root, mode=fn() -> arc_tokens::ArcThemeMode { .Light }, reduced_motion=fn() -> Bool { true })
+    let _ = root.ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(root).palette.background }))
+    let _ = root.box(fn(col : view::View) -> Unit {
+      let _ = col.pad_all(16.0).width(view::Live::Is(Some(390.0))).padding(view::Live::Is((16.0, 16.0, 16.0, 16.0)))
+      let _ = undo_toast_node(col, fn(m : Mail) -> String { m.id }, mail_row, "Conversations", default_items=inbox(), noun=("conversation", "conversations"), on_items_change=fn(x : Array[Mail]) -> Unit { changes3.push(x) }, handle=h3)
+    })
+  })
+  run_ms(t3, 300.0)
+  let y_emma3 = words_y(t3, "Emma Collins")
+  let y_daniel3 = words_y(t3, "Daniel Kim")
+  h3.remove("1")
+  t3.frame(ms=16.0)
+  let y_after3 = words_y(t3, "Daniel Kim")
+  debug_assert((y_after3 - y_emma3).abs() < 1.0 && y_after3 < y_daniel3 - 10.0, "reduced motion fully collapses removed row immediately: emma=\{y_emma3} before=\{y_daniel3} after=\{y_after3}")
+  t3.dispose()
+}
+
+/// Assert that Emma Collins was actually removed (toast visible and Emma's row faded out).
+fn assert_emma_removed(t : ui::Tester, ctx : String) -> Unit {
+  debug_assert(words_node(t, "Conversation archived").is_some(), "expected archive toast after \{ctx}")
+  let mut emma_hits = 0
+  let mut emma_alpha = 0.0
+  for d in t.drawn() {
+    if d.words == "Emma Collins" {
+      emma_hits = emma_hits + 1
+      if d.alpha > emma_alpha {
+        emma_alpha = d.alpha
+      }
+    }
+  }
+  debug_assert(emma_hits == 0 || emma_alpha <= 0.05, "expected Emma Collins removed/faded after \{ctx}: hits=\{emma_hits} alpha=\{emma_alpha}")
+}
+
+test "undo_toast_handoff_negative_cases" {
+  // 1. Moving pointer outside ul, onto blank space inside Conversations group, or onto toast clears handoff_key on the next frame.
+  for target in ["outside", "blank", "toast"] {
+    for dark in [false, true] {
+      let changes : Array[Array[Mail]] = []
+      let t = ui::Tester::tree(inbox_page(changes, dark~))
+      run_ms(t, 300.0)
+      let pal = arc_tokens::palette_of(if dark { .Dark } else { .Light }, .Neutral)
+      press_first(t, "Archive")
+      run_ms(t, 140.0)
+      let (_i0, o0) = row_grounds(t, "Daniel Kim, Invoice 2041 for September")
+      debug_assert(o0 == pal.surface_muted, "pointer removal arms handoff before leave (\{target}, dark=\{dark})")
+      if target == "outside" {
+        t.move_to(5.0, 5.0)
+      } else if target == "blank" {
+        let grp = need(t, "Conversations", role=view::Role::Group)
+        let sofia = need(t, "Sofia Ramirez, Offsite rooms are confirmed", role=view::Role::Row)
+        let toast_b = need(t, "Conversation archived. Press Command Z or the Undo button to undo", role=view::Role::Group)
+        let bx = sofia.x + 20.0
+        let by = sofia.y + sofia.h + 18.0
+        debug_assert(bx > grp.x && bx < grp.x + grp.w && by > grp.y && by < grp.y + grp.h, "blank point strictly inside Conversations group (dark=\{dark}): (\{bx},\{by}) in (\{grp.x},\{grp.y},\{grp.w},\{grp.h})")
+        debug_assert(by > sofia.y + sofia.h && by < toast_b.y, "blank point strictly below Sofia and above toast (dark=\{dark}): by=\{by} sofia_end=\{sofia.y + sofia.h} toast_y=\{toast_b.y}")
+        t.move_to(bx, by)
+      } else {
+        let toast = need(t, "Conversation archived. Press Command Z or the Undo button to undo", role=view::Role::Group)
+        t.move_to(toast.x + 30.0, toast.y + 20.0)
+      }
+      t.frame(ms=16.0)
+      let (di, do_) = row_grounds(t, "Daniel Kim, Invoice 2041 for September")
+      debug_assert(di == 0L && do_ == 0L, "handoff clears next frame on pointer move to \{target} (dark=\{dark}): inner=\{di} outer=\{do_}")
+      t.dispose()
+    }
+  }
+  // 2. Keyboard activation with pointer resting inside the removed row MUST NOT synthesize handoff.
+  for dark in [false, true] {
+    let changes : Array[Array[Mail]] = []
+    let t = ui::Tester::tree(inbox_page(changes, dark~))
+    run_ms(t, 300.0)
+    let emma = need(t, "Emma Collins, Brand review moved to Thursday", role=view::Role::Row)
+    t.move_to(emma.x + 40.0, emma.y + emma.h * 0.5)
+    run_ms(t, 100.0)
+    t.tab()
+    t.press("e")
+    run_ms(t, 140.0)
+    assert_emma_removed(t, "keyboard row shortcut (dark=\{dark})")
+    let (di, do_) = row_grounds(t, "Daniel Kim, Invoice 2041 for September")
+    debug_assert(di == 0L && do_ == 0L, "keyboard row shortcut with resting pointer must not synthesize handoff (dark=\{dark}): inner=\{di} outer=\{do_}")
+    t.dispose()
+  }
+  // 3. Keyboard Enter on focused Archive button inside Emma's row with pointer resting inside MUST NOT synthesize handoff.
+  for dark in [false, true] {
+    let changes : Array[Array[Mail]] = []
+    let t = ui::Tester::tree(inbox_page(changes, dark~))
+    run_ms(t, 300.0)
+    let emma = need(t, "Emma Collins, Brand review moved to Thursday", role=view::Role::Row)
+    let arch = need(t, "Archive")
+    let acx = arch.x + arch.w * 0.5
+    let acy = arch.y + arch.h * 0.5
+    debug_assert(acx >= emma.x && acx <= emma.x + emma.w && acy >= emma.y && acy <= emma.y + emma.h, "first Archive button belongs to Emma's row (dark=\{dark})")
+    t.move_to(acx, acy)
+    run_ms(t, 100.0)
+    let mut tabs = 0
+    while tabs < 6 && !t.semantics_dump().contains("Button \"Archive\" focused") {
+      t.tab()
+      tabs = tabs + 1
+    }
+    debug_assert(t.semantics_dump().contains("Button \"Archive\" focused"), "Tab reaches Emma Archive button")
+    t.enter()
+    run_ms(t, 140.0)
+    assert_emma_removed(t, "keyboard Enter on Emma Archive (dark=\{dark})")
+    let (di, do_) = row_grounds(t, "Daniel Kim, Invoice 2041 for September")
+    debug_assert(di == 0L && do_ == 0L, "keyboard Enter on Archive with resting pointer must not synthesize handoff (dark=\{dark}): inner=\{di} outer=\{do_}")
+    t.dispose()
+  }
+  // 4. Programmatic handle.remove_it with pointer resting inside the row MUST NOT synthesize handoff.
+  for dark in [false, true] {
+    let changes : Array[Array[Mail]] = []
+    let h = ArcUndoHandle::new()
+    let t = ui::Tester::tree(inbox_page(changes, dark~, handle=h))
+    run_ms(t, 300.0)
+    let emma = need(t, "Emma Collins, Brand review moved to Thursday", role=view::Role::Row)
+    t.move_to(emma.x + 40.0, emma.y + emma.h * 0.5)
+    run_ms(t, 100.0)
+    h.remove("1")
+    run_ms(t, 140.0)
+    assert_emma_removed(t, "programmatic handle.remove (dark=\{dark})")
+    let (di, do_) = row_grounds(t, "Daniel Kim, Invoice 2041 for September")
+    debug_assert(di == 0L && do_ == 0L, "programmatic remove_it with resting pointer must not synthesize handoff (dark=\{dark}): inner=\{di} outer=\{do_}")
+    t.dispose()
+  }
+  // 5. Touch/finger tap on Archive button MUST NOT synthesize pointer hover handoff.
+  for dark in [false, true] {
+    let changes : Array[Array[Mail]] = []
+    let t = ui::Tester::tree(inbox_page(changes, dark~), pointing=ui::Pointing::Finger, native=ui::Pointing::Finger)
+    run_ms(t, 300.0)
+    let emma = need(t, "Emma Collins, Brand review moved to Thursday", role=view::Role::Row)
+    let arch = need(t, "Archive")
+    let acx = arch.x + arch.w * 0.5
+    let acy = arch.y + arch.h * 0.5
+    debug_assert(acx >= emma.x && acx <= emma.x + emma.w && acy >= emma.y && acy <= emma.y + emma.h, "touch target Archive belongs to Emma's row (dark=\{dark})")
+    t.touch(0, acx, acy)
+    t.touch(2, acx, acy)
+    run_ms(t, 140.0)
+    assert_emma_removed(t, "touch tap on Emma Archive (dark=\{dark})")
+    let (di, do_) = row_grounds(t, "Daniel Kim, Invoice 2041 for September")
+    debug_assert(di == 0L && do_ == 0L, "touch tap removal must not synthesize hover handoff (dark=\{dark}): inner=\{di} outer=\{do_}")
+    t.dispose()
+  }
+}
+
+test "undo_toast_enter_scale_and_single_opacity" {
+  for dark in [false, true] {
+    let changes : Array[Array[Mail]] = []
+    let t = ui::Tester::tree(inbox_page(changes, dark~))
+    run_ms(t, 300.0)
+    let tree = match ui::view_tree() {
+      Some(tr) => tr
+      None => {
+        debug_assert(false, "view_tree missing while checking toast entrance")
+        return
+      }
+    }
+    let pal = arc_tokens::palette_of(if dark { .Dark } else { .Light }, .Neutral)
+    let init_held = tree.drawn_held()
+    // Verify row action icons render at full text_secondary opacity on all 3 rows at rest (no 0.72 dimming).
+    let mut rest_icon_checked = 0
+    for i in 0..<init_held.length() {
+      let d = init_held[i].0
+      if d.shapes.length() >= 1 && d.w >= 14.0 && d.w <= 18.0 && d.h >= 14.0 && d.h <= 18.0 {
+        let mut ap = i
+        while ap >= 0 {
+          debug_assert(init_held[ap].0.alpha >= 0.99, "row action icon ancestor must stay opaque at rest (dark=\{dark}): alpha=\{init_held[ap].0.alpha}")
+          ap = init_held[ap].1
+        }
+        debug_assert(d.tint == pal.text_secondary, "row action icon renders at full text_secondary tint at rest (dark=\{dark}): got=\{d.tint} want=\{pal.text_secondary}")
+        rest_icon_checked = rest_icon_checked + 1
+      }
+    }
+    debug_assert(rest_icon_checked == 6, "all 6 row action icons (Archive/Delete across 3 rows) checked at rest (dark=\{dark}): got=\{rest_icon_checked}")
+    let fg_rgb = pal.accent >> 8
+    let digit_rgb = pal.foreground >> 8
+    debug_assert(fg_rgb != digit_rgb, "countdown ring accent differs from digit foreground (dark=\{dark}): ring=\{fg_rgb} digit=\{digit_rgb}")
+    let tr_rgb = pal.border >> 8
+    let tr_base_a = (pal.border & 0xFFL).to_double() / 255.0
+    press_first(t, "Archive")
+    run_ms(t, 140.0)
+    let card_mid = need(t, "Conversation archived. Press Command Z or the Undo button to undo", role=view::Role::Group)
+    let held_mid = tree.drawn_held()
+    let mut msg_idx = -1
+    let mut card_idx = -1
+    for i in 0..<held_mid.length() {
+      let d = held_mid[i].0
+      if d.id == card_mid.id {
+        card_idx = i
+      }
+    }
+    debug_assert(card_idx >= 0, "toast card node found at 140ms (dark=\{dark})")
+    for i in 0..<held_mid.length() {
+      let d = held_mid[i].0
+      if d.words == "Conversation archived" {
+        let mut mp = held_mid[i].1
+        while mp >= 0 {
+          if mp == card_idx {
+            msg_idx = i
+            break
+          }
+          mp = held_mid[mp].1
+        }
+      }
+    }
+    debug_assert(msg_idx >= 0, "toast message visible inside card at 140ms (dark=\{dark})")
+    let msg_a = held_mid[msg_idx].0.alpha
+    let mid_scale = tree.scale_own(card_mid.id)
+    debug_assert(mid_scale > 0.91 && mid_scale < 0.99, "toast card scales in during entrance at 140ms (dark=\{dark}): scale=\{mid_scale}")
+    let mut ring_idx = -1
+    for i in 0..<held_mid.length() {
+      let d = held_mid[i].0
+      if d.w >= 18.0 && d.w <= 25.5 && d.h >= 18.0 && d.h <= 25.5 && d.lines.length() >= 2 {
+        let mut rp = held_mid[i].1
+        while rp >= 0 {
+          if rp == card_idx {
+            ring_idx = i
+            break
+          }
+          rp = held_mid[rp].1
+        }
+      }
+    }
+    debug_assert(ring_idx >= 0, "24x24 countdown ring lines node found inside toast card at 140ms (dark=\{dark})")
+    let ring_d = held_mid[ring_idx].0
+    let mut ring_fg_a_mid = -1.0
+    let mut ring_tr_a_mid = -1.0
+    for l in ring_d.lines {
+      let rgb = l.color >> 8
+      let a = (l.color & 0xFFL).to_double() / 255.0
+      debug_assert((l.width - 2.0).abs() <= 0.05, "countdown ring stroke width is 2pt (dark=\{dark}): w=\{l.width}")
+      debug_assert(l.points.length() >= 4, "countdown ring line emits circle points (dark=\{dark})")
+      let c = 12.0
+      for pt in l.points {
+        let rad = ((pt.0 - c) * (pt.0 - c) + (pt.1 - c) * (pt.1 - c)).sqrt()
+        debug_assert((rad - 10.0).abs() <= 0.1, "countdown ring radius is 10pt for diameter=22 width=2 (dark=\{dark}): rad=\{rad}")
+      }
+      if rgb == fg_rgb {
+        ring_fg_a_mid = a
+      } else if rgb == tr_rgb {
+        ring_tr_a_mid = if tr_base_a > 0.0 { a / tr_base_a } else { a }
+      }
+    }
+    debug_assert(ring_fg_a_mid >= 0.45 && ring_fg_a_mid <= 0.80, "ring accent stroke alpha matches entrance fade at 140ms (dark=\{dark}): ring_fg_a=\{ring_fg_a_mid}")
+    debug_assert(ring_tr_a_mid >= 0.45 && ring_tr_a_mid <= 0.80, "ring track stroke alpha matches entrance fade at 140ms (dark=\{dark}): ring_tr_a=\{ring_tr_a_mid}")
+    let mut digit_idx = -1
+    for i in 0..<held_mid.length() {
+      let d = held_mid[i].0
+      if d.words == "6" && d.x >= ring_d.x - 1.0 && d.x + d.w <= ring_d.x + ring_d.w + 1.0 && d.y >= ring_d.y - 1.0 && d.y + d.h <= ring_d.y + ring_d.h + 1.0 {
+        digit_idx = i
+      }
+    }
+    debug_assert(digit_idx >= 0, "countdown digit 6 visible strictly inside 24x24 ring bounds at 140ms (dark=\{dark})")
+    let digit_d = held_mid[digit_idx].0
+    let digit_a = digit_d.alpha
+    debug_assert((digit_d.ink >> 8) == digit_rgb, "countdown digit keeps foreground color distinct from ring accent (dark=\{dark}): ink=\{digit_d.ink} want_rgb=\{digit_rgb}")
+    debug_assert(msg_a >= 0.45 && msg_a <= 0.80, "toast card opacity at 140ms matches faster entrance fade (dark=\{dark}): msg_a=\{msg_a}")
+    debug_assert((digit_a - msg_a).abs() <= 0.05, "countdown digit opacity tracks toast card without double-multiply at 140ms (dark=\{dark}): ring_alpha=\{ring_d.alpha} digit_a=\{digit_a} msg_a=\{msg_a}")
+    run_ms(t, 400.0)
+    let card_set = need(t, "Conversation archived. Press Command Z or the Undo button to undo", role=view::Role::Group)
+    let held_set = tree.drawn_held()
+    let mut card_set_idx = -1
+    for i in 0..<held_set.length() {
+      if held_set[i].0.id == card_set.id {
+        card_set_idx = i
+      }
+    }
+    debug_assert(card_set_idx >= 0, "toast card node found at 540ms (dark=\{dark})")
+    let mut settled_a = -1.0
+    let mut ring_fg_a_set = -1.0
+    let mut ring_tr_a_set = -1.0
+    for i in 0..<held_set.length() {
+      let d = held_set[i].0
+      let mut in_card = false
+      let mut sp = held_set[i].1
+      while sp >= 0 {
+        if sp == card_set_idx {
+          in_card = true
+          break
+        }
+        sp = held_set[sp].1
+      }
+      if in_card {
+        if d.words == "Conversation archived" && d.alpha > settled_a {
+          settled_a = d.alpha
+        }
+        if d.w >= 18.0 && d.w <= 25.5 && d.h >= 18.0 && d.h <= 25.5 && d.lines.length() >= 2 {
+          for l in d.lines {
+            let rgb = l.color >> 8
+            let a = (l.color & 0xFFL).to_double() / 255.0
+            if rgb == fg_rgb {
+              ring_fg_a_set = a
+            } else if rgb == tr_rgb {
+              ring_tr_a_set = if tr_base_a > 0.0 { a / tr_base_a } else { a }
+            }
+          }
+        }
+      }
+    }
+    let settled_scale = tree.scale_own(card_set.id)
+    debug_assert(settled_a >= 0.98, "toast active face message fully opaque by 540ms (dark=\{dark}): settled_a=\{settled_a}")
+    debug_assert(settled_scale >= 0.985, "toast card nearly settled by 540ms (dark=\{dark}): scale=\{settled_scale}")
+    debug_assert(ring_fg_a_set >= 0.98, "ring accent stroke fully opaque inside card by 540ms (dark=\{dark}): ring_fg_a=\{ring_fg_a_set}")
+    debug_assert(ring_tr_a_set >= 0.98, "ring track stroke fully opaque inside card by 540ms (dark=\{dark}): ring_tr_a=\{ring_tr_a_set}")
+    run_ms(t, 660.0)
+    let card_final = need(t, "Conversation archived. Press Command Z or the Undo button to undo", role=view::Role::Group)
+    let final_scale = tree.scale_own(card_final.id)
+    debug_assert(final_scale >= 0.999, "toast card scale fully settled by 1200ms (dark=\{dark}): scale=\{final_scale}")
+    let held_fin = tree.drawn_held()
+    let mut card_fin_idx = -1
+    for i in 0..<held_fin.length() {
+      if held_fin[i].0.id == card_final.id {
+        card_fin_idx = i
+      }
+    }
+    let mut ring_fg_a_fin = -1.0
+    let mut ring_tr_a_fin = -1.0
+    let mut digit_fin_rgb = -1L
+    for i in 0..<held_fin.length() {
+      let d = held_fin[i].0
+      let mut in_card = false
+      let mut sp = held_fin[i].1
+      while sp >= 0 {
+        if sp == card_fin_idx {
+          in_card = true
+          break
+        }
+        sp = held_fin[sp].1
+      }
+      if in_card {
+        if d.w >= 18.0 && d.w <= 25.5 && d.h >= 18.0 && d.h <= 25.5 && d.lines.length() >= 2 {
+          for l in d.lines {
+            let rgb = l.color >> 8
+            let a = (l.color & 0xFFL).to_double() / 255.0
+            let c = 12.0
+            for pt in l.points {
+              let rad = ((pt.0 - c) * (pt.0 - c) + (pt.1 - c) * (pt.1 - c)).sqrt()
+              debug_assert((rad - 10.0).abs() <= 0.1, "countdown ring radius remains 10pt at 1200ms (dark=\{dark}): rad=\{rad}")
+            }
+            if rgb == fg_rgb {
+              ring_fg_a_fin = a
+            } else if rgb == tr_rgb {
+              ring_tr_a_fin = if tr_base_a > 0.0 { a / tr_base_a } else { a }
+            }
+          }
+        }
+        if (d.words == "5" || d.words == "6") && d.ink != 0L {
+          digit_fin_rgb = d.ink >> 8
+        }
+      }
+    }
+    debug_assert(ring_fg_a_fin >= 0.98 && ring_tr_a_fin >= 0.98, "ring accent & track strokes remain opaque at 1200ms (dark=\{dark}): fg=\{ring_fg_a_fin} tr=\{ring_tr_a_fin}")
+    debug_assert(digit_fin_rgb == digit_rgb, "countdown digit stays foreground color at 1200ms (dark=\{dark}): got=\{digit_fin_rgb} want=\{digit_rgb}")
+    t.dispose()
+  }
+}
+
+test "undo_toast_early_face_switch_crossfades" {
+  let changes : Array[Array[Mail]] = []
+  let h = ArcUndoHandle::new()
+  let undo_tasks : Array[arc_parts::ArcTask] = []
+  let t = ui::Tester::tree(inbox_page(changes, handle=h, on_undo=fn(_e : Array[ArcUndoEntry[Mail]], task : arc_parts::ArcTask) -> Unit {
+    undo_tasks.push(task)
+  }))
+  run_ms(t, 300.0)
+  let tree = match ui::view_tree() {
+    Some(tr) => tr
+    None => {
+      debug_assert(false, "view_tree missing while checking early face crossfade")
+      return
+    }
+  }
+  h.remove("1")
+  run_ms(t, 5.0)
+  h.undo()
+  run_ms(t, 40.0)
+  debug_assert(undo_tasks.length() == 1, "entered UndoRestoring early with async task")
+  let card_restoring = need(t, "Restoring", role=view::Role::Group)
+  let held_restoring = tree.drawn_held()
+  let mut restoring_card_i = -1
+  let mut restoring_msg_a = -1.0
+  for i in 0..<held_restoring.length() {
+    let d = held_restoring[i].0
+    if d.id == card_restoring.id {
+      restoring_card_i = i
+    }
+    if d.words == "Restoring" {
+      restoring_msg_a = d.alpha
+    }
+  }
+  let mut restoring_g_a = -1.0
+  let mut restoring_lead_a = -1.0
+  for j in 0..<held_restoring.length() {
+    let gd = held_restoring[j].0
+    let p1 = held_restoring[j].1
+    if gd.w >= 18.0 && gd.w <= 25.5 && gd.h >= 18.0 && gd.h <= 25.5 && p1 >= 0 && held_restoring[p1].0.w >= 18.0 && held_restoring[p1].0.w <= 25.5 && held_restoring[p1].0.h >= 18.0 && held_restoring[p1].0.h <= 25.5 {
+      let mut gp = p1
+      while gp >= 0 {
+        if gp == restoring_card_i {
+          restoring_lead_a = held_restoring[p1].0.alpha
+          restoring_g_a = gd.alpha
+          break
+        }
+        gp = held_restoring[gp].1
+      }
+    }
+  }
+  debug_assert(restoring_card_i >= 0 && restoring_lead_a > 0.05 && restoring_g_a >= 0.0 && restoring_g_a < restoring_lead_a * 0.85, "early switch to UndoRestoring fades independently of card_alpha: g_a=\{restoring_g_a} lead_a=\{restoring_lead_a} msg_a=\{restoring_msg_a}")
+  run_ms(t, 200.0)
+  undo_tasks[0].resolve()
+  run_ms(t, 40.0)
+  let card_restored = need(t, "1 conversation restored", role=view::Role::Group)
+  let held_restored = tree.drawn_held()
+  let mut restored_card_i = -1
+  let mut restored_msg_a = -1.0
+  for i in 0..<held_restored.length() {
+    let d = held_restored[i].0
+    if d.id == card_restored.id {
+      restored_card_i = i
+    }
+    if d.words == "1 conversation restored" {
+      restored_msg_a = d.alpha
+    }
+  }
+  let mut restored_g_a = -1.0
+  let mut restored_lead_a = -1.0
+  for j in 0..<held_restored.length() {
+    let gd = held_restored[j].0
+    let p1 = held_restored[j].1
+    if gd.w >= 18.0 && gd.w <= 25.5 && gd.h >= 18.0 && gd.h <= 25.5 && p1 >= 0 && held_restored[p1].0.w >= 18.0 && held_restored[p1].0.w <= 25.5 && held_restored[p1].0.h >= 18.0 && held_restored[p1].0.h <= 25.5 {
+      let mut gp = p1
+      while gp >= 0 {
+        if gp == restored_card_i {
+          restored_lead_a = held_restored[p1].0.alpha
+          restored_g_a = gd.alpha
+          break
+        }
+        gp = held_restored[gp].1
+      }
+    }
+  }
+  debug_assert(restored_card_i >= 0 && restored_lead_a > 0.5 && restored_g_a >= 0.0 && restored_g_a < restored_lead_a * 0.85, "switch to UndoRestored runs 160ms fade-in: g_a=\{restored_g_a} lead_a=\{restored_lead_a} msg_a=\{restored_msg_a}")
+  run_ms(t, 200.0)
+  let held_done = tree.drawn_held()
+  let mut done_g_a = -1.0
+  for i in 0..<held_done.length() {
+    let d = held_done[i].0
+    if d.w >= 18.0 && d.w <= 25.5 && d.h >= 18.0 && d.h <= 25.5 {
+      let p1 = held_done[i].1
+      if p1 >= 0 && held_done[p1].0.w >= 18.0 && held_done[p1].0.w <= 25.5 && held_done[p1].0.h >= 18.0 && held_done[p1].0.h <= 25.5 {
+        done_g_a = d.alpha
+      }
+    }
+  }
+  debug_assert(done_g_a >= 0.98, "UndoRestored icon settles opaque after 160ms fade-in: g_a=\{done_g_a}")
   t.dispose()
 }
