@@ -1,7 +1,7 @@
 # Invar Arc
 
 A multi-style component library for [Invar](https://github.com/AFK-surf/invar), written in pure
-[Pion](https://github.com/AFK-surf/pion). It reimplements the interactions of the 259 components of the
+[Pion](https://github.com/AFK-surf/pion). It reimplements the interactions of the 269 components of the
 [Arc](https://uiarc.dev) catalogue natively, on Invar's fine-grained signals, headless behaviours, motion and GPU
 renderer. Nothing is ported from web sources: each component is rebuilt from its published interaction, keyboard,
 accessibility and motion specification.
@@ -12,29 +12,29 @@ accessibility and motion specification.
 
 The pictures above are the showcase (`packages/arc_showcase`), drawn at 2x by Invar's native renderer: the seven
 categories with a search over every component, a theme console (light / dark, 8 accents, compact / comfortable
-density, reduced motion) that drives the whole page, live components of each category and the index of all 259. Run
-it with `$PIONC run packages/arc_showcase_app`.
+density, reduced motion) that drives the whole page, live components of each category and an interactive index of all 269
+(click any entry to open its live preview stage). Run it with `$PIONC run packages/arc_showcase_app`.
 
-**Status: 259 / 259 components (100 %).** Every category is complete: Actions 20 / 20, Inputs 43 / 43 (inputs,
-pickers and the rich text editor), Disclosure 17 / 17, Feedback 12 / 12, Data 44 / 44 (data display and charts),
-Text 5 / 5, and Special 118 / 118 (`SlotText`, 30 AI components, 30 AI, growth and diagram components, 15 effects, 32
-navigation, glass, gallery and motion surfaces, 3 components in real 3D perspective, 5 GPU shader components and 2
+**Status: 269 / 269 components (100 %).** Every category is complete: Actions 21 / 21, Inputs 45 / 45 (inputs,
+pickers and the rich text editor), Disclosure 17 / 17, Feedback 12 / 12, Data 46 / 46 (data display and charts),
+Text 5 / 5, and Special 123 / 123 (`SlotText`, 30 AI components, 31 AI, growth and diagram components, 16 effects, 33
+navigation, glass, gallery and motion surfaces, 4 components in real 3D perspective, 6 GPU shader components and 2
 microphone components). Every component is tracked in [`catalog/components.json`](catalog/components.json) (summary
-in [`catalog.json`](catalog.json) and [`llms.txt`](llms.txt)). The workspace is twenty micro-packages with 888
+in [`catalog.json`](catalog.json) and [`llms.txt`](llms.txt)). The workspace is twenty micro-packages with 1499
 `ui::Tester` unit tests (keyboard, pointer, state, disabled paths and Invar's craft audit, light and dark), plus two
 packages outside it that link the native host: the showcase app `arc_showcase_app` and the offscreen evidence package
 `arc_shots`.
 
 | Category | Done | Packages |
 | --- | --- | --- |
-| Actions | 20 / 20 | `arc_actions` |
-| Inputs | 43 / 43 | `arc_inputs` (21), `arc_pickers` (21), `arc_richtext` (1) |
+| Actions | 21 / 21 | `arc_actions` |
+| Inputs | 45 / 45 | `arc_inputs` (23), `arc_pickers` (21), `arc_richtext` (1) |
 | Disclosure | 17 / 17 | `arc_disclosure` |
 | Feedback | 12 / 12 | `arc_feedback` |
-| Data | 44 / 44 | `arc_data` (24), `arc_charts` (20) |
+| Data | 46 / 46 | `arc_data` (25), `arc_charts` (21) |
 | Text | 5 / 5 | `arc_text` |
-| Special | 118 / 118 | `arc_text` (`SlotText`), `arc_ai` (30), `arc_ai_extras` (30), `arc_fx` (15), `arc_surfaces` (32), `arc_showcase_fx` (3), `arc_shaders` (5), `arc_audio` (2) |
-| **All** | **259 / 259 (100 %)** | |
+| Special | 123 / 123 | `arc_text` (`SlotText`), `arc_ai` (30), `arc_ai_extras` (31), `arc_fx` (16), `arc_surfaces` (33), `arc_showcase_fx` (4), `arc_shaders` (6), `arc_audio` (2) |
+| **All** | **269 / 269 (100 %)** | |
 
 Each wave's overview, drawn by `arc_shots`:
 
@@ -64,25 +64,25 @@ Each wave's overview, drawn by `arc_shots`:
 | Package | What it holds |
 | --- | --- |
 | [`arc_tokens`](packages/arc_tokens) | Theme mode, 8 accents, density, the semantic palette (light and dark × 8 accents), type / space / radius scale, motion presets (`motion::Spec`), and the `theme_ctx` (`ui::Context[ArcTokens]`) with `<ArcProvider>` |
-| [`arc_parts`](packages/arc_parts) | The parts every micro-package shares: number helpers, `live_getter`, `tokens_now`, label text and its measure, `focus_outline`, `press_scale`, fades and springs, `spinner`, `check_mark`, and `ArcTask` (what async handlers are handed) |
-| [`arc_actions`](packages/arc_actions) | `Button`, `ActionButton`, `SplitButton`, `ButtonGroup`, `FloatingButtonGroup`, `ExpandingButtonGroup`, `CopyButton`, `ActionSwap`, `IconMorph`, `ConfirmMorph`, `HoldToConfirm`, `SwipeActions`, `Reactions`, `DropdownMenu`, `ContextMenu`, `UserMenu`, `ThemeSwitch` (+ `Eclipse`, `Split`, `Rise`, `ThemeTransition`) |
+| [`arc_parts`](packages/arc_parts) | The parts every micro-package shares: number helpers, `live_getter`, `tokens_now`, label text and its measure, `focus_outline`, `press_scale`, fades and springs, `spinner`, `check_mark`, `kbd_cap_node`, and `ArcTask` (what async handlers are handed) |
+| [`arc_actions`](packages/arc_actions) | `Button`, `ActionButton`, `SplitButton`, `ButtonGroup`, `FloatingButtonGroup`, `ExpandingButtonGroup`, `CopyButton`, `ActionSwap`, `IconMorph`, `ConfirmMorph`, `HoldToConfirm`, `SwipeActions`, `Reactions`, `DropdownMenu`, `ContextMenu`, `UserMenu`, `ThemeSwitch` (+ `Eclipse`, `Split`, `Rise`, `ThemeTransition`), `CartFly` (+ `CartFlyCart`, `CartFlyButton`) |
 | [`arc_text`](packages/arc_text) | `TextReveal`, `InViewTitle`, `TextMorph`, `TextShimmer`, `WaveText`, `SlotText` |
 | [`arc_feedback`](packages/arc_feedback) | `Alert`, `Toast`, `ToastStack` (+ `ToastStackProvider`, `ArcToaster`), `AnnouncementBar`, `CookieConsent`, `UndoToast` (+ `UndoToastRow`, `UndoToastRowAction`), `Progress`, `Skeleton`, `Stepper`, `Countdown`, `UsageMeter`, `OnboardingChecklist` |
 | [`arc_pickers`](packages/arc_pickers) | `Checkbox`, `RadioGroup`, `Switch`, `SegmentedControl`, `Rating`, `ToggleGroup`, `Slider`, `ElasticSlider`, `RangeHistogramSlider`, `RulerSlider`, `WindowRange`, `LensRange`, `Calendar`, `DatePicker`, `DateRangePicker`, `TimePicker`, `ColorPicker`, `EmojiPicker`, `SignaturePad`, `FileDropzone`, `AvatarUpload` (dates are `headless_core::CalDate`) |
 | [`arc_disclosure`](packages/arc_disclosure) | `Tabs`, `Breadcrumb`, `MegaMenuMorph`, `TocProgress`, `ScrollArea`, `Accordion`, `ExpandableCard`, `ResizablePanels`, `ExpandableText`, `Dialog`, `Drawer`, `BottomSheet`, `Popover`, `HoverCard`, `Tooltip`, `ShareAccess`, `ConfirmPopover` |
-| [`arc_inputs`](packages/arc_inputs) | `Input`, `Textarea`, `PasswordField`, `PasswordStrength`, `SearchField`, `ExpandingSearch`, `InlineEdit`, `NumberField`, `MoneyInput`, `PhoneInput`, `ScrubInput`, `TagInput`, `MentionInput`, `ShortcutRecorder`, `Select`, `Combobox`, `MultiSelect`, `MorphSelect`, `ChipGroup`, `RadioCards`, `BillingToggle` |
+| [`arc_inputs`](packages/arc_inputs) | `Input`, `Textarea`, `PasswordField`, `PasswordStrength`, `SearchField`, `ExpandingSearch`, `InlineEdit`, `NumberField`, `MoneyInput`, `PhoneInput`, `ScrubInput`, `TagInput`, `MentionInput`, `ShortcutRecorder` (+ `ShortcutList`, `ShortcutKbd`), `Select`, `Combobox`, `MultiSelect`, `MorphSelect`, `ChipGroup`, `RadioCards`, `BillingToggle`, `FormField`, `QuantityMorph` |
 | [`arc_richtext`](packages/arc_richtext) | `RichTextEditor` |
-| [`arc_data`](packages/arc_data) | `Pagination`, `Avatar`, `AvatarGroup`, `Badge`, `PresenceStack`, `Card`, `MetricCard`, `EmptyState`, `MetricTicker`, `AnimatedCounter`, `DataGrid`, `SortableDataTable`, `TreeTable`, `TreeView`, `ReorderableList`, `FilterToolbar`, `CodeBlock`, `JsonViewer`, `Timeline`, `CommentThread`, `ChatThread`, `ImageCompare`, `Carousel`, `CardStack` |
-| [`arc_charts`](packages/arc_charts) | `LineChart`, `BarChart`, `DonutChart`, `Streamgraph`, `BrushChart`, `WaffleChart`, `SlopeChart`, `Sparkline`, `Gauge`, `ActivityHeatmap`, `Ridgeline`, `Treemap`, `SplitBar`, `Beeswarm`, `Sunburst`, `SankeyFlow`, `FunnelChart`, `RadarChart`, `RealtimeStream`, `RaceBarChart` |
+| [`arc_data`](packages/arc_data) | `Pagination`, `Avatar`, `AvatarGroup`, `Badge`, `PresenceStack`, `Card`, `MetricCard`, `EmptyState`, `MetricTicker`, `AnimatedCounter`, `DataGrid`, `SortableDataTable`, `TreeTable`, `TreeView`, `ReorderableList`, `FilterToolbar`, `CodeBlock`, `JsonViewer`, `Timeline`, `CommentThread`, `ChatThread`, `ImageCompare`, `Carousel`, `CardStack`, `Kbd` |
+| [`arc_charts`](packages/arc_charts) | `LineChart`, `BarChart`, `DonutChart`, `Streamgraph`, `BrushChart`, `WaffleChart`, `SlopeChart`, `Sparkline`, `Gauge`, `ActivityHeatmap`, `Ridgeline`, `Treemap`, `SplitBar`, `Beeswarm`, `Sunburst`, `SankeyFlow`, `FunnelChart`, `RadarChart`, `RealtimeStream`, `RaceBarChart`, `ChordDiagram` |
 | [`arc_ai`](packages/arc_ai) | `AgentStatus`, `ToolCall`, `AgentPlan`, `AgentTimeline`, `ContextWindow`, `ReasoningBlock`, `SourceCards`, `ModelCard`, `AiWorkflow`, `CodeSuggestion`, `GhostText`, `ImageGeneration`, `DictationButton`, `SpeechPlayer`, `MeetingSummary`, `ReplyDraft`, `AgentHandoff`, `PiiRedaction`, `ResponseFeedback`, `LlmCostCalculator`, `ProviderKeys`, `GenerationStats`, `AiTranslate`, `TldrToggle`, `ConnectorSetup`, `SmartFormFill`, `EnrichColumn`, `TicketRouter`, `AskYourData`, `AgentCursor` |
-| [`arc_ai_extras`](packages/arc_ai_extras) | `ProviderStatus`, `TrainingRun`, `AiCommand`, `StarterPrompts`, `AiMascot`, `ImageReveal`, `AiSpark`, `PixelMascot`, `GhostMascot`, `CubeMascot`, `ToneTuner`, `UpgradePrompt`, `ReferralCard`, `TrialBanner`, `TeamSwitcher`, `LiveVisitors`, `SocialProofToast`, `InstallSnippet`, and the diagrams `DataFlow`, `PaymentFlow`, `DnsResolution`, `ModelTraining`, `MultiRegionFailover`, `VectorSearch`, `BranchGraph`, `AgentLoop`, `MixtureOfExperts`, `SpeculativeDecoding`, `PromptCache`, `ReasoningTree` |
-| [`arc_fx`](packages/arc_fx) | `CelebrateButton`, `SlideToConfirm`, `ChargeSession`, `ArmingSwitch`, `PadlockToggle`, `DotMatrixLoader`, `StickerPeel`, `TicketTear`, `OrbitLogos`, `PrizeWheel`, `DotGrid`, `ImageTrail`, `GravityWell`, `GestureOnboarding`, `CursorTrailDraw` |
-| [`arc_surfaces`](packages/arc_surfaces) | `ShareSheet`, `ActionMorph`, `MorphNav`, `Dock`, `LiquidTabBar`, `OrbitMenu`, `GooeyMenu`, `GlassMenu`, `GlassSegmented`, `GlassCard`, `GlassTabBar`, `SheetStack` (+ `Sheet`, `SheetTrigger`), `WalletStack`, `ControlCenter`, `CardToArticle`, `LinkUnfurl`, `ProductGallery`, `LightboxGallery`, `PhotoGrid`, `InfiniteMoodboard`, `NowPlaying`, `BookingPill`, `ActivityRings`, `TimeDial`, `DateReel`, `KeycapKeyboard`, `CodeMagicMove`, `TypewriterTerminal`, `StretchRefresh`, `FeedbackMorph`, `MorphLoader`, `SkeletonMorph` (+ `MorphBlock`) |
-| [`arc_showcase_fx`](packages/arc_showcase_fx) | Components in real 3D perspective (`ui::perspective_3d`, `ui::perspective_strips`): `HoloCard`, `CoverFlow` (+ `cover_item`), `PageCurl` |
-| [`arc_shaders`](packages/arc_shaders) | Components on custom GPU fragment shaders (`ui::CustomShader`, `ui::ShaderTarget`): `InkFluid`, `GradientMesh`, `BlackHole`, `SpoilerDust` (+ `Spoiler`, `SpoilerText`), `SandText` |
+| [`arc_ai_extras`](packages/arc_ai_extras) | `ProviderStatus`, `TrainingRun`, `AiCommand`, `StarterPrompts`, `AiMascot`, `ImageReveal`, `AiSpark`, `PixelMascot`, `GhostMascot`, `CubeMascot`, `ToneTuner`, `UpgradePrompt`, `ReferralCard`, `TrialBanner`, `TeamSwitcher`, `LiveVisitors`, `SocialProofToast`, `InstallSnippet`, and the diagrams `DataFlow`, `PaymentFlow`, `DnsResolution`, `ModelTraining`, `MultiRegionFailover`, `VectorSearch`, `BranchGraph`, `AgentLoop`, `MixtureOfExperts`, `SpeculativeDecoding`, `PromptCache`, `ReasoningTree`, `ObservabilityTrace` |
+| [`arc_fx`](packages/arc_fx) | `CelebrateButton`, `SlideToConfirm`, `ChargeSession`, `ArmingSwitch`, `PadlockToggle`, `DotMatrixLoader`, `StickerPeel`, `TicketTear`, `OrbitLogos`, `PrizeWheel`, `DotGrid`, `ImageTrail`, `GravityWell`, `GestureOnboarding`, `CursorTrailDraw`, `ServerRack` |
+| [`arc_surfaces`](packages/arc_surfaces) | `ShareSheet`, `ActionMorph`, `MorphNav`, `Dock`, `LiquidTabBar`, `OrbitMenu`, `GooeyMenu`, `GlassMenu`, `GlassSegmented`, `GlassCard`, `GlassTabBar`, `SheetStack` (+ `Sheet`, `SheetTrigger`), `WalletStack`, `ControlCenter`, `CardToArticle`, `LinkUnfurl`, `ProductGallery`, `LightboxGallery`, `PhotoGrid`, `InfiniteMoodboard`, `NowPlaying`, `BookingPill`, `ActivityRings`, `TimeDial`, `DateReel`, `KeycapKeyboard`, `CodeMagicMove`, `TypewriterTerminal`, `StretchRefresh`, `FeedbackMorph`, `MorphLoader`, `SkeletonMorph` (+ `MorphBlock`), `FolderStack` |
+| [`arc_showcase_fx`](packages/arc_showcase_fx) | Components in real 3D perspective (`ui::perspective_3d`, `ui::perspective_strips`): `HoloCard`, `CoverFlow` (+ `cover_item`), `PageCurl`, `CardMirrorForm` |
+| [`arc_shaders`](packages/arc_shaders) | Components on custom GPU fragment shaders (`ui::CustomShader`, `ui::ShaderTarget`): `InkFluid`, `GradientMesh`, `BlackHole`, `SpoilerDust` (+ `Spoiler`, `SpoilerText`), `SandText`, `ShatterButton` (+ `Shatter`) |
 | [`arc_audio`](packages/arc_audio) | The microphone components on `ui::MicStream`: `VoiceOrb` (+ `VoiceTranscript`, `VoiceControls`, `VoiceMode`), `VoiceRecorder` (+ `voice_message`, `voice_peaks`) |
 | [`arc`](packages/arc) | The facade: every tag behind one import |
-| [`arc_showcase`](packages/arc_showcase) | The showcase page (`showcase_page`, `<ShowcasePage>`): navigation and search over the generated catalogue index, the theme console, live previews per category |
+| [`arc_showcase`](packages/arc_showcase) | The showcase page (`showcase_page`, `<ShowcasePage>`): navigation and search over the generated catalogue index, the theme console, click-to-preview stage, and 269 / 269 live interactive component previews |
 | [`arc_showcase_app`](packages/arc_showcase_app) | The showcase in a window (outside the workspace: it links the native host) |
 | [`arc_shots`](packages/arc_shots) | Offscreen evidence pictures drawn by Invar's native renderer (outside the workspace: it links the native host) |
 

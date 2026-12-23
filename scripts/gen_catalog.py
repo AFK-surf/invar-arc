@@ -20,7 +20,7 @@ LLMS = os.path.join(ROOT, "llms.txt")
 SHOWCASE = os.path.join(ROOT, "packages", "arc_showcase", "src", "catalog_gen.pion")
 # The showcase's navigation order.
 CATEGORIES = ["Actions", "Inputs", "Disclosure", "Feedback", "Data", "Text", "Special"]
-EXPECTED_TOTAL = 259
+EXPECTED_TOTAL = 269
 
 
 def package_sources(pkg):
@@ -65,7 +65,10 @@ def validate(items):
                 not n.endswith("_test.pion") and re.search(r"^pub fn " + re.escape(tag) + r"(\[[^\]]*\])?\(", s, re.M)
                 for n, s in files.items()
             )
-            tested = any(n.endswith("_test.pion") and re.search(r"<" + re.escape(tag) + r"\b", s) for n, s in files.items())
+            tested = any(
+                n.endswith("_test.pion") and re.search(r"(?:<" + re.escape(tag) + r"\b|\b" + re.escape(tag) + r"\s*\()", s)
+                for n, s in files.items()
+            )
             if not exported:
                 errors.append(f"{slug}: {pkg} does not export pub fn {tag}(")
             if not tested:
