@@ -1,7 +1,7 @@
 # Working on `invar-arc` (for agents)
 
 Invar Arc rebuilds the Arc v2 component catalogue (synced to `2026-12-23T14:03:37Z`; target 222 components + 125
-blocks/screens = 347 items, currently 219 / 222 components migrated to v2) in pure Pion on Invar. Read this before
+blocks/screens = 347 items, currently 222 / 222 components migrated to v2) in pure Pion on Invar. Read this before
 adding or changing a component.
 
 ## 1. What a component is

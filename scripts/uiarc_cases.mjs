@@ -312,6 +312,31 @@ export const CASES = {
   'feedback-morph': { rules: ['feedback-morph_'], cases: [] },
   'morph-loader': { rules: ['morph-loader_'], cases: [] },
   'skeleton-morph': { rules: ['skeleton-morph_'], cases: [] },
+  // Arc v2 additions (PR #38): status-dot, glass-magnifier, agent-console (whole previews, ARC_SHOTS_SET=v2-new3-px).
+  'status-dot': {
+    rules: ['status-dot_'],
+    cases: [
+      { id: 'rest', find: { within: 'body', sel: '#preview-canvas' }, steps: [{ wait: 800 }] },
+      { id: 'away_settled', find: { within: 'body', sel: '#preview-canvas' }, steps: [{ click: { sel: 'button', text: 'Away', within: 'body' } }, { wait: 600 }] },
+      { id: 'busy_settled', find: { within: 'body', sel: '#preview-canvas' }, steps: [{ click: { sel: 'button', text: 'Busy', within: 'body' } }, { wait: 600 }] },
+      { id: 'offline_settled', find: { within: 'body', sel: '#preview-canvas' }, steps: [{ click: { sel: 'button', text: 'Offline', within: 'body' } }, { wait: 600 }] },
+    ],
+  },
+  'glass-magnifier': {
+    rules: ['glass-magnifier_'],
+    cases: [
+      { id: 'rest', find: { within: 'body', sel: '#preview-canvas' }, steps: [{ wait: 800 }] },
+      { id: 'hover_settled', find: { within: 'body', sel: '#preview-canvas' }, steps: [{ hover: { sel: '[role="group"]' } }, { wait: 500 }] },
+    ],
+  },
+  'agent-console': {
+    rules: ['agent-console_'],
+    cases: [
+      { id: 'rest', find: { within: 'body', sel: '#preview-canvas' }, steps: [{ wait: 1400 }] },
+      { id: 'stopped', find: { within: 'body', sel: '#preview-canvas' }, steps: [{ click: { sel: 'button', text: 'Stop', within: 'body' } }, { wait: 600 }] },
+      { id: 'expanded', find: { within: 'body', sel: '#preview-canvas' }, steps: [{ wait: 1400 }, { click: { sel: 'button', text: 'List refunds', within: 'body' } }, { wait: 600 }] },
+    ],
+  },
 };
 
 export { FIT };

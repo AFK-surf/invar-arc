@@ -1,0 +1,1095 @@
+// AgentConsole: an autonomous agent's live console. Thoughts dim as the run moves on; tool calls open while running
+// (showing monospace input and line-by-line fading output) and fold into their concise result over 240 ms when done or
+// errored, with manual toggle via click, Enter or Space (height >= 36 pt, aria-expanded, focus outline). A 72 pt top
+// luminous edge curtain with three drifting light beams and a dot-matrix grid runs while `status == Running` (sending a
+// center-outward pulse whenever a tool completes), holds a still single frame under reduced motion, and fades away to a
+// clean 1 px border hairline with zero clock reads once `Stopped` or `Done`. Token and cost readouts roll via
+// `motion::rolling_slots_node`, move beneath the title below 560 pt card width (action button becomes icon-only), and a
+// polite `Role::Status` region announces each tool call starting and the final answer without word-by-word spam.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "paint"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+/// Overall execution status of an agent console run.
+#derive(Eq)
+pub enum ArcAgentConsoleStatus {
+  Running
+  Stopped
+  Done
+}
+
+/// Execution state of one tool call row.
+#derive(Eq)
+pub enum ArcAgentConsoleToolState {
+  Running
+  Done
+  Error
+}
+
+/// Built-in 16 px decorative brand marks for tool call rows.
+#derive(Eq)
+pub enum ArcAgentConsoleMark {
+  None
+  Stripe
+  Snowflake
+  GitHub
+  Linear
+}
+
+/// One step in the agent console log: a thought, a tool call, or the final answer.
+#derive(Eq)
+pub enum ArcAgentConsoleStep {
+  /// `(id, text)`
+  Thought(String, String)
+  /// `(id, name, source, mark, state, input, output, result)`
+  Tool(String, String, String, ArcAgentConsoleMark, ArcAgentConsoleToolState, String, String, String)
+  /// `(id, text)`
+  Answer(String, String)
+}
+
+/// Construct a thought step.
+pub fn agent_console_thought(id : String, text : String) -> ArcAgentConsoleStep {
+  ArcAgentConsoleStep::Thought(id, text)
+}
+
+/// Construct a tool call step.
+pub fn agent_console_tool(
+  id : String,
+  name : String,
+  state~ : ArcAgentConsoleToolState = ArcAgentConsoleToolState::Running,
+  source~ : String = "",
+  mark~ : ArcAgentConsoleMark = ArcAgentConsoleMark::None,
+  input~ : String = "",
+  output~ : String = "",
+  result~ : String = "",
+) -> ArcAgentConsoleStep {
+  ArcAgentConsoleStep::Tool(id, name, source, mark, state, input, output, result)
+}
+
+/// Construct the final answer step.
+pub fn agent_console_answer(id : String, text : String) -> ArcAgentConsoleStep {
+  ArcAgentConsoleStep::Answer(id, text)
+}
+
+/// Accessible name of a step (id lookup).
+fn step_id(s : ArcAgentConsoleStep) -> String {
+  match s {
+    Thought(id, _) => id
+    Tool(id, _, _, _, _, _, _, _) => id
+    Answer(id, _) => id
+  }
+}
+
+/// Format token counts with comma grouping and suffix: `48212 -> "48,212"`.
+pub fn format_console_tokens(n : Int) -> String {
+  let neg = n < 0
+  let digits = (if neg { -n } else { n }).to_string()
+  let sb = StringBuilder::new()
+  let len = digits.length()
+  for i in 0..<len {
+    if i > 0 && (len - i) % 3 == 0 {
+      sb.write_byte(44 as Byte)
+    }
+    sb.write_byte(digits.code_unit_at(i) as Byte)
+  }
+  (if neg { "-" } else { "" }) + sb.to_string()
+}
+
+/// Format USD cost to two decimals: `0.38 -> "$0.38"`.
+pub fn format_console_cost(x : Double) -> String {
+  let neg = x < 0.0
+  let cents = ((if neg { -x } else { x }) * 100.0).round().to_int()
+  let whole = cents / 100
+  let frac = cents % 100
+  let frac_s = if frac < 10 { "0\{frac}" } else { "\{frac}" }
+  (if neg { "-" } else { "" }) + "$" + format_console_tokens(whole) + "." + frac_s
+}
+
+/// Count completed/errored tool steps (drives the center-outward edge light pulse).
+fn finished_tool_count(steps : Array[ArcAgentConsoleStep]) -> Int {
+  let mut n = 0
+  for s in steps {
+    match s {
+      Tool(_, _, _, _, st, _, _, _) if st == ArcAgentConsoleToolState::Done || st == ArcAgentConsoleToolState::Error => n = n + 1
+      _ => ()
+    }
+  }
+  n
+}
+
+/// Build polite announcements `(dedup_key, text)` for all tool calls and final answer in step order.
+/// Keyed by `(run_id, step_id, state_tag)` so consecutive same-name tools each announce and streaming chunks do not re-announce.
+fn step_announcements(
+  run_id_val : String,
+  steps : Array[ArcAgentConsoleStep],
+  status : ArcAgentConsoleStatus,
+) -> Array[((String, String, String), String)] {
+  let out : Array[((String, String, String), String)] = []
+  for s in steps {
+    match s {
+      Tool(sid, name, source, _, st, _, _, result) => {
+        let prefix = if source != "" { source + ": " } else { "" }
+        if st == ArcAgentConsoleToolState::Running {
+          out.push(((run_id_val, sid, "running"), "Running " + prefix + name))
+        } else if st == ArcAgentConsoleToolState::Error {
+          out.push((
+            (run_id_val, sid, "error"),
+            prefix + name + " failed" + (if result != "" { ", " + result } else { "" }),
+          ))
+        } else {
+          out.push((
+            (run_id_val, sid, "done"),
+            prefix + name + (if result != "" { ", " + result } else { " done" }),
+          ))
+        }
+      }
+      Answer(sid, text) if status == ArcAgentConsoleStatus::Done && text != "" =>
+      out.push(((run_id_val, sid, "answer"), text))
+      _ => ()
+    }
+  }
+  out
+}
+
+/// Estimate wrapped visual height for monospace 12.5 pt tool output, clamped to `[18, 180]` pt so short outputs stay compact,
+/// long or wrapped outputs cap at 180 pt, and `arc_parts::opening` never crushes the nested scroll viewport.
+fn estimate_output_height(output : String, width : Double) -> Double {
+  let lines = output.split("\n")
+  let w = arc_parts::dmax(120.0, width)
+  let raw_cpl = (w / 7.5).floor().to_int()
+  let cpl = if raw_cpl < 12 { 12 } else { raw_cpl }
+  let mut vis_lines = 0
+  for s in lines {
+    let n = s.length()
+    let wraps = if n <= cpl { 1 } else { (n + cpl - 1) / cpl }
+    vis_lines = vis_lines + wraps
+  }
+  let gaps = if lines.length() > 1 { (lines.length() - 1).to_double() * 2.0 } else { 0.0 }
+  let raw_h = vis_lines.to_double() * 18.0 + gaps
+  arc_parts::clampd(raw_h, 18.0, 180.0)
+}
+
+/// Fade 0 -> 1 over `ms`, or return constant `1.0` with zero clock reads under reduced motion.
+fn fade_in_or_instant(v : view::View, ms : Double) -> () -> Double {
+  if arc_parts::tokens_now(v).motion.reduced || ms <= 0.0 {
+    fn() -> Double { 1.0 }
+  } else {
+    arc_parts::fades_in(v, ms=ms)
+  }
+}
+
+/// Decorative 16 px brand mark for a tool call row.
+fn console_mark_node(parent : view::View, mark : ArcAgentConsoleMark) -> Unit {
+  if mark == ArcAgentConsoleMark::None {
+    return
+  }
+  let _ = parent.box(fn(m : view::View) -> Unit {
+    let _ = m.size(16.0, 16.0).shrink(view::Live::Is(0.0)).center().points(view::Live::Is(false)).hides(view::Live::Is(true))
+    match mark {
+      Stripe => {
+        let _ = m.box(fn(tx : view::View) -> Unit {
+          let _ = tx.words(view::Live::Is("S"), look=view::WordsLook::of(14.5, weight=800, line=15.0)).ink(view::Live::Is(0x635BFFFFL))
+        })
+      }
+      Snowflake => {
+        let c = 8.0
+        let r = 6.2
+        let col = 0x29B5E8FFL
+        let out : Array[paint::Line] = []
+        for i in 0..<3 {
+          let a = i.to_double() * arc_parts::tau / 6.0
+          let dx = r * a.cos()
+          let dy = r * a.sin()
+          out.push(paint::line([(c - dx, c - dy), (c + dx, c + dy)], width=1.5, color=col))
+        }
+        out.push(paint::line(paint::arc(c, c, 2.2, from=0.0, sweep=arc_parts::tau), width=1.2, color=col))
+        let _ = m.lines(view::Live::Is(out))
+      }
+      GitHub => {
+        let _ = m.shapes(view::Live::By(fn() -> Array[paint::Shape] {
+          let k = pal(m).foreground
+          let bg = pal(m).surface
+          let outer : Array[Double] = []
+          for q in paint::arc(8.0, 8.0, 6.8, from=0.0, sweep=arc_parts::tau) {
+            outer.push(q.0)
+            outer.push(q.1)
+          }
+          let inner : Array[Double] = []
+          for q in paint::arc(8.0, 8.4, 3.9, from=0.0, sweep=arc_parts::tau) {
+            inner.push(q.0)
+            inner.push(q.1)
+          }
+          [
+            paint::shape_of([(outer, true)], fill=k),
+            paint::shape_of([(inner, true)], fill=bg),
+            paint::shape_of([([4.6, 4.0, 6.4, 4.8, 5.2, 6.4], true)], fill=bg),
+            paint::shape_of([([11.4, 4.0, 10.8, 6.4, 9.6, 4.8], true)], fill=bg),
+            paint::shape_of([([6.6, 11.2, 9.4, 11.2, 9.4, 15.2, 6.6, 15.2], true)], fill=bg),
+          ]
+        }))
+      }
+      Linear => {
+        let _ = m.shapes(view::Live::By(fn() -> Array[paint::Shape] {
+          let bg = pal(m).surface
+          let disc : Array[Double] = []
+          for q in paint::arc(8.0, 8.0, 6.8, from=0.0, sweep=arc_parts::tau) {
+            disc.push(q.0)
+            disc.push(q.1)
+          }
+          [
+            paint::shape_of([(disc, true)], fill=0x5E6AD2FFL),
+            paint::shape_of([([2.6, 6.8, 3.4, 6.0, 10.0, 12.6, 9.2, 13.4], true)], fill=bg),
+            paint::shape_of([([3.8, 4.2, 4.6, 3.4, 12.6, 11.4, 11.8, 12.2], true)], fill=bg),
+            paint::shape_of([([6.2, 2.4, 7.0, 1.8, 14.2, 9.0, 13.4, 9.8], true)], fill=bg),
+          ]
+        }))
+      }
+      None => ()
+    }
+  })
+}
+
+/// Decorative 4×4 dot matrix running indicator (static when `!animate` or `reduced_motion`, zero clock reads).
+fn dot_matrix_icon(parent : view::View, animate : () -> Bool, accent_ink : () -> Int64) -> Unit {
+  let _ = parent.box(fn(box : view::View) -> Unit {
+    let _ = box.size(16.0, 16.0).shrink(view::Live::Is(0.0)).points(view::Live::Is(false)).hides(view::Live::Is(true))
+    box.switch_by(fn() -> Bool { animate() && !reduced_of(box) }, fn(grid : view::View, live : Bool) -> Unit {
+      let _ = grid.over(view::Live::Is(true)).points(view::Live::Is(false)).hides(view::Live::Is(true))
+      .rects(view::Live::By(fn() -> Array[paint::Rect] {
+        let base = accent_ink()
+        let t = if live { grid.cycle(1600.0) * arc_parts::tau } else { 0.0 }
+        let out : Array[paint::Rect] = []
+        for ry in 0..<4 {
+          for rx in 0..<4 {
+            let phase = (rx * 2 + ry * 3).to_double() * 0.65
+            let a = if live { 0.24 + 0.72 * (0.5 + 0.5 * (t + phase).sin()) } else { 0.45 }
+            out.push(paint::rect(1.4 + rx.to_double() * 3.6, 1.4 + ry.to_double() * 3.6, 2.0, 2.0, color=fade(base, a), corners=(0.55, 0.55, 0.55, 0.55)))
+          }
+        }
+        out
+      }))
+    })
+  })
+}
+
+/// 72 pt top luminous edge glow + fine dot curtain. Never reads `View::cycle` unless `live && !reduced_motion`.
+fn top_edge_curtain(card : view::View, status : () -> ArcAgentConsoleStatus, pulse_k : () -> Double, width : () -> Double) -> Unit {
+  let glow_a = arc_parts::follows(card, fn() -> Bool { status() == ArcAgentConsoleStatus::Running }, fn(m : arc_tokens::ArcMotion) -> motion::Spec {
+    if m.reduced { motion::Spec::Snap(0.0) } else { motion::tween(320.0, ease=ui::Ease::Out) }
+  })
+  card.show(fn() -> Bool { status() == ArcAgentConsoleStatus::Running || glow_a() > 0.01 }, at_once=true, fn(layer : view::View) -> Unit {
+    let _ = layer
+    .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+    .height(view::Live::Is(Some(76.0)))
+    .points(view::Live::Is(false))
+    .hides(view::Live::Is(true))
+    .alpha(view::Live::By(glow_a))
+    let is_anim = fn() -> Bool { status() == ArcAgentConsoleStatus::Running && !reduced_of(layer) }
+    layer.switch_by(is_anim, fn(stage : view::View, anim : Bool) -> Unit {
+      let _ = stage.over(view::Live::Is(true)).points(view::Live::Is(false)).hides(view::Live::Is(true))
+      let p_of = fn(period : Double) -> Double {
+        if anim { stage.cycle(period) * arc_parts::tau } else { 0.0 }
+      }
+      // Three drifting soft beams (first color follows theme accent).
+      let beam = fn(idx : Int, period : Double, bw : Double, col_fn : (view::View) -> Int64, phase : Double) -> Unit {
+        let _ = stage.box(fn(b : view::View) -> Unit {
+          let _ = b
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(-24.0), None, None))
+          .size(bw, 56.0)
+          .radius(view::Live::Is(28.0))
+          .blur(view::Live::Is(22.0))
+          .points(view::Live::Is(false))
+          .hides(view::Live::Is(true))
+          .ground(view::Live::By(fn() -> Int64 {
+            let dk = dark_of(b)
+            fade(col_fn(b), if dk { 0.42 } else { 0.24 })
+          }))
+          .offset(view::Live::By(fn() -> (Double, Double) {
+            let w = arc_parts::dmax(width(), 240.0)
+            let ang = p_of(period) + phase
+            let cx = w * (0.22 + 0.56 * (0.5 + 0.5 * ang.sin()))
+            (cx - bw * 0.5, 0.0)
+          }))
+          let _ = idx
+        })
+      }
+      beam(0, 9200.0, 210.0, fn(v : view::View) -> Int64 { pal(v).accent }, 0.4)
+      beam(1, 11800.0, 190.0, fn(_v : view::View) -> Int64 { 0x38BDF8FFL }, 2.2)
+      beam(2, 13400.0, 190.0, fn(_v : view::View) -> Int64 { 0x818CF8FFL }, 4.1)
+
+      // Fine dot-matrix curtain illuminated by the 3 moving beams and tool-complete center-outward pulse.
+      let _ = stage.box(fn(dots : view::View) -> Unit {
+        let _ = dots.over(view::Live::Is(true)).points(view::Live::Is(false)).hides(view::Live::Is(true))
+        .rects(view::Live::By(fn() -> Array[paint::Rect] {
+          let w = arc_parts::dmax(width(), 240.0)
+          let dk = dark_of(dots)
+          let c_a = pal(dots).accent
+          let c_b = 0x38BDF8FFL
+          let c_c = 0x818CF8FFL
+          let p0 = p_of(9200.0) + 0.4
+          let p1 = p_of(11800.0) + 2.2
+          let p2 = p_of(13400.0) + 4.1
+          let bx0 = 0.22 + 0.56 * (0.5 + 0.5 * p0.sin())
+          let bx1 = 0.22 + 0.56 * (0.5 + 0.5 * p1.sin())
+          let bx2 = 0.22 + 0.56 * (0.5 + 0.5 * p2.sin())
+          let pk = pulse_k()
+          let pulse_active = pk > 0.01 && pk < 0.99
+          let pulse_dist = pk * 0.55
+          let step = 6.0
+          let cols = (w / step).to_int()
+          let max_cols = if cols > 110 { 110 } else { cols }
+          let out : Array[paint::Rect] = []
+          for ry in 0..<11 {
+            let y = 3.0 + ry.to_double() * step
+            let vy = 1.0 - y / 72.0
+            let vfade = vy * vy
+            for rx in 0..<max_cols {
+              let x = 6.0 + rx.to_double() * step
+              let u = x / w
+              let d0 = (u - bx0).abs()
+              let d1 = (u - bx1).abs()
+              let d2 = (u - bx2).abs()
+              let g0 = arc_parts::dmax(0.0, 1.0 - d0 * 3.4)
+              let g1 = arc_parts::dmax(0.0, 1.0 - d1 * 3.6)
+              let g2 = arc_parts::dmax(0.0, 1.0 - d2 * 3.6)
+              let mut wave = 0.0
+              if pulse_active {
+                let cd = (u - 0.5).abs()
+                wave = arc_parts::dmax(0.0, 1.0 - (cd - pulse_dist).abs() * 7.5) * (1.0 - pk) * 0.85
+              }
+              let energy = arc_parts::clamp01((g0 + g1 + g2) * 0.72 + wave) * vfade
+              if energy > 0.08 {
+                let base_col = if g0 >= g1 && g0 >= g2 { c_a } else if g1 >= g2 { c_b } else { c_c }
+                let alpha = energy * (if dk { 0.86 } else { 0.68 })
+                out.push(paint::rect(x, y, 2.2, 2.2, color=fade(base_col, alpha), corners=(0.6, 0.6, 0.6, 0.6)))
+              }
+            }
+          }
+          out
+        }))
+      })
+
+      // Crisp 1.5 pt luminous top edge ribbon.
+      let _ = stage.box(fn(edge_bar : view::View) -> Unit {
+        let _ = edge_bar
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+        .height(view::Live::Is(Some(2.0)))
+        .points(view::Live::Is(false))
+        .hides(view::Live::Is(true))
+        .gradient(view::Live::By(fn() -> Option[paint::LinearGradient] {
+          Some(paint::linear_gradient(from=fade(0x38BDF8FFL, 0.25), to=fade(pal(edge_bar).accent, 0.9), angle=90.0))
+        }))
+      })
+    })
+  })
+}
+
+/// Crisp stop glyph (solid rounded square).
+fn stop_glyph(parent : view::View, ink : () -> Int64) -> Unit {
+  let _ = parent.box(fn(sq : view::View) -> Unit {
+    let _ = sq.size(9.0, 9.0).radius(view::Live::Is(2.0)).ground(view::Live::By(ink)).points(view::Live::Is(false)).hides(view::Live::Is(true))
+  })
+}
+
+/// Map lookup for manual open/closed overrides scoped to `(id, state)` so state transitions auto-fold cleanly.
+fn find_override(xs : Array[(String, ArcAgentConsoleToolState, Bool)], id : String, st : ArcAgentConsoleToolState) -> Option[Bool] {
+  for p in xs {
+    if p.0 == id && p.1 == st {
+      return Some(p.2)
+    }
+  }
+  None
+}
+
+fn with_override(
+  xs : Array[(String, ArcAgentConsoleToolState, Bool)],
+  id : String,
+  st : ArcAgentConsoleToolState,
+  open : Bool,
+) -> Array[(String, ArcAgentConsoleToolState, Bool)] {
+  let out : Array[(String, ArcAgentConsoleToolState, Bool)] = []
+  for p in xs {
+    if p.0 != id {
+      out.push(p)
+    }
+  }
+  out.push((id, st, open))
+  out
+}
+
+/// Drop manual overrides whose tool step vanished or changed state.
+fn prune_overrides(
+  xs : Array[(String, ArcAgentConsoleToolState, Bool)],
+  steps : Array[ArcAgentConsoleStep],
+) -> Array[(String, ArcAgentConsoleToolState, Bool)] {
+  if xs.length() == 0 {
+    return xs
+  }
+  let out : Array[(String, ArcAgentConsoleToolState, Bool)] = []
+  for p in xs {
+    let mut keep = false
+    for s in steps {
+      match s {
+        Tool(id, _, _, _, st, _, _, _) if id == p.0 && st == p.1 => keep = true
+        _ => ()
+      }
+    }
+    if keep {
+      out.push(p)
+    }
+  }
+  out
+}
+
+/// Length-prefixed string key for O(1) announcement deduplication without separator collisions.
+fn announce_key_str(key : (String, String, String)) -> String {
+  "\{key.0.length()}:\{key.0}|\{key.1.length()}:\{key.1}|\{key.2}"
+}
+
+/// An autonomous agent's live console in `parent`.
+pub fn agent_console_node(
+  parent : view::View,
+  title : () -> String,
+  steps : () -> Array[ArcAgentConsoleStep],
+  status~ : () -> ArcAgentConsoleStatus = fn() -> ArcAgentConsoleStatus { ArcAgentConsoleStatus::Running },
+  tokens? : () -> Int,
+  cost? : () -> Double,
+  run_id~ : () -> String = fn() -> String { "0" },
+  on_stop? : () -> Unit,
+  on_resume? : () -> Unit,
+  on_restart? : () -> Unit,
+  console_height~ : Double = 380.0,
+  loc~ : String = "",
+) -> view::View {
+  let manual_open : signals::Signal[Array[(String, ArcAgentConsoleToolState, Bool)]] = signals::signal([])
+  let follow_tail = signals::signal(true)
+  let live_seq = signals::signal(0)
+  let live_msg = ui::ref_new("")
+  let sc = view::Scroll::new()
+  let last_tok = ui::ref_new(match tokens { Some(f) => signals::untracked(f); None => 0 })
+  let tok_dir = signals::signal(1.0)
+  let last_cost = ui::ref_new(match cost { Some(f) => signals::untracked(f); None => 0.0 })
+  let cost_dir = signals::signal(1.0)
+  let done_count_ref = ui::ref_new(finished_tool_count(signals::untracked(steps)))
+  let pulse_way = motion::NodeWay::new(0.0)
+  let announced_keys : Map[String, Bool] = Map::new()
+  let announce_queue : Array[String] = []
+  let announce_head = ui::ref_new(0)
+  let announce_timer : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+  let announce_active = ui::ref_new(false)
+  let last_run_id = ui::ref_new(signals::untracked(run_id))
+  let last_scroll_y = ui::ref_new(0.0)
+
+  parent.box(loc=loc, fn(card : view::View) -> Unit {
+    let card_w = fn() -> Double {
+      match card.laid_size_told() {
+        Some((w, _)) if w > 1.0 => w
+        _ => 560.0
+      }
+    }
+    let narrow = fn() -> Bool {
+      match card.laid_size_told() {
+        Some((w, _)) => w > 0.0 && w < 560.0
+        None => false
+      }
+    }
+
+    let _ = card
+    .fills_across(view::Live::Is(true))
+    .radius(view::Live::Is(24.0))
+    .clips(view::Live::Is(true))
+    .ground(view::Live::By(fn() -> Int64 { pal(card).surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(card).border) }))
+    .shadow_outside(view::Live::Is(true))
+    .shadow(view::Live::By(fn() -> (Double, Double, Int64) { arc_tokens::tokens(card).shadow_resting() }))
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Region, label=title())) }))
+
+    // Track tokens/cost scroll directions for rolling slot reels.
+    match tokens {
+      Some(tf) =>
+      card.reacts(tf, fn(n : Int) -> Unit {
+        tok_dir.set(if n < last_tok.v { -1.0 } else { 1.0 })
+        last_tok.v = n
+      }, at_start=false)
+      None => ()
+    }
+    match cost {
+      Some(cf) =>
+      card.reacts(cf, fn(x : Double) -> Unit {
+        cost_dir.set(if x < last_cost.v { -1.0 } else { 1.0 })
+        last_cost.v = x
+      }, at_start=false)
+      None => ()
+    }
+
+    // Trigger center-outward edge light pulse when a tool finishes.
+    card.reacts(fn() -> Int { finished_tool_count(steps()) }, fn(n : Int) -> Unit {
+      if n > done_count_ref.v && signals::untracked(status) == ArcAgentConsoleStatus::Running && !arc_parts::tokens_now(card).motion.reduced {
+        pulse_way.put(0.0)
+        pulse_way.go(card, 1.0, motion::tween(680.0, ease=ui::Ease::Out))
+      }
+      done_count_ref.v = n
+    }, at_start=false)
+
+    // Update polite Role::Status announcements via a monotonic sequence and FIFO queue (zero duplicate spam on streaming).
+    let cancel_announce_timer = fn() -> Unit {
+      (announce_timer.v)()
+      announce_timer.v = fn() -> Unit { () }
+      announce_active.v = false
+    }
+    let _ = card.owns(cancel_announce_timer)
+    let schedule_drain : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let drain_one = fn() -> Unit {
+      if announce_head.v >= announce_queue.length() {
+        announce_queue.clear()
+        announce_head.v = 0
+        return
+      }
+      let msg = announce_queue[announce_head.v]
+      announce_head.v = announce_head.v + 1
+      if announce_head.v >= announce_queue.length() {
+        announce_queue.clear()
+        announce_head.v = 0
+      }
+      live_msg.v = msg
+      live_seq.set(live_seq.untracked() + 1)
+      if announce_head.v < announce_queue.length() {
+        (schedule_drain.v)()
+      }
+    }
+    schedule_drain.v = fn() -> Unit {
+      if announce_active.v {
+        return
+      }
+      announce_active.v = true
+      announce_timer.v = card.at_moment(card.cause_at() + 16.0, fn() -> Unit {
+        announce_active.v = false
+        announce_timer.v = fn() -> Unit { () }
+        drain_one()
+      })
+    }
+    let reset_announce = fn() -> Unit {
+      cancel_announce_timer()
+      announced_keys.clear()
+      announce_queue.clear()
+      announce_head.v = 0
+      if live_msg.v != "" {
+        live_msg.v = ""
+        live_seq.set(live_seq.untracked() + 1)
+      }
+    }
+    let update_announce = fn() -> Unit {
+      let cur_rid = signals::untracked(run_id)
+      if cur_rid != last_run_id.v {
+        last_run_id.v = cur_rid
+        reset_announce()
+      }
+      let items = step_announcements(
+        cur_rid,
+        signals::untracked(steps),
+        signals::untracked(status),
+      )
+      if items.length() == 0 {
+        cancel_announce_timer()
+        announce_queue.clear()
+        announce_head.v = 0
+        if live_msg.v != "" {
+          live_msg.v = ""
+          live_seq.set(live_seq.untracked() + 1)
+        }
+        return
+      }
+      let mut added = false
+      for item in items {
+        let (key, msg) = item
+        let k = announce_key_str(key)
+        if !announced_keys.contains(k) {
+          announced_keys.set(k, true)
+          announce_queue.push(msg)
+          added = true
+        }
+      }
+      if added && !announce_active.v {
+        drain_one()
+      }
+    }
+    update_announce()
+    card.reacts(fn() -> (String, Int, ArcAgentConsoleStatus) { (run_id(), finished_tool_count(steps()), status()) }, fn(_k : (String, Int, ArcAgentConsoleStatus)) -> Unit {
+      update_announce()
+    }, at_start=false)
+    let tail_fingerprint = fn(xs : Array[ArcAgentConsoleStep]) -> (Int, Int, Int) {
+      let mut total = 0
+      let mut state_sig = 0
+      for s in xs {
+        match s {
+          Thought(_, txt) => {
+            total = total + txt.length() + 1
+            state_sig = state_sig * 31 + 1
+          }
+          Answer(_, txt) => {
+            total = total + txt.length() + 2
+            state_sig = state_sig * 31 + 2
+          }
+          Tool(_, _, _, _, st, inp, out, res) => {
+            let st_k = match st { Running => 3; Done => 4; Error => 5 }
+            total = total + inp.length() + out.length() + res.length() + st_k
+            state_sig = state_sig * 31 + st_k
+          }
+        }
+      }
+      (xs.length(), total, state_sig)
+    }
+    card.reacts(fn() -> (Int, Int, Int) { tail_fingerprint(steps()) }, fn(_fp : (Int, Int, Int)) -> Unit {
+      let cur_steps = signals::untracked(steps)
+      let prev_ov = manual_open.untracked()
+      let next_ov = prune_overrides(prev_ov, cur_steps)
+      if next_ov.length() != prev_ov.length() {
+        manual_open.set(next_ov)
+      }
+      update_announce()
+      if signals::untracked(fn() -> Bool { follow_tail.get() }) {
+        sc.put(1.0e18)
+      }
+    }, at_start=false)
+
+    // Reset manual toggles, auto-follow, and stale announcements when `run_id` changes.
+    card.reacts(run_id, fn(rid : String) -> Unit {
+      manual_open.set([])
+      follow_tail.set(true)
+      last_scroll_y.v = 0.0
+      done_count_ref.v = finished_tool_count(signals::untracked(steps))
+      if rid != last_run_id.v {
+        last_run_id.v = rid
+        reset_announce()
+      }
+      sc.put(0.0)
+      update_announce()
+    }, at_start=false)
+
+    // Track user scrolling: only scrolling UP pauses auto-follow; reaching bottom resumes it.
+    card.reacts(fn() -> (Double, Bool) { (sc.drawn(card.tree), sc.at_foot_now()) }, fn(pos : (Double, Bool)) -> Unit {
+      let (cur_y, at_foot) = pos
+      if at_foot {
+        follow_tail.set(true)
+      } else if cur_y + 2.0 < last_scroll_y.v {
+        follow_tail.set(false)
+      }
+      last_scroll_y.v = cur_y
+    }, at_start=false)
+
+    // Top 72 pt luminous edge curtain (zero clock reads when Stopped, Done, or reduced motion).
+    top_edge_curtain(card, status, fn() -> Double { pulse_way.shown(card) }, card_w)
+
+    // Header row (responsive at < 560 pt card width).
+    let action_btn = fn(host : view::View, is_narrow : Bool) -> Unit {
+      let _ = host.box(fn(slot : view::View) -> Unit {
+        let _ = slot
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .shrink(view::Live::Is(0.0))
+        if !is_narrow {
+          let _ = slot.width(view::Live::Is(Some(114.0)))
+          let _ = slot.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+        }
+        slot.switch_by(status, fn(ah : view::View, st : ArcAgentConsoleStatus) -> Unit {
+          let (lbl, cb_opt, icon_name) = match st {
+            Running => ("Stop", on_stop, "stop")
+            Stopped => ("Resume", on_resume, "play")
+            Done => ("Run again", on_restart, "refresh")
+          }
+          match cb_opt {
+            Some(cb) => {
+              let _ = headless::button(ah, fn() -> String { lbl }, fn(_v : view::View) -> Unit { cb() }, fn(b : view::View, hb : headless::Button) -> Unit {
+                arc_parts::press_scale(b, fn() -> Bool { true })
+                let _ = b
+                .row(view::Live::Is(true))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .center()
+                .gap(view::Live::Is(6.0))
+                .height(view::Live::Is(Some(36.0)))
+                .min_width(view::Live::Is(Some(36.0)))
+                .padding(view::Live::Is(if is_narrow { (0.0, 0.0, 0.0, 0.0) } else { (12.0, 0.0, 12.0, 0.0) }))
+                .shrink(view::Live::Is(0.0))
+                .radius(view::Live::Is(10.0))
+                .ground(view::Live::By(fn() -> Int64 {
+                  if hb.pressed() || hb.hovered() { pal(b).surface_muted } else { pal(b).surface }
+                }))
+                .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(b).border) }))
+                if icon_name == "stop" {
+                  stop_glyph(b, fn() -> Int64 { pal(b).foreground })
+                } else {
+                  let _ = glyph(b, icon_name, 14.0, fn() -> Int64 { pal(b).foreground })
+                }
+                if !is_narrow {
+                  let _ = b.box(fn(tx : view::View) -> Unit {
+                    let _ = tx.words(view::Live::Is(lbl), look=view::WordsLook::of(13.0, weight=500)).ink(view::Live::By(fn() -> Int64 { pal(tx).foreground }))
+                  })
+                }
+                arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 10.0 })
+              })
+            }
+            None => ()
+          }
+        })
+      })
+    }
+
+    let usage_row = fn(host : view::View) -> Unit {
+      if tokens is None && cost is None {
+        return
+      }
+      let _ = host.box(fn(u : view::View) -> Unit {
+        let _ = u.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0)).shrink(view::Live::Is(0.0))
+        match tokens {
+          Some(tf) => {
+            let _ = u.box(fn(tw : view::View) -> Unit {
+              let _ = tw.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0)).shrink(view::Live::Is(0.0))
+              let _ = arc_parts::rolling_text(
+                tw,
+                fn() -> String { format_console_tokens(tf()) },
+                fn() -> Double { tok_dir.get() },
+                13.0,
+                fn() -> Int64 { pal(tw).text_secondary },
+                weight=500,
+              )
+              let _ = tw.box(fn(suf : view::View) -> Unit {
+                let _ = suf.words(view::Live::Is("tokens"), look=view::WordsLook::of(13.0, weight=400)).ink(view::Live::By(fn() -> Int64 { pal(suf).text_muted }))
+              })
+            })
+          }
+          None => ()
+        }
+        match cost {
+          Some(cf) => {
+            let _ = arc_parts::rolling_text(
+              u,
+              fn() -> String { format_console_cost(cf()) },
+              fn() -> Double { cost_dir.get() },
+              13.0,
+              fn() -> Int64 { pal(u).foreground },
+              weight=500,
+            )
+          }
+          None => ()
+        }
+      })
+    }
+
+    let _ = card.box(fn(header : view::View) -> Unit {
+      let _ = header.fills_across(view::Live::Is(true)).padding(view::Live::Is((20.0, 20.0, 20.0, 10.0))).shrink(view::Live::Is(0.0))
+      header.switch_by(narrow, fn(hr : view::View, is_narrow : Bool) -> Unit {
+        let _ = hr.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(12.0)).fills_across(view::Live::Is(true))
+        let _ = hr.box(fn(ico : view::View) -> Unit {
+          let _ = ico.padding(view::Live::Is((0.0, 3.0, 0.0, 0.0))).shrink(view::Live::Is(0.0))
+          dot_matrix_icon(ico, fn() -> Bool { status() == ArcAgentConsoleStatus::Running }, fn() -> Int64 {
+            if status() == ArcAgentConsoleStatus::Running { pal(ico).accent } else { pal(ico).text_muted }
+          })
+        })
+        let _ = hr.box(fn(mid : view::View) -> Unit {
+          let _ = mid.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(4.0))
+          if is_narrow {
+            let _ = mid.box(fn(ttl : view::View) -> Unit {
+              let _ = ttl.words(view::Live::By(title), look=view::WordsLook::of(15.0, weight=600, wrap=true)).ink(view::Live::By(fn() -> Int64 { pal(ttl).foreground }))
+            })
+            usage_row(mid)
+          } else {
+            let _ = mid.box(fn(line : view::View) -> Unit {
+              let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0)).fills_across(view::Live::Is(true))
+              let _ = line.box(fn(ttl : view::View) -> Unit {
+                let _ = ttl.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+                let _ = ttl.words(view::Live::By(title), look=view::WordsLook::of(15.0, weight=600, wrap=false)).ink(view::Live::By(fn() -> Int64 { pal(ttl).foreground })).ellipsis_past(view::Live::Is(true))
+              })
+              usage_row(line)
+            })
+          }
+        })
+        action_btn(hr, is_narrow)
+      })
+    })
+
+    // Polite live status region (hidden visually, remounts per announcement sequence so same-name tools re-announce).
+    card.switch_by(fn() -> Int { live_seq.get() }, fn(live : view::View, _seq : Int) -> Unit {
+      let m = signals::untracked(fn() -> String { live_msg.v })
+      let _ = live.over(view::Live::Is(true)).size(1.0, 1.0).points(view::Live::Is(false))
+      if m != "" {
+        let _ = live.says(view::Live::Is(Some(view::said(view::Role::Status, label=m))))
+      }
+    })
+
+    // Scrollable log body (`run_id` switch fades cleanly between runs).
+    let _ = card.box(fn(port : view::View) -> Unit {
+      let _ = port
+      .fills_across(view::Live::Is(true))
+      .height(view::Live::Is(Some(arc_parts::dmax(120.0, console_height))))
+      .scrolls(sc, fn(inner : view::View) -> Unit {
+        let _ = inner.fills_across(view::Live::Is(true)).padding(view::Live::Is((20.0, 6.0, 20.0, 20.0)))
+        inner.switch_by(run_id, fn(run_host : view::View, _rid : String) -> Unit {
+          let enter_a = fade_in_or_instant(run_host, 180.0)
+          let _ = run_host.fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0)).alpha(view::Live::By(enter_a))
+          run_host.each(steps, step_id, fn(row : view::View, sig : signals::Signal[ArcAgentConsoleStep]) -> Unit {
+            let _ = row.fills_across(view::Live::Is(true))
+            let arr = fade_in_or_instant(row, 140.0)
+            let _ = row.alpha(view::Live::By(arr))
+            match sig.untracked() {
+              Thought(id, _) => {
+                let is_past = fn() -> Bool {
+                  let all = steps()
+                  all.length() > 0 && step_id(all[all.length() - 1]) != id
+                }
+                let txt = fn() -> String {
+                  match sig.get() {
+                    Thought(_, t) => t
+                    _ => ""
+                  }
+                }
+                let _ = row.box(fn(tb : view::View) -> Unit {
+                  let _ = tb.padding(view::Live::Is((28.0, 0.0, 0.0, 0.0)))
+                  .alpha(view::Live::By(fn() -> Double { if is_past() { 0.72 } else { 1.0 } }))
+                  let _ = tb.words(view::Live::By(txt), look=view::WordsLook::of(14.0, weight=400, line=20.5, wrap=true))
+                  .ink(view::Live::By(fn() -> Int64 { pal(tb).text_secondary }))
+                })
+              }
+              Answer(_, _) => {
+                let txt = fn() -> String {
+                  match sig.get() {
+                    Answer(_, t) => t
+                    _ => ""
+                  }
+                }
+                let _ = row.box(fn(ab : view::View) -> Unit {
+                  let _ = ab.padding(view::Live::Is((28.0, 4.0, 0.0, 0.0)))
+                  let _ = ab.words(view::Live::By(txt), look=view::WordsLook::of(14.0, weight=400, line=21.0, wrap=true))
+                  .ink(view::Live::By(fn() -> Int64 { pal(ab).foreground }))
+                })
+              }
+              Tool(id, _, _, mark0, _, _, _, _) => {
+                let get_tool = fn() -> (String, String, ArcAgentConsoleToolState, String, String, String) {
+                  match sig.get() {
+                    Tool(_, name, source, _, st, inp, out, res) => (name, source, st, inp, out, res)
+                    _ => ("", "", ArcAgentConsoleToolState::Done, "", "", "")
+                  }
+                }
+                let is_open = fn() -> Bool {
+                  let cur_st = get_tool().2
+                  match find_override(manual_open.get(), id, cur_st) {
+                    Some(v) => v
+                    None => cur_st == ArcAgentConsoleToolState::Running
+                  }
+                }
+                let toggle = fn(_v : view::View) -> Unit {
+                  let cur_st = signals::untracked(fn() -> ArcAgentConsoleToolState { get_tool().2 })
+                  let next = !signals::untracked(is_open)
+                  manual_open.set(with_override(manual_open.untracked(), id, cur_st, next))
+                  if next {
+                    follow_tail.set(false)
+                  }
+                }
+                let open_share = arc_parts::follows(row, is_open, fn(m : arc_tokens::ArcMotion) -> motion::Spec {
+                  if m.reduced { motion::Spec::Snap(0.0) } else { motion::tween(240.0, ease=ui::Ease::Out) }
+                })
+                let _ = row.fills_across(view::Live::Is(true)).gap(view::Live::Is(6.0))
+                let _ = headless::disclosure(
+                  row,
+                  fn() -> String {
+                    let (name, source, st, _, _, res) = get_tool()
+                    let src = if source != "" { source + ": " } else { "" }
+                    let st_w = match st { Running => "running"; Done => "done"; Error => "error" }
+                    let tail = if res != "" { ", " + res } else { ", " + st_w }
+                    src + name + tail
+                  },
+                  is_open,
+                  toggle,
+                  fn(b : view::View, d : headless::Disclosure) -> Unit {
+                    let _ = b
+                    .row(view::Live::Is(true))
+                    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                    .gap(view::Live::Is(12.0))
+                    .min_height(view::Live::Is(Some(36.0)))
+                    .padding(view::Live::Is((0.0, 4.0, 4.0, 4.0)))
+                    .radius(view::Live::Is(10.0))
+                    .fills_across(view::Live::Is(true))
+                    .ground(view::Live::By(fn() -> Int64 {
+                      if d.pressed() { pal(b).surface_muted } else if d.hovered() { fade(pal(b).surface_muted, 0.65) } else { 0L }
+                    }))
+                    console_mark_node(b, mark0)
+                    let _ = b.box(fn(nm : view::View) -> Unit {
+                      let _ = nm.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).points(view::Live::Is(false))
+                      let _ = nm.words(view::Live::By(fn() -> String { get_tool().0 }), look=view::WordsLook::of(14.0, weight=500, wrap=false))
+                      .ink(view::Live::By(fn() -> Int64 { pal(nm).foreground })).ellipsis_past(view::Live::Is(true))
+                    })
+                    let _ = b.box(fn(rt : view::View) -> Unit {
+                      let _ = rt.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+                      rt.switch_by(fn() -> ArcAgentConsoleToolState { get_tool().2 }, fn(rh : view::View, st : ArcAgentConsoleToolState) -> Unit {
+                        if st == ArcAgentConsoleToolState::Running {
+                          dot_matrix_icon(rh, fn() -> Bool { status() == ArcAgentConsoleStatus::Running }, fn() -> Int64 {
+                            if status() == ArcAgentConsoleStatus::Running { pal(rh).accent } else { pal(rh).text_muted }
+                          })
+                        } else {
+                          let _ = rh.box(fn(res_tx : view::View) -> Unit {
+                            let _ = res_tx.words(view::Live::By(fn() -> String { get_tool().5 }), look=view::WordsLook::of(13.0, weight=400, wrap=false))
+                            .ink(view::Live::By(fn() -> Int64 {
+                              if st == ArcAgentConsoleToolState::Error { pal(res_tx).danger } else { pal(res_tx).text_muted }
+                            }))
+                          })
+                        }
+                      })
+                      let _ = glyph(rt, "chevron-down", 14.0, fn() -> Int64 { pal(rt).text_muted }).turn(view::Live::By(fn() -> Double {
+                        (1.0 - open_share()) * (-arc_parts::tau * 0.25)
+                      }))
+                    })
+                    arc_parts::focus_outline(b, fn() -> Bool { d.focus_shown() }, fn() -> Double { 10.0 }, inset=true)
+                  },
+                )
+                // Collapsible input/output well (auto-folds over 240 ms when tool finishes).
+                let _ = arc_parts::opening(row, open_share, fn(well_wrap : view::View) -> Unit {
+                  let _ = well_wrap.fills_across(view::Live::Is(true)).padding(view::Live::Is((28.0, 0.0, 0.0, 0.0)))
+                  let _ = well_wrap.box(fn(well : view::View) -> Unit {
+                    let _ = well
+                    .fills_across(view::Live::Is(true))
+                    .shrink(view::Live::Is(0.0))
+                    .padding(view::Live::Is((14.0, 11.0, 14.0, 11.0)))
+                    .gap(view::Live::Is(6.0))
+                    .radius(view::Live::Is(12.0))
+                    .ground(view::Live::By(fn() -> Int64 { pal(well).surface_muted }))
+                    well.show(fn() -> Bool { get_tool().3 != "" }, at_once=true, fn(inp_v : view::View) -> Unit {
+                      let _ = inp_v.fills_across(view::Live::Is(true))
+                      .words_runs(view::Live::By(fn() -> Array[text::Run] { [text::span(get_tool().3, mono=true)] }), look=view::WordsLook::of(12.5, line=18.5, wrap=true))
+                      .ink(view::Live::By(fn() -> Int64 { pal(inp_v).text_secondary }))
+                    })
+                    let out_lines = fn() -> Array[String] {
+                      let o = get_tool().4
+                      if o == "" {
+                        []
+                      } else {
+                        o.split("\n")
+                      }
+                    }
+                    let out_keys = fn() -> Array[Int] {
+                      let n = out_lines().length()
+                      let out : Array[Int] = []
+                      for i in 0..<n {
+                        out.push(i)
+                      }
+                      out
+                    }
+                    well.show(fn() -> Bool { get_tool().4 != "" }, at_once=true, fn(out_host : view::View) -> Unit {
+                      let out_sc = view::Scroll::new()
+                      let out_follow = signals::signal(true)
+                      let out_last_y = ui::ref_new(0.0)
+                      let init_w = arc_parts::dmax(120.0, signals::untracked(card_w) - 96.0)
+                      let out_h_way = motion::NodeWay::new(
+                        estimate_output_height(signals::untracked(fn() -> String { get_tool().4 }), init_w),
+                      )
+                      let target_out_h = fn() -> Double {
+                        let w = match out_host.laid_size_told() {
+                          Some((lw, _)) if lw > 20.0 => lw
+                          _ => arc_parts::dmax(120.0, card_w() - 96.0)
+                        }
+                        estimate_output_height(get_tool().4, w)
+                      }
+                      out_host.reacts(target_out_h, fn(h : Double) -> Unit {
+                        if arc_parts::tokens_now(out_host).motion.reduced {
+                          out_h_way.put(h)
+                        } else {
+                          out_h_way.go(out_host, h, motion::tween(180.0, ease=ui::Ease::Out))
+                        }
+                      }, at_start=false)
+                      out_host.reacts(fn() -> (Double, Bool) { (out_sc.drawn(out_host.tree), out_sc.at_foot_now()) }, fn(pos : (Double, Bool)) -> Unit {
+                        let (cur_y, at_foot) = pos
+                        if at_foot {
+                          out_follow.set(true)
+                        } else if cur_y + 2.0 < out_last_y.v {
+                          out_follow.set(false)
+                        }
+                        out_last_y.v = cur_y
+                      }, at_start=false)
+                      // Every non-empty output uses a virtualized scroll well inside a fixed-height outer box capped at 180 pt
+                      // regardless of newline count, so `scrolls_reused` cannot override `shrink`/`height` during `opening` folds.
+                      let _ = out_host
+                      .fills_across(view::Live::Is(true))
+                      .shrink(view::Live::Is(0.0))
+                      .height(view::Live::By(fn() -> Option[Double] { Some(out_h_way.shown(out_host)) }))
+                      .max_height(view::Live::Is(Some(180.0)))
+                      .clips(view::Live::Is(true))
+                      let _ = out_host.box(fn(out_port : view::View) -> Unit {
+                        let _ = out_port.fill()
+                        .scrolls_reused(
+                          out_sc,
+                          out_keys,
+                          fn(ln : view::View, idx : () -> Int) -> Unit {
+                            let la = fade_in_or_instant(ln, 140.0)
+                            let _ = ln.fills_across(view::Live::Is(true)).alpha(view::Live::By(la))
+                            .words_runs(view::Live::By(fn() -> Array[text::Run] {
+                              let ls = out_lines()
+                              let i = idx()
+                              let s = if i >= 0 && i < ls.length() { ls[i] } else { "" }
+                              [text::span(s, mono=true)]
+                            }), look=view::WordsLook::of(12.5, line=18.0, wrap=true))
+                            .ink(view::Live::By(fn() -> Int64 { pal(ln).foreground }))
+                          },
+                          est=18.0,
+                          gap=2.0,
+                          follows=fn() -> Bool { out_follow.get() },
+                        )
+                      })
+                    })
+                  })
+                }, slide=4.0, gap=6.0)
+              }
+            }
+          })
+        })
+      })
+    })
+  })
+}
+
+/// `<AgentConsole title="Why did refunds spike?" steps={[...]} status={.Running} tokens={6183} cost={0.04} />`
+pub fn AgentConsole(
+  parent : view::View,
+  into title~ : view::Live[String] = .Is(""),
+  title_by? : () -> String,
+  steps~ : Array[ArcAgentConsoleStep] = [],
+  steps_by? : () -> Array[ArcAgentConsoleStep],
+  status~ : ArcAgentConsoleStatus = .Running,
+  status_by? : () -> ArcAgentConsoleStatus,
+  tokens? : Int,
+  tokens_by? : () -> Int,
+  cost? : Double,
+  cost_by? : () -> Double,
+  into run_id~ : view::Live[String] = .Is("0"),
+  run_id_by? : () -> String,
+  on_stop? : () -> Unit,
+  on_resume? : () -> Unit,
+  on_restart? : () -> Unit,
+  console_height~ : Double = 380.0,
+  loc~ : String = "",
+) -> view::View {
+  agent_console_node(
+    parent,
+    arc_parts::live_getter(title, title_by),
+    match steps_by {
+      Some(f) => f
+      None => fn() -> Array[ArcAgentConsoleStep] { steps }
+    },
+    status=match status_by {
+      Some(f) => f
+      None => fn() -> ArcAgentConsoleStatus { status }
+    },
+    tokens?=arc_parts::opt_getter(tokens, tokens_by),
+    cost?=arc_parts::opt_getter(cost, cost_by),
+    run_id=arc_parts::live_getter(run_id, run_id_by),
+    on_stop?=on_stop,
+    on_resume?=on_resume,
+    on_restart?=on_restart,
+    console_height=console_height,
+    loc=loc,
+  )
+}
