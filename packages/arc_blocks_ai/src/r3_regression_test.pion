@@ -1,0 +1,346 @@
+// Round 3 regression tests for arc_blocks_ai:
+// - model_picker v2 pricing/context & horizontal centering
+// - ai_answer "New thread" & async streaming Stop / Failure / Retry
+// - ai_chat / ai_side_panel / ai_inline_edit async Stop / Failure / Retry
+// - agent_orchestrator initial Ready/Waiting state & concurrency switch ("1"/"2")
+// - agent_run "Restart run" button resets state
+// - document_extract compact 11 fields ("Accept all" unclipped) & default file dropdown switch
+// - horizontal centering of ai cards on wide viewport
+
+import "signals"
+import "ui"
+import "view"
+
+test "r3_model_picker_v2_defaults_and_centering" {
+  let t = arc_tree(false, fn(p : view::View) -> Unit { let _ = ModelPicker(p) }, w=1200.0, h=800.0)
+  run_ms(t, 48.0)
+  debug_assert(shows_any(t, "1M tokens"), "model_picker shows 1M tokens")
+  debug_assert(shows_any(t, "$4.00"), "model_picker shows $4.00 input price")
+  debug_assert(shows_any(t, "$20.00"), "model_picker shows $20.00 output price")
+  debug_assert(!shows_any(t, "200k tokens") && !shows_any(t, "$15.00"), "old pricing replaced")
+  for m in mpk_sample_models() {
+    debug_assert(!m.input_price.contains("/") && !m.output_price.contains("/"), "consistent price units")
+  }
+  // Verify pill trigger sits horizontally centered inside 1200pt viewport.
+  let mut pill_cx = -1.0
+  for d in t.drawn() {
+    if d.words.contains("Claude Opus 5.5") && d.y < 100.0 {
+      pill_cx = d.x + d.w * 0.5
+      break
+    }
+  }
+  debug_assert(pill_cx >= 450.0 && pill_cx <= 750.0, "model_picker pill centered: cx=\{pill_cx}")
+  t.dispose()
+}
+
+test "r3_ai_answer_new_thread_and_async_stop_fail_retry" {
+  let new_thread_calls = ui::ref_new(0)
+  let ask_calls = ui::ref_new(0)
+  let cancels = ui::ref_new(0)
+  let finish_ref : signals::Ref[Option[(Result[AiAnswerVersion, String]) -> Unit]] = ui::ref_new(None)
+  let chunk_ref : signals::Ref[Option[(String) -> Unit]] = ui::ref_new(None)
+  let t = arc_tree(false, fn(p : view::View) -> Unit {
+    let _ = AiAnswer(
+      p,
+      on_new_thread=fn() -> Unit { new_thread_calls.v = new_thread_calls.v + 1 },
+      on_ask_task=fn(_q : String, on_chunk : (String) -> Unit, finish : (Result[AiAnswerVersion, String]) -> Unit) -> () -> Unit {
+        ask_calls.v = ask_calls.v + 1
+        chunk_ref.v = Some(on_chunk)
+        finish_ref.v = Some(finish)
+        fn() -> Unit { cancels.v = cancels.v + 1 }
+      },
+    )
+  }, w=1200.0, h=860.0)
+  // Ask follow-up -> streaming -> Stop cancels and exposes Retry
+  t.click(view::Role::TextField, label="Ask a follow-up")
+  t.type_text("How about mobile?")
+  t.key(ui::key_code_enter)
+  run_ms(t, 32.0)
+  debug_assert(ask_calls.v == 1, "on_ask_task invoked")
+  match chunk_ref.v { Some(cf) => cf("Partial stream...") ; None => () }
+  run_ms(t, 32.0)
+  debug_assert(shows_any(t, "Partial stream..."), "stream chunk shown")
+  press_button(t, "Stop")
+  run_ms(t, 32.0)
+  debug_assert(cancels.v == 1, "Stop invoked cancel closure")
+  debug_assert(shows_any(t, "Answer stopped"), "stopped state visible")
+  // Late finish after Stop must be ignored
+  match finish_ref.v {
+    Some(ff) => ff(Ok(ans_build_follow_version("stale", 1)))
+    None => ()
+  }
+  run_ms(t, 32.0)
+  debug_assert(!shows_any(t, "stale"), "stale finish after stop ignored")
+  // Retry -> fail -> Retry -> resolve
+  press_button(t, "Retry")
+  run_ms(t, 32.0)
+  debug_assert(ask_calls.v == 2, "Retry re-invokes on_ask_task")
+  match finish_ref.v {
+    Some(ff) => ff(Err("Upstream timeout"))
+    None => ()
+  }
+  run_ms(t, 32.0)
+  debug_assert(shows_any(t, "Upstream timeout"), "failure message rendered")
+  press_button(t, "Retry")
+  run_ms(t, 32.0)
+  debug_assert(ask_calls.v == 3, "Retry after failure invokes task again")
+  match finish_ref.v {
+    Some(ff) => ff(Ok(ans_build_follow_version("mobile ok", 1)))
+    None => ()
+  }
+  run_ms(t, 32.0)
+  debug_assert(shows_any(t, "mobile ok"), "resolved answer displayed")
+  // New thread resets to empty state & fires callback
+  press_button(t, "New thread")
+  run_ms(t, 32.0)
+  debug_assert(new_thread_calls.v == 1, "on_new_thread fired")
+  debug_assert(shows_any(t, "Ask a question"), "empty state visible after New thread")
+  t.dispose()
+}
+
+test "r3_ai_chat_side_panel_inline_edit_async_stop_fail_retry" {
+  // AiChat async
+  let chat_calls = ui::ref_new(0)
+  let chat_cancels = ui::ref_new(0)
+  let chat_fin : signals::Ref[Option[(Result[String, String]) -> Unit]] = ui::ref_new(None)
+  let tc = arc_tree(false, fn(p : view::View) -> Unit {
+    let _ = AiChat(
+      p,
+      initial_messages=[
+        AiChatMessage::{ id: "u0", role: "user", content: "Hi", tool_label: "", tool_summary: "", code: "", code_lang: "", note: "", thinking: false, provider: "" },
+      ],
+      on_send_task=fn(_m : String, _mod : String, _ch : (String) -> Unit, fin : (Result[String, String]) -> Unit) -> () -> Unit {
+        chat_calls.v = chat_calls.v + 1
+        chat_fin.v = Some(fin)
+        fn() -> Unit { chat_cancels.v = chat_cancels.v + 1 }
+      },
+    )
+  }, w=1200.0, h=860.0)
+  tc.click(view::Role::TextField, label="Ask anything")
+  tc.type_text("Check indexes")
+  press_button(tc, "Send message")
+  run_ms(tc, 32.0)
+  debug_assert(chat_calls.v == 1, "ai_chat on_send_task invoked")
+  press_button(tc, "Stop generating")
+  run_ms(tc, 32.0)
+  debug_assert(chat_cancels.v == 1, "ai_chat Stop invokes cancel")
+  press_button(tc, "Retry")
+  run_ms(tc, 32.0)
+  debug_assert(chat_calls.v == 2, "ai_chat Retry re-invokes without duplicating user turn")
+  match chat_fin.v { Some(ff) => ff(Err("Rate limit")) ; None => () }
+  run_ms(tc, 32.0)
+  debug_assert(shows_any(tc, "Rate limit"), "ai_chat shows failure text")
+  press_button(tc, "Retry")
+  run_ms(tc, 32.0)
+  match chat_fin.v { Some(ff) => ff(Ok("Use a partial index.")) ; None => () }
+  run_ms(tc, 32.0)
+  debug_assert(shows_any(tc, "Use a partial index."), "ai_chat renders resolved reply")
+  tc.dispose()
+
+  // AiSidePanel async
+  let sp_calls = ui::ref_new(0)
+  let sp_cancels = ui::ref_new(0)
+  let sp_fin : signals::Ref[Option[(Result[(String, String), String]) -> Unit]] = ui::ref_new(None)
+  let tsp = arc_tree(false, fn(p : view::View) -> Unit {
+    let _ = AiSidePanel(
+      p,
+      on_ask_task=fn(_q : String, _intro : String, _ch : (String) -> Unit, fin : (Result[(String, String), String]) -> Unit) -> () -> Unit {
+        sp_calls.v = sp_calls.v + 1
+        sp_fin.v = Some(fin)
+        fn() -> Unit { sp_cancels.v = sp_cancels.v + 1 }
+      },
+    )
+  }, w=1200.0, h=860.0)
+  press_button(tsp, "Summarize this page")
+  run_ms(tsp, 32.0)
+  debug_assert(sp_calls.v == 1, "ai_side_panel on_ask_task invoked")
+  press_button(tsp, "Stop generating")
+  run_ms(tsp, 32.0)
+  debug_assert(sp_cancels.v == 1 && shows_any(tsp, "Request stopped"), "ai_side_panel Stop cancels")
+  press_button(tsp, "Retry")
+  run_ms(tsp, 32.0)
+  match sp_fin.v { Some(ff) => ff(Err("Model offline")) ; None => () }
+  run_ms(tsp, 32.0)
+  debug_assert(shows_any(tsp, "Model offline"), "ai_side_panel error shown")
+  press_button(tsp, "Retry")
+  run_ms(tsp, 32.0)
+  match sp_fin.v { Some(ff) => ff(Ok(("Summary complete", ""))) ; None => () }
+  run_ms(tsp, 32.0)
+  debug_assert(shows_any(tsp, "Summary complete"), "ai_side_panel resolved reply shown")
+  tsp.dispose()
+
+  // AiInlineEdit async
+  let ie_calls = ui::ref_new(0)
+  let ie_cancels = ui::ref_new(0)
+  let ie_fin : signals::Ref[Option[(Result[String, String]) -> Unit]] = ui::ref_new(None)
+  let tie = arc_tree(false, fn(p : view::View) -> Unit {
+    let _ = AiInlineEdit(
+      p,
+      on_suggest_task=fn(_tail : String, fin : (Result[String, String]) -> Unit) -> () -> Unit {
+        ie_calls.v = ie_calls.v + 1
+        ie_fin.v = Some(fin)
+        fn() -> Unit { ie_cancels.v = ie_cancels.v + 1 }
+      },
+    )
+  }, w=1200.0, h=860.0)
+  press_button(tie, "Suggest")
+  run_ms(tie, 32.0)
+  debug_assert(ie_calls.v == 1, "ai_inline_edit on_suggest_task invoked")
+  press_button(tie, "Cancel")
+  run_ms(tie, 32.0)
+  debug_assert(ie_cancels.v == 1 && shows_any(tie, "Cancelled"), "ai_inline_edit Cancel invokes closure")
+  press_button(tie, "Retry")
+  run_ms(tie, 32.0)
+  match ie_fin.v { Some(ff) => ff(Err("Busy")) ; None => () }
+  run_ms(tie, 32.0)
+  debug_assert(shows_any(tie, "Busy"), "ai_inline_edit failure shown")
+  tie.dispose()
+}
+
+test "r3_agent_orchestrator_initial_ready_concurrency_and_agent_run_restart" {
+  // Initial frame with auto_start=true stays Ready/Waiting (not instantly Done)
+  let conc_seen = ui::ref_new(0)
+  let to = arc_tree(false, fn(p : view::View) -> Unit {
+    let _ = AgentOrchestrator(p, on_concurrency_change=fn(c : Int) -> Unit { conc_seen.v = c })
+  }, w=1200.0, h=880.0)
+  run_ms(to, 120.0)
+  debug_assert(shows_any(to, "Ready") && shows_any(to, "Waiting"), "orchestrator opens in Ready/Waiting state")
+  debug_assert(!shows_any(to, "Notewise undercuts"), "orchestrator does not finish on first frame")
+  to.click(view::Role::Button, label="1")
+  run_ms(to, 32.0)
+  debug_assert(conc_seen.v == 1, "concurrency button 1 switches concurrency to 1")
+  to.click(view::Role::Button, label="2")
+  run_ms(to, 32.0)
+  debug_assert(conc_seen.v == 2, "concurrency button 2 switches concurrency to 2")
+  to.dispose()
+
+  // AgentRun "Restart run" button resets done state back to waiting review
+  let restarted = ui::ref_new(0)
+  let tr = arc_tree(false, fn(p : view::View) -> Unit {
+    let _ = AgentRun(p, initial_status="done", on_restart=fn() -> Unit { restarted.v = restarted.v + 1 })
+  }, w=1200.0, h=920.0)
+  debug_assert(shows_any(tr, "Done"), "agent_run starts Done")
+  press_button(tr, "Restart run")
+  run_ms(tr, 32.0)
+  debug_assert(restarted.v == 1, "Restart run callback fired")
+  debug_assert(shows_any(tr, "Waiting for you"), "Restart run restores Waiting for you state")
+  tr.dispose()
+}
+
+test "r3_document_extract_accept_visible_and_dropdown_switch" {
+  let t = arc_tree(false, fn(p : view::View) -> Unit { let _ = DocumentExtract(p) }, w=1200.0, h=860.0)
+  run_ms(t, 48.0)
+  let mut accept_bottom = -1.0
+  for d in t.drawn() {
+    if d.words.contains("Accept all") {
+      accept_bottom = d.y + d.h
+      break
+    }
+  }
+  debug_assert(accept_bottom > 0.0 && accept_bottom <= 860.0, "Accept all fully visible inside 860pt height: bottom=\{accept_bottom}")
+  press_button(t, "larkspur-invoice-0418.pdf")
+  run_ms(t, 48.0)
+  t.click(view::Role::MenuItem, label="northwind-receipt-0921.pdf")
+  run_ms(t, 48.0)
+  debug_assert(shows_any(t, "northwind-receipt-0921.pdf") && shows_any(t, "RECEIPT"), "file dropdown switches document")
+  t.dispose()
+}
+
+test "r3_ai_cards_centered_on_wide_viewport" {
+  let check_centered = fn(name : String, max_w : Double, make : (view::View) -> Unit) -> Unit {
+    let t = arc_tree(false, make, w=1200.0, h=900.0)
+    run_ms(t, 48.0)
+    let mut found = false
+    for d in t.drawn() {
+      if (d.w - max_w).abs() <= 0.5 {
+        debug_assert((d.x + d.w * 0.5 - 600.0).abs() <= 2.0, "\{name} off center at \{d.x}")
+        found = true
+      }
+    }
+    debug_assert(found, "missing card for " + name)
+    t.dispose()
+  }
+  check_centered("ai_search_bar", 640.0, fn(p : view::View) -> Unit { let _ = AiSearchBar(p) })
+  check_centered("agent_approvals", 640.0, fn(p : view::View) -> Unit { let _ = AgentApprovals(p) })
+  check_centered("ai_insight_card", 640.0, fn(p : view::View) -> Unit { let _ = AiInsightCard(p) })
+  check_centered("ai_feature_launch", 520.0, fn(p : view::View) -> Unit { let _ = AiFeatureLaunch(p) })
+  check_centered("agent_routines", 680.0, fn(p : view::View) -> Unit { let _ = AgentRoutines(p) })
+  check_centered("call_insights", 680.0, fn(p : view::View) -> Unit { let _ = CallInsights(p) })
+}
+
+test "r3_answer_regeneration_stays_on_original_turn" {
+  let target = ui::ref_new("")
+  let done : signals::Ref[Option[(Result[AiAnswerVersion, String]) -> Unit]] = ui::ref_new(None)
+  let t = arc_tree(false, fn(p : view::View) -> Unit {
+    let _ = AiAnswer(p, question="Original", on_regenerate_task=fn(q : String, _n : Int, _chunk : (String) -> Unit, finish : (Result[AiAnswerVersion, String]) -> Unit) -> () -> Unit {
+      target.v = q
+      done.v = Some(finish)
+      fn() -> Unit { () }
+    })
+  }, w=1200.0, h=1400.0)
+  t.click(view::Role::TextField, label="Ask a follow-up")
+  t.type_text("Second")
+  t.key(ui::key_code_enter)
+  run_ms(t, 48.0)
+  press_button(t, "Previous turn")
+  press_button(t, "Regenerate answer")
+  press_button(t, "Next turn")
+  match done.v { Some(f) => f(Err("Failed")) ; None => debug_assert(false, "regen missing") }
+  run_ms(t, 48.0)
+  press_button(t, "Retry")
+  debug_assert(target.v == "Original", "retry must target original turn")
+  press_button(t, "Stop")
+  press_button(t, "Retry")
+  debug_assert(target.v == "Original", "stopped retry must target original turn")
+  match done.v { Some(f) => f(Ok(ans_build_follow_version("Replacement", 2))) ; None => () }
+  run_ms(t, 48.0)
+  debug_assert(!shows_any(t, "Replacement"), "second turn unchanged")
+  press_button(t, "Previous turn")
+  debug_assert(shows_any(t, "Replacement"), "first turn regenerated")
+  t.dispose()
+}
+
+test "r3_chat_independent_retries" {
+  let calls : Array[String] = []
+  let t = arc_tree(false, fn(p : view::View) -> Unit {
+    let _ = AiChat(p, default_model="First model", models=["First model", "Second model"], initial_messages=[chat_sample_messages()[0]], on_send_task=fn(q : String, model : String, _chunk : (String) -> Unit, finish : (Result[String, String]) -> Unit) -> () -> Unit {
+      calls.push(q + "/" + model)
+      if calls.length() <= 2 { finish(Err("Failed")) } else { finish(Ok("Answered")) }
+      fn() -> Unit { () }
+    })
+  }, w=1200.0, h=1200.0)
+  for q in ["One", "Two"] {
+    if q == "Two" {
+      press_button(t, "First model")
+      t.click(view::Role::MenuItem, label="Second model")
+      run_ms(t, 48.0)
+    }
+    t.click(view::Role::TextField, label="Ask anything")
+    t.type_text(q)
+    press_button(t, "Send message")
+  }
+  for d in t.drawn() {
+    if d.words == "Retry" {
+      t.tap(d.x + d.w * 0.5, d.y + d.h * 0.5)
+      break
+    }
+  }
+  run_ms(t, 48.0)
+  debug_assert(calls.length() == 3 && calls[2] == "One/First model", "first retry preserves prompt and model")
+  press_button(t, "Retry")
+  debug_assert(calls.length() == 4 && calls[3] == "Two/Second model", "second retry preserves prompt and model")
+  t.dispose()
+}
+
+test "r3_answer_new_thread_suggestions_and_focus" {
+  let t = arc_tree(false, fn(p : view::View) -> Unit {
+    let _ = AiAnswer(p, suggestions=["Fresh question"], follow_ups=["Old question"])
+  }, w=1200.0, h=900.0)
+  press_button(t, "New thread")
+  debug_assert(shows_any(t, "Fresh question") && !shows_any(t, "Old question"), "empty state has its own suggestions")
+  t.type_text("Focused draft")
+  t.key(ui::key_code_enter)
+  run_ms(t, 48.0)
+  debug_assert(shows_any(t, "Focused draft"), "composer receives typing without a click")
+  t.dispose()
+}

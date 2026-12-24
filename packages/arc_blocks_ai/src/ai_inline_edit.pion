@@ -63,6 +63,8 @@ pub fn ai_inline_edit_node(
   actions~ : Array[AiEditAction] = [],
   on_request_edit? : (String, String) -> String,
   on_suggest? : (String) -> String,
+  on_edit_task? : (String, String, (String) -> Unit, (Result[String, String]) -> Unit) -> () -> Unit,
+  on_suggest_task? : (String, (Result[String, String]) -> Unit) -> () -> Unit,
   on_change~ : (Array[String]) -> Unit = fn(_ps : Array[String]) -> Unit { () },
   loc~ : String = "",
 ) -> view::View {
@@ -83,11 +85,28 @@ pub fn ai_inline_edit_node(
   let ghost_text = signals::signal("")
   let generating = signals::signal(false)
   let status_note = signals::signal("Saved")
+  let edit_error = signals::signal("")
+  let last_action_id = signals::signal("")
   let root_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
   let tok_ref : signals::Ref[Option[AiTaskToken]] = ui::ref_new(None)
   let prompt_inp_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  let req_gen = ui::ref_new(0)
+  let alive = ui::ref_new(true)
+  let cancel_ref : signals::Ref[Option[() -> Unit]] = ui::ref_new(None)
+
+  let cancel_active = fn() -> Unit {
+    req_gen.v = req_gen.v + 1
+    match cancel_ref.v {
+      Some(stop) => {
+        cancel_ref.v = None
+        stop()
+      }
+      None => ()
+    }
+  }
 
   let cancel_generation = fn() -> Unit {
+    cancel_active()
     match tok_ref.v {
       Some(t) => t.cancel()
       None => ()
@@ -110,18 +129,54 @@ pub fn ai_inline_edit_node(
     let list = signals::untracked(fn() -> Array[String] { paras.get() })
     if list.length() == 0 { return }
     let idx = ai_clamp_int(signals::untracked(fn() -> Int { target_idx.get() }), 0, list.length() - 1)
-    let after = match on_request_edit {
-      Some(req_fn) => {
-        let req_text = if action_id == "custom" {
-          signals::untracked(fn() -> String { instruction.get() })
-        } else {
-          action_id
-        }
-        req_fn(req_text, list[idx])
-      }
-      None => ied_apply_action(action_id, list[idx])
+    let req_text = if action_id == "custom" {
+      signals::untracked(fn() -> String { instruction.get() })
+    } else {
+      action_id
     }
     prompt_open.set(false)
+    edit_error.set("")
+    last_action_id.set(action_id)
+    match on_edit_task {
+      Some(task_fn) => {
+        cancel_active()
+        let g = req_gen.v
+        let finished = ui::ref_new(false)
+        generating.set(true)
+        status_note.set("Generating...")
+        let on_chunk = fn(chunk : String) -> Unit {
+          if finished.v || !alive.v || req_gen.v != g { return }
+          status_note.set(chunk)
+        }
+        let finish = fn(res : Result[String, String]) -> Unit {
+          if finished.v || !alive.v || req_gen.v != g { return }
+          finished.v = true
+          cancel_ref.v = None
+          generating.set(false)
+          match res {
+            Ok(after) => {
+              edit_error.set("")
+              pending_after.set(after)
+              status_note.set("Review change")
+            }
+            Err(err) => {
+              edit_error.set(if err == "" { "Edit failed." } else { err })
+              status_note.set("Edit failed")
+            }
+          }
+        }
+        let stop = task_fn(req_text, list[idx], on_chunk, finish)
+        if !finished.v && req_gen.v == g && signals::untracked(fn() -> Bool { generating.get() }) {
+          cancel_ref.v = Some(stop)
+        }
+        return
+      }
+      None => ()
+    }
+    let after = match on_request_edit {
+      Some(req_fn) => req_fn(req_text, list[idx])
+      None => ied_apply_action(action_id, list[idx])
+    }
     let host = match root_ref.v {
       Some(h) => h
       None => {
@@ -151,6 +206,42 @@ pub fn ai_inline_edit_node(
   }
 
   let request_ghost = fn() -> Unit {
+    let list = signals::untracked(fn() -> Array[String] { paras.get() })
+    let tail = if list.length() > 0 { list[list.length() - 1] } else { "" }
+    edit_error.set("")
+    last_action_id.set("__suggest__")
+    match on_suggest_task {
+      Some(task_fn) => {
+        cancel_active()
+        let g = req_gen.v
+        let finished = ui::ref_new(false)
+        generating.set(true)
+        status_note.set("Suggesting...")
+        let finish = fn(res : Result[String, String]) -> Unit {
+          if finished.v || !alive.v || req_gen.v != g { return }
+          finished.v = true
+          cancel_ref.v = None
+          generating.set(false)
+          match res {
+            Ok(sug) => {
+              edit_error.set("")
+              ghost_text.set(sug)
+              status_note.set("Suggestion ready")
+            }
+            Err(err) => {
+              edit_error.set(if err == "" { "Suggestion failed." } else { err })
+              status_note.set("Suggestion failed")
+            }
+          }
+        }
+        let stop = task_fn(tail, finish)
+        if !finished.v && req_gen.v == g && signals::untracked(fn() -> Bool { generating.get() }) {
+          cancel_ref.v = Some(stop)
+        }
+        return
+      }
+      None => ()
+    }
     let host = match root_ref.v {
       Some(h) => h
       None => return
@@ -160,8 +251,6 @@ pub fn ai_inline_edit_node(
       None => return
     }
     let g = tok.next()
-    let list = signals::untracked(fn() -> Array[String] { paras.get() })
-    let tail = if list.length() > 0 { list[list.length() - 1] } else { "" }
     let suggestion = match on_suggest {
       Some(sug_fn) => sug_fn(tail)
       None => "Telemetry rolls back automatically if error rates exceed 1%."
@@ -245,6 +334,10 @@ pub fn ai_inline_edit_node(
   narrow_sig.set_broadcast(true)
   let narrow = fn() -> Bool { narrow_sig.get() }
   let root = parent.box(loc=loc, fn(page : view::View) -> Unit {
+    let _ = page.owns(fn() -> Unit {
+      alive.v = false
+      cancel_active()
+    })
     root_ref.v = Some(page)
     tok_ref.v = Some(AiTaskToken::new(page))
     let _ = page.fills_across(view::Live::Is(true)).height(view::Live::By(fn() -> Option[Double] { if narrow() { None } else { Some(800.0) } })).focusable(view::Live::Is(true), keys=0).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(page).palette.background }))
@@ -268,6 +361,12 @@ pub fn ai_inline_edit_node(
         let _ = aright.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
         aright.show(fn() -> Bool { generating.get() }, fn(cw : view::View) -> Unit {
           let _ = arc_actions::button_node(cw, fn() -> String { "Cancel" }, cancel_generation, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Ghost }, size=arc_actions::ArcButtonSize::Sm)
+        })
+        aright.show(fn() -> Bool { !generating.get() && (edit_error.get() != "" || status_note.get() == "Cancelled") && last_action_id.get() != "" }, fn(rw : view::View) -> Unit {
+          let _ = arc_actions::button_node(rw, fn() -> String { "Retry" }, fn() -> Unit {
+            let act = signals::untracked(fn() -> String { last_action_id.get() })
+            if act == "__suggest__" { request_ghost() } else if act != "" { run_edit(act) }
+          }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Ghost }, size=arc_actions::ArcButtonSize::Sm)
         })
         let _ = arc_actions::button_node(aright, fn() -> String { "Suggest" }, request_ghost, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Secondary }, size=arc_actions::ArcButtonSize::Sm)
         let _ = ai_icon_btn(aright, "undo", "Undo AI edit", undo, size=32.0, icon_size=14.5, disabled=fn() -> Bool { undo_stack.get().length() == 0 })
@@ -373,6 +472,9 @@ pub fn ai_inline_edit_node(
           })
         }
         // Optional ghost text hint
+        col.show(fn() -> Bool { edit_error.get() != "" }, fn(eb : view::View) -> Unit {
+          let _ = ai_label(eb, fn() -> String { edit_error.get() }, size=12.5, weight=500, ink=fn() -> Int64 { arc_tokens::tokens(eb).palette.danger })
+        })
         col.show(fn() -> Bool { ghost_text.get() != "" }, fn(gh : view::View) -> Unit {
           let _ = ai_label(gh, fn() -> String { "\{ghost_text.get()}  [Tab to accept]" }, size=14.0, weight=400, muted=true)
         })
@@ -461,6 +563,8 @@ pub fn AiInlineEdit(
   actions~ : Array[AiEditAction] = [],
   on_request_edit? : (String, String) -> String,
   on_suggest? : (String) -> String,
+  on_edit_task? : (String, String, (String) -> Unit, (Result[String, String]) -> Unit) -> () -> Unit,
+  on_suggest_task? : (String, (Result[String, String]) -> Unit) -> () -> Unit,
   on_change~ : (Array[String]) -> Unit = fn(_ps : Array[String]) -> Unit { () },
   loc~ : String = "",
 ) -> view::View {
@@ -474,6 +578,8 @@ pub fn AiInlineEdit(
     actions=actions,
     on_request_edit?=on_request_edit,
     on_suggest?=on_suggest,
+    on_edit_task?=on_edit_task,
+    on_suggest_task?=on_suggest_task,
     on_change=on_change,
     loc=loc,
   )

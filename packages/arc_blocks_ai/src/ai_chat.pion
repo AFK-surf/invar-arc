@@ -95,6 +95,7 @@ pub fn ai_chat_node(
   placeholder~ : String = "Ask anything",
   auto_play~ : Bool = false,
   respond? : (String, String) -> String,
+  on_send_task? : (String, String, (String) -> Unit, (Result[String, String]) -> Unit) -> () -> Unit,
   on_send~ : (String, String) -> Unit = fn(_msg : String, _model : String) -> Unit { () },
   on_feedback~ : (String, String) -> Unit = fn(_id : String, _val : String) -> Unit { () },
   on_model_change~ : (String) -> Unit = fn(_model : String) -> Unit { () },
@@ -137,6 +138,39 @@ pub fn ai_chat_node(
   let next_seq = ui::ref_new(init_msgs.length() + 1)
   let root_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
   let tok_ref : signals::Ref[Option[AiTaskToken]] = ui::ref_new(None)
+  let req_gen = ui::ref_new(0)
+  let alive = ui::ref_new(true)
+  let cancel_ref : signals::Ref[Option[() -> Unit]] = ui::ref_new(None)
+  let failed_ids : signals::Signal[Array[String]] = signals::signal([])
+  let retry_ctx : signals::Ref[Array[(String, String, String)]] = ui::ref_new([])
+  let forget_retry = fn(id : String) -> Unit {
+    let next : Array[(String, String, String)] = []
+    for rc in retry_ctx.v { if rc.0 != id { next.push(rc) } }
+    retry_ctx.v = next
+  }
+
+  let cancel_active = fn() -> Unit {
+    req_gen.v = req_gen.v + 1
+    match cancel_ref.v {
+      Some(stop) => {
+        cancel_ref.v = None
+        stop()
+      }
+      None => ()
+    }
+  }
+
+  let has_failed = fn(id : String) -> Bool {
+    failed_ids.get().contains(id)
+  }
+  let set_failed = fn(id : String, flag : Bool) -> Unit {
+    let next : Array[String] = []
+    for x in signals::untracked(fn() -> Array[String] { failed_ids.get() }) {
+      if x != id { next.push(x) }
+    }
+    if flag { next.push(id) }
+    failed_ids.set(next)
+  }
 
   let add_attachment = fn(name : String) -> Unit {
     let cur = signals::untracked(fn() -> Array[String] { attachments.get() })
@@ -184,6 +218,7 @@ pub fn ai_chat_node(
   }
 
   let stop_reply = fn() -> Unit {
+    cancel_active()
     match tok_ref.v {
       Some(t) => t.cancel()
       None => ()
@@ -193,12 +228,57 @@ pub fn ai_chat_node(
     for m in signals::untracked(fn() -> Array[AiChatMessage] { messages.get() }) {
       if m.thinking {
         let partial = if m.content != "" { "\{m.content} (stopped)" } else { "Stopped before finishing." }
+        for rc in retry_ctx.v {
+          if rc.0 == m.id { set_failed(m.id, true) }
+        }
         next.push(AiChatMessage::{ ..m, thinking: false, content: partial })
       } else {
         next.push(m)
       }
     }
     messages.set(next)
+  }
+
+  let run_async_reply = fn(a_id : String, text : String, mod_name : String) -> Unit {
+    match on_send_task {
+      Some(task_fn) => {
+        cancel_active()
+        let g = req_gen.v
+        let finished = ui::ref_new(false)
+        forget_retry(a_id)
+        retry_ctx.v.push((a_id, text, mod_name))
+        set_failed(a_id, false)
+        update_msg(a_id, fn(m : AiChatMessage) -> AiChatMessage { AiChatMessage::{ ..m, thinking: true, content: "" } })
+        streaming.set(true)
+        let on_chunk = fn(chunk : String) -> Unit {
+          if finished.v || !alive.v || req_gen.v != g { return }
+          update_msg(a_id, fn(m : AiChatMessage) -> AiChatMessage { AiChatMessage::{ ..m, thinking: true, content: chunk } })
+        }
+        let finish = fn(res : Result[String, String]) -> Unit {
+          if finished.v || !alive.v || req_gen.v != g { return }
+          finished.v = true
+          cancel_ref.v = None
+          streaming.set(false)
+          match res {
+            Ok(reply) => {
+              set_failed(a_id, false)
+              forget_retry(a_id)
+              update_msg(a_id, fn(m : AiChatMessage) -> AiChatMessage { AiChatMessage::{ ..m, thinking: false, content: reply } })
+            }
+            Err(err) => {
+              let msg = if err == "" { "Reply failed." } else { err }
+              set_failed(a_id, true)
+              update_msg(a_id, fn(m : AiChatMessage) -> AiChatMessage { AiChatMessage::{ ..m, thinking: false, content: msg } })
+            }
+          }
+        }
+        let stop = task_fn(text, mod_name, on_chunk, finish)
+        if !finished.v && req_gen.v == g && signals::untracked(fn() -> Bool { streaming.get() }) {
+          cancel_ref.v = Some(stop)
+        }
+      }
+      None => ()
+    }
   }
 
   let send_msg = fn() -> Unit {
@@ -236,6 +316,10 @@ pub fn ai_chat_node(
     messages.set(next)
     draft.set("")
     attachments.set([])
+    if on_send_task is Some(_) {
+      run_async_reply(a_id, text, mod_name)
+      return
+    }
     let chunks = match respond {
       Some(resp_fn) => [resp_fn(text, mod_name)]
       None => [
@@ -283,6 +367,10 @@ pub fn ai_chat_node(
   narrow_sig.set_broadcast(true)
   let narrow = fn() -> Bool { narrow_sig.get() }
   let root = parent.box(loc=loc, fn(page : view::View) -> Unit {
+    let _ = page.owns(fn() -> Unit {
+      alive.v = false
+      cancel_active()
+    })
     root_ref.v = Some(page)
     tok_ref.v = Some(AiTaskToken::new(page))
     if auto_play && !arc_parts::tokens_now(page).motion.reduced {
@@ -338,6 +426,7 @@ pub fn ai_chat_node(
           entries
         }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Secondary })
         let _ = ai_icon_btn(hright, "compose", "New chat", fn() -> Unit {
+          cancel_active()
           match tok_ref.v {
             Some(t) => t.cancel()
             None => ()
@@ -345,6 +434,8 @@ pub fn ai_chat_node(
           on_new_chat()
           messages.set([])
           attachments.set([])
+          failed_ids.set([])
+          retry_ctx.v = []
           cur_title.set("New chat")
           streaming.set(false)
         }, size=34.0, icon_size=15.0)
@@ -423,6 +514,14 @@ pub fn ai_chat_node(
                   let _ = arc_actions::copy_button_node(acts, fn() -> String { msig.get().content }, variant=arc_actions::ArcCopyVariant::Plain)
                   let _ = ai_icon_btn(acts, "thumbs-up", "Good response", fn() -> Unit { toggle_rating(msg.id, "up") }, size=32.0, icon_size=14.0, active=fn() -> Bool { rating_of(msg.id) == "up" })
                   let _ = ai_icon_btn(acts, "thumbs-down", "Bad response", fn() -> Unit { toggle_rating(msg.id, "down") }, size=32.0, icon_size=14.0, active=fn() -> Bool { rating_of(msg.id) == "down" })
+                  acts.show(fn() -> Bool { has_failed(msg.id) }, fn(rb : view::View) -> Unit {
+                    let _ = arc_actions::button_node(rb, fn() -> String { "Retry" }, fn() -> Unit {
+                      if streaming.untracked() { return }
+                      for rc in retry_ctx.v {
+                        if rc.0 == msg.id { run_async_reply(rc.0, rc.1, rc.2); break }
+                      }
+                    }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Secondary }, size=arc_actions::ArcButtonSize::Sm)
+                  })
                 })
               }
             })
@@ -502,6 +601,7 @@ pub fn AiChat(
   placeholder~ : String = "Ask anything",
   auto_play~ : Bool = false,
   respond? : (String, String) -> String,
+  on_send_task? : (String, String, (String) -> Unit, (Result[String, String]) -> Unit) -> () -> Unit,
   on_send~ : (String, String) -> Unit = fn(_msg : String, _model : String) -> Unit { () },
   on_feedback~ : (String, String) -> Unit = fn(_id : String, _val : String) -> Unit { () },
   on_model_change~ : (String) -> Unit = fn(_model : String) -> Unit { () },
@@ -520,6 +620,7 @@ pub fn AiChat(
     placeholder=placeholder,
     auto_play=auto_play,
     respond?=respond,
+    on_send_task?=on_send_task,
     on_send=on_send,
     on_feedback=on_feedback,
     on_model_change=on_model_change,

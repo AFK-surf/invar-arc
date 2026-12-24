@@ -36,6 +36,7 @@ pub fn ai_side_panel_node(
   assistant? : AiPanelAssistant,
   suggestions~ : Array[String] = [],
   respond? : (String, String) -> (String, String),
+  on_ask_task? : (String, String, (String) -> Unit, (Result[(String, String), String]) -> Unit) -> () -> Unit,
   default_open~ : Bool = true,
   on_apply~ : (String) -> Unit = fn(_after : String) -> Unit { () },
   on_undo~ : () -> Unit = fn() -> Unit { () },
@@ -56,33 +57,104 @@ pub fn ai_side_panel_node(
   let open = signals::signal(default_open)
   let draft = signals::signal("")
   let thread : signals::Signal[Array[(String, String)]] = signals::signal([])
+  let streaming = signals::signal(false)
+  let stream_text = signals::signal("")
+  let ask_error = signals::signal("")
+  let ask_stopped = signals::signal(false)
+  let last_prompt = signals::signal("")
+  let req_gen = ui::ref_new(0)
+  let alive = ui::ref_new(true)
+  let cancel_ref : signals::Ref[Option[() -> Unit]] = ui::ref_new(None)
+
+  let cancel_active = fn() -> Unit {
+    req_gen.v = req_gen.v + 1
+    match cancel_ref.v {
+      Some(stop) => {
+        cancel_ref.v = None
+        stop()
+      }
+      None => ()
+    }
+  }
+
+  let stop_ask = fn() -> Unit {
+    if !signals::untracked(fn() -> Bool { streaming.get() }) { return }
+    cancel_active()
+    streaming.set(false)
+    stream_text.set("")
+    ask_stopped.set(true)
+    ask_error.set("")
+  }
 
   let ask = fn(prompt : String) -> Unit {
     let p = arc_parts::trim_spaces(prompt)
     if p == "" { return }
-    let next : Array[(String, String)] = []
-    for e in signals::untracked(fn() -> Array[(String, String)] { thread.get() }) {
-      next.push(e)
-    }
-    let reply = match respond {
-      Some(resp_fn) => {
-        let (rtext, prop) = resp_fn(p, signals::untracked(fn() -> String { intro.get() }))
-        if prop != "" { proposed.set(prop) }
-        rtext
-      }
-      None =>
-      if ai_contains_ci(p, "tighten") || ai_contains_ci(p, "shorten") {
-        proposed.set("Team workspaces give every department one shared home for projects, specs, and dashboards, with access synced automatically from SSO groups.")
-        "Here is a tighter draft for the Intro paragraph. Review and apply if it looks right."
-      } else if ai_contains_ci(p, "summarize") {
-        "This spec outlines shared team workspaces with automatic SSO access across Starter ($12), Team ($28), and Business ($54) plans."
-      } else {
-        "Simulated reply about \"\{eff_title}\": \{p}."
-      }
-    }
-    next.push((p, reply))
-    thread.set(next)
+    cancel_active()
+    ask_error.set("")
+    ask_stopped.set(false)
+    stream_text.set("")
+    last_prompt.set(p)
     draft.set("")
+    match on_ask_task {
+      Some(task_fn) => {
+        let g = req_gen.v
+        let finished = ui::ref_new(false)
+        streaming.set(true)
+        let on_chunk = fn(chunk : String) -> Unit {
+          if finished.v || !alive.v || req_gen.v != g { return }
+          stream_text.set(chunk)
+        }
+        let finish = fn(res : Result[(String, String), String]) -> Unit {
+          if finished.v || !alive.v || req_gen.v != g { return }
+          finished.v = true
+          cancel_ref.v = None
+          streaming.set(false)
+          stream_text.set("")
+          match res {
+            Ok((rtext, prop)) => {
+              if prop != "" { proposed.set(prop) }
+              let next : Array[(String, String)] = []
+              for e in signals::untracked(fn() -> Array[(String, String)] { thread.get() }) {
+                next.push(e)
+              }
+              next.push((p, rtext))
+              thread.set(next)
+            }
+            Err(err) => {
+              ask_error.set(if err == "" { "Assistant request failed." } else { err })
+            }
+          }
+        }
+        let stop = task_fn(p, signals::untracked(fn() -> String { intro.get() }), on_chunk, finish)
+        if !finished.v && req_gen.v == g && signals::untracked(fn() -> Bool { streaming.get() }) {
+          cancel_ref.v = Some(stop)
+        }
+      }
+      None => {
+        let next : Array[(String, String)] = []
+        for e in signals::untracked(fn() -> Array[(String, String)] { thread.get() }) {
+          next.push(e)
+        }
+        let reply = match respond {
+          Some(resp_fn) => {
+            let (rtext, prop) = resp_fn(p, signals::untracked(fn() -> String { intro.get() }))
+            if prop != "" { proposed.set(prop) }
+            rtext
+          }
+          None =>
+          if ai_contains_ci(p, "tighten") || ai_contains_ci(p, "shorten") {
+            proposed.set("Team workspaces give every department one shared home for projects, specs, and dashboards, with access synced automatically from SSO groups.")
+            "Here is a tighter draft for the Intro paragraph. Review and apply if it looks right."
+          } else if ai_contains_ci(p, "summarize") {
+            "This spec outlines shared team workspaces with automatic SSO access across Starter ($12), Team ($28), and Business ($54) plans."
+          } else {
+            "Simulated reply about \"\{eff_title}\": \{p}."
+          }
+        }
+        next.push((p, reply))
+        thread.set(next)
+      }
+    }
   }
 
   let apply_change = fn() -> Unit {
@@ -107,6 +179,10 @@ pub fn ai_side_panel_node(
   narrow_sig.set_broadcast(true)
   let narrow = fn() -> Bool { narrow_sig.get() }
   let root = parent.box(loc=loc, fn(shell : view::View) -> Unit {
+    let _ = shell.owns(fn() -> Unit {
+      alive.v = false
+      cancel_active()
+    })
     let _ = shell.row(view::Live::By(fn() -> Bool { !narrow() })).fills_across(view::Live::Is(true)).height(view::Live::By(fn() -> Option[Double] { if narrow() { None } else { Some(800.0) } })).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(shell).palette.background }))
     let _ = shell.on_layout(fn(_x : Double, _y : Double, w : Double, h : Double) -> Unit {
       let is_n = w > 0.0 && w < 640.0
@@ -211,6 +287,32 @@ pub fn ai_side_panel_node(
                   })
                   let _ = ai_body(th, fn() -> String { a }, size=12.5, secondary=true)
                 })
+                // Streaming / stopped / error state
+                body.show(fn() -> Bool { streaming.get() }, fn(sw : view::View) -> Unit {
+                  let _ = ai_shimmer(sw, fn() -> String {
+                    let c = stream_text.get()
+                    if c != "" { c } else { "Thinking..." }
+                  }, fn() -> Bool { true }, size=12.5, weight=500)
+                })
+                body.show(fn() -> Bool { !streaming.get() && (ask_stopped.get() || ask_error.get() != "") }, fn(ew : view::View) -> Unit {
+                  let _ = ew.fills_across(view::Live::Is(true)).padding(view::Live::Is((10.0, 8.0, 10.0, 8.0))).radius(view::Live::Is(10.0)).gap(view::Live::Is(6.0))
+                  .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(ew).palette.surface_muted }))
+                  .edge(view::Live::By(fn() -> (Double, Int64) {
+                    let p = arc_tokens::tokens(ew).palette
+                    (1.0, if ask_error.get() != "" { p.danger } else { p.border })
+                  }))
+                  let _ = ai_label(ew, fn() -> String {
+                    let err = ask_error.get()
+                    if err != "" { err } else { "Request stopped" }
+                  }, size=12.0, weight=500, ink=fn() -> Int64 {
+                    let p = arc_tokens::tokens(ew).palette
+                    if ask_error.get() != "" { p.danger } else { p.text_secondary }
+                  })
+                  let _ = arc_actions::button_node(ew, fn() -> String { "Retry" }, fn() -> Unit {
+                    let lp = signals::untracked(fn() -> String { last_prompt.get() })
+                    if lp != "" { ask(lp) }
+                  }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Secondary }, size=arc_actions::ArcButtonSize::Sm)
+                })
                 // Proposed edit card
                 body.show(fn() -> Bool { proposed.get() != "" }, fn(ec : view::View) -> Unit {
                   let _ = ec.fills_across(view::Live::Is(true)).padding(view::Live::Is((12.0, 10.0, 12.0, 10.0))).radius(view::Live::Is(12.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(ec).palette.surface_muted })).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(ec).palette.accent) })).gap(view::Live::Is(8.0))
@@ -256,7 +358,13 @@ pub fn ai_side_panel_node(
                   hide_label=true,
                 )
               })
-              let _ = ai_send_stop_btn(cb, fn() -> Bool { false }, fn() -> Bool { arc_parts::trim_spaces(draft.get()) != "" }, fn() -> Unit { ask(signals::untracked(fn() -> String { draft.get() })) }, fn() -> Unit { () })
+              let _ = ai_send_stop_btn(
+                cb,
+                fn() -> Bool { streaming.get() },
+                fn() -> Bool { arc_parts::trim_spaces(draft.get()) != "" },
+                fn() -> Unit { ask(signals::untracked(fn() -> String { draft.get() })) },
+                stop_ask,
+              )
             })
           })
         })
@@ -287,6 +395,7 @@ pub fn AiSidePanel(
   assistant? : AiPanelAssistant,
   suggestions~ : Array[String] = [],
   respond? : (String, String) -> (String, String),
+  on_ask_task? : (String, String, (String) -> Unit, (Result[(String, String), String]) -> Unit) -> () -> Unit,
   default_open~ : Bool = true,
   on_apply~ : (String) -> Unit = fn(_after : String) -> Unit { () },
   on_undo~ : () -> Unit = fn() -> Unit { () },
@@ -302,6 +411,7 @@ pub fn AiSidePanel(
     assistant?=assistant,
     suggestions=suggestions,
     respond?=respond,
+    on_ask_task?=on_ask_task,
     default_open=default_open,
     on_apply=on_apply,
     on_undo=on_undo,
