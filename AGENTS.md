@@ -11,7 +11,7 @@ on Invar. Read this before adding or changing a component.
   published specification disagree, the specification wins; say so in the PR. Never copy React, CSS or any other
   source: rebuild the behaviour from the specification.
 - **Reuse before writing.** Behaviour comes from `invar/headless` (`headless::button`, toggles, menus, ...), icons
-  from `invar/icons` (`icons::icon_node`, names in `icons::icon_names()`), motion from `invar/motion`
+  from `invar-ui/invar_icons` (Invar style, via `arc_parts::icon_node` or `arc_parts::glyph_node`), motion from `invar/motion`
   (`NodeWay`, `motion_spring`, `tween`), tokens from `arc_tokens`. Parts two or more micro-packages share (number
   helpers, `live_getter`, `tokens_now`, focus outline, press scale, spinner, drawn check, fades, width springs, label
   text and its measure, `ArcTask`) live in `packages/arc_parts` and nowhere else; what one package alone needs stays

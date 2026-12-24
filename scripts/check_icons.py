@@ -1,15 +1,5 @@
 #!/usr/bin/env python3
-"""Verify every literal icon name in packages/arc/src/*.pion and packages/arc_*/src/*.pion resolves.
-
-Checks direct `icons::icon_node` / `icons::icon_shapes` calls against Invar's
-117-name `icons::icon_names()` table, and Arc glyph helpers / `icon=`,
-`leading=`, `trailing=` keyword arguments (including multiline calls, JSX
-`icon={"..."}`, `if`/`else`/`match` string branches, and local `let` string
-variable bindings) against Invar's names unioned with
-`packages/arc_parts/src/glyphs.pion` (`glyph_path` keys and `symbol_name`
-aliases). Stdlib only.
-"""
-
+"""Check icon arguments and forbid bypassing arc_parts. Dynamic values are checked at draw time."""
 from __future__ import annotations
 
 import pathlib
@@ -18,60 +8,22 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-# Snapshot of `icons::icon_names()` from invar 566167fa450ef53fbfdd0ced2b73ff7584fa7591.
-INVAR_ICONS = frozenset(
-    """
-    airdrop alert-circle alert-triangle archive arrow-down arrow-left arrow-right
-    arrow-up-right arrow-up at-sign bell-off bell bluetooth bookmark-filled
-    bookmark bug calendar camera chat check-circle check chevron-down chevron-left
-    chevron-right chevron-up chevrons-up-down circle clock close code command
-    compose copy database download edit eraser external-link eye-off eye file-code
-    file-text file filter folder-plus folder git-branch git-pr globe hash
-    heart-filled heart home image inbox info key layers-filled layers layout-grid
-    link list lock mail menu mic-off mic minus moon-filled moon more-horizontal
-    more-vertical palette panel-left panel-right paperclip pause pen phone pin play
-    plus redo refresh reply search send server settings-filled settings share
-    shield sidebar sliders-filled sliders sparkles-filled sparkles square
-    star-filled star stop sun-filled sun tag terminal trash undo unlock upload
-    user-plus user users video volume-mute volume wifi zap
-    """.split()
-)
+PARTS = ROOT / "packages/arc_parts/src"
+# Keep the offline allowlist executable: Pion resolves every entry against the pinned package.
+INVAR_ICONS = frozenset(re.findall(r'"([a-z0-9-]+)"', (PARTS / "icon_names_test.pion").read_text()))
 
 
 def parse_arc_glyphs() -> tuple[set[str], dict[str, str]]:
     glyphs_path = ROOT / "packages/arc_parts/src/glyphs.pion"
     text = glyphs_path.read_text(encoding="utf-8")
 
-    m_path = re.search(r"fn glyph_path\([^)]*\)\s*->\s*String\s*\{(.*?)\n\}", text, re.S)
-    if not m_path:
-        raise RuntimeError("Could not locate glyph_path() in glyphs.pion")
-    glyph_keys = set(re.findall(r'^\s*"([^"]+)"\s*=>', m_path.group(1), re.M))
+    glyph_keys = {"mark", "slack-mark"}
 
     m_alias = re.search(r"fn symbol_name\([^)]*\)\s*->\s*String\s*\{(.*?)\n\}", text, re.S)
     if not m_alias:
         raise RuntimeError("Could not locate symbol_name() in glyphs.pion")
     aliases = dict(re.findall(r'^\s*"([^"]+)"\s*=>\s*"([^"]+)"', m_alias.group(1), re.M))
     return glyph_keys, aliases
-
-
-def parse_local_glyphs(rel_path: str) -> set[str]:
-    path = ROOT / rel_path
-    if not path.exists():
-        return set()
-    text = path.read_text(encoding="utf-8")
-    m = re.search(
-        r"(?:pub\s+)?fn\s+(?:glyph|[a-z_]*glyph_path|extra_icon_path)\([^)]*\).*?match name \{(.*?)\n  \}",
-        text,
-        re.S,
-    )
-    if not m:
-        return set()
-    names: set[str] = set()
-    for line in m.group(1).splitlines():
-        if "=>" in line:
-            lhs = line.split("=>", 1)[0]
-            names.update(re.findall(r'"([^"]+)"', lhs))
-    return names
 
 
 # Explicit non-icon string values passed to `icon=` props (brand marks / text monograms).
@@ -287,6 +239,9 @@ def extract_branch_icon_literals(
     s = expr.strip()
     if not s:
         return []
+    getter = re.fullmatch(r"fn\s*\(\s*\)\s*(?:->\s*String\s*)?\{(.*)\}", s, re.S)
+    if getter:
+        return extract_branch_icon_literals(getter.group(1), bindings, pos, seen)
     # Plain string literal (not concatenated with `+`).
     if s.startswith('"'):
         m = STRING_LIT.match(s)
@@ -373,8 +328,11 @@ def split_top_level_args(arg_str: str) -> list[str]:
 
 # Multiline call patterns: index specifies which positional arg holds the icon name.
 CALL_CHECKS = (
-    (re.compile(r"\bicons::icon_node\s*\("), 1, True, "invar icon in direct icons:: call"),
-    (re.compile(r"\bicons::icon_shapes\s*\("), 0, True, "invar icon in direct icons:: call"),
+    (re.compile(r"\b(?:icon_node|icon|item_icon|arc_icon|block_icon|fx_icon|any_icon|s_icon|ai_icon|comm_icon|ws_icon|data_icon|screen_icon|action_glyph|screen_glyph|thumb_glyph)\s*\("), 1, False, "icon"),
+    (re.compile(r"\b(?:ws_status_chip|status_chip|ws_icon_btn_live|ws_icon_btn|field_trigger_look|tool_look|gooey_item)\s*\("), 1, False, "icon"),
+    (re.compile(r"\b(?:round_tool|round_action|nav_button|grid_icon_button|undo_toast_row_action_node|stack_button|row_action|step_button|mood|liquid_tab|orbit_action)\s*\("), 2, False, "icon"),
+    (re.compile(r"\bArcContactChannel::new\s*\("), 3, False, "icon"),
+    (re.compile(r"\bshell_nav_item\s*\("), 2, False, "navigation icon"),
     (re.compile(r"\bglyph_node\s*\("), 1, False, "glyph/icon"),
     (re.compile(r"\bglyph_shapes\s*\("), 0, False, "glyph/icon"),
     (re.compile(r"\bglyph_paths\s*\("), 0, False, "glyph/icon"),
@@ -382,7 +340,7 @@ CALL_CHECKS = (
 )
 
 # `icon=...`, `icon: ...`, and JSX `icon={"..."}` / `icon={if ...}`.
-ICON_PROP_PAT = re.compile(r"(?<![A-Za-z0-9_])icon\s*[=:]\s*")
+ICON_PROP_PAT = re.compile(r"(?<![A-Za-z0-9_])(?:icon|active_icon|icon_name)\s*[=:]\s*")
 # `leading=...` / `trailing=...` (only checked inside known icon-accepting button/action calls).
 LEAD_TRAIL_PROP_PAT = re.compile(r"(?<![A-Za-z0-9_])(?:leading|trailing)\s*=\s*")
 
@@ -464,6 +422,15 @@ def scan_source(rel_str: str, pkg_valid: set[str], arc_valid: set[str], raw_text
     errors: list[str] = []
     checked = 0
 
+    # Results of name selectors, including matches over a data row's kind.
+    for selector in re.finditer(r"\bfn\s+(?:\w+_icon|icon_for|ticket_channel_glyph)\([^)]*\)\s*->\s*String\s*\{", cleaned):
+        end = find_matching(cleaned, selector.end() - 1, "{", "}")
+        for result in re.finditer(r'(?:=>|return)\s*"([a-z0-9-]+)"', cleaned[selector.end():end]):
+            name = result.group(1)
+            checked += 1
+            if name not in arc_valid:
+                errors.append(f"{rel_str}:{line_of(cleaned, selector.end() + result.start())}: unknown selector icon {name!r}")
+
     # 1. Multiline direct icon / glyph helper calls (including `if`/`else` branches and local bindings).
     for pat, arg_idx, direct_only, kind in CALL_CHECKS:
         for m in pat.finditer(cleaned):
@@ -526,15 +493,6 @@ def scan_source(rel_str: str, pkg_valid: set[str], arc_valid: set[str], raw_text
 
 def main() -> int:
     glyph_keys, aliases = parse_arc_glyphs()
-    local_by_pkg = {
-        "arc_surfaces": parse_local_glyphs("packages/arc_surfaces/src/00_parts.pion"),
-        "arc_audio": parse_local_glyphs("packages/arc_audio/src/00_parts.pion"),
-        "arc_blocks_commerce": parse_local_glyphs("packages/arc_blocks_commerce/src/00_parts.pion"),
-        "arc_blocks_data": parse_local_glyphs("packages/arc_blocks_data/src/00_parts.pion"),
-        "arc_blocks_workspace": parse_local_glyphs("packages/arc_blocks_workspace/src/00_parts.pion"),
-        "arc_blocks_ai": parse_local_glyphs("packages/arc_blocks_ai/src/00_parts.pion"),
-        "arc_screens": parse_local_glyphs("packages/arc_screens/src/00_parts.pion"),
-    }
     arc_valid = INVAR_ICONS | glyph_keys | set(aliases.keys())
     errors: list[str] = []
 
@@ -547,18 +505,25 @@ def main() -> int:
     files = sorted(list(ROOT.glob("packages/arc/src/*.pion")) + list(ROOT.glob("packages/arc_*/src/*.pion")))
     checked = 0
     for path in files:
-        if path.name.endswith("_test.pion"):
-            continue
         rel = path.relative_to(ROOT)
         rel_str = rel.as_posix()
-        pkg = rel.parts[1]
-        pkg_valid = arc_valid | local_by_pkg.get(pkg, set())
+        cleaned = strip_comments_preserve_lines(path.read_text())
+        scoped = path.parent == PARTS and path.name in {"glyphs.pion", "glyphs_test.pion", "icon_names_test.pion"}
+        for match in re.finditer(r'\b(?:import\s+"(icons|invar_icons)"|(icons|invar_icons)\s*::)', cleaned):
+            if not scoped or "icons" in match.groups():
+                errors.append(f"{rel_str}:{line_of(cleaned, match.start())}: use arc_parts for icons")
+        if path.name.endswith("_test.pion"):
+            continue
+        pkg_valid = arc_valid
         file_checked, file_errors = scan_source(rel_str, pkg_valid, arc_valid, path.read_text(encoding="utf-8"))
         checked += file_checked
         errors.extend(file_errors)
 
+    for manifest in ROOT.glob("packages/*/pion.toml"):
+        if manifest.parent.name != "arc_parts" and re.search(r"^\s*(?:invar_icons|icons)\s*=", manifest.read_text(), re.M):
+            errors.append(f"{manifest.relative_to(ROOT)}: only arc_parts may depend on icons")
     if errors:
-        print(f"check_icons: {len(errors)} unknown icon name(s) found:", file=sys.stderr)
+        print(f"check_icons: {len(errors)} icon error(s):", file=sys.stderr)
         for err in errors:
             print(f"  {err}", file=sys.stderr)
         return 1
