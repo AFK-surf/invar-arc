@@ -1,18 +1,34 @@
 # Orbit Logos, 24 December 2026
 
-Compared the 14 integrations in the light and dark v2 preview at 2× with the
-offscreen w7b preview. The reference is 1256 × 1748 pixels. The Pion preview
-is one pixel narrower. Compare the common area without resampling.
+The desktop preview is 1226 × 1748 pixels at 2×. The offscreen runs use the
+same 14 brands, theme, viewport and fonts. Only the capture copy sets the
+two initial angles to the angles measured in each theme. Rest uses the
+rest angles. Motion starts from the click angles in the reference trace.
 
-The shared brand renderer uses the name when no custom mark or explicit icon
-is given. The four connected integrations have a check at the top right.
-The test checks the four Slack colours and the check geometry in both themes.
-The 23 pt drawings replace the smaller single-colour silhouettes. GitHub and
-Vercel follow the foreground. The other Orbit marks keep their brand colours.
+| Theme | State | Mean absolute RGB error, previous → current | Pixels over 16 now |
+|---|---|---:|---:|
+| Light | All | 1.729 → 1.278 | 1.156% |
+| Light | Payments, 1 s | 1.421 → 0.939 | 0.956% |
+| Dark | All | 1.671 → 1.125 | 1.146% |
+| Dark | Payments, 1 s | 1.352 → 0.825 | 0.900% |
 
-The rings have different phases. Whole-frame mean absolute RGB error on the
-0–255 scale increased from 8.724 to 8.924 in light and 17.150 to 17.446 in
-dark. A larger mark at a different angle increases this error. The preview
-background, shadows, filter selection and idle description also differ.
-Review the individual marks beside the original. For motion, play the
-unpaused preview at 60 fps, select GitHub at 900 ms and inspect frames 0–111.
+The shared marks include transparent Linear stripes. The core uses the fill
+accent. The moving category pill sits below medium labels. Filtered faces
+scale to 86% on a critically damped spring of stiffness 1110. The whole face,
+including its connection check, desaturates and fades to 32% opacity over
+180 ms on a (0.22, 1, 0.36, 1) cubic Bezier. Hit areas remain 52 pt.
+
+Stripe and Shopify park at six o'clock on separate critically damped springs
+of stiffness 676. A new target uses the current angle and starts with zero
+angular velocity to avoid carrying momentum past the new target. All resumes
+from the parked angles. Reduced motion stops autoplay and snaps the rings
+and faces. The test interrupts Payments with Dev after 48 ms and checks both
+positions and the face width and opacity before and immediately after.
+
+Each ring has a fixed angular spacing. Measure its anchor by the centroid
+of the flat brand colour, compensating the logo's offset at the parked frame.
+Relative to the reference button centres at 60 Hz, peak angular errors in
+light are 0.13° inner and 0.21° outer. In dark they are 0.18° and 0.21°.
+The residual pixel differences include the brand paths, text rasterization,
+shadow falloff and the title change on the first frame. The first offscreen
+sample has the old caption. The reference already shows Payments.
