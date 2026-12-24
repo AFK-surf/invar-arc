@@ -1,0 +1,645 @@
+// GlassMagnifier: a round glass lens over any content. In `Follow` mode (or `Auto` on a mouse) the lens trails the
+// pointer on a damped spring and hides when the pointer leaves; in `Drag` mode (or `Auto` on touch screens) it stays
+// out, drags 1:1 from the grab point, glides on release velocity, and jumps smoothly when the user taps outside it.
+// The content renders once interactively in the base plane and inertly (`presses(false)`, `points(false)`, `hides(true)`) inside two
+// concentric clipped lens layers: a 16% extra-magnified outer refraction ring and a crisp 1× inner core, topped by a
+// subtle opposite-traveling specular glint, rim border, soft floating shadow and transient zoom readout pill. Keyboard
+// focus shows the lens and answers Arrow keys (±24 pt, Shift ±72 pt), `+`/`=` (+0.25), `-` (-0.25) and `Home` (center)
+// strictly when `arc_parts::focus_in(root)` holds. Reduced motion removes throw glide and glint travel and stops
+// reading any clock at rest.
+
+import "arc_parts"
+import "arc_tokens"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// How the glass lens responds to pointers.
+#derive(Eq)
+pub enum ArcMagnifierMode {
+  Auto
+  Follow
+  Drag
+}
+
+/// Format a zoom factor cleanly: `2.4 -> "2.4x"`, `2.25 -> "2.25x"`, `3.0 -> "3x"` (one decimal when exact tenths).
+pub fn format_magnifier_zoom(z : Double) -> String {
+  let hundredths = (z * 100.0).round().to_int()
+  let whole = hundredths / 100
+  let frac = (hundredths % 100).abs()
+  if frac % 10 == 0 {
+    "\{whole}.\{frac / 10}x"
+  } else {
+    "\{whole}.\{two(frac)}x"
+  }
+}
+
+/// Clamp `z` to `[lo, hi]`, guarding inverted bounds.
+fn clamp_zoom(z : Double, lo : Double, hi : Double) -> Double {
+  let a = arc_parts::dmax(1.0, lo)
+  let b = arc_parts::dmax(a, hi)
+  arc_parts::clampd(z, a, b)
+}
+
+/// Accessible name combining the caller's label and the current magnification.
+pub fn magnifier_accessible_label(base : String, z : Double) -> String {
+  base + ", " + format_magnifier_zoom(z)
+}
+
+/// Content offset inside a circular lens of radius `r` so local content point `(lx, ly)` maps to the lens center
+/// when the `(cw, ch)` content box is scaled by `z` around its own center.
+fn magnified_offset(r : Double, cw : Double, ch : Double, lx : Double, ly : Double, z : Double) -> (Double, Double) {
+  (
+    r - cw * 0.5 + (cw * 0.5 - lx) * z,
+    r - ch * 0.5 + (ch * 0.5 - ly) * z,
+  )
+}
+
+/// A glass magnifier lens in `parent` inspecting `children`.
+pub fn glass_magnifier_node(
+  parent : view::View,
+  children : (view::View) -> Unit,
+  zoom? : () -> Double,
+  default_zoom~ : Double = 2.4,
+  on_zoom_change~ : (Double) -> Unit = fn(_z : Double) -> Unit { () },
+  min_zoom~ : Double = 1.4,
+  max_zoom~ : Double = 5.0,
+  size~ : Double = 168.0,
+  mode~ : ArcMagnifierMode = ArcMagnifierMode::Auto,
+  default_position~ : (Double, Double) = (0.5, 0.5),
+  label~ : () -> String = fn() -> String { "Magnifier" },
+  loc~ : String = "",
+) -> view::View {
+  let lo = arc_parts::dmax(1.0, min_zoom)
+  let hi = arc_parts::dmax(lo, max_zoom)
+  let init_z = clamp_zoom(default_zoom, lo, hi)
+  let clamped_zoom_by : Option[() -> Double] = match zoom {
+    Some(f) => Some(fn() -> Double { clamp_zoom(f(), lo, hi) })
+    None => None
+  }
+  let (raw_zoom, set_raw_zoom) = arc_parts::owned_state(clamped_zoom_by, init_z, on_zoom_change)
+  let cur_zoom = fn() -> Double { clamp_zoom(raw_zoom(), lo, hi) }
+
+  let fx = arc_parts::clamp01(default_position.0)
+  let fy = arc_parts::clamp01(default_position.1)
+  let lens_d = arc_parts::dmax(48.0, size)
+  let lens_r = lens_d * 0.5
+
+  let lens_x = motion::NodeWay::new(0.0)
+  let lens_y = motion::NodeWay::new(0.0)
+  let positioned = ui::ref_new(false)
+  let user_moved = ui::ref_new(false)
+  let hovered = signals::signal(false)
+  let key_focused = signals::signal(false)
+  let readout_on = signals::signal(false)
+  let readout_due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+  let dragging = ui::ref_new(false)
+  let grab_dx = ui::ref_new(0.0)
+  let grab_dy = ui::ref_new(0.0)
+  let pinch_active = ui::ref_new(false)
+  let pinch_start_dist = ui::ref_new(0.0)
+  let pinch_start_zoom = ui::ref_new(init_z)
+  let f0_id = ui::ref_new(-1)
+  let f0_x = ui::ref_new(0.0)
+  let f0_y = ui::ref_new(0.0)
+  let f1_id = ui::ref_new(-1)
+  let f1_x = ui::ref_new(0.0)
+  let f1_y = ui::ref_new(0.0)
+
+  let is_drag_mode = fn() -> Bool {
+    match mode {
+      Drag => true
+      Follow => false
+      Auto => ui::pointing() is ui::Pointing::Finger
+    }
+  }
+  let lens_visible = fn() -> Bool {
+    is_drag_mode() || hovered.get() || key_focused.get()
+  }
+
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let _ = root.owns(fn() -> Unit { (readout_due.v)() })
+    let box_size = fn() -> (Double, Double) {
+      match root.laid_size_told() {
+        Some((w, h)) if w > 1.0 && h > 1.0 => (w, h)
+        _ => (420.0, 280.0)
+      }
+    }
+    let ensure_pos = fn() -> Unit {
+      if !positioned.v {
+        match root.laid_size_told() {
+          Some((w, h)) if w > 1.0 && h > 1.0 => {
+            lens_x.put(w * fx)
+            lens_y.put(h * fy)
+            positioned.v = true
+          }
+          _ => ()
+        }
+      }
+    }
+    let move_to = fn(x : Double, y : Double, instant : Bool) -> Unit {
+      let (w, h) = box_size()
+      let tx = arc_parts::clampd(x, 0.0, w)
+      let ty = arc_parts::clampd(y, 0.0, h)
+      let m = arc_parts::tokens_now(root).motion
+      positioned.v = true
+      user_moved.v = true
+      if instant || m.reduced {
+        lens_x.put(tx)
+        lens_y.put(ty)
+      } else {
+        let sp = motion::spring(ratio=0.92, stiffness=380.0, threshold=0.25)
+        lens_x.go(root, tx, sp)
+        lens_y.go(root, ty, sp)
+      }
+    }
+    let flash_readout = fn() -> Unit {
+      (readout_due.v)()
+      readout_on.set(true)
+      let ms = if arc_parts::tokens_now(root).motion.reduced { 900.0 } else { 1100.0 }
+      readout_due.v = root.at_moment(root.cause_at() + ms, fn() -> Unit {
+        readout_on.set(false)
+      })
+    }
+    let apply_zoom = fn(next : Double) -> Unit {
+      let prev = signals::untracked(cur_zoom)
+      let clamped = clamp_zoom(next, lo, hi)
+      set_raw_zoom(clamped)
+      if (clamped - prev).abs() > 0.001 {
+        flash_readout()
+      }
+    }
+
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .clips(view::Live::Is(false))
+    .focusable(view::Live::Is(true))
+    .says(view::Live::By(fn() -> Option[view::Said] {
+      Some(view::said(view::Role::Group, label=magnifier_accessible_label(label(), cur_zoom()), description="magnifier"))
+    }))
+
+    // Base interactive, accessible copy of children (rendered exactly once).
+    let _ = root.box(fn(base : view::View) -> Unit {
+      let _ = base.fills_across(view::Live::Is(true))
+      children(base)
+    })
+
+    // Sync initial resting coordinates before interaction; clamp existing coordinates when the container shrinks.
+    root.reacts(fn() -> Option[(Double, Double)] { root.laid_size_told() }, fn(sz : Option[(Double, Double)]) -> Unit {
+      match sz {
+        Some((w, h)) if w > 1.0 && h > 1.0 => {
+          if !user_moved.v {
+            lens_x.put(w * fx)
+            lens_y.put(h * fy)
+            positioned.v = true
+          } else {
+            let tx = arc_parts::clampd(lens_x.target(), 0.0, w)
+            let ty = arc_parts::clampd(lens_y.target(), 0.0, h)
+            let cx = arc_parts::clampd(lens_x.shown(root), 0.0, w)
+            let cy = arc_parts::clampd(lens_y.shown(root), 0.0, h)
+            if (tx - lens_x.target()).abs() > 0.001 || (ty - lens_y.target()).abs() > 0.001 ||
+            (cx - lens_x.shown(root)).abs() > 0.001 || (cy - lens_y.shown(root)).abs() > 0.001 {
+              lens_x.put(tx)
+              lens_y.put(ty)
+            }
+          }
+        }
+        _ => ()
+      }
+    }, at_start=true)
+
+    // Track keyboard focus cleanly so Follow mode reveals the lens on Tab focus.
+    root.reacts(fn() -> Bool { root.focus_shown() }, fn(on : Bool) -> Unit {
+      key_focused.set(on)
+      if on {
+        ensure_pos()
+      }
+    }, at_start=true)
+
+    // Mouse follow & hide on leave.
+    let _ = root.on_pointer_moved(fn() -> Unit {
+      if is_drag_mode() {
+        return
+      }
+      match root.pointer_here() {
+        Some((px, py)) => {
+          let was = signals::untracked(fn() -> Bool { hovered.get() })
+          hovered.set(true)
+          if !was && !positioned.v {
+            move_to(px, py, true)
+          } else {
+            move_to(px, py, !was)
+          }
+        }
+        None => ()
+      }
+    })
+    root.reacts(fn() -> Bool { root.pointer_within() }, fn(on : Bool) -> Unit {
+      if is_drag_mode() {
+        return
+      }
+      if on {
+        let was = signals::untracked(fn() -> Bool { hovered.get() })
+        hovered.set(true)
+        match root.pointer_here() {
+          Some((px, py)) => move_to(px, py, !was)
+          None => ()
+        }
+      } else {
+        hovered.set(false)
+      }
+    }, at_start=true)
+
+    // Single-finger drag/throw, two-finger pinch zoom and tap-outside jump (active in Drag / Auto-touch mode).
+    let slot_of = fn(finger : Int) -> Int {
+      if f0_id.v == finger { 0 } else if f1_id.v == finger { 1 } else { -1 }
+    }
+    let assign_finger = fn(finger : Int, lx : Double, ly : Double) -> Int {
+      if f0_id.v == finger || f0_id.v == -1 {
+        f0_id.v = finger
+        f0_x.v = lx
+        f0_y.v = ly
+        0
+      } else if f1_id.v == finger || f1_id.v == -1 {
+        f1_id.v = finger
+        f1_x.v = lx
+        f1_y.v = ly
+        1
+      } else {
+        -1
+      }
+    }
+    let release_finger = fn(finger : Int) -> Int {
+      if f0_id.v == finger {
+        f0_id.v = -1
+        0
+      } else if f1_id.v == finger {
+        f1_id.v = -1
+        1
+      } else {
+        -1
+      }
+    }
+    let finger_dist = fn() -> Double {
+      let dx = f1_x.v - f0_x.v
+      let dy = f1_y.v - f0_y.v
+      (dx * dx + dy * dy).sqrt()
+    }
+    let _ = root.on_drag(fn(dr : view::Drag) -> Unit {
+      if !is_drag_mode() {
+        return
+      }
+      ensure_pos()
+      let (w, h) = box_size()
+      let (rx, ry, _, _) = root.laid_window_now()
+      let lx = dr.wx - rx
+      let ly = dr.wy - ry
+      match dr.kind {
+        view::DragIs::Down => {
+          if assign_finger(dr.finger, lx, ly) < 0 {
+            return
+          }
+          if f0_id.v != -1 && f1_id.v != -1 {
+            // Second finger joined: switch to pinch zoom and cancel single-finger drag/throw.
+            dragging.v = false
+            pinch_active.v = true
+            let d = finger_dist()
+            if d > 1.0 {
+              pinch_start_dist.v = d
+              pinch_start_zoom.v = signals::untracked(cur_zoom)
+            } else {
+              pinch_start_dist.v = 0.0
+            }
+          } else if !pinch_active.v {
+            let cx = lens_x.shown(root)
+            let cy = lens_y.shown(root)
+            let dx = lx - cx
+            let dy = ly - cy
+            if (dx * dx + dy * dy).sqrt() <= lens_r + 8.0 {
+              dragging.v = true
+              grab_dx.v = dx
+              grab_dy.v = dy
+            } else {
+              dragging.v = false
+              move_to(lx, ly, false)
+            }
+          }
+        }
+        view::DragIs::Moved => {
+          let slot = slot_of(dr.finger)
+          if slot == 0 {
+            f0_x.v = lx
+            f0_y.v = ly
+          } else if slot == 1 {
+            f1_x.v = lx
+            f1_y.v = ly
+          } else {
+            return
+          }
+          if pinch_active.v {
+            if f0_id.v != -1 && f1_id.v != -1 {
+              let d = finger_dist()
+              if pinch_start_dist.v <= 1.0 && d > 1.0 {
+                pinch_start_dist.v = d
+                pinch_start_zoom.v = signals::untracked(cur_zoom)
+              } else if pinch_start_dist.v > 1.0 && d > 0.5 {
+                apply_zoom(pinch_start_zoom.v * (d / pinch_start_dist.v))
+              }
+            }
+          } else if dragging.v && slot == 0 {
+            user_moved.v = true
+            lens_x.put(arc_parts::clampd(lx - grab_dx.v, 0.0, w))
+            lens_y.put(arc_parts::clampd(ly - grab_dy.v, 0.0, h))
+          }
+        }
+        view::DragIs::Up | view::DragIs::Off => {
+          let slot = release_finger(dr.finger)
+          if slot < 0 {
+            return
+          }
+          if pinch_active.v {
+            dragging.v = false
+            if f0_id.v == -1 && f1_id.v == -1 {
+              pinch_active.v = false
+              pinch_start_dist.v = 0.0
+            }
+          } else if dragging.v && slot == 0 {
+            dragging.v = false
+            let reduced = arc_parts::tokens_now(root).motion.reduced
+            if dr.kind == view::DragIs::Up && !reduced {
+              let vx = dr.vx() * 1000.0
+              let vy = dr.vy() * 1000.0
+              let tx = arc_parts::clampd(lens_x.shown(root) + vx * 0.14, 0.0, w)
+              let ty = arc_parts::clampd(lens_y.shown(root) + vy * 0.14, 0.0, h)
+              let glide = motion::spring(ratio=0.9, stiffness=180.0, threshold=0.25)
+              lens_x.go(root, tx, glide)
+              lens_y.go(root, ty, glide)
+            }
+          }
+        }
+      }
+    }, fingers=2, whole=true)
+
+    // Wheel zooms only while the visible lens contains the pointer; outside passes straight to parent scrollables.
+    let _ = root.on_wheel_moves(fn(wh : view::Wheel) -> Bool {
+      if !signals::untracked(lens_visible) {
+        return false
+      }
+      ensure_pos()
+      match root.pointer_here() {
+        Some((px, py)) => {
+          let dx = px - lens_x.shown(root)
+          let dy = py - lens_y.shown(root)
+          if (dx * dx + dy * dy).sqrt() > lens_r {
+            return false
+          }
+        }
+        None => return false
+      }
+      let delta = -wh.dy * 0.004
+      if delta.abs() > 0.001 {
+        apply_zoom(signals::untracked(cur_zoom) + delta)
+      }
+      true
+    })
+
+    // Keyboard controls guarded strictly by `arc_parts::focus_in(root)`.
+    let _ = root.on_key(fn(k : view::Key) -> Bool {
+      if !arc_parts::focus_in(root) {
+        return false
+      }
+      let shift = (k.mods & ui::mod_shift_key) != 0
+      let other_mods = k.mods & (ui::mod_ctrl | ui::mod_alt | ui::mod_cmd)
+      if other_mods != 0 {
+        return false
+      }
+      ensure_pos()
+      let step = if shift { 72.0 } else { 24.0 }
+      let cx = lens_x.target()
+      let cy = lens_y.target()
+      let (w, h) = box_size()
+      let ch = key_char(k)
+      if k.code == ui::key_code_left {
+        key_focused.set(true)
+        move_to(cx - step, cy, false)
+      } else if k.code == ui::key_code_right {
+        key_focused.set(true)
+        move_to(cx + step, cy, false)
+      } else if k.code == ui::key_code_up {
+        key_focused.set(true)
+        move_to(cx, cy - step, false)
+      } else if k.code == ui::key_code_down {
+        key_focused.set(true)
+        move_to(cx, cy + step, false)
+      } else if k.code == ui::key_code_home {
+        key_focused.set(true)
+        move_to(w * 0.5, h * 0.5, false)
+      } else if zoom_in_key(k) {
+        key_focused.set(true)
+        apply_zoom(signals::untracked(cur_zoom) + 0.25)
+      } else if ch == "-" || ch == "_" {
+        key_focused.set(true)
+        apply_zoom(signals::untracked(cur_zoom) - 0.25)
+      } else {
+        return false
+      }
+      true
+    })
+
+    // The optical circular glass lens.
+    let lens_a = arc_parts::follows(root, lens_visible, fn(m : arc_tokens::ArcMotion) -> motion::Spec {
+      if m.reduced { motion::tween(m.fast_ms, ease=ui::Ease::Out) } else { m.snappy }
+    })
+    let readout_a = arc_parts::follows(root, fn() -> Bool { readout_on.get() }, fn(m : arc_tokens::ArcMotion) -> motion::Spec {
+      motion::tween(if m.reduced { m.fast_ms } else { 180.0 }, ease=ui::Ease::Out)
+    })
+
+    let live_x = fn() -> Double {
+      if positioned.v { lens_x.shown(root) } else { box_size().0 * fx }
+    }
+    let live_y = fn() -> Double {
+      if positioned.v { lens_y.shown(root) } else { box_size().1 * fy }
+    }
+
+    let _ = root.box(fn(lens_wrap : view::View) -> Unit {
+      let _ = lens_wrap
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+      .size(lens_d, lens_d)
+      .radius(view::Live::Is(lens_r))
+      .points(view::Live::Is(false))
+      .presses(view::Live::Is(false))
+      .hides(view::Live::Is(true))
+      .offset(view::Live::By(fn() -> (Double, Double) { (live_x() - lens_r, live_y() - lens_r) }))
+      .group_alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(lens_a()) }))
+      .scale(view::Live::By(fn() -> Double {
+        if arc_tokens::tokens(lens_wrap).motion.reduced { 1.0 } else { 0.88 + 0.12 * lens_a() }
+      }))
+      .shadow_outside(view::Live::Is(true))
+      .shadow(view::Live::By(fn() -> (Double, Double, Int64) {
+        if arc_tokens::tokens(lens_wrap).dark() { (18.0, 10.0, 0x00000080L) } else { (16.0, 8.0, 0x0000002EL) }
+      }))
+
+      let _ = lens_wrap.box(fn(disc : view::View) -> Unit {
+        let _ = disc
+        .over(view::Live::Is(true))
+        .size(lens_d, lens_d)
+        .radius(view::Live::Is(lens_r))
+        .clips(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .hides(view::Live::Is(true))
+        .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(disc).palette.surface }))
+
+        // Outer refraction rim layer: children magnified an extra 16% with a soft thick-glass blur.
+        let _ = disc.box(fn(rim_copy : view::View) -> Unit {
+          let _ = rim_copy
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+          .points(view::Live::Is(false))
+          .hides(view::Live::Is(true))
+          .width(view::Live::By(fn() -> Option[Double] { Some(box_size().0) }))
+          .height(view::Live::By(fn() -> Option[Double] { Some(box_size().1) }))
+          .offset(view::Live::By(fn() -> (Double, Double) {
+            let (cw, ch) = box_size()
+            magnified_offset(lens_r, cw, ch, live_x(), live_y(), cur_zoom() * 1.16)
+          }))
+          .scale(view::Live::By(fn() -> Double { cur_zoom() * 1.16 }))
+          .blur(view::Live::Is(1.8))
+          children(rim_copy)
+        })
+
+        // Inner optical core (93% diameter): crisp children at true `zoom`, leaving a soft 3.5% refracted rim.
+        let inner_d = lens_d * 0.93
+        let inner_r = inner_d * 0.5
+        let inner_inset = (lens_d - inner_d) * 0.5
+        let _ = disc.box(fn(core : view::View) -> Unit {
+          let _ = core
+          .over(view::Live::Is(true), edges=(Some(inner_inset), Some(inner_inset), None, None))
+          .size(inner_d, inner_d)
+          .radius(view::Live::Is(inner_r))
+          .clips(view::Live::Is(true))
+          .points(view::Live::Is(false))
+          .hides(view::Live::Is(true))
+          .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(core).palette.surface }))
+          let _ = core.box(fn(main_copy : view::View) -> Unit {
+            let _ = main_copy
+            .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+            .points(view::Live::Is(false))
+            .hides(view::Live::Is(true))
+            .width(view::Live::By(fn() -> Option[Double] { Some(box_size().0) }))
+            .height(view::Live::By(fn() -> Option[Double] { Some(box_size().1) }))
+            .offset(view::Live::By(fn() -> (Double, Double) {
+              let (cw, ch) = box_size()
+              magnified_offset(inner_r, cw, ch, live_x(), live_y(), cur_zoom())
+            }))
+            .scale(view::Live::By(cur_zoom))
+            children(main_copy)
+          })
+        })
+
+        // Specular glint sliding softly against direction of travel (stationary on reduced motion).
+        let _ = disc.box(fn(glint : view::View) -> Unit {
+          let gw = lens_d * 0.56
+          let gh = lens_d * 0.28
+          let _ = glint
+          .over(view::Live::Is(true), edges=(Some(lens_d * 0.14), Some(lens_d * 0.08), None, None))
+          .size(gw, gh)
+          .radius(view::Live::Is(gh * 0.5))
+          .points(view::Live::Is(false))
+          .hides(view::Live::Is(true))
+          .gradient(view::Live::Is(Some(paint::linear_gradient(from=0xFFFFFF44L, to=0xFFFFFF00L, angle=155.0))))
+          .offset(view::Live::By(fn() -> (Double, Double) {
+            if arc_tokens::tokens(glint).motion.reduced {
+              (0.0, 0.0)
+            } else {
+              let (cw, ch) = box_size()
+              let nx = live_x() / arc_parts::dmax(cw, 1.0) - 0.5
+              let ny = live_y() / arc_parts::dmax(ch, 1.0) - 0.5
+              (-nx * 14.0, -ny * 10.0)
+            }
+          }))
+        })
+
+        // Subtle thick-glass rim sheen + outer crisp bevel edge.
+        let _ = disc.box(fn(bevel : view::View) -> Unit {
+          let _ = bevel
+          .over(view::Live::Is(true))
+          .radius(view::Live::Is(lens_r))
+          .points(view::Live::Is(false))
+          .hides(view::Live::Is(true))
+          .edge(view::Live::By(fn() -> (Double, Int64) {
+            if arc_tokens::tokens(bevel).dark() { (1.5, 0xFFFFFF40L) } else { (1.5, 0xFFFFFFCCL) }
+          }))
+        })
+        let _ = disc.box(fn(rim_line : view::View) -> Unit {
+          let _ = rim_line
+          .over(view::Live::Is(true))
+          .radius(view::Live::Is(lens_r))
+          .points(view::Live::Is(false))
+          .hides(view::Live::Is(true))
+          .edge(view::Live::By(fn() -> (Double, Int64) {
+            if arc_tokens::tokens(rim_line).dark() { (0.75, 0x00000050L) } else { (0.75, 0x00000024L) }
+          }))
+        })
+      })
+
+      // Transient zoom readout pill shown briefly after zoom changes.
+      let _ = lens_wrap.show(fn() -> Bool { readout_a() > 0.01 }, at_once=true, fn(badge : view::View) -> Unit {
+        let _ = badge
+        .over(view::Live::Is(true), edges=(Some((lens_d - 52.0) * 0.5), None, None, Some(-10.0)))
+        .size(52.0, 22.0)
+        .center()
+        .radius(view::Live::Is(11.0))
+        .ground(view::Live::Is(0x141416D9L))
+        .points(view::Live::Is(false))
+        .hides(view::Live::Is(true))
+        .alpha(view::Live::By(readout_a))
+        .offset(view::Live::By(fn() -> (Double, Double) {
+          (0.0, if arc_tokens::tokens(badge).motion.reduced { 0.0 } else { (1.0 - readout_a()) * 4.0 })
+        }))
+        let _ = badge.box(fn(tx : view::View) -> Unit {
+          let _ = tx
+          .words(view::Live::By(fn() -> String { format_magnifier_zoom(cur_zoom()) }), look=view::WordsLook::of(11.0, weight=600))
+          .words_tabular(view::Live::Is(Some(true)))
+          .ink(view::Live::Is(0xFFFFFFFFL))
+        })
+      })
+    })
+
+    // Keyboard focus outline (never drawn on pointer focus).
+    arc_parts::focus_outline(root, fn() -> Bool { root.focus_shown() }, fn() -> Double { 12.0 })
+  })
+}
+
+/// `<GlassMagnifier default_zoom={2.4} mode={.Auto} label="Product detail">…</GlassMagnifier>`
+pub fn GlassMagnifier(
+  parent : view::View,
+  zoom? : Double,
+  zoom_by? : () -> Double,
+  default_zoom~ : Double = 2.4,
+  on_zoom_change~ : (Double) -> Unit = fn(_z : Double) -> Unit { () },
+  min_zoom~ : Double = 1.4,
+  max_zoom~ : Double = 5.0,
+  size~ : Double = 168.0,
+  mode~ : ArcMagnifierMode = .Auto,
+  default_position~ : (Double, Double) = (0.5, 0.5),
+  into label~ : view::Live[String] = .Is("Magnifier"),
+  label_by? : () -> String,
+  children~ : (view::View) -> Unit = fn(_v : view::View) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  glass_magnifier_node(
+    parent,
+    children,
+    zoom?=arc_parts::opt_getter(zoom, zoom_by),
+    default_zoom=default_zoom,
+    on_zoom_change=on_zoom_change,
+    min_zoom=min_zoom,
+    max_zoom=max_zoom,
+    size=size,
+    mode=mode,
+    default_position=default_position,
+    label=arc_parts::live_getter(label, label_by),
+    loc=loc,
+  )
+}

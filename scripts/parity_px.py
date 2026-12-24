@@ -88,6 +88,7 @@ WAVES = {
         "keycap-keyboard", "code-magic-move", "typewriter-terminal", "stretch-refresh", "feedback-morph",
         "morph-loader", "skeleton-morph",
     ]),
+    "v2-new3": ("content", ["status-dot", "glass-magnifier", "agent-console"]),
 }
 
 # Slugs compared in several states: each state's reference is the capture_uiarc_ref.mjs cell of the whole preview
@@ -95,6 +96,9 @@ WAVES = {
 PX_CASES = {
     "voice-orb": ["rest", "live"],
     "voice-recorder": ["rest", "recording", "review"],
+    "status-dot": ["rest", "away_settled", "busy_settled", "offline_settled"],
+    "glass-magnifier": ["rest", "hover_settled"],
+    "agent-console": ["rest", "stopped", "expanded"],
 }
 
 INSET = 24  # pixels kept off the preview frame's edge when looking for content
@@ -238,18 +242,36 @@ def moved_by(img, dx, dy, ground):
     return out
 
 
+def resolve_content_ref(ref_root, slug, theme, accent, case):
+    nested = os.path.join(ref_root, slug, f"{theme}-{accent}", "preview.png" if case is None else f"{case}.png")
+    if os.path.exists(nested):
+        return nested
+    if case == "rest":
+        nested_preview = os.path.join(ref_root, slug, f"{theme}-{accent}", "preview.png")
+        if os.path.exists(nested_preview):
+            return nested_preview
+    flat = os.path.join(ref_root, f"{slug}-{theme}-{case or 'rest'}.png")
+    if os.path.exists(flat):
+        return flat
+    return nested
+
+
 def run_content(a, slugs):
-    """The content method over `slugs` (see the head)."""
+    """The content method over `slugs` (see the head): returns 1 if any reference or candidate is missing."""
     os.makedirs(a.out, exist_ok=True)
     rows = {}
+    missing = []
     for slug in slugs:
         for case in PX_CASES.get(slug, [None]):
             name = slug if case is None else f"{slug}-{case}"
             for theme in a.themes.split(","):
-                ref = os.path.join(a.ref, slug, f"{theme}-neutral", "preview.png" if case is None else f"{case}.png")
+                ref = resolve_content_ref(a.ref, slug, theme, a.accent, case)
                 cand = os.path.join(a.cand, f"px-{name}-{theme}.png")
-                if not (os.path.exists(ref) and os.path.exists(cand)):
-                    print(f"{name} {theme}: missing {'reference' if not os.path.exists(ref) else 'candidate'}")
+                if not os.path.exists(ref) or not os.path.exists(cand):
+                    kind = "reference" if not os.path.exists(ref) else "candidate"
+                    msg = f"{name} {theme}: missing {kind} ({ref if kind == 'reference' else cand})"
+                    missing.append(msg)
+                    print(msg)
                     continue
                 # (a state's cell holds the page round the preview's frame: look for content past the frame's corners)
                 r = one(ref, cand, os.path.join(a.out, f"{name}-{theme}.png"), inset=INSET if case is None else 56)
@@ -258,6 +280,8 @@ def run_content(a, slugs):
     if a.json:
         with open(a.json, "w") as f:
             json.dump(rows, f, indent=1)
+    if missing or not rows:
+        return 1
     return 0
 
 def run_preview(a, slugs):
@@ -691,6 +715,7 @@ def main(argv=None):
     ap.add_argument("--only", help="one slug")
     ap.add_argument("--slugs", default="", help="some slugs, comma-separated")
     ap.add_argument("--themes", default="light,dark")
+    ap.add_argument("--accent", default="neutral", help="reference accent directory suffix (e.g. neutral, blue)")
     ap.add_argument("--json", dest="json")
     ap.add_argument("--search", type=int, default=48, help="preview method: how far (2x pixels) to look for the offset")
     a = ap.parse_args(argv)

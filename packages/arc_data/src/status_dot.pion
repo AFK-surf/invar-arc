@@ -1,0 +1,407 @@
+// StatusDot: a compact status mark for online, busy, away, degraded, offline or any custom status. Every preset pairs
+// its color role with a distinct shape (online dot, busy minus bar, away crescent moon, degraded diamond, offline
+// hollow ring), so status never relies on color alone. All five shapes morph on one vector node (spring curve over
+// ~420 ms, color cross over 240 ms); live statuses breathe a slow 2.8 s halo growing to 2.6× and fading out. Changing
+// the label lifts the old text away while the new text rises in and its slot springs smoothly to fit without jumping
+// neighbouring layout. Reduced motion removes the halo, stops reading the frame clock, and settles changes at once.
+
+import "arc_parts"
+import "arc_tokens"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// The five distinct mark shapes paired with status roles.
+#derive(Eq)
+pub enum ArcStatusShape {
+  Dot
+  Ring
+  Bar
+  Moon
+  Diamond
+}
+
+/// The preset dot/label sizing scale: 8/12, 10/14 or 12/14 pt.
+#derive(Eq)
+pub enum ArcStatusDotSize {
+  Sm
+  Md
+  Lg
+}
+
+/// `(dot_px, label_px, gap_px)` for `size`.
+pub fn status_dot_metrics(size : ArcStatusDotSize) -> (Double, Double, Double) {
+  match size {
+    Sm => (8.0, 12.0, 6.0)
+    Md => (10.0, 14.0, 8.0)
+    Lg => (12.0, 14.0, 8.0)
+  }
+}
+
+/// Capitalize the first ASCII letter of `s`.
+fn capitalize_first(s : String) -> String {
+  if s.length() == 0 {
+    return ""
+  }
+  let c = s.code_unit_at(0)
+  if c >= 97 && c <= 122 {
+    let sb = StringBuilder::new()
+    sb.write_byte((c - 32).to_byte())
+    if s.length() > 1 {
+      sb.write_string(s.view(1, s.length()).to_string())
+    }
+    sb.to_string()
+  } else {
+    s
+  }
+}
+
+/// Default visible/accessible label for `status`.
+pub fn status_dot_default_label(status : String) -> String {
+  match arc_parts::lower_ascii(status) {
+    "online" => "Online"
+    "busy" => "Busy"
+    "away" => "Away"
+    "degraded" => "Degraded"
+    "offline" => "Offline"
+    _ => capitalize_first(status)
+  }
+}
+
+/// Default color role for `status`.
+pub fn status_dot_default_tone(status : String) -> ArcTone {
+  match arc_parts::lower_ascii(status) {
+    "online" => ArcTone::Success
+    "busy" => ArcTone::Danger
+    "away" => ArcTone::Warning
+    "degraded" => ArcTone::Warning
+    "offline" => ArcTone::Neutral
+    _ => ArcTone::Neutral
+  }
+}
+
+/// Default mark shape for `status`.
+pub fn status_dot_default_shape(status : String) -> ArcStatusShape {
+  match arc_parts::lower_ascii(status) {
+    "online" => ArcStatusShape::Dot
+    "busy" => ArcStatusShape::Bar
+    "away" => ArcStatusShape::Moon
+    "degraded" => ArcStatusShape::Diamond
+    "offline" => ArcStatusShape::Ring
+    _ => ArcStatusShape::Dot
+  }
+}
+
+/// Closed polygon approximating a circle centred at `(cx, cy)` with radius `r`.
+fn circle_poly(cx : Double, cy : Double, r : Double, steps~ : Int = 24) -> Array[Double] {
+  let out : Array[Double] = []
+  let rr = arc_parts::dmax(r, 0.0)
+  for i in 0..<steps {
+    let a = i.to_double() * arc_parts::tau / steps.to_double()
+    out.push(cx + rr * a.cos())
+    out.push(cy + rr * a.sin())
+  }
+  out
+}
+
+/// Closed polygon for a rounded square of half-size `h`, corner radius `cr`, rotated by `angle` radians around `(cx, cy)`.
+fn rotated_round_rect_poly(cx : Double, cy : Double, hw : Double, hh : Double, cr : Double, angle : Double) -> Array[Double] {
+  let out : Array[Double] = []
+  let r = arc_parts::clampd(cr, 0.0, arc_parts::dmin(hw, hh))
+  let ca = angle.cos()
+  let sa = angle.sin()
+  let segs = 5
+  let corners = [
+    (hw - r, hh - r, 0.0),
+    (-(hw - r), hh - r, arc_parts::tau * 0.25),
+    (-(hw - r), -(hh - r), arc_parts::tau * 0.5),
+    (hw - r, -(hh - r), arc_parts::tau * 0.75),
+  ]
+  for corner in corners {
+    let (ox, oy, a0) = corner
+    for j in 0..<(segs + 1) {
+      let a = a0 + j.to_double() * (arc_parts::tau * 0.25) / segs.to_double()
+      let lx = ox + r * a.cos()
+      let ly = oy + r * a.sin()
+      out.push(cx + lx * ca - ly * sa)
+      out.push(cy + lx * sa + ly * ca)
+    }
+  }
+  out
+}
+
+/// Build the single-element morphing vector shapes for the status mark.
+fn status_mark_shapes(
+  dot_px : Double,
+  fill_col : Int64,
+  cutout_col : Int64,
+  ring_k : Double,
+  bar_k : Double,
+  moon_k : Double,
+  diamond_k : Double,
+) -> Array[paint::Shape] {
+  let c = dot_px * 0.5
+  let d = arc_parts::clamp01(diamond_k)
+  let r_k = arc_parts::clamp01(ring_k)
+  let b_k = arc_parts::clamp01(bar_k)
+  let m_k = arc_parts::clamp01(moon_k)
+  // Interpolate between a circle (half = c, corner = c, angle = 0) and a 45° rounded diamond.
+  let half = c * (1.0 - 0.14 * d)
+  let corner = half * (1.0 - 0.56 * d)
+  let angle = arc_parts::tau * 0.125 * d
+  let out : Array[paint::Shape] = [paint::shape_of([(rotated_round_rect_poly(c, c, half, half, corner, angle), true)], fill=fill_col)]
+  if r_k > 0.01 {
+    let stroke = arc_parts::dmax(1.6, dot_px * 0.20)
+    let hole_r = arc_parts::dmax(0.0, c - stroke) * r_k
+    if hole_r > 0.15 {
+      out.push(paint::shape_of([(circle_poly(c, c, hole_r), true)], fill=cutout_col))
+    }
+  }
+  if b_k > 0.01 {
+    let bw = dot_px * 0.30 * b_k
+    let bh = arc_parts::dmax(0.8, dot_px * 0.10)
+    out.push(paint::shape_of([(rotated_round_rect_poly(c, c, bw, bh, bh, 0.0), true)], fill=cutout_col))
+  }
+  if m_k > 0.01 {
+    let mr = dot_px * 0.38 * m_k
+    let ox = c - dot_px * (0.34 - 0.12 * m_k)
+    let oy = c - dot_px * (0.34 - 0.12 * m_k)
+    out.push(paint::shape_of([(circle_poly(ox, oy, mr), true)], fill=cutout_col))
+  }
+  out
+}
+
+/// Morph spring for status shapes (~420 ms settle, snap when reduced).
+fn morph_shape_spec(m : arc_tokens::ArcMotion) -> motion::Spec {
+  if m.reduced {
+    motion::Spec::Snap(0.0)
+  } else {
+    motion::spring(ratio=0.78, stiffness=280.0, threshold=0.002)
+  }
+}
+
+/// A status dot builder in `parent`.
+pub fn status_dot_node(
+  parent : view::View,
+  status : () -> String,
+  label? : () -> String,
+  show_label~ : Bool = true,
+  tone? : () -> ArcTone,
+  shape? : () -> ArcStatusShape,
+  pulse? : () -> Bool,
+  size~ : ArcStatusDotSize = ArcStatusDotSize::Md,
+  color? : () -> Option[Int64],
+  cutout? : () -> Option[Int64],
+  announce~ : Bool = false,
+  loc~ : String = "",
+) -> view::View {
+  let (dot_px, label_px, gap_px) = status_dot_metrics(size)
+  let eff_label = fn() -> String {
+    match label {
+      Some(f) => {
+        let s = f()
+        if s == "" { status_dot_default_label(status()) } else { s }
+      }
+      None => status_dot_default_label(status())
+    }
+  }
+  let eff_tone = fn() -> ArcTone {
+    match tone {
+      Some(f) => f()
+      None => status_dot_default_tone(status())
+    }
+  }
+  let eff_shape = fn() -> ArcStatusShape {
+    match shape {
+      Some(f) => f()
+      None => status_dot_default_shape(status())
+    }
+  }
+  let eff_pulse = fn() -> Bool {
+    match pulse {
+      Some(f) => f()
+      None => arc_parts::lower_ascii(status()) == "online"
+    }
+  }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let target_col = fn() -> Int64 {
+      match color {
+        Some(f) =>
+        match f() {
+          Some(c) => c
+          None => tone_color(arc_tokens::tokens(root).palette, eff_tone())
+        }
+        None => tone_color(arc_tokens::tokens(root).palette, eff_tone())
+      }
+    }
+    let cutout_col = fn() -> Int64 {
+      match cutout {
+        Some(f) =>
+        match f() {
+          Some(c) => c
+          None => arc_tokens::tokens(root).palette.surface
+        }
+        None => arc_tokens::tokens(root).palette.surface
+      }
+    }
+    // 240 ms color crossfade (instant when motion is reduced).
+    let init_col = signals::untracked(target_col)
+    let col_from = ui::ref_new(init_col)
+    let col_to = ui::ref_new(init_col)
+    let col_way = motion::NodeWay::new(1.0)
+    root.reacts(target_col, fn(next_c : Int64) -> Unit {
+      let k = arc_parts::clamp01(col_way.shown(root))
+      col_from.v = arc_tokens::mix(col_to.v, k, col_from.v)
+      col_to.v = next_c
+      if arc_parts::tokens_now(root).motion.reduced {
+        col_way.put(1.0)
+      } else {
+        col_way.put(0.0)
+        col_way.go(root, 1.0, motion::tween(240.0, ease=ui::Ease::Out))
+      }
+    }, at_start=false)
+    let shown_col = fn() -> Int64 {
+      arc_tokens::mix(col_to.v, arc_parts::clamp01(col_way.shown(root)), col_from.v)
+    }
+    // Single-element shape morph drivers (380-480 ms spring curve, snap when reduced).
+    let ring_k = springs_on(root, fn() -> Double { if eff_shape() == ArcStatusShape::Ring { 1.0 } else { 0.0 } }, morph_shape_spec)
+    let bar_k = springs_on(root, fn() -> Double { if eff_shape() == ArcStatusShape::Bar { 1.0 } else { 0.0 } }, morph_shape_spec)
+    let moon_k = springs_on(root, fn() -> Double { if eff_shape() == ArcStatusShape::Moon { 1.0 } else { 0.0 } }, morph_shape_spec)
+    let diamond_k = springs_on(root, fn() -> Double { if eff_shape() == ArcStatusShape::Diamond { 1.0 } else { 0.0 } }, morph_shape_spec)
+    let _ = root
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .shrink(view::Live::Is(0.0))
+    .gap(view::Live::Is(if show_label { gap_px } else { 0.0 }))
+    .says(view::Live::By(fn() -> Option[view::Said] {
+      Some(view::said(if announce { view::Role::Status } else { view::Role::Text }, label=eff_label()))
+    }))
+    // Decorative dot slot (pulse halo sits behind the single morphing vector node).
+    let _ = root.box(fn(slot : view::View) -> Unit {
+      let _ = slot
+      .size(dot_px, dot_px)
+      .shrink(view::Live::Is(0.0))
+      .points(view::Live::Is(false))
+      .hides(view::Live::Is(true))
+      // Halo mounts only when pulsing AND motion is not reduced so idle/reduced states read zero clocks.
+      slot.show(fn() -> Bool { eff_pulse() && !arc_tokens::tokens(slot).motion.reduced }, at_once=true, fn(halo : view::View) -> Unit {
+        let phase = fn() -> Double { halo.cycle(2800.0) }
+        let grow = fn() -> Double {
+          let p = phase()
+          if p >= 0.62 {
+            1.0
+          } else {
+            let u = p / 0.62
+            1.0 - (1.0 - u) * (1.0 - u) * (1.0 - u)
+          }
+        }
+        let halo_alpha = fn() -> Double {
+          let p = phase()
+          if p >= 0.62 {
+            0.0
+          } else {
+            0.46 * (1.0 - grow())
+          }
+        }
+        let _ = halo
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .hides(view::Live::Is(true))
+        .radius(view::Live::Is(dot_px * 0.5))
+        .ground(view::Live::By(shown_col))
+        .scale(view::Live::By(fn() -> Double { 1.0 + 1.6 * grow() }))
+        .alpha(view::Live::By(halo_alpha))
+      })
+      let _ = slot.box(fn(mark : view::View) -> Unit {
+        let _ = mark
+        .over(view::Live::Is(true))
+        .size(dot_px, dot_px)
+        .points(view::Live::Is(false))
+        .hides(view::Live::Is(true))
+        .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+          status_mark_shapes(dot_px, shown_col(), cutout_col(), ring_k(), bar_k(), moon_k(), diamond_k())
+        }))
+      })
+    })
+    // Label slot with springing width so neighbouring text never jumps.
+    if show_label {
+      let _ = root.box(fn(lw : view::View) -> Unit {
+        let target_w = fn() -> Double {
+          arc_parts::text_w(eff_label(), label_px, weight=500, tracking=-0.005 * label_px) + 1.0
+        }
+        let w = arc_parts::springs_to(lw, target_w)
+        let _ = lw
+        .width(view::Live::By(fn() -> Option[Double] { Some(w()) }))
+        .shrink(view::Live::Is(0.0))
+        .points(view::Live::Is(false))
+        .hides(view::Live::Is(true))
+        let _ = morph_words(
+          lw,
+          eff_label,
+          label_px,
+          fn() -> Int64 { arc_tokens::tokens(lw).palette.text_secondary },
+          weight=500,
+          tracking=-0.005 * label_px,
+          rise=label_px * 0.35,
+          ms=220.0,
+        )
+      })
+    }
+  })
+}
+
+/// `<StatusDot status="online" label="Operational" size={.Sm} />`
+pub fn StatusDot(
+  parent : view::View,
+  into status~ : view::Live[String] = .Is("online"),
+  status_by? : () -> String,
+  label? : String,
+  label_by? : () -> String,
+  show_label~ : Bool = true,
+  tone? : ArcTone,
+  tone_by? : () -> ArcTone,
+  shape? : ArcStatusShape,
+  shape_by? : () -> ArcStatusShape,
+  pulse? : Bool,
+  pulse_by? : () -> Bool,
+  size~ : ArcStatusDotSize = .Md,
+  color? : Int64,
+  color_by? : () -> Option[Int64],
+  cutout? : Int64,
+  cutout_by? : () -> Option[Int64],
+  announce~ : Bool = false,
+  loc~ : String = "",
+) -> view::View {
+  let color_opt : Option[() -> Option[Int64]] = match color_by {
+    Some(f) => Some(f)
+    None =>
+    match color {
+      Some(c) => Some(fn() -> Option[Int64] { Some(c) })
+      None => None
+    }
+  }
+  let cutout_opt : Option[() -> Option[Int64]] = match cutout_by {
+    Some(f) => Some(f)
+    None =>
+    match cutout {
+      Some(c) => Some(fn() -> Option[Int64] { Some(c) })
+      None => None
+    }
+  }
+  status_dot_node(
+    parent,
+    arc_parts::live_getter(status, status_by),
+    label?=arc_parts::opt_getter(label, label_by),
+    show_label=show_label,
+    tone?=arc_parts::opt_getter(tone, tone_by),
+    shape?=arc_parts::opt_getter(shape, shape_by),
+    pulse?=arc_parts::opt_getter(pulse, pulse_by),
+    size=size,
+    color?=color_opt,
+    cutout?=cutout_opt,
+    announce=announce,
+    loc=loc,
+  )
+}
