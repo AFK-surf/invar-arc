@@ -741,8 +741,139 @@ def frames_main(argv):
 # ---------------------------------------------------------------- the command
 
 
+# Static Google Fonts files and their SIL Open Font License texts.
+FONT_FILES = {
+    "Inter-OFL.txt": (
+        "https://cdn.jsdelivr.net/gh/google/fonts@main/ofl/inter/OFL.txt",
+        "5b9321a4298cfeb6b34354164a1c3afc3db114569984c502b9b35d988fd58c57",
+    ),
+    "Inter-400.ttf": (
+        "https://fonts.gstatic.com/s/inter/v21/UcCO3FwrK3iLTeHuS_nVMrMxCp50SjIw2boKoduKmMEVuLyfMZg.ttf",
+        "1b08e7fc267a5c7e1d614100f604b83e7e8a0be241f0f288faa2b3ac93a683ba",
+    ),
+    "Inter-500.ttf": (
+        "https://fonts.gstatic.com/s/inter/v21/UcCO3FwrK3iLTeHuS_nVMrMxCp50SjIw2boKoduKmMEVuI6fMZg.ttf",
+        "8c883f63b2c4157d997319f2c8bc6995ed4357ef371940d31ca159004a4aae63",
+    ),
+    "Inter-600.ttf": (
+        "https://fonts.gstatic.com/s/inter/v21/UcCO3FwrK3iLTeHuS_nVMrMxCp50SjIw2boKoduKmMEVuGKYMZg.ttf",
+        "e7a1aaf7eda9f2fad4131725fa556265ec75ca7b2d756260173a040363e8d4f7",
+    ),
+    "Inter-700.ttf": (
+        "https://fonts.gstatic.com/s/inter/v21/UcCO3FwrK3iLTeHuS_nVMrMxCp50SjIw2boKoduKmMEVuFuYMZg.ttf",
+        "b37284b5701b6b168dfc770aa1a4ac492106422fd3ba76bc7641e37434e8019c",
+    ),
+    "Geist-OFL.txt": (
+        "https://cdn.jsdelivr.net/gh/google/fonts@main/ofl/geist/OFL.txt",
+        "1781d2806a07d91c4edf4740b88449fab7d0eadad53f7c351b94cd4d4eb8c00f",
+    ),
+    "Geist-400.ttf": (
+        "https://fonts.gstatic.com/s/geist/v5/gyBhhwUxId8gMGYQMKR3pzfaWI_RnOM4nQ.ttf",
+        "ccce59465ae5c61930ada5453834f60500fbd95084d85db63e0e65fad0125455",
+    ),
+    "Geist-500.ttf": (
+        "https://fonts.gstatic.com/s/geist/v5/gyBhhwUxId8gMGYQMKR3pzfaWI_RruM4nQ.ttf",
+        "a8eefb873ba9c9020665f8a98302697ce1f3b79ab2deef6ee508c0ca6a82e876",
+    ),
+    "Geist-600.ttf": (
+        "https://fonts.gstatic.com/s/geist/v5/gyBhhwUxId8gMGYQMKR3pzfaWI_RQuQ4nQ.ttf",
+        "7171f481b121803d007f5c6c76cd9988c0d41cce4202db9a18dff9945505d36d",
+    ),
+    "Geist-700.ttf": (
+        "https://fonts.gstatic.com/s/geist/v5/gyBhhwUxId8gMGYQMKR3pzfaWI_Re-Q4nQ.ttf",
+        "1a9874b3be0fc168692a3d2327bccb4d28835653d3b91537a755296a467a83e3",
+    ),
+}
+
+
+def reference_faces(directory):
+    """Check the family and weight inside each static TrueType file, not just its name."""
+    import hashlib
+    import struct
+    from pathlib import Path
+
+    if not directory:
+        raise ValueError("set ARC_FONT_DIR to the directory containing Inter and Geist (400/500/600/700)")
+    hashes = {}
+    for weight in (400, 500, 600, 700):
+        path = Path(directory) / f"Inter-{weight}.ttf"
+        data = path.read_bytes()
+        try:
+            if data[:4] != b"\x00\x01\x00\x00":
+                raise ValueError(f"{path}: expected a TrueType file")
+            tables = {}
+            for i in range(struct.unpack_from(">H", data, 4)[0]):
+                tag, _, offset, size = struct.unpack_from(">4sIII", data, 12 + 16 * i)
+                tables[tag] = data[offset:offset + size]
+            # The Apple UI font slot activates cv11 when available, even if
+            # this file maps U+0061 to a double-storey glyph by default.
+            if b"GSUB" in tables:
+                gsub = tables[b"GSUB"]
+                features = struct.unpack_from(">H", gsub, 6)[0]
+                count = struct.unpack_from(">H", gsub, features)[0]
+                for i in range(count):
+                    tag, _ = struct.unpack_from(">4sH", gsub, features + 2 + i * 6)
+                    if tag == b"cv11":
+                        raise ValueError(f"{path}: cv11 changes the UI glyph for a. Use static web Inter without cv11.")
+            names = tables[b"name"]
+            _, count, start = struct.unpack_from(">HHH", names)
+            families = set()
+            for i in range(count):
+                platform, _, _, key, size, offset = struct.unpack_from(">6H", names, 6 + i * 12)
+                if platform in (0, 3) and key in (1, 16):
+                    families.add(names[start + offset:start + offset + size].decode("utf-16-be"))
+            if "Inter" not in families or struct.unpack_from(">H", tables[b"OS/2"], 4)[0] != weight:
+                raise ValueError(f"{path}: expected Inter weight {weight}")
+        except (KeyError, struct.error, UnicodeError) as err:
+            raise ValueError(f"{path}: invalid font tables") from err
+        hashes[path.name] = hashlib.sha256(data).hexdigest()
+        if hashes[path.name] != FONT_FILES[path.name][1]:
+            raise ValueError(f"{path}: unexpected Inter file")
+        path = Path(directory) / f"Geist-{weight}.ttf"
+        hashes[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        if hashes[path.name] != FONT_FILES[path.name][1]:
+            raise ValueError(f"{path}: unexpected Geist file")
+    return hashes
+
+
+def fonts_main(argv):
+    import hashlib
+    import tempfile
+    from pathlib import Path
+    from urllib.request import urlopen
+
+    ap = argparse.ArgumentParser(prog="parity_px.py fonts")
+    ap.add_argument("--download", action="store_true", help="fetch missing files into ARC_FONT_DIR")
+    args = ap.parse_args(argv)
+    if not os.environ.get("ARC_FONT_DIR"):
+        ap.error("set ARC_FONT_DIR to a dedicated font directory")
+    folder = Path(os.environ["ARC_FONT_DIR"])
+    try:
+        if args.download:
+            folder.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=folder) as temp:
+                for name, (url, digest) in FONT_FILES.items():
+                    target = folder / name
+                    if target.exists():
+                        if hashlib.sha256(target.read_bytes()).hexdigest() != digest:
+                            ap.error(f"{target}: unexpected file, use an empty directory")
+                        continue
+                    with urlopen(url, timeout=30) as response:
+                        data = response.read()
+                    if hashlib.sha256(data).hexdigest() != digest:
+                        ap.error(f"{name}: download checksum mismatch")
+                    staged = Path(temp) / name
+                    staged.write_bytes(data)
+                    staged.replace(target)
+        print(json.dumps(reference_faces(folder), indent=2))
+    except (ValueError, OSError) as exc:
+        ap.error(str(exc))
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "fonts":
+        return fonts_main(argv[1:])
     if argv and argv[0] == "frames":
         return frames_main(argv[1:])
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
