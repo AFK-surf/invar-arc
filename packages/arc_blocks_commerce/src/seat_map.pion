@@ -1,0 +1,1452 @@
+// SeatMap: event seat picker with a pure-Pion parametric curved concert hall rendered in a single canvas
+// (zero per-seat signal fan-out), rounded seats with non-touching front rows, row letters and section labels,
+// tier filter chips, pan/zoom controls (modifier+wheel only), touch zoom-first, hover & roving keyboard
+// camera-follow navigation, wheelchair & held glyphs, sanitized selection pricing, and real hold countdown.
+
+import "arc_actions"
+import "arc_data"
+import "arc_parts"
+import "arc_tokens"
+import "dmath"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// Performance metadata shown at the top of SeatMap.
+pub struct SeatEvent {
+  pub name : String
+  pub venue : String
+  pub date : String
+  pub art : String
+}
+
+/// Optional custom seating hall layout override.
+pub struct SeatVenue {
+  pub stage_label : String
+  pub seats : Array[Seat]
+}
+
+/// A priced seating tier.
+pub struct SeatTier {
+  pub id : String
+  pub name : String
+  pub price : Double
+  pub light_color : Int64
+  pub dark_color : Int64
+}
+
+/// One seat inside the parametric hall.
+#derive(Eq)
+pub struct Seat {
+  pub id : String
+  pub section : String
+  pub row : String
+  pub row_idx : Int
+  pub number : Int
+  pub x : Double
+  pub y : Double
+  pub angle : Double // radians facing stage
+  pub tier : String
+  pub status : String // "available" | "held" | "sold"
+  pub wheelchair : Bool
+}
+
+struct HallAnchor {
+  label : String
+  x : Double
+  y : Double
+}
+
+let hall_cx : Double = 380.0
+let hall_cy : Double = -170.0
+
+fn default_seat_event() -> SeatEvent {
+  SeatEvent::{
+    name: "Lena Ostrova plays the Nocturnes",
+    venue: "Harbour Hall, main auditorium",
+    date: "Sat 14 Nov, 7:30 pm",
+    art: "piano",
+  }
+}
+
+fn default_seat_tiers() -> Array[SeatTier] {
+  [
+    SeatTier::{ id: "premium", name: "Premium", price: 148.0, light_color: 0x6F42B5FFL, dark_color: 0x9F74E6FFL },
+    SeatTier::{ id: "stalls", name: "Stalls", price: 112.0, light_color: 0x226CE0FFL, dark_color: 0x5A98F8FFL },
+    SeatTier::{ id: "circle", name: "Circle", price: 86.0, light_color: 0x0D8B7BFFL, dark_color: 0x32B9A5FFL },
+    SeatTier::{ id: "side", name: "Side circle", price: 64.0, light_color: 0xD98212FFL, dark_color: 0xF0A235FFL },
+  ]
+}
+
+fn tier_by_id(tiers : Array[SeatTier], id : String) -> SeatTier {
+  for t in tiers {
+    if t.id == id {
+      return t
+    }
+  }
+  tiers[0]
+}
+
+fn tier_color(t : SeatTier, dark : Bool) -> Int64 {
+  if dark { t.dark_color } else { t.light_color }
+}
+
+/// Parametric curved concert hall generator (world space 0..760 x 0..490).
+/// Constant seat pitch and row step keep front rows A-C clearly separated with soft aisles.
+fn build_concert_hall() -> (Array[Seat], Array[HallAnchor], Array[HallAnchor]) {
+  let seats : Array[Seat] = []
+  let row_labels : Array[HallAnchor] = []
+  let sec_labels : Array[HallAnchor] = []
+
+  let status_for = fn(r_idx : Int, s_num : Int, is_circle : Bool) -> String {
+    let h = (r_idx * 37 + s_num * 17 + (if is_circle { 13 } else { 5 })) % 19
+    if h == 0 || h == 4 || h == 9 { "sold" } else if h == 7 { "held" } else { "available" }
+  }
+
+  let pitch = 16.0
+  let row_step = 19.0
+  let aisle_slots = 1.65
+
+  let stalls_specs : Array[(String, Int, Int)] = [
+    ("A", 4, 6),
+    ("B", 4, 7),
+    ("C", 5, 7),
+    ("D", 5, 8),
+    ("E", 5, 8),
+    ("F", 5, 9),
+    ("G", 5, 10),
+    ("H", 6, 10),
+    ("J", 6, 10),
+    ("K", 6, 11),
+    ("L", 6, 12),
+    ("M", 6, 12),
+  ]
+
+  for r in 0..<stalls_specs.length() {
+    let (rname, side_n, mid_n) = stalls_specs[r]
+    let rad = 245.0 + r.to_double() * row_step
+    let cols = side_n + mid_n + side_n
+    let half = (cols - 1).to_double() * 0.5
+    let dtheta = pitch / rad
+    for i in 0..<cols {
+      let mut off = i.to_double() - half
+      if i < side_n {
+        off = off - aisle_slots
+      } else if i >= side_n + mid_n {
+        off = off + aisle_slots
+      }
+      let theta = off * dtheta
+      let x = hall_cx + dmath::sin(theta) * rad
+      let y = hall_cy + dmath::cos(theta) * rad
+      let snum = i + 1
+      let sec = if i < side_n {
+        "Stalls left"
+      } else if i >= side_n + mid_n {
+        "Stalls right"
+      } else {
+        "Stalls centre"
+      }
+      let tier = if r <= 2 && sec == "Stalls centre" { "premium" } else { "stalls" }
+      let wc = r == stalls_specs.length() - 1 && (i == side_n - 1 || i == side_n || i == side_n + mid_n - 1 || i == side_n + mid_n)
+      let mut st = status_for(r, snum, false)
+      // Guarantee default selection (Stalls centre row G seats 6 & 7) and neighbours are open.
+      if rname == "G" && (snum == 6 || snum == 7 || snum == 8) {
+        st = "available"
+      }
+      if wc { st = "available" }
+      seats.push(Seat::{ id: "S-\{rname}-\{snum}", section: sec, row: rname, row_idx: r, number: snum, x, y, angle: -theta, tier, status: st, wheelchair: wc })
+    }
+    let left_t = (-half - aisle_slots - 1.35) * dtheta
+    let right_t = (half + aisle_slots + 1.35) * dtheta
+    row_labels.push(HallAnchor::{ label: rname, x: hall_cx + dmath::sin(left_t) * rad, y: hall_cy + dmath::cos(left_t) * rad })
+    row_labels.push(HallAnchor::{ label: rname, x: hall_cx + dmath::sin(right_t) * rad, y: hall_cy + dmath::cos(right_t) * rad })
+  }
+
+  let circle_specs : Array[(String, Int, Int)] = [
+    ("A", 8, 12),
+    ("B", 8, 12),
+    ("C", 8, 13),
+    ("D", 9, 13),
+    ("E", 9, 13),
+  ]
+
+  for r in 0..<circle_specs.length() {
+    let (rname, side_n, mid_n) = circle_specs[r]
+    let rad = 516.0 + r.to_double() * row_step
+    let cols = side_n + mid_n + side_n
+    let half = (cols - 1).to_double() * 0.5
+    let dtheta = pitch / rad
+    for i in 0..<cols {
+      let mut off = i.to_double() - half
+      if i < side_n {
+        off = off - aisle_slots
+      } else if i >= side_n + mid_n {
+        off = off + aisle_slots
+      }
+      let theta = off * dtheta
+      let x = hall_cx + dmath::sin(theta) * rad
+      let y = hall_cy + dmath::cos(theta) * rad
+      let snum = i + 1
+      let is_side = i < side_n || i >= side_n + mid_n
+      let sec = if i < side_n {
+        "Circle left"
+      } else if i >= side_n + mid_n {
+        "Circle right"
+      } else {
+        "Circle centre"
+      }
+      let tier = if is_side { "side" } else { "circle" }
+      let st = status_for(r + 20, snum, true)
+      seats.push(Seat::{ id: "C-\{rname}-\{snum}", section: sec, row: rname, row_idx: 20 + r, number: snum, x, y, angle: -theta, tier, status: st, wheelchair: false })
+    }
+    let left_t = (-half - aisle_slots - 1.35) * dtheta
+    let right_t = (half + aisle_slots + 1.35) * dtheta
+    row_labels.push(HallAnchor::{ label: rname, x: hall_cx + dmath::sin(left_t) * rad, y: hall_cy + dmath::cos(left_t) * rad })
+    row_labels.push(HallAnchor::{ label: rname, x: hall_cx + dmath::sin(right_t) * rad, y: hall_cy + dmath::cos(right_t) * rad })
+  }
+
+  // Section labels placed neatly in the Stalls/Circle aisle gap and beneath Circle.
+  let gap_r = 486.0
+  sec_labels.push(HallAnchor::{ label: "Stalls left", x: hall_cx + dmath::sin(-0.37) * gap_r, y: hall_cy + dmath::cos(-0.37) * gap_r })
+  sec_labels.push(HallAnchor::{ label: "Stalls centre", x: hall_cx, y: hall_cy + gap_r })
+  sec_labels.push(HallAnchor::{ label: "Stalls right", x: hall_cx + dmath::sin(0.37) * gap_r, y: hall_cy + dmath::cos(0.37) * gap_r })
+
+  let bot_r = 622.0
+  sec_labels.push(HallAnchor::{ label: "Circle left", x: hall_cx + dmath::sin(-0.34) * bot_r, y: hall_cy + dmath::cos(-0.34) * bot_r })
+  sec_labels.push(HallAnchor::{ label: "Circle centre", x: hall_cx, y: hall_cy + bot_r })
+  sec_labels.push(HallAnchor::{ label: "Circle right", x: hall_cx + dmath::sin(0.34) * bot_r, y: hall_cy + dmath::cos(0.34) * bot_r })
+
+  (seats, row_labels, sec_labels)
+}
+
+fn find_seat(seats : Array[Seat], id : String) -> Option[Seat] {
+  for s in seats {
+    if s.id == id {
+      return Some(s)
+    }
+  }
+  None
+}
+
+fn contains_str(arr : Array[String], s : String) -> Bool {
+  for x in arr {
+    if x == s { return true }
+  }
+  false
+}
+
+/// Remove unknown IDs, duplicates, sold/held seats, and anything past `max_seats`.
+pub fn sanitize_selection(seats : Array[Seat], raw_ids : Array[String], max_seats : Int) -> Array[String] {
+  let limit = if max_seats < 0 { 0 } else { max_seats }
+  let out : Array[String] = []
+  for id in raw_ids {
+    if out.length() >= limit {
+      break
+    }
+    if contains_str(out, id) {
+      continue
+    }
+    match find_seat(seats, id) {
+      Some(s) => {
+        if s.status == "available" {
+          out.push(id)
+        }
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+fn toggle_str(arr : Array[String], s : String) -> Array[String] {
+  if contains_str(arr, s) {
+    let out : Array[String] = []
+    for x in arr {
+      if x != s { out.push(x) }
+    }
+    out
+  } else {
+    let out = arr.copy()
+    out.push(s)
+    out
+  }
+}
+
+fn count_available_in_tier(seats : Array[Seat], tid : String) -> Int {
+  let mut n = 0
+  for s in seats {
+    if s.tier == tid && s.status == "available" {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn format_mmss(total_secs : Int) -> String {
+  let s = if total_secs < 0 { 0 } else { total_secs }
+  let m = s / 60
+  let r = s % 60
+  "\{m}:" + two_digits(r.to_int64())
+}
+
+/// Build a closed rotated rounded-square outline around `(cx, cy)` with half-size `h` and corner radius `cr`.
+fn rotated_rounded_seat(cx : Double, cy : Double, h : Double, cr : Double, angle : Double) -> (Array[Double], Bool) {
+  let r = arc_parts::clampd(cr, 0.0, h * 0.48)
+  let ca = dmath::cos(angle)
+  let sa = dmath::sin(angle)
+  let pts : Array[Double] = []
+  let push_pt = fn(lx : Double, ly : Double) -> Unit {
+    pts.push(cx + lx * ca - ly * sa)
+    pts.push(cy + lx * sa + ly * ca)
+  }
+  if r < 0.25 {
+    push_pt(-h, -h)
+    push_pt(h, -h)
+    push_pt(h, h)
+    push_pt(-h, h)
+    return (pts, true)
+  }
+  let half_pi = 1.5707963267948966
+  let corners : Array[(Double, Double, Double)] = [
+    (h - r, -h + r, -half_pi),
+    (h - r, h - r, 0.0),
+    (-h + r, h - r, half_pi),
+    (-h + r, -h + r, 2.0 * half_pi),
+  ]
+  for corner in corners {
+    let (ox, oy, a0) = corner
+    for step in 0..<3 {
+      let a = a0 + step.to_double() * (half_pi * 0.5)
+      push_pt(ox + dmath::cos(a) * r, oy + dmath::sin(a) * r)
+    }
+  }
+  (pts, true)
+}
+
+/// Build a checkmark outline centered at `(cx, cy)` scaled by `k`.
+fn check_outline(cx : Double, cy : Double, k : Double) -> (Array[Double], Bool) {
+  ([cx - 3.0 * k, cy + 0.1 * k, cx - 0.7 * k, cy + 2.4 * k, cx + 3.2 * k, cy - 2.3 * k], false)
+}
+
+/// Minimal crisp wheelchair strokes inside a seat centered at `(cx, cy)` scaled by `k`.
+fn wheelchair_outlines(cx : Double, cy : Double, k : Double) -> Array[(Array[Double], Bool)] {
+  // Wheel arc (open 3/4 circle on lower-left)
+  let wheel : Array[Double] = []
+  let wx = cx - 0.7 * k
+  let wy = cy + 1.1 * k
+  let wr = 2.0 * k
+  for i in 0..<7 {
+    let a = 0.65 + i.to_double() * 0.68
+    wheel.push(wx + dmath::cos(a) * wr)
+    wheel.push(wy + dmath::sin(a) * wr)
+  }
+  // Torso/seat/leg stroke
+  let body = [
+    cx - 0.2 * k, cy - 1.7 * k,
+    cx - 0.2 * k, cy + 0.5 * k,
+    cx + 1.8 * k, cy + 0.5 * k,
+    cx + 2.5 * k, cy + 2.6 * k,
+  ]
+  // Tiny head marker
+  let head = [
+    cx - 0.5 * k, cy - 2.7 * k,
+    cx + 0.2 * k, cy - 2.7 * k,
+  ]
+  [(wheel, false), (body, false), (head, false)]
+}
+
+/// Build a curved stage arc strip above the stalls.
+fn stage_shape(fill : Int64) -> paint::Shape {
+  let pts : Array[Double] = []
+  let r_out = 208.0
+  let r_in = 168.0
+  for i in 0..<17 {
+    let t = -0.44 + i.to_double() / 16.0 * 0.88
+    pts.push(hall_cx + dmath::sin(t) * r_out)
+    pts.push(hall_cy + dmath::cos(t) * r_out)
+  }
+  for i in 0..<17 {
+    let t = 0.44 - i.to_double() / 16.0 * 0.88
+    pts.push(hall_cx + dmath::sin(t) * r_in)
+    pts.push(hall_cy + dmath::cos(t) * r_in)
+  }
+  paint::shape_of([(pts, true)], fill=fill)
+}
+
+/// SeatMap builder.
+pub fn seat_map_node(
+  parent : view::View,
+  event~ : SeatEvent = default_seat_event(),
+  venue? : SeatVenue,
+  tiers~ : Array[SeatTier] = default_seat_tiers(),
+  max_seats~ : Int = 6,
+  service_fee~ : Double = 4.5,
+  currency~ : String = "$",
+  hold_minutes~ : Int = 10,
+  hold_seconds~ : Int = -1,
+  default_selected~ : Array[String] = ["S-G-6", "S-G-7"],
+  title~ : String = "Your seats",
+  on_selection_change~ : (Array[Seat]) -> Unit = fn(_s : Array[Seat]) -> Unit { () },
+  on_hold? : (Array[Seat], () -> Unit, (String) -> Unit) -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  let generated = build_concert_hall()
+  let empty_anchors : Array[HallAnchor] = []
+  let (seats, row_labels, sec_labels, stage_lbl_text) = match venue {
+    Some(v) => (v.seats, empty_anchors, empty_anchors, v.stage_label)
+    None => (generated.0, generated.1, generated.2, "Stage")
+  }
+  let init_sel = sanitize_selection(seats, default_selected, max_seats)
+  let initial_focus = if init_sel.length() > 0 {
+    init_sel[init_sel.length() - 1]
+  } else if seats.length() > 0 {
+    seats[0].id
+  } else {
+    ""
+  }
+  let hold_duration = if hold_seconds > 0 { hold_seconds } else { arc_parts::imax(1, hold_minutes) * 60 }
+
+  let selected_ids = signals::signal(init_sel)
+  let sel_k : signals::Keyed[String] = signals::keyed()
+  let tier_filter = signals::signal("")
+  let hovered_id = signals::signal("")
+  let focused_id = signals::signal(initial_focus)
+  let zoom = signals::signal(1.0)
+  let pan_x = signals::signal(0.0)
+  let pan_y = signals::signal(0.0)
+  let notice = signals::signal("")
+  let hold_phase = signals::signal("idle") // "idle" | "holding" | "held" | "error"
+  let hold_secs_left = signals::signal(hold_duration)
+  let hold_error = signals::signal("")
+
+  let dragging_now = signals::signal(false)
+  let drag_origin = ui::ref_new((0.0, 0.0, 0.0, 0.0)) // wx, wy, pan_x, pan_y
+  let dragged_dist = ui::ref_new(0.0)
+  let hold_cancel : signals::Ref[Option[() -> Unit]] = ui::ref_new(None)
+  let hold_gen = ui::ref_new(0)
+  let alive = ui::ref_new(true)
+  let vp_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+
+  let same_str_list = fn(a : Array[String], b : Array[String]) -> Bool {
+    if a.length() != b.length() {
+      return false
+    }
+    for i in 0..<a.length() {
+      if a[i] != b[i] {
+        return false
+      }
+    }
+    true
+  }
+
+  let base_scale = fn(vw : Double, vh : Double) -> Double {
+    arc_parts::dmax(0.1, arc_parts::dmin(vw / 760.0, vh / 490.0) * 0.94)
+  }
+
+  let touch_target_zoom = fn(vw : Double, vh : Double) -> Double {
+    arc_parts::clampd(44.0 / (16.0 * base_scale(vw, vh)), 2.2, 8.0)
+  }
+
+  let max_zoom_for = fn(vw : Double, vh : Double) -> Double {
+    arc_parts::dmax(3.2, touch_target_zoom(vw, vh) * 1.25)
+  }
+
+  let pan_limits = fn(vw : Double, vh : Double, z : Double) -> (Double, Double) {
+    let sc = base_scale(vw, vh) * z
+    (arc_parts::dmax(320.0, 380.0 * sc), arc_parts::dmax(260.0, 245.0 * sc))
+  }
+
+  let vp_dims = fn() -> (Double, Double) {
+    match vp_ref.v {
+      Some(vp) => match vp.laid_size_told() {
+        Some((w, h)) => if w > 10.0 && h > 10.0 { (w, h) } else { (760.0, 470.0) }
+        None => (760.0, 470.0)
+      }
+      None => (760.0, 470.0)
+    }
+  }
+
+  let cancel_hold_timer = fn() -> Unit {
+    match hold_cancel.v {
+      Some(c) => {
+        c()
+        hold_cancel.v = None
+      }
+      None => ()
+    }
+  }
+
+  let selected_seats = fn() -> Array[Seat] {
+    let valid = sanitize_selection(seats, selected_ids.get(), max_seats)
+    let out : Array[Seat] = []
+    for id in valid {
+      match find_seat(seats, id) {
+        Some(s) => out.push(s)
+        None => ()
+      }
+    }
+    out
+  }
+
+  let tickets_total = fn() -> Double {
+    let mut sum = 0.0
+    for s in selected_seats() {
+      sum = sum + tier_by_id(tiers, s.tier).price
+    }
+    sum
+  }
+  let fee_total = fn() -> Double { selected_seats().length().to_double() * service_fee }
+  let grand_total = fn() -> Double { tickets_total() + fee_total() }
+
+  let release_hold = fn(reason : String) -> Unit {
+    hold_gen.v = hold_gen.v + 1
+    cancel_hold_timer()
+    hold_phase.set("idle")
+    hold_secs_left.set(hold_duration)
+    hold_error.set("")
+    if reason != "" {
+      notice.set(reason)
+    }
+  }
+
+  let toggle_seat = fn(s : Seat) -> Unit {
+    if hold_phase.untracked() == "holding" {
+      notice.set("Wait for the current hold request to finish.")
+      return
+    }
+    if s.status == "sold" {
+      notice.set("Row \{s.row}, seat \{s.number} is already sold.")
+      return
+    }
+    if s.status == "held" {
+      notice.set("Row \{s.row}, seat \{s.number} is held by another buyer.")
+      return
+    }
+    let cur = sanitize_selection(seats, selected_ids.untracked(), max_seats)
+    if !contains_str(cur, s.id) && cur.length() >= max_seats {
+      notice.set("Maximum \{max_seats} seats per order.")
+      return
+    }
+    let next = sanitize_selection(seats, toggle_str(cur, s.id), max_seats)
+    selected_ids.set(next)
+    release_hold("")
+    notice.set("")
+    let arr : Array[Seat] = []
+    for id in next {
+      match find_seat(seats, id) {
+        Some(x) => arr.push(x)
+        None => ()
+      }
+    }
+    on_selection_change(arr)
+  }
+
+  let reset_camera = fn() -> Unit {
+    zoom.set(1.0)
+    pan_x.set(0.0)
+    pan_y.set(0.0)
+  }
+
+  let adjust_zoom = fn(factor : Double) -> Unit {
+    let (vw, vh) = vp_dims()
+    let next = arc_parts::clampd(zoom.untracked() * factor, 0.85, max_zoom_for(vw, vh))
+    let (mx, my) = pan_limits(vw, vh, next)
+    zoom.set(next)
+    pan_x.set(arc_parts::clampd(pan_x.untracked(), -mx, mx))
+    pan_y.set(arc_parts::clampd(pan_y.untracked(), -my, my))
+  }
+
+  // Transform a point from hall coords (0..760 x 0..490) into viewport coords `(vw, vh)`.
+  let seat_to_view = fn(sx : Double, sy : Double, vw : Double, vh : Double, z : Double, px : Double, py : Double) -> (Double, Double) {
+    let sc = base_scale(vw, vh) * z
+    let mx = vw * 0.5 + (sx - 380.0) * sc + px
+    let my = vh * 0.5 + (sy - 245.0) * sc + py
+    (mx, my)
+  }
+
+  let ensure_visible = fn(s : Seat) -> Unit {
+    match vp_ref.v {
+      Some(vp) => {
+        let (vw, vh) = match vp.laid_size_told() {
+          Some(sz) => sz
+          None => (760.0, 470.0)
+        }
+        if vw <= 10.0 || vh <= 10.0 {
+          return
+        }
+        let z = zoom.untracked()
+        let mut px = pan_x.untracked()
+        let mut py = pan_y.untracked()
+        let pt = seat_to_view(s.x, s.y, vw, vh, z, px, py)
+        let pad = 48.0
+        if pt.0 < pad { px = px + (pad - pt.0) }
+        if pt.0 > vw - pad { px = px - (pt.0 - (vw - pad)) }
+        if pt.1 < pad { py = py + (pad - pt.1) }
+        if pt.1 > vh - pad { py = py - (pt.1 - (vh - pad)) }
+        let (mx, my) = pan_limits(vw, vh, z)
+        pan_x.set(arc_parts::clampd(px, -mx, mx))
+        pan_y.set(arc_parts::clampd(py, -my, my))
+      }
+      None => ()
+    }
+  }
+
+  let hit_seat = fn(lx : Double, ly : Double, vw : Double, vh : Double) -> Option[Seat] {
+    let z = zoom.untracked()
+    let px = pan_x.untracked()
+    let py = pan_y.untracked()
+    let base = arc_parts::dmin(vw / 760.0, vh / 490.0) * 0.94
+    let sc = base * z
+    let mut best : Option[Seat] = None
+    let mut best_d2 = (9.0 * sc) * (9.0 * sc)
+    if best_d2 < 81.0 { best_d2 = 81.0 }
+    for s in seats {
+      let pt = seat_to_view(s.x, s.y, vw, vh, z, px, py)
+      let dx = lx - pt.0
+      let dy = ly - pt.1
+      let d2 = dx * dx + dy * dy
+      if d2 <= best_d2 {
+        best_d2 = d2
+        best = Some(s)
+      }
+    }
+    best
+  }
+
+  let move_focus = fn(dr : Int, dc : Int) -> Unit {
+    if seats.length() == 0 {
+      return
+    }
+    let cur_id = focused_id.untracked()
+    let cur = match find_seat(seats, cur_id) {
+      Some(s) => s
+      None => seats[0]
+    }
+    let row_seats : Array[Seat] = []
+    for s in seats {
+      if s.row_idx == cur.row_idx { row_seats.push(s) }
+    }
+    if dc != 0 && row_seats.length() > 0 {
+      let mut idx = 0
+      for i in 0..<row_seats.length() {
+        if row_seats[i].id == cur.id { idx = i }
+      }
+      let next_i = if dc == -999 { 0 } else if dc == 999 { row_seats.length() - 1 } else { arc_parts::imax(0, imin(row_seats.length() - 1, idx + dc)) }
+      let next_s = row_seats[next_i]
+      focused_id.set(next_s.id)
+      ensure_visible(next_s)
+      return
+    }
+    if dr != 0 {
+      let target_y = cur.y + dr.to_double() * 20.0
+      let mut best = cur
+      let mut best_score = 1.0e9
+      for s in seats {
+        if (dr > 0 && s.y > cur.y + 8.0) || (dr < 0 && s.y < cur.y - 8.0) {
+          let score = (s.y - target_y).abs() * 2.5 + (s.x - cur.x).abs()
+          if score < best_score {
+            best_score = score
+            best = s
+          }
+        }
+      }
+      focused_id.set(best.id)
+      ensure_visible(best)
+    }
+  }
+
+  let describe_seat = fn(s : Seat, sel : Array[String]) -> String {
+    let t = tier_by_id(tiers, s.tier)
+    let st = if contains_str(sel, s.id) {
+      "selected"
+    } else if s.status == "sold" {
+      "sold"
+    } else if s.status == "held" {
+      "on hold"
+    } else {
+      "available"
+    }
+    let acc = if s.wheelchair { ", wheelchair space" } else { "" }
+    "Row " + s.row + ", seat \{s.number}, " + s.section + ", " + t.name + " " + fmt_money(t.price, symbol=currency, show_cents=false) + ", " + st + acc
+  }
+
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let cam_spec = fn(m : arc_tokens::ArcMotion) -> motion::Spec {
+      if m.reduced { m.gentle } else { m.smooth }
+    }
+    let zoom_spr = arc_parts::springs(root, fn() -> Double { zoom.get() }, cam_spec)
+    let pan_x_spr = arc_parts::springs(root, fn() -> Double { pan_x.get() }, cam_spec)
+    let pan_y_spr = arc_parts::springs(root, fn() -> Double { pan_y.get() }, cam_spec)
+    let disp_zoom = fn() -> Double { if dragging_now.get() { zoom.get() } else { zoom_spr() } }
+    let disp_px = fn() -> Double { if dragging_now.get() { pan_x.get() } else { pan_x_spr() } }
+    let disp_py = fn() -> Double { if dragging_now.get() { pan_y.get() } else { pan_y_spr() } }
+    root.reacts(
+      fn() -> Array[String] { selected_ids.get() },
+      fn(ks : Array[String]) -> Unit {
+        sel_k.set(sanitize_selection(seats, ks, max_seats))
+      },
+      at_start=true,
+    )
+    let narrow_stack = fn() -> Bool { is_narrow(root, 860.0) }
+    let narrow_compact = fn() -> Bool { is_narrow(root, 560.0) }
+
+    let _ = root.owns(fn() -> Unit {
+      alive.v = false
+      hold_gen.v = hold_gen.v + 1
+      cancel_hold_timer()
+    })
+
+    let hold_tick_ref : signals::Ref[(Int) -> Unit] = ui::ref_new(fn(_left : Int) -> Unit { () })
+    let tick_hold = fn(left : Int) -> Unit {
+      cancel_hold_timer()
+      if !alive.v {
+        return
+      }
+      let cancel = after(root, 1000.0, fn() -> Unit {
+        if !alive.v || hold_phase.untracked() != "held" {
+          return
+        }
+        let next_left = left - 1
+        if next_left <= 0 {
+          release_hold("Your hold expired. Select seats again to hold.")
+        } else {
+          hold_secs_left.set(next_left)
+          (hold_tick_ref.v)(next_left)
+        }
+      })
+      hold_cancel.v = Some(cancel)
+    }
+    hold_tick_ref.v = tick_hold
+
+    let start_hold = fn() -> Unit {
+      let ph = hold_phase.untracked()
+      if ph == "holding" {
+        return
+      }
+      if ph == "held" {
+        release_hold("Hold released.")
+        return
+      }
+      let valid = sanitize_selection(seats, selected_ids.untracked(), max_seats)
+      if valid.length() == 0 {
+        return
+      }
+      let arr : Array[Seat] = []
+      for id in valid {
+        match find_seat(seats, id) {
+          Some(x) => arr.push(x)
+          None => ()
+        }
+      }
+      let req_ids = valid.copy()
+      let req_gen = hold_gen.v + 1
+      hold_gen.v = req_gen
+      hold_error.set("")
+      notice.set("")
+      let on_ok = fn() -> Unit {
+        let cur = sanitize_selection(seats, selected_ids.untracked(), max_seats)
+        if !alive.v || hold_gen.v != req_gen || hold_phase.untracked() != "holding" || !same_str_list(cur, req_ids) {
+          return
+        }
+        hold_secs_left.set(hold_duration)
+        hold_phase.set("held")
+        tick_hold(hold_duration)
+      }
+      let on_err = fn(msg : String) -> Unit {
+        let cur = sanitize_selection(seats, selected_ids.untracked(), max_seats)
+        if !alive.v || hold_gen.v != req_gen || hold_phase.untracked() != "holding" || !same_str_list(cur, req_ids) {
+          return
+        }
+        hold_error.set(if msg != "" { msg } else { "Could not hold selected seats. Please try again." })
+        hold_phase.set("error")
+      }
+      hold_phase.set("holding")
+      match on_hold {
+        Some(cb) => cb(arr, on_ok, on_err)
+        None => on_ok()
+      }
+    }
+
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .padding(view::Live::By(fn() -> (Double, Double, Double, Double) {
+      if narrow_compact() { (14.0, 16.0, 14.0, 16.0) } else { (24.0, 22.0, 24.0, 22.0) }
+    }))
+    .gap(view::Live::Is(16.0))
+    .radius(view::Live::Is(20.0))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(root).palette.surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(root).palette.border_subtle) }))
+    .says(view::Live::Is(Some(view::said(view::Role::Region, label="Seat map"))))
+
+    // Event header
+    let _ = root.box(fn(hdr : view::View) -> Unit {
+      let _ = hdr.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(14.0)).fills_across(view::Live::Is(true))
+      let _ = product_art(hdr, event.art, 48.0, 48.0, 10.0)
+      let _ = hdr.box(fn(ev : view::View) -> Unit {
+        let _ = ev.gap(view::Live::Is(2.0)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        let _ = stxt(ev, event.name, 18.0, fg_of(ev), weight=600, tracking=-0.02, wrap=true)
+        let _ = stxt(ev, event.date + mid_dot + event.venue, 13.0, muted_of(ev), wrap=true)
+      })
+    })
+
+    // Tier filter cards (2x2 bordered grid on narrow/reference width, 1x4 cards on wide)
+    let _ = root.box(fn(filter_wrap : view::View) -> Unit {
+      let _ = filter_wrap.gap(view::Live::Is(10.0)).fills_across(view::Live::Is(true))
+      let render_chip = fn(host : view::View, t : SeatTier) -> Unit {
+        let tid = t.id
+        let left_n = count_available_in_tier(seats, tid)
+        let active = fn() -> Bool { tier_filter.get() == tid }
+        let _ = host.box(fn(chip : view::View) -> Unit {
+          let _ = chip
+          .grow(view::Live::Is(1.0))
+          .shrink(view::Live::Is(1.0))
+          .basis(view::Live::Is(Some(0.0)))
+          .min_width(view::Live::Is(Some(0.0)))
+          .gap(view::Live::Is(4.0))
+          .padding(view::Live::Is((14.0, 10.0, 14.0, 10.0)))
+          .radius(view::Live::Is(12.0))
+          .focusable(view::Live::Is(true))
+          .presses(view::Live::Is(true))
+          .cursor(view::Live::Is(Some(view::Cursor::Hand)))
+          .ground(view::Live::By(fn() -> Int64 {
+            let p = arc_tokens::tokens(chip).palette
+            if active() { p.accent_subtle } else { p.surface }
+          }))
+          .edge(view::Live::By(fn() -> (Double, Int64) {
+            let p = arc_tokens::tokens(chip).palette
+            if active() { (1.5, p.accent) } else { (1.0, p.border) }
+          }))
+          .says(view::Live::By(fn() -> Option[view::Said] {
+            Some(view::said(view::Role::Button, label=t.name + " " + fmt_money(t.price, symbol=currency, show_cents=false) + ", \{left_n} left", pressed=active()))
+          }))
+          .on_press(fn() -> Unit {
+            if tier_filter.untracked() == tid {
+              tier_filter.set("")
+              reset_camera()
+            } else {
+              tier_filter.set(tid)
+              zoom.set(if tid == "premium" { 1.38 } else { 1.14 })
+              pan_y.set(if tid == "premium" { 96.0 } else if tid == "circle" || tid == "side" { -88.0 } else { 16.0 })
+            }
+          })
+          arc_parts::focus_outline(chip, fn() -> Bool { chip.focus_shown() }, fn() -> Double { 12.0 })
+          let _ = chip.box(fn(top_r : view::View) -> Unit {
+            let _ = top_r.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).fills_across(view::Live::Is(true))
+            let _ = top_r.box(fn(dot : view::View) -> Unit {
+              let _ = dot.size(10.0, 10.0).shrink(view::Live::Is(0.0)).radius(view::Live::Is(3.0)).ground(view::Live::By(fn() -> Int64 { tier_color(t, arc_tokens::tokens(dot).dark()) }))
+            })
+            let _ = stxt(top_r, t.name, 13.0, fg_of(top_r), weight=600)
+            spacer(top_r)
+            let _ = stxt(top_r, fmt_money(t.price, symbol=currency, show_cents=false), 13.0, fg_of(top_r), weight=500, tabular=true)
+          })
+          let _ = chip.box(fn(sub_r : view::View) -> Unit {
+            let _ = sub_r.padding(view::Live::Is((18.0, 0.0, 0.0, 0.0)))
+            let _ = stxt(sub_r, "\{left_n} left", 12.0, muted_of(sub_r), tabular=true)
+          })
+        })
+      }
+      filter_wrap.pick(narrow_stack, fn(fw : view::View, is_grid : Bool) -> Unit {
+        let _ = fw.fills_across(view::Live::Is(true)).gap(view::Live::Is(10.0))
+        if is_grid && tiers.length() >= 4 {
+          let _ = fw.box(fn(r1 : view::View) -> Unit {
+            let _ = r1.row(view::Live::Is(true)).gap(view::Live::Is(10.0)).fills_across(view::Live::Is(true))
+            render_chip(r1, tiers[0])
+            render_chip(r1, tiers[1])
+          })
+          let _ = fw.box(fn(r2 : view::View) -> Unit {
+            let _ = r2.row(view::Live::Is(true)).gap(view::Live::Is(10.0)).fills_across(view::Live::Is(true))
+            render_chip(r2, tiers[2])
+            render_chip(r2, tiers[3])
+          })
+        } else {
+          let _ = fw.row(view::Live::Is(true)).gap(view::Live::Is(10.0)).fills_across(view::Live::Is(true))
+          for t in tiers {
+            render_chip(fw, t)
+          }
+        }
+      })
+    })
+
+    // Main split: Hall map canvas | Summary panel (vertical stack below 860pt)
+    let _ = root.box(fn(body : view::View) -> Unit {
+      let _ = body.row(view::Live::By(fn() -> Bool { !narrow_stack() })).gap(view::Live::Is(20.0)).fills_across(view::Live::Is(true)).lines_up(view::Live::By(fn() -> Option[view::Along] {
+        if narrow_stack() { None } else { Some(view::Along::Start) }
+      }))
+
+      // Left: hall map + legend
+      let _ = body.box(fn(left : view::View) -> Unit {
+        let _ = left
+        .grow(view::Live::By(fn() -> Double { if narrow_stack() { 0.0 } else { 1.0 } }))
+        .shrink(view::Live::Is(1.0))
+        .fills_across(view::Live::Is(true))
+        .min_width(view::Live::Is(Some(0.0)))
+        .gap(view::Live::Is(12.0))
+
+        let _ = left.box(fn(viewport : view::View) -> Unit {
+          vp_ref.v = Some(viewport)
+          let _ = viewport
+          .fills_across(view::Live::Is(true))
+          .height(view::Live::By(fn() -> Option[Double] {
+            if narrow_compact() { Some(340.0) } else { Some(470.0) }
+          }))
+          .radius(view::Live::Is(16.0))
+          .clips(view::Live::Is(true))
+          .focusable(view::Live::Is(true))
+          .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(viewport).palette.surface_muted }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(viewport).palette.border) }))
+          .says(view::Live::By(fn() -> Option[view::Said] {
+            let sel = selected_ids.get()
+            let lbl = match find_seat(seats, focused_id.get()) {
+              Some(s) => "Concert hall seat map, " + describe_seat(s, sel)
+              None => "Concert hall seat map"
+            }
+            Some(view::said(view::Role::Group, label=lbl))
+          }))
+          .on_pointer_moved(fn() -> Unit {
+            match viewport.pointer_here() {
+              Some((lx, ly)) => {
+                let (_, _, vw, vh) = viewport.laid_window_now()
+                if vw > 0.0 && vh > 0.0 {
+                  match hit_seat(lx, ly, vw, vh) {
+                    Some(s) => {
+                      if hovered_id.untracked() != s.id { hovered_id.set(s.id) }
+                    }
+                    None => {
+                      if hovered_id.untracked() != "" { hovered_id.set("") }
+                    }
+                  }
+                }
+              }
+              None => {
+                if hovered_id.untracked() != "" { hovered_id.set("") }
+              }
+            }
+          })
+          .on_key(fn(k : view::Key) -> Bool {
+            if !arc_parts::focus_in(viewport) {
+              return false
+            }
+            let is_eq = k.code == 1000 + 61
+            let is_plus = k.code == 1000 + 43
+            let is_minus = k.code == 1000 + 45
+            let is_zero = k.code == 1000 + 48
+            // On US keyboards, `+` arrives as Shift+`=`.
+            if k.mods == ui::mod_shift_key {
+              if is_eq || is_plus { adjust_zoom(1.2); return true }
+              return false
+            }
+            if k.mods != 0 {
+              return false
+            }
+            if k.code == ui::key_code_left { move_focus(0, -1); return true }
+            if k.code == ui::key_code_right { move_focus(0, 1); return true }
+            if k.code == ui::key_code_up { move_focus(-1, 0); return true }
+            if k.code == ui::key_code_down { move_focus(1, 0); return true }
+            if k.code == ui::key_code_home { move_focus(0, -999); return true }
+            if k.code == ui::key_code_end { move_focus(0, 999); return true }
+            if k.code == ui::key_code_enter || k.code == ui::key_space {
+              match find_seat(seats, focused_id.untracked()) {
+                Some(s) => toggle_seat(s)
+                None => ()
+              }
+              return true
+            }
+            if is_eq || is_plus { adjust_zoom(1.2); return true }
+            if is_minus { adjust_zoom(1.0 / 1.2); return true }
+            if is_zero { reset_camera(); return true }
+            false
+          })
+          .on_wheel(fn(w : view::Wheel) -> Unit {
+            // Plain scroll must not unexpectedly zoom the map; require Ctrl or Cmd.
+            if (w.mods & (ui::mod_ctrl | ui::mod_cmd)) == 0 {
+              return
+            }
+            if w.dy < 0.0 { adjust_zoom(1.12) } else if w.dy > 0.0 { adjust_zoom(1.0 / 1.12) }
+          })
+          .on_drag(fn(d : view::Drag) -> Unit {
+            match d.kind {
+              view::DragIs::Down => {
+                dragging_now.set(true)
+                drag_origin.v = (d.wx, d.wy, pan_x.untracked(), pan_y.untracked())
+                dragged_dist.v = 0.0
+              }
+              view::DragIs::Moved => {
+                let dx = d.wx - drag_origin.v.0
+                let dy = d.wy - drag_origin.v.1
+                let dist = (dx * dx + dy * dy).sqrt()
+                if dist > dragged_dist.v { dragged_dist.v = dist }
+                if dist > 4.0 {
+                  let (vw, vh) = vp_dims()
+                  let (mx, my) = pan_limits(vw, vh, zoom.untracked())
+                  pan_x.set(arc_parts::clampd(drag_origin.v.2 + dx, -mx, mx))
+                  pan_y.set(arc_parts::clampd(drag_origin.v.3 + dy, -my, my))
+                }
+              }
+              view::DragIs::Up => {
+                dragging_now.set(false)
+                if dragged_dist.v <= 5.0 {
+                  let (vx, vy, vw, vh) = viewport.laid_window_now()
+                  if vw > 0.0 && vh > 0.0 {
+                    let lx = d.wx - vx
+                    let ly = d.wy - vy
+                    // Touch at low zoom zooms to >=44pt seat pitch around the tap point first.
+                    let z_target = touch_target_zoom(vw, vh)
+                    let seat_pitch = 16.0 * base_scale(vw, vh) * zoom.untracked()
+                    if ui::pointing() == ui::Pointing::Finger && seat_pitch < 44.0 && zoom.untracked() < z_target - 0.000001 {
+                      let z0 = zoom.untracked()
+                      let ratio = z_target / z0
+                      let dx = lx - vw * 0.5 - pan_x.untracked()
+                      let dy = ly - vh * 0.5 - pan_y.untracked()
+                      let (mx, my) = pan_limits(vw, vh, z_target)
+                      zoom.set(z_target)
+                      pan_x.set(arc_parts::clampd(pan_x.untracked() - dx * (ratio - 1.0), -mx, mx))
+                      pan_y.set(arc_parts::clampd(pan_y.untracked() - dy * (ratio - 1.0), -my, my))
+                      return
+                    }
+                    match hit_seat(lx, ly, vw, vh) {
+                      Some(s) => {
+                        focused_id.set(s.id)
+                        toggle_seat(s)
+                      }
+                      None => ()
+                    }
+                  }
+                }
+              }
+              view::DragIs::Off => dragging_now.set(false)
+            }
+          })
+          arc_parts::focus_outline(viewport, fn() -> Bool { viewport.focus_shown() }, fn() -> Double { 16.0 })
+          viewport.reacts(
+            fn() -> Bool { viewport.pointed_in() },
+            fn(inside : Bool) -> Unit {
+              if !inside && hovered_id.untracked() != "" {
+                hovered_id.set("")
+              }
+            },
+          )
+
+          // Single vector canvas drawing stage + all seats with zero per-seat signal fan-out.
+          let _ = viewport.box(fn(canvas : view::View) -> Unit {
+            let _ = canvas
+            .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+            .points(view::Live::Is(false))
+            .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+              let t = arc_tokens::tokens(canvas)
+              let p = t.palette
+              let dark = t.dark()
+              let (vw, vh) = match viewport.laid_size_told() {
+                Some(sz) => sz
+                None => (760.0, 470.0)
+              }
+              let z = disp_zoom()
+              let px = disp_px()
+              let py = disp_py()
+              let sel = selected_ids.get()
+              let filt = tier_filter.get()
+              let foc = focused_id.get()
+              let hov = hovered_id.get()
+              let base = arc_parts::dmin(vw / 760.0, vh / 490.0) * 0.94
+              let sc = base * z
+              let shapes : Array[paint::Shape] = []
+
+              // Curved stage band
+              let st_raw = stage_shape(p.surface)
+              let st_outlines : Array[(Array[Double], Bool)] = []
+              for run in st_raw.outlines {
+                let tr : Array[Double] = []
+                let mut i = 0
+                while i + 1 < run.0.length() {
+                  let pt = seat_to_view(run.0[i], run.0[i + 1], vw, vh, z, px, py)
+                  tr.push(pt.0)
+                  tr.push(pt.1)
+                  i = i + 2
+                }
+                st_outlines.push((tr, run.1))
+              }
+              shapes.push(paint::shape_of(st_outlines, fill=p.surface, stroke=p.border, width=1.2))
+
+              // Non-touching rounded seat size constrained by both row step (19) and arc pitch (16).
+              let base_hs = arc_parts::dmin(19.0 * 0.30, 16.0 * 0.35) * sc
+              let check_runs : Array[(Array[Double], Bool)] = []
+              let held_runs : Array[(Array[Double], Bool)] = []
+              let wc_runs : Array[(Array[Double], Bool)] = []
+              for s in seats {
+                let pt = seat_to_view(s.x, s.y, vw, vh, z, px, py)
+                let is_sel = contains_str(sel, s.id)
+                let dimmed = filt != "" && s.tier != filt && !is_sel
+                let hs = if s.status == "sold" { base_hs * 0.86 } else if s.wheelchair { base_hs * 1.08 } else { base_hs }
+                let cr = hs * 0.34
+                let ol = rotated_rounded_seat(pt.0, pt.1, hs, cr, s.angle)
+                if s.id == foc || s.id == hov {
+                  let halo = rotated_rounded_seat(pt.0, pt.1, hs + 2.4 * sc, (hs + 2.4 * sc) * 0.36, s.angle)
+                  shapes.push(paint::shape_of([halo], stroke=arc_parts::fade_ink(p.foreground, if s.id == hov { 0.60 } else { 0.42 }), width=1.5))
+                }
+                if is_sel {
+                  shapes.push(paint::shape_of([ol], fill=p.foreground))
+                  check_runs.push(check_outline(pt.0, pt.1, arc_parts::dmax(0.7, sc * 0.9)))
+                } else if s.status == "sold" {
+                  shapes.push(paint::shape_of([ol], fill=arc_parts::fade_ink(p.text_muted, if dimmed { 0.14 } else { 0.28 })))
+                } else if s.status == "held" {
+                  let border_col = arc_parts::fade_ink(p.border_strong, if dimmed { 0.24 } else { 0.95 })
+                  shapes.push(paint::shape_of([ol], fill=p.surface, stroke=border_col, width=1.15))
+                  held_runs.push(rotated_rounded_seat(pt.0, pt.1, arc_parts::dmax(1.0, 1.35 * sc), 0.7 * sc, 0.0))
+                } else {
+                  let tc = tier_color(tier_by_id(tiers, s.tier), dark)
+                  let alpha = if dimmed { 0.16 } else { 0.95 }
+                  shapes.push(paint::shape_of([ol], fill=arc_parts::fade_ink(tc, alpha)))
+                  if s.wheelchair {
+                    for wr in wheelchair_outlines(pt.0, pt.1, arc_parts::dmax(0.65, hs / 5.4)) {
+                      wc_runs.push(wr)
+                    }
+                  }
+                }
+              }
+              if check_runs.length() > 0 {
+                shapes.push(paint::shape_of(check_runs, stroke=p.background, width=arc_parts::dmax(1.4, 1.65 * sc)))
+              }
+              if held_runs.length() > 0 {
+                shapes.push(paint::shape_of(held_runs, fill=p.text_secondary))
+              }
+              if wc_runs.length() > 0 {
+                shapes.push(paint::shape_of(wc_runs, stroke=p.background, width=arc_parts::dmax(1.0, 1.15 * sc)))
+              }
+              shapes
+            }))
+          })
+
+          // Row letters along outer edges of Stalls and Circle
+          for rl in row_labels {
+            let rx = rl.x
+            let ry = rl.y
+            let rtext = rl.label
+            let _ = viewport.box(fn(lbl : view::View) -> Unit {
+              let _ = lbl
+              .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+              .offset(view::Live::By(fn() -> (Double, Double) {
+                let (vw, vh) = match viewport.laid_size_told() {
+                  Some(sz) => sz
+                  None => (760.0, 470.0)
+                }
+                let pt = seat_to_view(rx, ry, vw, vh, disp_zoom(), disp_px(), disp_py())
+                (pt.0 - 5.0, pt.1 - 6.0)
+              }))
+              .points(view::Live::Is(false))
+              let _ = stxt(lbl, rtext, 9.0, muted_of(lbl), weight=500)
+            })
+          }
+
+          // Section labels between Stalls/Circle and beneath Circle
+          for sl in sec_labels {
+            let sx = sl.x
+            let sy = sl.y
+            let stext = sl.label
+            let approx_half = stext.length().to_double() * 2.55
+            let _ = viewport.box(fn(lbl : view::View) -> Unit {
+              let _ = lbl
+              .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+              .offset(view::Live::By(fn() -> (Double, Double) {
+                let (vw, vh) = match viewport.laid_size_told() {
+                  Some(sz) => sz
+                  None => (760.0, 470.0)
+                }
+                let pt = seat_to_view(sx, sy, vw, vh, disp_zoom(), disp_px(), disp_py())
+                (pt.0 - approx_half, pt.1 - 6.0)
+              }))
+              .points(view::Live::Is(false))
+              let _ = stxt(lbl, stext, 10.0, muted_of(lbl), weight=500)
+            })
+          }
+
+          // Stage label centered inside stage arc
+          let _ = viewport.box(fn(stage_lbl : view::View) -> Unit {
+            let _ = stage_lbl
+            .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+            .offset(view::Live::By(fn() -> (Double, Double) {
+              let (vw, vh) = match viewport.laid_size_told() {
+                Some(sz) => sz
+                None => (760.0, 470.0)
+              }
+              let pt = seat_to_view(hall_cx, hall_cy + 188.0, vw, vh, disp_zoom(), disp_px(), disp_py())
+              (pt.0 - stage_lbl_text.length().to_double() * 3.1, pt.1 - 7.0)
+            }))
+            .points(view::Live::Is(false))
+            let _ = stxt(stage_lbl, stage_lbl_text, 11.0, sec_of(stage_lbl), weight=500)
+          })
+
+          // Per-seat accessible checkbox mirror (keyed membership avoids selection fan-out).
+          let _ = viewport.box(fn(a11y : view::View) -> Unit {
+            let _ = a11y
+            .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+            .size(1.0, 1.0)
+            .clips(view::Live::Is(true))
+            .points(view::Live::Is(false))
+            .says(view::Live::Is(Some(view::said(view::Role::Group, label="Seats"))))
+            for s in seats {
+              let seat_obj = s
+              let t = tier_by_id(tiers, seat_obj.tier)
+              let is_dis = seat_obj.status != "available"
+              let st_note = if seat_obj.status == "sold" {
+                " (sold)"
+              } else if seat_obj.status == "held" {
+                " (on hold)"
+              } else {
+                ""
+              }
+              let acc = if seat_obj.wheelchair { ", wheelchair space" } else { "" }
+              let base_lbl = "Row " + seat_obj.row + ", seat \{seat_obj.number}, " + seat_obj.section + ", " + t.name + " " + fmt_money(t.price, symbol=currency, show_cents=false) + st_note + acc
+              let _ = a11y.box(fn(sn : view::View) -> Unit {
+                let _ = sn
+                .size(1.0, 1.0)
+                .points(view::Live::Is(false))
+                .presses(view::Live::Is(!is_dis))
+                .says(view::Live::By(fn() -> Option[view::Said] {
+                  let chk = if sel_k.has(seat_obj.id) { view::Check::On } else { view::Check::Off }
+                  Some(view::said(view::Role::Checkbox, label=base_lbl, check=chk, disabled=is_dis))
+                }))
+                .on_press(fn() -> Unit {
+                  if !is_dis {
+                    focused_id.set(seat_obj.id)
+                    toggle_seat(seat_obj)
+                  }
+                })
+              })
+            }
+          })
+
+          // Floating zoom controls (+, -, Fit) in a compact vertical pill
+          let _ = viewport.box(fn(zctrls : view::View) -> Unit {
+            let _ = zctrls
+            .over(view::Live::Is(true), edges=(None, None, Some(12.0), Some(12.0)))
+            .padding(view::Live::Is((3.0, 3.0, 3.0, 3.0)))
+            .gap(view::Live::Is(2.0))
+            .radius(view::Live::Is(20.0))
+            .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(zctrls).palette.surface }))
+            .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(zctrls).palette.border) }))
+            let _ = icon_btn(zctrls, fn() -> String { "Zoom in" }, "plus", fn() -> Unit { adjust_zoom(1.2) }, icon_size=14.0, side=36.0, circle=true)
+            let _ = icon_btn(zctrls, fn() -> String { "Zoom out" }, "minus", fn() -> Unit { adjust_zoom(1.0 / 1.2) }, icon_size=14.0, side=36.0, circle=true)
+            let _ = icon_btn(zctrls, fn() -> String { "Reset view" }, "maximize", reset_camera, icon_size=13.0, side=36.0, circle=true)
+          })
+        })
+
+        // Notice line + Legend under map
+        let _ = left.show(fn() -> Bool { notice.get() != "" }, fn(nv : view::View) -> Unit {
+          let _ = txt(nv, fn() -> String { notice.get() }, 12.0, fn() -> Int64 { arc_tokens::tokens(nv).palette.warning }, weight=500, wrap=true)
+        })
+        let _ = left.box(fn(leg : view::View) -> Unit {
+          let _ = leg.row(view::Live::Is(true)).gap(view::Live::Is(14.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let leg_item = fn(lbl : String, kind : String) -> Unit {
+            let _ = leg.box(fn(li : view::View) -> Unit {
+              let _ = li.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+              let _ = li.box(fn(sw : view::View) -> Unit {
+                let _ = sw.size(12.0, 12.0).center().radius(view::Live::Is(3.5)).ground(view::Live::By(fn() -> Int64 {
+                  let p = arc_tokens::tokens(sw).palette
+                  match kind {
+                    "sold" => arc_parts::fade_ink(p.text_muted, 0.30)
+                    "held" => p.surface
+                    "wheelchair" => p.text_secondary
+                    _ => p.foreground
+                  }
+                })).edge(view::Live::By(fn() -> (Double, Int64) {
+                  let p = arc_tokens::tokens(sw).palette
+                  if kind == "held" { (1.2, p.border_strong) } else { (0.0, 0L) }
+                }))
+                if kind == "held" {
+                  let _ = sw.box(fn(dot : view::View) -> Unit {
+                    let _ = dot.size(3.5, 3.5).radius(view::Live::Is(1.75)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(dot).palette.text_secondary }))
+                  })
+                } else if kind == "selected" {
+                  let _ = comm_icon(sw, "check", 8.0, fn() -> Int64 { arc_tokens::tokens(sw).palette.background }, width=2.8)
+                } else if kind == "wheelchair" {
+                  let _ = sw.box(fn(g : view::View) -> Unit {
+                    let _ = g.size(9.0, 9.0).points(view::Live::Is(false)).shapes(view::Live::By(fn() -> Array[paint::Shape] {
+                      [paint::shape_of(wheelchair_outlines(4.5, 4.5, 1.15), stroke=arc_tokens::tokens(g).palette.background, width=1.15)]
+                    }))
+                  })
+                }
+              })
+              let _ = stxt(li, lbl, 11.0, muted_of(li))
+            })
+          }
+          leg_item("Selected", "selected")
+          leg_item("On hold", "held")
+          leg_item("Sold", "sold")
+          leg_item("Wheelchair space", "wheelchair")
+        })
+      })
+
+      // Right (or bottom when narrow): Your seats summary card
+      let _ = body.box(fn(sum : view::View) -> Unit {
+        let _ = sum
+        .width(view::Live::By(fn() -> Option[Double] {
+          if narrow_stack() { None } else { Some(300.0) }
+        }))
+        .fills_across(view::Live::By(narrow_stack))
+        .shrink(view::Live::Is(0.0))
+        .padding(view::Live::Is((20.0, 18.0, 20.0, 18.0)))
+        .gap(view::Live::Is(14.0))
+        .radius(view::Live::Is(16.0))
+        .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(sum).palette.surface }))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(sum).palette.border) }))
+        .says(view::Live::Is(Some(view::said(view::Role::Region, label=title))))
+
+        let _ = sum.box(fn(sh : view::View) -> Unit {
+          let _ = sh.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).fills_across(view::Live::Is(true))
+          let _ = stxt(sh, title, 16.0, fg_of(sh), weight=600)
+          spacer(sh)
+          let _ = txt(sh, fn() -> String { "\{selected_seats().length()} of \{max_seats}" }, 12.0, muted_of(sh), tabular=true)
+        })
+
+        let _ = sum.show(fn() -> Bool { selected_seats().length() == 0 }, fn(em : view::View) -> Unit {
+          let _ = em.padding(view::Live::Is((0.0, 16.0, 0.0, 16.0)))
+          let _ = stxt(em, "Select up to \{max_seats} available seats on the hall map.", 12.0, muted_of(em), wrap=true)
+        })
+
+        sum.each(selected_seats, fn(s : Seat) -> String { s.id }, fn(row : view::View, ssig : signals::Signal[Seat]) -> Unit {
+          let s = ssig.untracked()
+          let t = tier_by_id(tiers, s.tier)
+          let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).fills_across(view::Live::Is(true))
+          let _ = row.box(fn(lead : view::View) -> Unit {
+            let _ = lead.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(8.0)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            let _ = lead.box(fn(dot : view::View) -> Unit {
+              let _ = dot.size(8.0, 8.0).shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, 4.0, 0.0, 0.0))).radius(view::Live::Is(4.0)).ground(view::Live::By(fn() -> Int64 { tier_color(t, arc_tokens::tokens(dot).dark()) }))
+            })
+            let _ = lead.box(fn(si : view::View) -> Unit {
+              let _ = si.gap(view::Live::Is(1.0)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let _ = stxt(si, "Row " + s.row + ", seat \{s.number}", 13.0, fg_of(si), weight=500)
+              let _ = stxt(si, s.section, 12.0, muted_of(si))
+            })
+          })
+          let _ = stxt(row, fmt_money(t.price, symbol=currency, show_cents=false), 13.0, fg_of(row), weight=500, tabular=true)
+          let _ = icon_btn(row, fn() -> String { "Remove row " + s.row + " seat \{s.number}" }, "close", fn() -> Unit {
+            toggle_seat(s)
+          }, icon_size=13.0, side=36.0, disabled=fn() -> Bool { hold_phase.get() == "holding" })
+        })
+
+        hline(sum)
+        let _ = sum.box(fn(tr1 : view::View) -> Unit {
+          let _ = tr1.row(view::Live::Is(true)).fills_across(view::Live::Is(true))
+          let _ = stxt(tr1, "Tickets", 13.0, sec_of(tr1))
+          spacer(tr1)
+          let _ = txt(tr1, fn() -> String { fmt_money(tickets_total(), symbol=currency) }, 13.0, fg_of(tr1), tabular=true)
+        })
+        let _ = sum.box(fn(tr2 : view::View) -> Unit {
+          let _ = tr2.row(view::Live::Is(true)).fills_across(view::Live::Is(true))
+          let _ = stxt(tr2, "Service fee", 13.0, sec_of(tr2))
+          spacer(tr2)
+          let _ = txt(tr2, fn() -> String { fmt_money(fee_total(), symbol=currency) }, 13.0, fg_of(tr2), tabular=true)
+        })
+        hline(sum)
+        let _ = sum.box(fn(tot : view::View) -> Unit {
+          let _ = tot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).fills_across(view::Live::Is(true))
+          let _ = stxt(tot, "Total", 14.0, fg_of(tot), weight=600)
+          spacer(tot)
+          let _ = arc_data::animated_counter_node(tot, grand_total, prefix=currency, decimals=2, size=20.0, weight=600)
+        })
+
+        let _ = sum.show(fn() -> Bool { hold_phase.get() == "held" }, fn(hb : view::View) -> Unit {
+          let _ = hb.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).fills_across(view::Live::Is(true)).padding(view::Live::Is((10.0, 8.0, 10.0, 8.0))).radius(view::Live::Is(10.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(hb).palette.surface_muted }))
+          let _ = comm_icon(hb, "clock", 13.0, fn() -> Int64 { arc_tokens::tokens(hb).palette.success })
+          let _ = txt(hb, fn() -> String { "Held for " + format_mmss(hold_secs_left.get()) }, 12.0, fg_of(hb), weight=500, tabular=true)
+        })
+
+        let _ = sum.show(fn() -> Bool { hold_phase.get() == "error" && hold_error.get() != "" }, fn(he : view::View) -> Unit {
+          let _ = txt(he, fn() -> String { hold_error.get() }, 12.0, fn() -> Int64 { arc_tokens::tokens(he).palette.danger }, weight=500, wrap=true)
+        })
+
+        let cta_label = fn() -> String {
+          let ph = hold_phase.get()
+          let n = selected_seats().length()
+          if ph == "holding" {
+            "Holding..."
+          } else if ph == "held" {
+            "Release hold"
+          } else if ph == "error" {
+            "Try again"
+          } else if n == 1 {
+            "Hold 1 seat"
+          } else {
+            "Hold \{n} seats"
+          }
+        }
+        let cta_disabled = fn() -> Bool { selected_seats().length() == 0 || hold_phase.get() == "holding" }
+        let _ = sum.box(fn(cta : view::View) -> Unit {
+          let is_secondary = fn() -> Bool { hold_phase.get() == "held" }
+          let _ = cta
+          .fills_across(view::Live::Is(true))
+          .height(view::Live::Is(Some(42.0)))
+          .center()
+          .radius(view::Live::Is(10.0))
+          .focusable(view::Live::By(fn() -> Bool { !cta_disabled() }))
+          .presses(view::Live::By(fn() -> Bool { !cta_disabled() }))
+          .alpha(view::Live::By(fn() -> Double { if selected_seats().length() == 0 { 0.45 } else if hold_phase.get() == "holding" { 0.78 } else { 1.0 } }))
+          .cursor(view::Live::By(fn() -> Option[view::Cursor] { if cta_disabled() { None } else { Some(view::Cursor::Hand) } }))
+          .ground(view::Live::By(fn() -> Int64 {
+            let p = arc_tokens::tokens(cta).palette
+            if is_secondary() {
+              if cta.pointed() { p.surface_muted } else { p.surface }
+            } else if cta.pointed() && !cta_disabled() {
+              arc_parts::fade_ink(p.accent, 0.90)
+            } else {
+              p.accent
+            }
+          }))
+          .edge(view::Live::By(fn() -> (Double, Int64) {
+            let p = arc_tokens::tokens(cta).palette
+            if is_secondary() { (1.0, p.border) } else { (0.0, 0L) }
+          }))
+          .says(view::Live::By(fn() -> Option[view::Said] {
+            Some(view::said(view::Role::Button, label=cta_label(), disabled=cta_disabled()))
+          }))
+          .on_press(fn() -> Unit {
+            if !signals::untracked(cta_disabled) {
+              start_hold()
+            }
+          })
+          arc_parts::focus_outline(cta, fn() -> Bool { cta.focus_shown() }, fn() -> Double { 10.0 })
+          let _ = txt(cta, cta_label, 14.0, fn() -> Int64 {
+            let p = arc_tokens::tokens(cta).palette
+            if is_secondary() { p.foreground } else { p.accent_foreground }
+          }, weight=600)
+        })
+        let _ = stxt(sum, fmt_money(service_fee, symbol=currency) + " service fee per ticket", 11.0, muted_of(sum), tabular=true)
+      })
+    })
+  })
+}
+
+/// `<SeatMap />`
+pub fn SeatMap(
+  parent : view::View,
+  event~ : SeatEvent = default_seat_event(),
+  venue? : SeatVenue,
+  tiers~ : Array[SeatTier] = default_seat_tiers(),
+  max_seats~ : Int = 6,
+  service_fee~ : Double = 4.5,
+  currency~ : String = "$",
+  hold_minutes~ : Int = 10,
+  hold_seconds~ : Int = -1,
+  default_selected~ : Array[String] = ["S-G-6", "S-G-7"],
+  title~ : String = "Your seats",
+  on_selection_change~ : (Array[Seat]) -> Unit = fn(_s : Array[Seat]) -> Unit { () },
+  on_hold? : (Array[Seat], () -> Unit, (String) -> Unit) -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  seat_map_node(
+    parent,
+    event=event,
+    venue?=venue,
+    tiers=tiers,
+    max_seats=max_seats,
+    service_fee=service_fee,
+    currency=currency,
+    hold_minutes=hold_minutes,
+    hold_seconds=hold_seconds,
+    default_selected=default_selected,
+    title=title,
+    on_selection_change=on_selection_change,
+    on_hold?=on_hold,
+    loc=loc,
+  )
+}

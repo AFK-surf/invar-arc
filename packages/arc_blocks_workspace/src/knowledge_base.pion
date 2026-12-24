@@ -1,0 +1,1033 @@
+// KnowledgeBase: a retrieval knowledge base card with Sources & Test retrieval views, real chunk totals and live
+// ingestion percentages, file picker / upload progress / retry callbacks, query-filtered retrieval with dynamic
+// rerank reordering via keyed `each`, and settings panel.
+
+import "arc_inputs"
+import "arc_parts"
+import "arc_pickers"
+import "arc_tokens"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+#derive(Eq)
+pub struct KbUploadFile {
+  id : String
+  name : String
+  kind : String
+  chunks : Int
+}
+
+#derive(Eq)
+pub struct KnowledgeSource {
+  id : String
+  name : String
+  kind : String
+  pages : Int
+  chunks : Int
+  tokens : Int
+  status : String
+  progress : Double
+  failed_step : String
+  error : String
+  note : String
+}
+
+#derive(Eq)
+pub struct KnowledgeChunk {
+  id : String
+  source_id : String
+  index : Int
+  location : String
+  text : String
+  overview : String
+}
+
+#derive(Eq)
+pub struct RetrievalSettings {
+  chunk_size : Double
+  overlap : Double
+  top_k : Int
+  hybrid : Bool
+  rerank : Bool
+  embedding_model : String
+}
+
+#derive(Eq)
+pub struct EmbeddingModelOption {
+  value : String
+  label : String
+}
+
+#derive(Eq)
+pub struct RetrievedChunk {
+  id : String
+  source_id : String
+  text : String
+  location : String
+  similarity : Double
+  relevance : Double
+  before : String
+  after : String
+}
+
+#derive(Eq)
+pub struct KbAddRequest {
+  kind : String
+  file_name : String
+}
+
+#derive(Eq)
+struct KbSource {
+  id : String
+  name : String
+  kind : String
+  meta : String
+  chunks : Int
+  stage : Int
+  progress : Double
+  status : String
+  retryable : Bool
+}
+
+#derive(Eq)
+struct KbChunk {
+  id : String
+  source : String
+  loc : String
+  text : String
+  sim : Double
+  rel : Double
+  before : String
+  after : String
+}
+
+fn kb_percent(s : KbSource) -> Int {
+  if s.status == "indexed" {
+    return 100
+  }
+  let raw = (s.stage.to_double() + arc_parts::clamp01(s.progress)) / 4.0
+  (arc_parts::clamp01(raw) * 100.0).round().to_int()
+}
+
+fn kb_query_matches(chunk : KbChunk, raw_query : String) -> Bool {
+  let q = arc_parts::trim_spaces(raw_query)
+  if q == "" {
+    return true
+  }
+  let hay = chunk.source + " " + chunk.loc + " " + chunk.text + " " + chunk.before + " " + chunk.after
+  if contains_ci(hay, q) {
+    return true
+  }
+  let tokens = q.split(" ")
+  let mut checked = 0
+  for tok in tokens {
+    let raw_w = arc_parts::trim_spaces(tok.to_string())
+    // Strip simple trailing punctuation for natural questions ("plans?" -> "plans").
+    let mut end = raw_w.length()
+    while end > 0 {
+      let c = raw_w.code_unit_at(end - 1)
+      if c == 63 || c == 46 || c == 44 || c == 33 {
+        end = end - 1
+      } else {
+        break
+      }
+    }
+    let w = raw_w.view(0, end).to_string()
+    if w.length() >= 4 {
+      checked = checked + 1
+      if contains_ci(hay, w) {
+        return true
+      }
+      if w.length() >= 5 && (w.ends_with("s") || w.ends_with("S")) {
+        if contains_ci(hay, w.view(0, w.length() - 1).to_string()) {
+          return true
+        }
+      }
+    }
+  }
+  checked == 0 && contains_ci(hay, q)
+}
+
+fn kb_model_short(models : Array[EmbeddingModelOption], value : String) -> String {
+  for m in models {
+    if m.value == value {
+      let parts = m.label.split(",")
+      return if parts.length() > 0 { parts[0].to_string() } else { m.label }
+    }
+  }
+  value
+}
+
+fn kb_source_from_public(s : KnowledgeSource) -> KbSource {
+  let (st_norm, stage_i, prog_v) = match s.status {
+    "indexed" => ("indexed", 4, 1.0)
+    "failed" => {
+      let fi = match s.failed_step {
+        "parse" => 0
+        "chunk" => 1
+        "index" => 3
+        _ => 2
+      }
+      ("failed", fi, arc_parts::clamp01(s.progress))
+    }
+    "queued" => ("running", 0, 0.05)
+    "parse" => ("running", 0, arc_parts::clamp01(s.progress))
+    "chunk" => ("running", 1, arc_parts::clamp01(s.progress))
+    "embed" => ("running", 2, arc_parts::clamp01(s.progress))
+    "index" => ("running", 3, arc_parts::clamp01(s.progress))
+    _ => ("running", 0, arc_parts::clamp01(s.progress))
+  }
+  let meta_str = if st_norm == "failed" && s.error != "" {
+    s.error
+  } else if s.note != "" {
+    s.note
+  } else {
+    let tok_k = (s.tokens.to_double() / 100.0).round().to_int()
+    let tok_txt = "\{tok_k / 10}.\{tok_k % 10}K tokens"
+    if s.pages > 0 {
+      "\{s.pages} pages · \{s.chunks} chunks · \{tok_txt}"
+    } else {
+      "\{s.chunks} chunks · \{tok_txt}"
+    }
+  }
+  let can_retry = !(contains_ci(s.error, "unsupported") || s.failed_step == "unsupported")
+  KbSource::{
+    id: s.id,
+    name: s.name,
+    kind: s.kind,
+    meta: meta_str,
+    chunks: s.chunks,
+    stage: stage_i,
+    progress: prog_v,
+    status: st_norm,
+    retryable: can_retry,
+  }
+}
+
+pub fn knowledge_base_node(
+  parent : view::View,
+  title~ : String = "Support knowledge base",
+  sources? : Array[KnowledgeSource],
+  chunks? : Array[KnowledgeChunk],
+  settings? : RetrievalSettings,
+  default_settings? : RetrievalSettings,
+  on_settings_change~ : (RetrievalSettings) -> Unit = fn(_s : RetrievalSettings) -> Unit { () },
+  embedding_models? : Array[EmbeddingModelOption],
+  suggestions? : Array[String],
+  on_query? : (String, RetrievalSettings) -> Array[RetrievedChunk],
+  on_add_source~ : (KbAddRequest) -> Unit = fn(_req : KbAddRequest) -> Unit { () },
+  on_remove_source~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  on_retry_source~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  on_reindex~ : (RetrievalSettings) -> Unit = fn(_s : RetrievalSettings) -> Unit { () },
+  default_view~ : String = "sources",
+  upload_step_ms~ : Double = 200.0,
+  on_pick_files~ : Option[() -> Array[KbUploadFile]] = None,
+  on_retry~ : Option[(String) -> Bool] = None,
+  loc~ : String = "",
+) -> view::View {
+  let models : Array[EmbeddingModelOption] = match embedding_models {
+    Some(list) => if list.length() > 0 { list } else { [EmbeddingModelOption::{ value: "general-v2", label: "General embed v2, 1536d" }] }
+    None => [
+      EmbeddingModelOption::{ value: "general-v2", label: "General embed v2, 1536d" },
+      EmbeddingModelOption::{ value: "compact-v3", label: "Compact embed v3, 512d" },
+      EmbeddingModelOption::{ value: "multilingual-v2", label: "Multilingual v2, 1024d" },
+      EmbeddingModelOption::{ value: "code-v1", label: "Code embed v1, 1536d" },
+    ]
+  }
+  let init_settings = match settings {
+    Some(s) => s
+    None => match default_settings {
+      Some(s) => s
+      None => RetrievalSettings::{ chunk_size: 512.0, overlap: 64.0, top_k: 4, hybrid: true, rerank: false, embedding_model: models[0].value }
+    }
+  }
+  let tab = signals::signal(default_view)
+  let settings_open = signals::signal(false)
+  let rerank = signals::signal(init_settings.rerank)
+  let hybrid = signals::signal(init_settings.hybrid)
+  let chunk_size = signals::signal(init_settings.chunk_size)
+  let overlap = signals::signal(arc_parts::dmin(init_settings.overlap, init_settings.chunk_size * 0.5))
+  let top_k = signals::signal(if init_settings.top_k < 1 { 1 } else { init_settings.top_k })
+  let embed_model = signals::signal(init_settings.embedding_model)
+  let indexed_chunk_size = signals::signal(init_settings.chunk_size)
+  let indexed_overlap = signals::signal(arc_parts::dmin(init_settings.overlap, init_settings.chunk_size * 0.5))
+  let indexed_model = signals::signal(init_settings.embedding_model)
+  let cur_settings = fn() -> RetrievalSettings {
+    RetrievalSettings::{
+      chunk_size: signals::untracked(fn() -> Double { chunk_size.get() }),
+      overlap: signals::untracked(fn() -> Double { overlap.get() }),
+      top_k: signals::untracked(fn() -> Int { top_k.get() }),
+      hybrid: signals::untracked(fn() -> Bool { hybrid.get() }),
+      rerank: signals::untracked(fn() -> Bool { rerank.get() }),
+      embedding_model: signals::untracked(fn() -> String { embed_model.get() }),
+    }
+  }
+  let needs_reindex = fn() -> Bool {
+    chunk_size.get() != indexed_chunk_size.get() || overlap.get() != indexed_overlap.get() || embed_model.get() != indexed_model.get()
+  }
+  let query = signals::signal("How do refunds work on annual plans?")
+  let expanded_chunk = signals::signal("")
+  let notice = signals::signal("")
+  let query_error = signals::signal("")
+  let alive : signals::Ref[Bool] = signals::ref_new(true)
+  let timer_cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() -> Unit { () })
+  let timer_active : signals::Ref[Bool] = signals::ref_new(false)
+  let timer_seq : signals::Ref[Int] = signals::ref_new(0)
+  let seed_source_list : Array[KbSource] = match sources {
+    Some(list) => {
+      let out : Array[KbSource] = []
+      for s in list {
+        out.push(kb_source_from_public(s))
+      }
+      out
+    }
+    None => [
+      KbSource::{ id: "s1", name: "Refund and cancellation policy.pdf", kind: "pdf", meta: "12 pages · 45 chunks · 19.8K tokens · Uploaded Oct 14", chunks: 45, stage: 4, progress: 1.0, status: "indexed", retryable: true },
+      KbSource::{ id: "s2", name: "SOC 2 Type II report summary.pdf", kind: "pdf", meta: "38 pages · 159 chunks · 71.2K tokens · Uploaded Oct 9", chunks: 159, stage: 4, progress: 1.0, status: "indexed", retryable: true },
+      KbSource::{ id: "s3", name: "Employee onboarding guide", kind: "notion", meta: "24 pages · 82 chunks · 36.5K tokens · Synced 2h ago", chunks: 82, stage: 4, progress: 1.0, status: "indexed", retryable: true },
+      KbSource::{ id: "s4", name: "Security questionnaire answers", kind: "gdrive", meta: "Embedding timed out after 41 of 68 chunks", chunks: 41, stage: 2, progress: 0.6, status: "failed", retryable: true },
+      KbSource::{ id: "s5", name: "help.copperline.dev", kind: "web", meta: "86 pages · 296 chunks · 132K tokens", chunks: 296, stage: 1, progress: 0.72, status: "running", retryable: true },
+    ]
+  }
+  let kb_sources = signals::signal(seed_source_list)
+  let src_kl : signals::KeyedList[String, KbSource] = signals::keyed_list(same=fn(a : KbSource, b : KbSource) -> Bool { a == b })
+  let seed_srcs : Array[(String, KbSource)] = []
+  for s in signals::untracked(fn() -> Array[KbSource] { kb_sources.get() }) { seed_srcs.push((s.id, s)) }
+  src_kl.put_many(seed_srcs)
+  let set_sources = fn(next : Array[KbSource]) -> Unit {
+    kb_sources.set(next)
+    let keep : Array[String] = []
+    let pairs : Array[(String, KbSource)] = []
+    for s in next {
+      keep.push(s.id)
+      pairs.push((s.id, s))
+    }
+    for k in src_kl.peek_keys().copy() {
+      if !keep.contains(k) { src_kl.drop(k) }
+    }
+    src_kl.put_many(pairs)
+  }
+  let source_name_for = fn(sid : String) -> String {
+    for s in signals::untracked(fn() -> Array[KbSource] { kb_sources.get() }) {
+      if s.id == sid {
+        return s.name
+      }
+    }
+    sid
+  }
+  let seed_chunks_list : Array[KbChunk] = match chunks {
+    Some(list) => {
+      let out : Array[KbChunk] = []
+      for i in 0..<list.length() {
+        let c = list[i]
+        let bef = if i > 0 && list[i - 1].source_id == c.source_id { list[i - 1].text } else { "" }
+        let aft = if i + 1 < list.length() && list[i + 1].source_id == c.source_id { list[i + 1].text } else { "" }
+        let sc = 0.88 - i.to_double() * 0.05
+        out.push(KbChunk::{
+          id: c.id,
+          source: source_name_for(c.source_id),
+          loc: c.location,
+          text: c.text,
+          sim: if sc > 0.2 { sc } else { 0.2 },
+          rel: if i == 0 { 0.82 } else { 0.94 - (i - 1).to_double() * 0.04 },
+          before: bef,
+          after: aft,
+        })
+      }
+      out
+    }
+    None => [
+      KbChunk::{ id: "c1", source: "Refund and cancellation policy.pdf", loc: "p. 3", text: "Annual plans may be cancelled within 30 days for a full refund. After 30 days, unused months convert to workspace credit automatically.", sim: 0.86, rel: 0.94, before: "Billing cycles renew automatically on the anniversary date.", after: "Enterprise contracts follow the schedule attached to the order form." },
+      KbChunk::{ id: "c2", source: "help.copperline.dev", loc: "/billing/refunds", text: "To request a prorated refund or credit review, open Workspace Settings → Billing and submit the cancellation request before renewal.", sim: 0.81, rel: 0.78, before: "Plan downgrades take effect at the end of the current cycle.", after: "Receipts remain downloadable for seven years after closure." },
+      KbChunk::{ id: "c3", source: "SOC 2 Type II report summary.pdf", loc: "p. 11", text: "Billing and refund approvals require dual review by Finance operations with audit trail retention inside immutable storage.", sim: 0.64, rel: 0.99, before: "Access controls are audited quarterly by an independent assessor.", after: "Incident response runbooks are reviewed semi-annually." },
+    ]
+  }
+  let kb_chunks : signals::Signal[Array[KbChunk]] = signals::signal(seed_chunks_list)
+  let run_ext_query = fn(q_text : String) -> Unit {
+    match on_query {
+      Some(cb) => {
+        let q = arc_parts::trim_spaces(q_text)
+        if q == "" {
+          query_error.set("")
+          kb_chunks.set([])
+          return ()
+        }
+        let res = cb(q, cur_settings())
+        let converted : Array[KbChunk] = []
+        for r in res {
+          converted.push(KbChunk::{
+            id: r.id,
+            source: source_name_for(r.source_id),
+            loc: r.location,
+            text: r.text,
+            sim: arc_parts::clamp01(r.similarity),
+            rel: arc_parts::clamp01(r.relevance),
+            before: r.before,
+            after: r.after,
+          })
+        }
+        query_error.set("")
+        kb_chunks.set(converted)
+      }
+      None => ()
+    }
+  }
+  if on_query is Some(_) {
+    signals::untracked(fn() -> Unit { run_ext_query(query.get()) })
+  }
+  let emit_settings = fn() -> Unit {
+    let s = cur_settings()
+    on_settings_change(s)
+    if on_query is Some(_) {
+      run_ext_query(signals::untracked(fn() -> String { query.get() }))
+    }
+  }
+  let suggestion_list : Array[String] = match suggestions {
+    Some(list) => list
+    None => [
+      "How do refunds work on annual plans?",
+      "Who approves billing refunds?",
+      "Where is the employee onboarding guide?",
+    ]
+  }
+  let indexed_chunks_total = fn() -> Int {
+    let mut sum = 0
+    for s in kb_sources.get() {
+      if s.status == "indexed" {
+        sum = sum + s.chunks
+      }
+    }
+    sum
+  }
+  let failed_count = fn() -> Int {
+    let mut n = 0
+    for s in kb_sources.get() {
+      if s.status == "failed" {
+        n = n + 1
+      }
+    }
+    n
+  }
+  let retry_source = fn(sid : String) -> Unit {
+    on_retry_source(sid)
+    let ok = match on_retry {
+      Some(cb) => cb(sid)
+      None => true
+    }
+    if !ok {
+      notice.set("Retry failed for source. Check connection and try again.")
+      return ()
+    }
+    let cur = signals::untracked(fn() -> Array[KbSource] { kb_sources.get() })
+    let next : Array[KbSource] = []
+    for s in cur {
+      next.push(if s.id == sid { { ..s, stage: 4, progress: 1.0, status: "indexed", chunks: if s.chunks < 68 { 68 } else { s.chunks }, meta: "68 chunks · 24.1K tokens · Retried just now" } } else { s })
+    }
+    set_sources(next)
+    notice.set("Source re-indexed")
+  }
+  let remove_source = fn(sid : String) -> Unit {
+    let cur = signals::untracked(fn() -> Array[KbSource] { kb_sources.get() })
+    let next : Array[KbSource] = []
+    for s in cur {
+      if s.id != sid {
+        next.push(s)
+      }
+    }
+    set_sources(next)
+    on_remove_source(sid)
+    notice.set("Removed source")
+  }
+  // Serially advance the first running source (FIFO) so initial and queued files progress cleanly.
+  let advance_running = fn() -> Bool {
+    let cur = signals::untracked(fn() -> Array[KbSource] { kb_sources.get() })
+    let mut advanced = false
+    let mut more_running = false
+    let next : Array[KbSource] = []
+    for s in cur {
+      if s.status == "running" && !advanced {
+        advanced = true
+        let np = s.progress + 0.5
+        if np >= 1.0 {
+          let ns = s.stage + 1
+          if ns >= 4 {
+            next.push({ ..s, stage: 4, progress: 1.0, status: "indexed", meta: "\{s.chunks} chunks · Indexed just now" })
+          } else {
+            more_running = true
+            let st_name = if ns == 1 { "Chunking" } else if ns == 2 { "Embedding" } else { "Indexing" }
+            next.push({ ..s, stage: ns, progress: 0.25, meta: "\{st_name} · \{s.chunks} chunks" })
+          }
+        } else {
+          more_running = true
+          next.push({ ..s, progress: np })
+        }
+      } else {
+        if s.status == "running" {
+          more_running = true
+        }
+        next.push(s)
+      }
+    }
+    set_sources(next)
+    more_running
+  }
+  let ranked_ids = fn() -> Array[String] {
+    let q = query.get()
+    let rr = rerank.get()
+    let k_lim = top_k.get()
+    let matched : Array[KbChunk] = []
+    for c in kb_chunks.get() {
+      if on_query is Some(_) || kb_query_matches(c, q) {
+        matched.push(c)
+      }
+    }
+    if rr {
+      for i in 0..<matched.length() {
+        for j in (i + 1)..<matched.length() {
+          if matched[j].rel > matched[i].rel {
+            let tmp = matched[i]
+            matched[i] = matched[j]
+            matched[j] = tmp
+          }
+        }
+      }
+    } else if on_query is Some(_) {
+      for i in 0..<matched.length() {
+        for j in (i + 1)..<matched.length() {
+          if matched[j].sim > matched[i].sim {
+            let tmp = matched[i]
+            matched[i] = matched[j]
+            matched[j] = tmp
+          }
+        }
+      }
+    }
+    let out : Array[String] = []
+    let cap = if k_lim > 0 && k_lim < matched.length() { k_lim } else { matched.length() }
+    for i in 0..<cap {
+      out.push(matched[i].id)
+    }
+    out
+  }
+  let source_icon = fn(p : view::View, kind : String) -> Unit {
+    if kind == "notion" || kind == "gdrive" || kind == "drive" {
+      let _ = brand_mark(p, kind, 18.0)
+    } else if kind == "web" {
+      let _ = ws_icon(p, "globe", 18.0, fn() -> Int64 { arc_tokens::tokens(p).palette.text_secondary })
+    } else if kind == "pdf" {
+      let _ = ws_icon(p, "file-text", 18.0, fn() -> Int64 { arc_tokens::tokens(p).palette.danger })
+    } else {
+      let _ = ws_icon(p, "file-text", 18.0, fn() -> Int64 { arc_tokens::tokens(p).palette.text_secondary })
+    }
+  }
+  parent.box(loc=loc, fn(outer : view::View) -> Unit {
+    let stop_scheduler = fn() -> Unit {
+      timer_seq.v = timer_seq.v + 1
+      timer_active.v = false
+      let c = timer_cancel.v
+      timer_cancel.v = fn() -> Unit { () }
+      c()
+    }
+    let _ = outer.fills_across(view::Live::Is(true)).center().on_leaving(fn() -> Unit {
+      alive.v = false
+      stop_scheduler()
+    })
+    let schedule_upload_tick : signals::Ref[() -> Unit] = signals::ref_new(fn() -> Unit { () })
+    schedule_upload_tick.v = fn() -> Unit {
+      if !alive.v || upload_step_ms <= 0.0 || timer_active.v {
+        return ()
+      }
+      timer_active.v = true
+      let my_seq = timer_seq.v + 1
+      timer_seq.v = my_seq
+      let cancel = outer.at_moment(outer.cause_at() + upload_step_ms, fn() -> Unit {
+        if !alive.v || timer_seq.v != my_seq {
+          return ()
+        }
+        timer_active.v = false
+        timer_cancel.v = fn() -> Unit { () }
+        if advance_running() {
+          (schedule_upload_tick.v)()
+        }
+      })
+      timer_cancel.v = cancel
+    }
+    // Start single scheduler on mount if any initial source is already running.
+    if upload_step_ms > 0.0 {
+      let mut any_run = false
+      for s in signals::untracked(fn() -> Array[KbSource] { kb_sources.get() }) {
+        if s.status == "running" {
+          any_run = true
+        }
+      }
+      if any_run {
+        (schedule_upload_tick.v)()
+      }
+    }
+    let pick_and_add = fn() -> Unit {
+      let picked = match on_pick_files {
+        Some(cb) => cb()
+        None => [KbUploadFile::{ id: "up-" + (signals::untracked(fn() -> Int { kb_sources.get().length() }) + 1).to_string(), name: "Release notes archive.md", kind: "pdf", chunks: 18 }]
+      }
+      if picked.length() == 0 {
+        notice.set("No files selected")
+        return ()
+      }
+      // Deduplicate & merge by file ID across existing sources and within the batch.
+      let cur = signals::untracked(fn() -> Array[KbSource] { kb_sources.get() })
+      let next = cur.copy()
+      let cur_chunks = signals::untracked(fn() -> Array[KbChunk] { kb_chunks.get() })
+      let next_chunks = cur_chunks.copy()
+      let mut queued = 0
+      for f in picked {
+        on_add_source(KbAddRequest::{ kind: f.kind, file_name: f.name })
+        let entry = KbSource::{ id: f.id, name: f.name, kind: f.kind, meta: "Parsing · \{f.chunks} chunks queued", chunks: f.chunks, stage: 0, progress: 0.35, status: "running", retryable: true }
+        let mut merged = false
+        for i in 0..<next.length() {
+          if next[i].id == f.id {
+            next[i] = entry
+            merged = true
+            break
+          }
+        }
+        if !merged {
+          next.push(entry)
+          queued = queued + 1
+        }
+        let cid = "dyn-" + f.id
+        let dyn_chunk = KbChunk::{ id: cid, source: f.name, loc: "p. 1", text: "Uploaded source \{f.name} with \{f.chunks} chunks indexed for retrieval.", sim: 0.74, rel: 0.86, before: "", after: "" }
+        let mut c_merged = false
+        for ci in 0..<next_chunks.length() {
+          if next_chunks[ci].id == cid {
+            next_chunks[ci] = dyn_chunk
+            c_merged = true
+            break
+          }
+        }
+        if !c_merged {
+          next_chunks.push(dyn_chunk)
+        }
+      }
+      set_sources(next)
+      kb_chunks.set(next_chunks)
+      notice.set("Queued \{if queued > 0 { queued } else { picked.length() }} file(s) for ingestion")
+      if upload_step_ms > 0.0 {
+        (schedule_upload_tick.v)()
+      }
+    }
+    let _ = ws_card(outer, radius=20.0, pad=24.0, fn(card : view::View) -> Unit {
+      let _ = card.fills_across(view::Live::Is(true)).max_width(view::Live::Is(Some(680.0))).gap(view::Live::Is(16.0))
+      // Header with real dynamic chunk sum.
+      let _ = card.box(fn(head : view::View) -> Unit {
+        let _ = head.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0))
+        let _ = head.box(fn(tl : view::View) -> Unit {
+          let _ = tl.grow(view::Live::Is(1.0)).gap(view::Live::Is(2.0))
+          let _ = ws_label(tl, fn() -> String { title }, size=16.5, weight=600)
+          let _ = ws_label(tl, fn() -> String { "\{kb_sources.get().length()} sources · \{fmt_count(indexed_chunks_total())} chunks · \{kb_model_short(models, embed_model.get())}" }, size=12.5, weight=400, muted=true)
+        })
+        let _ = ws_icon_btn(head, "sliders", "Retrieval settings", fn() -> Unit { settings_open.set(!signals::untracked(fn() -> Bool { settings_open.get() })) }, size=36.0, icon_size=15.0, edged=true)
+        let _ = ws_small_btn(head, fn() -> String { "Add source" }, pick_and_add, leading="plus", h=36.0)
+      })
+      card.show(fn() -> Bool { notice.get() != "" }, fn(nt : view::View) -> Unit {
+        let _ = ws_label(nt, fn() -> String { notice.get() }, size=12.5, weight=500, muted=true)
+      })
+      // Inline settings popover card.
+      card.show(fn() -> Bool { settings_open.get() }, fn(sp : view::View) -> Unit {
+        let _ = sp.fills_across(view::Live::Is(true)).padding(view::Live::Is((16.0, 12.0, 16.0, 12.0))).gap(view::Live::Is(10.0)).radius(view::Live::Is(12.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(sp).palette.background })).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(sp).palette.border) }))
+        let _ = sp.box(fn(r1 : view::View) -> Unit {
+          let _ = r1.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(16.0))
+          let _ = ws_label(r1, fn() -> String { "Chunk size: \{chunk_size.get().round().to_int()} tokens" }, size=12.5, weight=500)
+          let _ = r1.box(fn(sl : view::View) -> Unit {
+            let _ = sl.grow(view::Live::Is(1.0))
+            let _ = arc_pickers::slider_node(sl, fn() -> String { "Chunk size" }, value=fn() -> Double { chunk_size.get() }, on_value_change=fn(v : Double) -> Unit {
+              chunk_size.set(v)
+              let max_ov = v * 0.5
+              if signals::untracked(fn() -> Double { overlap.get() }) > max_ov {
+                overlap.set(max_ov)
+              }
+              emit_settings()
+            }, min=128.0, max=1024.0, step=64.0)
+          })
+        })
+        let _ = sp.box(fn(ro : view::View) -> Unit {
+          let _ = ro.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(16.0))
+          let _ = ws_label(ro, fn() -> String { "Overlap: \{overlap.get().round().to_int()} tokens" }, size=12.5, weight=500)
+          let _ = ro.box(fn(sl : view::View) -> Unit {
+            let _ = sl.grow(view::Live::Is(1.0))
+            let _ = arc_pickers::slider_node(sl, fn() -> String { "Overlap" }, value=fn() -> Double { overlap.get() }, on_value_change=fn(v : Double) -> Unit {
+              let max_ov = signals::untracked(fn() -> Double { chunk_size.get() }) * 0.5
+              overlap.set(arc_parts::dmin(v, max_ov))
+              emit_settings()
+            }, min=0.0, max=512.0, step=16.0)
+          })
+        })
+        let _ = sp.box(fn(r2 : view::View) -> Unit {
+          let _ = r2.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(16.0))
+          let _ = arc_pickers::switch_node(r2, label=fn() -> String { "Hybrid search" }, checked=fn() -> Bool { hybrid.get() }, on_checked_change=fn(b : Bool) -> Unit {
+            hybrid.set(b)
+            emit_settings()
+          })
+          let _ = arc_pickers::switch_node(r2, label=fn() -> String { "Reranking" }, checked=fn() -> Bool { rerank.get() }, on_checked_change=fn(b : Bool) -> Unit {
+            rerank.set(b)
+            emit_settings()
+          })
+          let _ = r2.box(fn(tk : view::View) -> Unit {
+            let _ = tk.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+            let _ = ws_label(tk, fn() -> String { "Top k" }, size=12.5, weight=500, secondary=true)
+            let _ = ws_icon_btn(tk, "minus", "Decrease top k", fn() -> Unit {
+              let cur = signals::untracked(fn() -> Int { top_k.get() })
+              if cur > 1 {
+                top_k.set(cur - 1)
+                emit_settings()
+              }
+            }, size=36.0, icon_size=13.0, edged=true)
+            let _ = ws_label(tk, fn() -> String { top_k.get().to_string() }, size=12.5, weight=600)
+            let _ = ws_icon_btn(tk, "plus", "Increase top k", fn() -> Unit {
+              let cur = signals::untracked(fn() -> Int { top_k.get() })
+              if cur < 10 {
+                top_k.set(cur + 1)
+                emit_settings()
+              }
+            }, size=36.0, icon_size=13.0, edged=true)
+          })
+        })
+        let _ = sp.box(fn(em_row : view::View) -> Unit {
+          let _ = em_row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+          let _ = ws_label(em_row, fn() -> String { "Embedding model" }, size=12.5, weight=500, secondary=true)
+          for m in models {
+            let mv = m.value
+            let ml = kb_model_short(models, mv)
+            let _ = ws_ghost_btn(em_row, fn() -> String { ml }, fn() -> Unit {
+              embed_model.set(mv)
+              emit_settings()
+            }, active=fn() -> Bool { embed_model.get() == mv }, min_h=36.0, radius=8.0, pad_x=10.0, fn(b : view::View) -> Unit {
+              let _ = ws_label_live(b, fn() -> String { ml }, fn() -> Bool { embed_model.get() == mv }, size=12.0, active_weight=600, idle_weight=400)
+            })
+          }
+        })
+        sp.show(needs_reindex, fn(ri : view::View) -> Unit {
+          let _ = ri.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0))
+          let _ = ri.box(fn(l : view::View) -> Unit {
+            let _ = l.grow(view::Live::Is(1.0))
+            let _ = ws_label(l, fn() -> String { "Chunking or model changed. Re-index to apply." }, size=12.0, weight=500, muted=true)
+          })
+          let _ = ws_small_btn(ri, fn() -> String { "Re-index" }, fn() -> Unit {
+            let s = cur_settings()
+            indexed_chunk_size.set(s.chunk_size)
+            indexed_overlap.set(s.overlap)
+            indexed_model.set(s.embedding_model)
+            on_reindex(s)
+            notice.set("Re-indexing queued")
+          }, primary=true, h=36.0)
+        })
+      })
+      // View switcher + indexing summary.
+      let _ = card.box(fn(bar : view::View) -> Unit {
+        let _ = bar.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        let _ = bar.box(fn(sg : view::View) -> Unit {
+          let _ = sg.grow(view::Live::Is(1.0))
+          let _ = arc_pickers::segmented_control_node(
+            sg,
+            [
+              arc_pickers::ArcSegment::new("sources", "Sources", accessory=fn(acc : view::View) -> Unit {
+                let _ = ws_label(acc, fn() -> String { kb_sources.get().length().to_string() }, size=12.0, weight=500, muted=true)
+              }, accessory_w=16.0),
+              arc_pickers::ArcSegment::new("retrieval", "Test retrieval"),
+            ],
+            value=fn() -> String { tab.get() },
+            on_value_change=fn(v : String) -> Unit { tab.set(v) },
+            label=fn() -> String { "Knowledge base view" },
+          )
+        })
+        let _ = bar.box(fn(ind : view::View) -> Unit {
+          let _ = ind.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0))
+          ind.show(fn() -> Bool { failed_count() > 0 }, fn(fl : view::View) -> Unit {
+            let _ = fl.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0))
+            let _ = ws_icon(fl, "alert-circle", 13.0, fn() -> Int64 { arc_tokens::tokens(fl).palette.danger })
+            let _ = fl.box(fn(tx : view::View) -> Unit {
+              let _ = tx.shrink(view::Live::Is(0.0)).words(view::Live::By(fn() -> String { "\{failed_count()} failed" }), look=arc_parts::label_look(12.5, weight=500)).ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(tx).palette.danger }))
+            })
+          })
+          ind.show(fn() -> Bool {
+            let mut run = 0
+            for s in kb_sources.get() {
+              if s.status == "running" { run = run + 1 }
+            }
+            run > 0 || failed_count() == 0
+          }, fn(rn : view::View) -> Unit {
+            let _ = rn.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(5.0))
+            let _ = ws_icon(rn, "circle-dashed", 13.0, fn() -> Int64 { arc_tokens::tokens(rn).palette.accent })
+            let _ = ws_label(rn, fn() -> String {
+              let mut run = 0
+              for s in kb_sources.get() {
+                if s.status == "running" { run = run + 1 }
+              }
+              if run == 0 { "All indexed" } else { "\{run} indexing" }
+            }, size=12.5, weight=400, muted=true)
+          })
+        })
+      })
+      // Sources view.
+      card.show(fn() -> Bool { tab.get() == "sources" }, fn(sv : view::View) -> Unit {
+        let _ = sv.fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0))
+        // Column header.
+        let _ = sv.box(fn(ch : view::View) -> Unit {
+          let _ = ch.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, 4.0, 0.0, 4.0)))
+          let _ = ch.box(fn(l : view::View) -> Unit {
+            let _ = l.grow(view::Live::Is(1.0))
+            let _ = ws_label(l, fn() -> String { "Source" }, size=12.0, weight=500, muted=true)
+          })
+          let _ = ch.box(fn(st : view::View) -> Unit {
+            let _ = st.row(view::Live::Is(true)).width(view::Live::Is(Some(164.0))).shrink(view::Live::Is(0.0)).gap(view::Live::Is(6.0))
+            for lbl in ["Parse", "Chunk", "Embed", "Index"] {
+              let _ = st.box(fn(c : view::View) -> Unit {
+                let _ = c.width(view::Live::Is(Some(36.0))).center()
+                let _ = ws_label(c, fn() -> String { lbl }, size=11.0, weight=500, muted=true)
+              })
+            }
+          })
+          let _ = ch.box(fn(rt : view::View) -> Unit { let _ = rt.width(view::Live::Is(Some(68.0))).shrink(view::Live::Is(0.0)) })
+        })
+        ws_hairline(sv)
+        sv.each(
+          fn() -> Array[String] {
+            let out : Array[String] = []
+            for s in kb_sources.get() { out.push(s.id) }
+            out
+          },
+          fn(id : String) -> String { id },
+          fn(rh : view::View, sid_sig : signals::Signal[String]) -> Unit {
+            let sid = sid_sig.untracked()
+            let get_s = fn() -> Option[KbSource] { src_kl.get(sid) }
+            let _ = rh.box(fn(row : view::View) -> Unit {
+              let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(12.0)).padding(view::Live::Is((0.0, 10.0, 0.0, 10.0)))
+              let kind_now = match signals::untracked(get_s) { Some(s) => s.kind; None => "pdf" }
+              let _ = row.box(fn(icw : view::View) -> Unit {
+                let _ = icw.padding(view::Live::Is((0.0, 1.0, 0.0, 0.0))).shrink(view::Live::Is(0.0))
+                let _ = source_icon(icw, kind_now)
+              })
+              let _ = row.box(fn(info : view::View) -> Unit {
+                let _ = info.grow(view::Live::Is(1.0)).gap(view::Live::Is(3.0))
+                let _ = ws_label(info, fn() -> String { match get_s() { Some(s) => s.name; None => "" } }, size=13.5, weight=600)
+                let _ = info.box(fn(ml : view::View) -> Unit {
+                  let _ = ml.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(5.0))
+                  ml.show(fn() -> Bool { match get_s() { Some(s) => s.status == "failed"; None => false } }, fn(ai : view::View) -> Unit {
+                    let _ = ws_icon(ai, "alert-circle", 12.0, fn() -> Int64 { arc_tokens::tokens(ai).palette.danger })
+                  })
+                  let _ = ws_label(ml, fn() -> String { match get_s() { Some(s) => s.meta; None => "" } }, size=12.0, weight=400, muted=true)
+                })
+              })
+              // 4-step pipeline segments.
+              let _ = row.box(fn(pipe : view::View) -> Unit {
+                let _ = pipe.row(view::Live::Is(true)).width(view::Live::Is(Some(164.0))).shrink(view::Live::Is(0.0)).gap(view::Live::Is(6.0)).padding(view::Live::Is((0.0, 8.0, 0.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                for st_i in 0..<4 {
+                  let _ = pipe.box(fn(track : view::View) -> Unit {
+                    let _ = track.width(view::Live::Is(Some(36.0))).height(view::Live::Is(Some(4.0))).radius(view::Live::Is(2.0)).clips(view::Live::Is(true)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(track).palette.control_track }))
+                    let _ = track.box(fn(fill : view::View) -> Unit {
+                      let frac = fn() -> Double {
+                        match get_s() {
+                          Some(s) => if st_i < s.stage { 1.0 } else if st_i == s.stage { arc_parts::clamp01(s.progress) } else { 0.0 }
+                          None => 0.0
+                        }
+                      }
+                      let _ = fill.width(view::Live::By(fn() -> Option[Double] { Some(frac() * 36.0) })).height(view::Live::Is(Some(4.0))).radius(view::Live::Is(2.0)).ground(view::Live::By(fn() -> Int64 {
+                        let p = arc_tokens::tokens(fill).palette
+                        match get_s() {
+                          Some(s) => if s.status == "failed" && st_i == s.stage { p.danger } else if s.status == "running" && st_i == s.stage { p.accent } else { arc_tokens::mix(p.accent, 0.45, p.surface) }
+                          None => p.control_fill
+                        }
+                      }))
+                    })
+                  })
+                }
+              })
+              // Status / Retry / Remove / live computed percentage.
+              let _ = row.box(fn(rt : view::View) -> Unit {
+                let _ = rt.width(view::Live::Is(Some(84.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::End)))
+                rt.show(fn() -> Bool { match get_s() { Some(s) => s.status == "indexed"; None => false } }, fn(ck : view::View) -> Unit {
+                  let _ = ws_icon(ck, "check", 15.0, fn() -> Int64 { arc_tokens::tokens(ck).palette.success }, stroke=2.0)
+                })
+                rt.show(fn() -> Bool { match get_s() { Some(s) => s.status == "failed" && s.retryable; None => false } }, fn(bt : view::View) -> Unit {
+                  let _ = ws_small_btn(bt, fn() -> String { "Retry" }, fn() -> Unit { retry_source(sid) }, h=36.0)
+                })
+                rt.show(fn() -> Bool { match get_s() { Some(s) => s.status == "failed" && !s.retryable; None => false } }, fn(bt : view::View) -> Unit {
+                  let _ = ws_small_btn(bt, fn() -> String { "Remove" }, fn() -> Unit { remove_source(sid) }, h=36.0)
+                })
+                rt.show(fn() -> Bool { match get_s() { Some(s) => s.status == "running"; None => false } }, fn(pc : view::View) -> Unit {
+                  let _ = ws_label(pc, fn() -> String {
+                    match get_s() {
+                      Some(s) => "\{kb_percent(s)}%"
+                      None => "0%"
+                    }
+                  }, size=12.5, weight=500, muted=true)
+                })
+              })
+            })
+            ws_hairline(rh)
+          },
+        )
+        // Dropzone.
+        let _ = sv.box(fn(dz : view::View) -> Unit {
+          let _ = dz
+          .row(view::Live::Is(true))
+          .fills_across(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Start)))
+          .padding(view::Live::Is((18.0, 18.0, 18.0, 18.0)))
+          .gap(view::Live::Is(14.0))
+          .radius(view::Live::Is(14.0))
+          .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(dz).palette.background }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(dz).palette.border_strong) }))
+          let _ = dz.box(fn(icw : view::View) -> Unit {
+            let _ = icw.padding(view::Live::Is((0.0, 1.0, 0.0, 0.0))).shrink(view::Live::Is(0.0))
+            let _ = ws_icon(icw, "upload", 18.0, fn() -> Int64 { arc_tokens::tokens(icw).palette.text_muted })
+          })
+          let _ = dz.box(fn(inf : view::View) -> Unit {
+            let _ = inf.grow(view::Live::Is(1.0)).gap(view::Live::Is(2.0))
+            let _ = ws_label(inf, fn() -> String { "Drop files or Browse" }, size=13.5, weight=500)
+            let _ = ws_label(inf, fn() -> String { "PDF, DOCX, Markdown or TXT. Demo files stay in your browser" }, size=12.0, weight=400, muted=true)
+          })
+          let _ = ws_small_btn(dz, fn() -> String { "Browse" }, pick_and_add, h=36.0)
+        })
+      })
+      // Test retrieval view (keyed dynamic reorder + real query filtering).
+      card.show(fn() -> Bool { tab.get() == "retrieval" }, fn(rv : view::View) -> Unit {
+        let _ = rv.fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0))
+        let _ = rv.box(fn(qr : view::View) -> Unit {
+          let _ = qr.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0))
+          let _ = qr.box(fn(inp : view::View) -> Unit {
+            let _ = inp.grow(view::Live::Is(1.0))
+            let _ = arc_inputs::input_node(inp, fn() -> String { "Query" }, value=fn() -> String { query.get() }, on_value_change=fn(s : String) -> Unit {
+              query.set(s)
+              if on_query is Some(_) {
+                run_ext_query(s)
+              }
+            }, placeholder=fn() -> String { "Ask a test question" }, hide_label=true)
+          })
+          let _ = arc_pickers::switch_node(qr, label=fn() -> String { "Rerank" }, checked=fn() -> Bool { rerank.get() }, on_checked_change=fn(b : Bool) -> Unit {
+            rerank.set(b)
+            emit_settings()
+          })
+        })
+        rv.show(fn() -> Bool { arc_parts::trim_spaces(query.get()) == "" && suggestion_list.length() > 0 }, fn(sg_box : view::View) -> Unit {
+          let _ = sg_box.fills_across(view::Live::Is(true)).gap(view::Live::Is(6.0))
+          let _ = ws_label(sg_box, fn() -> String { "Try a question" }, size=12.0, weight=500, muted=true)
+          let _ = sg_box.box(fn(row : view::View) -> Unit {
+            let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(8.0))
+            for sq in suggestion_list {
+              let _ = ws_small_btn(row, fn() -> String { sq }, fn() -> Unit {
+                query.set(sq)
+                if on_query is Some(_) {
+                  run_ext_query(sq)
+                }
+              }, h=36.0)
+            }
+          })
+        })
+        rv.show(fn() -> Bool { query_error.get() != "" }, fn(er : view::View) -> Unit {
+          let _ = ws_label(er, fn() -> String { query_error.get() }, size=12.5, weight=500, muted=true)
+        })
+        rv.show(fn() -> Bool { ranked_ids().length() == 0 && arc_parts::trim_spaces(query.get()) != "" }, fn(em : view::View) -> Unit {
+          let _ = em.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((16.0, 14.0, 16.0, 14.0))).gap(view::Live::Is(12.0)).radius(view::Live::Is(12.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(em).palette.background }))
+          let _ = em.box(fn(tx : view::View) -> Unit {
+            let _ = tx.grow(view::Live::Is(1.0))
+            let _ = ws_label(tx, fn() -> String { "No chunks match \"\{query.get()}\"" }, size=13.0, weight=500, secondary=true)
+          })
+          let _ = ws_small_btn(em, fn() -> String { "Clear query" }, fn() -> Unit {
+            query.set("")
+            if on_query is Some(_) {
+              run_ext_query("")
+            }
+          }, h=36.0)
+        })
+        rv.each(
+          ranked_ids,
+          fn(id : String) -> String { id },
+          fn(ch_host : view::View, cid_sig : signals::Signal[String]) -> Unit {
+            let cid = cid_sig.untracked()
+            let cur_list = signals::untracked(fn() -> Array[KbChunk] { kb_chunks.get() })
+            let mut found = cur_list[0]
+            for c in cur_list {
+              if c.id == cid { found = c }
+            }
+            let c = found
+            let score = fn() -> Double { if rerank.get() { c.rel } else { c.sim } }
+            let _ = headless::button(ch_host, fn() -> String { c.source + " " + c.loc }, fn(_b : view::View) -> Unit {
+              let cur = signals::untracked(fn() -> String { expanded_chunk.get() })
+              expanded_chunk.set(if cur == cid { "" } else { cid })
+            }, fn(cc : view::View, _hb : headless::Button) -> Unit {
+              let _ = cc
+              .fills_across(view::Live::Is(true))
+              .padding(view::Live::Is((14.0, 12.0, 14.0, 12.0)))
+              .gap(view::Live::Is(6.0))
+              .radius(view::Live::Is(12.0))
+              .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(cc).palette.background }))
+              .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(cc).palette.border_subtle) }))
+              .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Button, label=c.source + " " + c.loc, expanded=expanded_chunk.get() == cid)) }))
+              let _ = cc.box(fn(ch : view::View) -> Unit {
+                let _ = ch.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+                let _ = ch.box(fn(l : view::View) -> Unit {
+                  let _ = l.grow(view::Live::Is(1.0))
+                  let _ = ws_label(l, fn() -> String { "\{c.source} · \{c.loc}" }, size=12.5, weight=600)
+                })
+                let _ = ws_label(ch, fn() -> String { "\{(score() * 100.0).round().to_int()}%" }, size=12.0, weight=600)
+              })
+              let _ = ws_body(cc, fn() -> String { c.text }, size=12.5, secondary=true)
+              cc.show(fn() -> Bool { expanded_chunk.get() == cid }, fn(nb : view::View) -> Unit {
+                let _ = nb.fills_across(view::Live::Is(true)).gap(view::Live::Is(4.0)).padding(view::Live::Is((0.0, 4.0, 0.0, 0.0)))
+                let _ = ws_body(nb, fn() -> String { "Before: " + c.before }, size=12.0, muted=true)
+                let _ = ws_body(nb, fn() -> String { "After: " + c.after }, size=12.0, muted=true)
+              })
+              arc_parts::focus_outline(cc, fn() -> Bool { arc_parts::focus_shown_in(cc) }, fn() -> Double { 12.0 }, inset=true)
+            })
+          },
+        )
+      })
+    })
+  })
+}
+
+pub fn KnowledgeBase(
+  parent : view::View,
+  title~ : String = "Support knowledge base",
+  sources? : Array[KnowledgeSource],
+  chunks? : Array[KnowledgeChunk],
+  settings? : RetrievalSettings,
+  default_settings? : RetrievalSettings,
+  on_settings_change~ : (RetrievalSettings) -> Unit = fn(_s : RetrievalSettings) -> Unit { () },
+  embedding_models? : Array[EmbeddingModelOption],
+  suggestions? : Array[String],
+  on_query? : (String, RetrievalSettings) -> Array[RetrievedChunk],
+  on_add_source~ : (KbAddRequest) -> Unit = fn(_req : KbAddRequest) -> Unit { () },
+  on_remove_source~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  on_retry_source~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  on_reindex~ : (RetrievalSettings) -> Unit = fn(_s : RetrievalSettings) -> Unit { () },
+  default_view~ : String = "sources",
+  upload_step_ms~ : Double = 200.0,
+  on_pick_files~ : Option[() -> Array[KbUploadFile]] = None,
+  on_retry~ : Option[(String) -> Bool] = None,
+  loc~ : String = "",
+) -> view::View {
+  knowledge_base_node(
+    parent,
+    title=title,
+    sources?=sources,
+    chunks?=chunks,
+    settings?=settings,
+    default_settings?=default_settings,
+    on_settings_change=on_settings_change,
+    embedding_models?=embedding_models,
+    suggestions?=suggestions,
+    on_query?=on_query,
+    on_add_source=on_add_source,
+    on_remove_source=on_remove_source,
+    on_retry_source=on_retry_source,
+    on_reindex=on_reindex,
+    default_view=default_view,
+    upload_step_ms=upload_step_ms,
+    on_pick_files=on_pick_files,
+    on_retry=on_retry,
+    loc=loc,
+  )
+}

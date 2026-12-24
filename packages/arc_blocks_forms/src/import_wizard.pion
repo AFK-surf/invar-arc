@@ -1,0 +1,838 @@
+// Import wizard: 4-step CSV import flow starting on Upload (Continue disabled until file chosen),
+// RFC 4180 CSV parser, dynamic column mapping, inline-editable issue review with Auto-fix all,
+// and real dynamic created/updated/skipped counts computed against existing records.
+
+import "arc_actions"
+import "arc_data"
+import "arc_feedback"
+import "arc_inputs"
+import "arc_parts"
+import "arc_pickers"
+import "arc_tokens"
+import "signals"
+import "ui"
+import "view"
+
+/// Import summary passed to `on_complete`.
+pub struct ArcImportResult {
+  pub created : Int
+  pub updated : Int
+  pub skipped : Int
+}
+
+/// One mapped and edited row delivered to `on_batch` during import.
+#derive(Eq)
+pub struct ArcImportRecord {
+  pub id : Int
+  pub name : String
+  pub email : String
+  pub company : String
+  pub issue : String
+}
+
+#derive(Eq)
+struct CsvRow {
+  id : Int
+  name : String
+  email : String
+  company : String
+  issue : String
+}
+
+/// Default sample CSV text loaded by the "Load sample CSV" helper button.
+pub fn sample_csv_text() -> String {
+  "full_name,email,organization\nMaya Chen,maya@example.com,Northwind\nDaniel Park,daniel@example,Harbor Labs\nSofia Ruiz,\"  sofia@example.com  \",Kite Studio\nAlex Rivera,alex@example.com,Beacon Co\nPriya Nair,priya@example.org,Cedar Data"
+}
+
+fn parse_csv_line(line : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut buf = StringBuilder::new()
+  let mut in_quotes = false
+  let mut i = 0
+  let mut seg_start = 0
+  let n = line.length()
+  while i < n {
+    let cu = line.code_unit_at(i).to_int()
+    if in_quotes {
+      if cu == 34 {
+        if i > seg_start {
+          buf.write_string(line.view(seg_start, i).to_string())
+        }
+        if i + 1 < n && line.code_unit_at(i + 1).to_int() == 34 {
+          buf.write_char('"')
+          i = i + 2
+        } else {
+          in_quotes = false
+          i = i + 1
+        }
+        seg_start = i
+      } else {
+        i = i + 1
+      }
+    } else if cu == 34 {
+      if i > seg_start {
+        buf.write_string(line.view(seg_start, i).to_string())
+      }
+      in_quotes = true
+      i = i + 1
+      seg_start = i
+    } else if cu == 44 {
+      if i > seg_start {
+        buf.write_string(line.view(seg_start, i).to_string())
+      }
+      out.push(buf.to_string())
+      buf = StringBuilder::new()
+      i = i + 1
+      seg_start = i
+    } else if cu == 13 {
+      if i > seg_start {
+        buf.write_string(line.view(seg_start, i).to_string())
+      }
+      i = i + 1
+      seg_start = i
+    } else {
+      i = i + 1
+    }
+  }
+  if n > seg_start {
+    buf.write_string(line.view(seg_start, n).to_string())
+  }
+  out.push(buf.to_string())
+  out
+}
+
+/// Parse RFC 4180 CSV text into `(headers, rows)`.
+pub fn parse_csv_text(text : String) -> (Array[String], Array[Array[String]]) {
+  let lines : Array[String] = []
+  let mut cur = StringBuilder::new()
+  let mut in_quotes = false
+  let n = text.length()
+  let mut i = 0
+  let mut seg_start = 0
+  while i < n {
+    let cu = text.code_unit_at(i).to_int()
+    if cu == 34 {
+      if in_quotes && i + 1 < n && text.code_unit_at(i + 1).to_int() == 34 {
+        if i > seg_start {
+          cur.write_string(text.view(seg_start, i).to_string())
+        }
+        cur.write_string("\"\"")
+        i = i + 2
+        seg_start = i
+        continue
+      }
+      if i > seg_start {
+        cur.write_string(text.view(seg_start, i).to_string())
+      }
+      in_quotes = !in_quotes
+      cur.write_char('"')
+      i = i + 1
+      seg_start = i
+    } else if !in_quotes && cu == 10 {
+      if i > seg_start {
+        cur.write_string(text.view(seg_start, i).to_string())
+      }
+      let s = cur.to_string()
+      if trim_all(s) != "" {
+        lines.push(s)
+      }
+      cur = StringBuilder::new()
+      i = i + 1
+      seg_start = i
+    } else {
+      i = i + 1
+    }
+  }
+  if n > seg_start {
+    cur.write_string(text.view(seg_start, n).to_string())
+  }
+  let tail = cur.to_string()
+  if trim_all(tail) != "" {
+    lines.push(tail)
+  }
+  if lines.length() == 0 {
+    return ([], [])
+  }
+  let raw_hdr = parse_csv_line(lines[0])
+  let headers : Array[String] = []
+  for h in raw_hdr {
+    headers.push(trim_all(h))
+  }
+  let rows : Array[Array[String]] = []
+  for li in 1..<lines.length() {
+    rows.push(parse_csv_line(lines[li]))
+  }
+  (headers, rows)
+}
+
+fn validate_csv_row(name : String, email : String) -> String {
+  let tn = trim_all(name)
+  if tn == "" {
+    return "Missing name"
+  }
+  if email != trim_all(email) {
+    return "Leading/trailing spaces"
+  }
+  if !is_valid_email(email) {
+    return "Invalid email format"
+  }
+  ""
+}
+
+fn col_at(cells : Array[String], idx : Int) -> String {
+  if idx >= 0 && idx < cells.length() { cells[idx] } else { "" }
+}
+
+fn find_mapping_idx(targets : Array[String], want : String) -> Int {
+  for i in 0..<targets.length() {
+    if targets[i] == want {
+      return i
+    }
+  }
+  -1
+}
+
+fn guess_target(hdr : String) -> String {
+  let l = arc_parts::lower_ascii(hdr)
+  if find_substr(l, "mail") >= 0 {
+    "email_address"
+  } else if find_substr(l, "name") >= 0 {
+    "full_name"
+  } else if find_substr(l, "org") >= 0 || find_substr(l, "comp") >= 0 {
+    "org_name"
+  } else {
+    "ignore"
+  }
+}
+
+fn guess_confidence(hdr : String) -> Int {
+  let l = arc_parts::lower_ascii(hdr)
+  if find_substr(l, "name") >= 0 {
+    98
+  } else if find_substr(l, "mail") >= 0 {
+    96
+  } else if find_substr(l, "org") >= 0 || find_substr(l, "comp") >= 0 {
+    82
+  } else {
+    60
+  }
+}
+
+fn build_mapped_rows(raw_rows : Array[Array[String]], targets : Array[String]) -> Array[CsvRow] {
+  let ni = find_mapping_idx(targets, "full_name")
+  let ei = find_mapping_idx(targets, "email_address")
+  let ci = find_mapping_idx(targets, "org_name")
+  let out : Array[CsvRow] = []
+  for i in 0..<raw_rows.length() {
+    let cells = raw_rows[i]
+    let name = col_at(cells, ni)
+    let email = col_at(cells, ei)
+    let company = col_at(cells, ci)
+    out.push(CsvRow::{ id: i, name, email, company, issue: validate_csv_row(name, email) })
+  }
+  out
+}
+
+fn count_issues(rows : Array[CsvRow]) -> Int {
+  let mut n = 0
+  for r in rows {
+    if r.issue != "" {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn auto_fix_rows(rows : Array[CsvRow]) -> Array[CsvRow] {
+  let out : Array[CsvRow] = []
+  for r in rows {
+    let name = trim_all(r.name)
+    let mut email = trim_all(r.email)
+    let at = find_substr(email, "@")
+    if at > 0 && at + 1 < email.length() && find_substr(email.view(at + 1, email.length()).to_string(), ".") < 0 {
+      email = email + ".com"
+    }
+    out.push(CsvRow::{ id: r.id, name, email, company: trim_all(r.company), issue: validate_csv_row(name, email) })
+  }
+  out
+}
+
+fn compute_import_counts(rows : Array[CsvRow], existing_emails : Array[String]) -> ArcImportResult {
+  let existing_lc : Array[String] = []
+  for e in existing_emails {
+    existing_lc.push(arc_parts::lower_ascii(trim_all(e)))
+  }
+  let mut created = 0
+  let mut updated = 0
+  let mut skipped = 0
+  for r in rows {
+    if r.issue != "" {
+      skipped = skipped + 1
+    } else if existing_lc.contains(arc_parts::lower_ascii(trim_all(r.email))) {
+      updated = updated + 1
+    } else {
+      created = created + 1
+    }
+  }
+  ArcImportResult::{ created, updated, skipped }
+}
+
+/// One target column offered in step 2 of `<ImportWizard>`.
+#derive(Eq)
+pub struct ArcImportTarget {
+  pub key : String
+  pub label : String
+  pub synonyms : Array[String]
+}
+
+/// Construct an `ArcImportTarget`.
+pub fn ArcImportTarget::new(key : String, label : String, synonyms~ : Array[String] = []) -> ArcImportTarget {
+  ArcImportTarget::{ key, label, synonyms }
+}
+
+/// Build an `<ImportWizard>` card inside `parent`.
+pub fn import_wizard_node(
+  parent : view::View,
+  initial_step~ : Int = 0,
+  default_csv_text? : String,
+  targets~ : Array[ArcImportTarget] = [],
+  existing_emails~ : Array[String] = ["maya@example.com"],
+  batch_size~ : Int = 2,
+  on_read_file? : (arc_pickers::ArcFileItem) -> String,
+  on_import_batch? : (Array[ArcImportRecord]) -> Unit,
+  on_batch? : (Array[ArcImportRecord], Int, Int, ArcImportResult) -> Unit,
+  on_complete~ : (ArcImportResult) -> Unit = fn(_r : ArcImportResult) -> Unit { () },
+  noun~ : String = "contacts",
+  loc~ : String = "",
+) -> view::View {
+  let has_seed = match default_csv_text {
+    Some(s) => trim_all(s) != ""
+    None => false
+  }
+  let init_parsed = match default_csv_text {
+    Some(s) => if trim_all(s) != "" { parse_csv_text(s) } else { ([], []) }
+    None => ([], [])
+  }
+  let init_targets : Array[String] = []
+  for h in init_parsed.0 {
+    init_targets.push(guess_target(h))
+  }
+  let init_rows = if has_seed { build_mapped_rows(init_parsed.1, init_targets) } else { [] }
+  let step = signals::signal(if initial_step < 0 { 0 } else if initial_step > 3 { 3 } else { initial_step })
+  let has_file = signals::signal(has_seed)
+  let file_name = signals::signal(if has_seed { "contacts-import.csv" } else { "" })
+  let file_err = signals::signal("")
+  let csv_headers : signals::Signal[Array[String]] = signals::signal(init_parsed.0)
+  let raw_rows_ref : signals::Ref[Array[Array[String]]] = ui::ref_new(init_parsed.1)
+  let col_targets : signals::Signal[Array[String]] = signals::signal(init_targets)
+  let rows = signals::signal(init_rows)
+  let filter = signals::signal("all")
+  let editing_id = signals::signal(-1)
+  let edit_name = signals::signal("")
+  let edit_email = signals::signal("")
+  let edit_company = signals::signal("")
+  let progress_pct = signals::signal(0.0)
+  let imported = signals::signal(false)
+  let importing = signals::signal(false)
+  let import_seq = ui::ref_new(0)
+  let step_defs = [
+    arc_feedback::ArcStep::new("upload", "Upload"),
+    arc_feedback::ArcStep::new("map", "Map columns"),
+    arc_feedback::ArcStep::new("review", "Review"),
+    arc_feedback::ArcStep::new("import", "Import"),
+  ]
+  let target_opts = if targets.length() > 0 {
+    let out : Array[arc_inputs::ArcOption] = []
+    for tg in targets {
+      out.push(arc_inputs::choice(tg.key, tg.label))
+    }
+    out.push(arc_inputs::choice("ignore", "Do not import"))
+    out
+  } else {
+    [
+      arc_inputs::choice("full_name", "Full name"),
+      arc_inputs::choice("email_address", "Email address"),
+      arc_inputs::choice("org_name", "Company"),
+      arc_inputs::choice("ignore", "Do not import"),
+    ]
+  }
+  let clear_file = fn() -> Unit {
+    import_seq.v = import_seq.v + 1
+    has_file.set(false)
+    file_name.set("")
+    file_err.set("")
+    csv_headers.set([])
+    raw_rows_ref.v = []
+    col_targets.set([])
+    rows.set([])
+    editing_id.set(-1)
+    progress_pct.set(0.0)
+    imported.set(false)
+    importing.set(false)
+    if step.untracked() > 0 {
+      step.set(0)
+    }
+  }
+  let load_csv = fn(name : String, text : String) -> Unit {
+    let (hdrs, rrows) = parse_csv_text(text)
+    if hdrs.length() == 0 {
+      clear_file()
+      file_err.set("Selected file is empty or has no CSV header row.")
+      return
+    }
+    let tgts : Array[String] = []
+    for h in hdrs {
+      tgts.push(guess_target(h))
+    }
+    import_seq.v = import_seq.v + 1
+    raw_rows_ref.v = rrows
+    csv_headers.set(hdrs)
+    col_targets.set(tgts)
+    rows.set(build_mapped_rows(rrows, tgts))
+    file_name.set(name)
+    file_err.set("")
+    has_file.set(true)
+    imported.set(false)
+    importing.set(false)
+    progress_pct.set(0.0)
+    editing_id.set(-1)
+  }
+  let set_col_target = fn(ci : Int, target_val : String) -> Unit {
+    let cur = col_targets.untracked()
+    let next : Array[String] = []
+    for i in 0..<cur.length() {
+      next.push(if i == ci { target_val } else { cur[i] })
+    }
+    col_targets.set(next)
+    rows.set(build_mapped_rows(raw_rows_ref.v, next))
+  }
+  let update_row = fn(rid : Int, n : String, e : String, c : String) -> Unit {
+    let next : Array[CsvRow] = []
+    for r in rows.untracked() {
+      if r.id == rid {
+        next.push(CsvRow::{ id: r.id, name: n, email: e, company: c, issue: validate_csv_row(n, e) })
+      } else {
+        next.push(r)
+      }
+    }
+    rows.set(next)
+    editing_id.set(-1)
+  }
+  let can_go = fn(target : Int) -> Bool {
+    target == 0 || has_file.get()
+  }
+  let run_import = fn(root : view::View) -> Unit {
+    if importing.untracked() {
+      return
+    }
+    let all_rows = rows.untracked()
+    let total = all_rows.length()
+    let seq = import_seq.v + 1
+    import_seq.v = seq
+    if total == 0 {
+      let empty = ArcImportResult::{ created: 0, updated: 0, skipped: 0 }
+      progress_pct.set(100.0)
+      imported.set(true)
+      importing.set(false)
+      on_complete(empty)
+      return
+    }
+    let bs = if batch_size > 0 { batch_size } else { 2 }
+    let batches = (total + bs - 1) / bs
+    let acc_created = ui::ref_new(0)
+    let acc_updated = ui::ref_new(0)
+    let acc_skipped = ui::ref_new(0)
+    let deliver_batch = fn(bi : Int) -> Unit {
+      if import_seq.v != seq {
+        return
+      }
+      let start_idx = bi * bs
+      let end = if (bi + 1) * bs < total { (bi + 1) * bs } else { total }
+      let slice : Array[CsvRow] = []
+      let records : Array[ArcImportRecord] = []
+      for idx in start_idx..<end {
+        let r = all_rows[idx]
+        slice.push(r)
+        if r.issue == "" {
+          records.push(ArcImportRecord::{ id: r.id, name: r.name, email: r.email, company: r.company, issue: r.issue })
+        }
+      }
+      let delta = compute_import_counts(slice, existing_emails)
+      acc_created.v = acc_created.v + delta.created
+      acc_updated.v = acc_updated.v + delta.updated
+      acc_skipped.v = acc_skipped.v + delta.skipped
+      let cumulative = ArcImportResult::{ created: acc_created.v, updated: acc_updated.v, skipped: acc_skipped.v }
+      progress_pct.set((end.to_double() * 100.0) / total.to_double())
+      if records.length() > 0 {
+        match on_import_batch {
+          Some(cb) => cb(records)
+          None => ()
+        }
+        match on_batch {
+          Some(cb) => cb(records, end, total, cumulative)
+          None => ()
+        }
+      }
+      if end >= total {
+        importing.set(false)
+        imported.set(true)
+        on_complete(cumulative)
+      }
+    }
+    imported.set(false)
+    importing.set(true)
+    progress_pct.set(0.0)
+    if arc_parts::tokens_now(root).motion.reduced {
+      for bi in 0..<batches {
+        deliver_batch(bi)
+      }
+      return
+    }
+    for bi in 0..<batches {
+      let idx = bi
+      let delay = (idx + 1).to_double() * 60.0
+      let _ = root.at_moment(root.cause_at() + delay, fn() -> Unit { deliver_batch(idx) })
+    }
+  }
+  parent.box(loc=loc, fn(host : view::View) -> Unit {
+    let _ = host.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+    let _ = centered_card(host, 680.0, fn(root : view::View) -> Unit {
+      let _ = root.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+      let _ = block_card(root, pad=0.0, fn(card : view::View) -> Unit {
+        // Header + stepper
+        let _ = card.box(fn(top : view::View) -> Unit {
+          let _ = top.fills_across(view::Live::Is(true)).pad_all(20.0).gap(view::Live::Is(14.0))
+          let _ = block_header(
+            top,
+            fn() -> String { "Import \{noun}" },
+            description=fn() -> String {
+              if has_file.get() {
+                "\{file_name.get()} (\{rows.get().length()} rows detected)"
+              } else {
+                "Upload a UTF-8 CSV file with a header row to begin."
+              }
+            },
+            title_size=17.0,
+          )
+          let _ = arc_feedback::stepper_node(
+            top,
+            fn() -> Array[arc_feedback::ArcStep] { step_defs },
+            fn() -> Int { if imported.get() { 4 } else { step.get() } },
+            on_step_select=fn(i : Int) -> Unit {
+              if i == 0 || has_file.untracked() {
+                step.set(i)
+              }
+            },
+            compact=true,
+          )
+        })
+        block_hairline(card)
+        // Step stage
+        let _ = card.pick(fn() -> Int { step.get() }, fn(body : view::View, st : Int) -> Unit {
+          let _ = body.fills_across(view::Live::Is(true)).pad_all(20.0).gap(view::Live::Is(14.0))
+          if st == 0 {
+            let _ = arc_pickers::file_dropzone_node(
+              body,
+              accept=".csv",
+              multiple=false,
+              label="Drop a CSV file",
+              description="UTF-8 comma-separated file with a header row",
+              on_files_change=fn(fs : Array[arc_pickers::ArcFileItem]) -> Unit {
+                if fs.length() == 0 {
+                  clear_file()
+                  return
+                }
+                let picked = fs[0]
+                match on_read_file {
+                  Some(reader) => {
+                    let content = reader(picked)
+                    if trim_all(content) == "" {
+                      clear_file()
+                      file_err.set("Could not read CSV content from \{picked.name}.")
+                    } else {
+                      load_csv(picked.name, content)
+                    }
+                  }
+                  None => {
+                    clear_file()
+                    file_err.set("Could not read \{picked.name}: no file reader connected. Provide on_read_file or use Load sample CSV.")
+                  }
+                }
+              },
+            )
+            let _ = body.show(fn() -> Bool { file_err.get() != "" }, fn(eb : view::View) -> Unit {
+              let _ = arc_feedback::alert_node(eb, fn() -> String { file_err.get() }, tone=fn() -> arc_feedback::ArcFeedbackTone { arc_feedback::ArcFeedbackTone::Warning })
+            })
+            let _ = body.box(fn(acts : view::View) -> Unit {
+              let _ = acts.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(10.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+              let _ = arc_actions::button_node(
+                acts,
+                fn() -> String { if has_file.get() { "Reload sample CSV" } else { "Load sample CSV" } },
+                fn() -> Unit { load_csv("contacts-q4.csv", sample_csv_text()) },
+                variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Secondary },
+                size=arc_actions::ArcButtonSize::Sm,
+              )
+              let _ = acts.show(fn() -> Bool { has_file.get() }, fn(cb : view::View) -> Unit {
+                let _ = arc_actions::button_node(
+                  cb,
+                  fn() -> String { "Clear file" },
+                  clear_file,
+                  variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Ghost },
+                  size=arc_actions::ArcButtonSize::Sm,
+                )
+              })
+              spacer(acts)
+              let _ = acts.show(fn() -> Bool { has_file.get() }, fn(b : view::View) -> Unit {
+                let _ = arc_data::badge_node(b, fn() -> String { "\{file_name.get()} ready" }, tone=fn() -> arc_data::ArcTone { arc_data::ArcTone::Success }, size=arc_data::ArcBadgeSize::Sm, dot=true)
+              })
+            })
+            let _ = body.show(fn() -> Bool { has_file.get() }, fn(pbox : view::View) -> Unit {
+              block_tray(pbox, radius=12.0, pad=12.0, gap=6.0, fn(prev : view::View) -> Unit {
+                let _ = line_text(prev, fn() -> String { "Parsed preview (\{file_name.get()})" }, size=12.0, weight=500, ink=fn() -> Int64 { arc_tokens::tokens(prev).palette.text_secondary })
+                let list = signals::untracked(fn() -> Array[CsvRow] { rows.get() })
+                for r in list {
+                  let _ = line_text(prev, fn() -> String { "\{r.name}, \{r.email}, \{r.company}" }, size=11.5, mono=true, cut=true, ink=fn() -> Int64 { arc_tokens::tokens(prev).palette.text_muted })
+                }
+              })
+            })
+            let _ = body.show(fn() -> Bool { !has_file.get() }, fn(h : view::View) -> Unit {
+              block_tray(h, radius=12.0, pad=12.0, gap=4.0, fn(hint : view::View) -> Unit {
+                let _ = line_text(hint, fn() -> String { "Expected CSV columns" }, size=12.0, weight=500, ink=fn() -> Int64 { arc_tokens::tokens(hint).palette.text_secondary })
+                let _ = line_text(hint, fn() -> String { "full_name, email, organization" }, size=11.5, mono=true, ink=fn() -> Int64 { arc_tokens::tokens(hint).palette.text_muted })
+              })
+            })
+          } else if st == 1 {
+            let hdrs = signals::untracked(fn() -> Array[String] { csv_headers.get() })
+            for ci in 0..<hdrs.length() {
+              let src = hdrs[ci]
+              let conf = guess_confidence(src)
+              let _ = body.box(fn(row : view::View) -> Unit {
+                let _ = row
+                .row(view::Live::Is(true))
+                .fills_across(view::Live::Is(true))
+                .padding(view::Live::Is((12.0, 10.0, 12.0, 10.0)))
+                .radius(view::Live::Is(12.0))
+                .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(row).palette.surface_muted }))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .gap(view::Live::Is(12.0))
+                let _ = row.box(fn(left : view::View) -> Unit {
+                  let _ = left.width(view::Live::Is(Some(140.0))).shrink(view::Live::Is(0.0)).gap(view::Live::Is(4.0))
+                  let _ = line_text(left, fn() -> String { src }, size=13.0, weight=600, mono=true)
+                  let _ = arc_feedback::progress_node(left, fn() -> Double { conf.to_double() }, label=fn() -> String { "Confidence" })
+                })
+                let _ = line_text(row, fn() -> String { "\{conf}%" }, size=11.5, weight=500, mono=true, ink=fn() -> Int64 {
+                  let p = arc_tokens::tokens(row).palette
+                  if conf >= 90 { p.success } else { p.warning }
+                })
+                spacer(row)
+                let _ = row.box(fn(sel : view::View) -> Unit {
+                  let _ = sel.width(view::Live::Is(Some(200.0))).shrink(view::Live::Is(0.0))
+                  let _ = arc_inputs::select_node(
+                    sel,
+                    fn() -> String { "Target for \{src}" },
+                    fn() -> Array[arc_inputs::ArcOption] { target_opts },
+                    value=fn() -> String {
+                      let tgts = col_targets.get()
+                      if ci < tgts.length() { tgts[ci] } else { "ignore" }
+                    },
+                    on_value_change=fn(v : String) -> Unit { set_col_target(ci, v) },
+                  )
+                })
+              })
+            }
+          } else if st == 2 {
+            let _ = body.box(fn(bar : view::View) -> Unit {
+              let _ = bar.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0))
+              let segs = [
+                arc_pickers::ArcSegment::new("all", "All"),
+                arc_pickers::ArcSegment::new("issues", "Issues"),
+              ]
+              let _ = arc_pickers::segmented_control_node(bar, segs, value=fn() -> String { filter.get() }, on_value_change=fn(v : String) -> Unit { filter.set(v) }, label=fn() -> String { "Filter rows" })
+              spacer(bar)
+              let _ = arc_data::badge_node(bar, fn() -> String { "\{count_issues(rows.get())} issues" }, tone=fn() -> arc_data::ArcTone { if count_issues(rows.get()) == 0 { arc_data::ArcTone::Success } else { arc_data::ArcTone::Warning } }, size=arc_data::ArcBadgeSize::Sm)
+              let _ = arc_actions::button_node(bar, fn() -> String { "Auto-fix all" }, fn() -> Unit { rows.set(auto_fix_rows(rows.untracked())) }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Secondary }, size=arc_actions::ArcButtonSize::Sm, disabled=fn() -> Bool { count_issues(rows.get()) == 0 })
+            })
+            block_tray(body, radius=12.0, pad=0.0, gap=0.0, fn(tbl : view::View) -> Unit {
+              let _ = tbl.pick(fn() -> String {
+                let sb = StringBuilder::new()
+                sb.write_string(filter.get())
+                sb.write_string(":")
+                sb.write_string("\{editing_id.get()}:")
+                for r in rows.get() {
+                  sb.write_string("\{r.id}|")
+                  sb.write_string(r.name)
+                  sb.write_string("|")
+                  sb.write_string(r.email)
+                  sb.write_string("|")
+                  sb.write_string(r.issue)
+                  sb.write_string(";")
+                }
+                sb.to_string()
+              }, fn(inner : view::View, _k : String) -> Unit {
+                let _ = inner.fills_across(view::Live::Is(true))
+                let list = signals::untracked(fn() -> Array[CsvRow] { rows.get() })
+                let only_issues = filter.untracked() == "issues"
+                let cur_edit = editing_id.untracked()
+                let mut drawn = 0
+                for r in list {
+                  if only_issues && r.issue == "" {
+                    continue
+                  }
+                  if drawn > 0 {
+                    block_hairline(inner)
+                  }
+                  drawn = drawn + 1
+                  let row_id = r.id
+                  if cur_edit == row_id {
+                    let save_edit = fn() -> Unit {
+                      update_row(row_id, edit_name.untracked(), edit_email.untracked(), edit_company.untracked())
+                    }
+                    let _ = inner.box(fn(er : view::View) -> Unit {
+                      let _ = er.fills_across(view::Live::Is(true)).pad_all(12.0).gap(view::Live::Is(8.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(er).palette.surface }))
+                      let _ = er.on_key_first(fn(k : view::Key) -> Bool {
+                        if !arc_parts::focus_in(er) {
+                          return false
+                        }
+                        if k.code == ui::key_escape {
+                          editing_id.set(-1)
+                          return true
+                        }
+                        false
+                      })
+                      let _ = er.box(fn(inputs : view::View) -> Unit {
+                        let _ = inputs.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0))
+                        let _ = inputs.box(fn(c1 : view::View) -> Unit {
+                          let _ = c1.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                          let _ = arc_inputs::input_node(c1, fn() -> String { "Name" }, value=fn() -> String { edit_name.get() }, on_value_change=fn(s : String) -> Unit { edit_name.set(s) }, on_submit=fn(_s : String) -> Unit { save_edit() })
+                        })
+                        let _ = inputs.box(fn(c2 : view::View) -> Unit {
+                          let _ = c2.grow(view::Live::Is(1.2)).min_width(view::Live::Is(Some(0.0)))
+                          let _ = arc_inputs::input_node(c2, fn() -> String { "Email" }, value=fn() -> String { edit_email.get() }, on_value_change=fn(s : String) -> Unit { edit_email.set(s) }, on_submit=fn(_s : String) -> Unit { save_edit() })
+                        })
+                      })
+                      let _ = er.box(fn(ea : view::View) -> Unit {
+                        let _ = ea.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                        let _ = ea.box(fn(c3 : view::View) -> Unit {
+                          let _ = c3.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                          let _ = arc_inputs::input_node(c3, fn() -> String { "Company" }, value=fn() -> String { edit_company.get() }, on_value_change=fn(s : String) -> Unit { edit_company.set(s) }, on_submit=fn(_s : String) -> Unit { save_edit() })
+                        })
+                        let _ = arc_actions::button_node(ea, fn() -> String { "Cancel" }, fn() -> Unit { editing_id.set(-1) }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Ghost }, size=arc_actions::ArcButtonSize::Sm)
+                        let _ = arc_actions::button_node(ea, fn() -> String { "Save row" }, save_edit, size=arc_actions::ArcButtonSize::Sm)
+                      })
+                    })
+                  } else {
+                    let _ = inner.box(fn(tr : view::View) -> Unit {
+                      let _ = tr.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).padding(view::Live::Is((14.0, 10.0, 12.0, 10.0))).gap(view::Live::Is(10.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                      let _ = line_text(tr, fn() -> String { r.name }, size=13.0, weight=500)
+                      let _ = line_text(tr, fn() -> String { r.email }, size=12.5, mono=true, cut=true, ink=fn() -> Int64 {
+                        let p = arc_tokens::tokens(tr).palette
+                        if r.issue != "" { p.warning } else { p.text_secondary }
+                      })
+                      spacer(tr)
+                      let _ = arc_data::badge_node(tr, fn() -> String { if r.issue != "" { r.issue } else { "Valid" } }, tone=fn() -> arc_data::ArcTone { if r.issue != "" { arc_data::ArcTone::Warning } else { arc_data::ArcTone::Success } }, size=arc_data::ArcBadgeSize::Sm)
+                      let _ = arc_actions::button_node(
+                        tr,
+                        fn() -> String { "Edit" },
+                        fn() -> Unit {
+                          edit_name.set(r.name)
+                          edit_email.set(r.email)
+                          edit_company.set(r.company)
+                          editing_id.set(row_id)
+                        },
+                        variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Ghost },
+                        size=arc_actions::ArcButtonSize::Sm,
+                      )
+                    })
+                  }
+                }
+                if drawn == 0 {
+                  let _ = inner.center().pad_all(20.0)
+                  let _ = line_text(inner, fn() -> String { "All rows are valid and ready to import." }, size=13.0, ink=fn() -> Int64 { arc_tokens::tokens(inner).palette.success })
+                }
+              })
+            })
+          } else {
+            // Import & dynamic summary step
+            let live_counts = fn() -> ArcImportResult { compute_import_counts(rows.get(), existing_emails) }
+            let _ = arc_feedback::progress_node(body, fn() -> Double { progress_pct.get() }, label=fn() -> String { "Batch import progress" }, show_value=true)
+            let _ = body.box(fn(stats : view::View) -> Unit {
+              let _ = stats.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(10.0))
+              let stat = fn(lbl : String, v : () -> Double, tone_fn : () -> Int64) -> Unit {
+                let _ = stats.box(fn(tile : view::View) -> Unit {
+                  let _ = tile.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).pad_all(14.0).gap(view::Live::Is(4.0)).radius(view::Live::Is(12.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(tile).palette.surface_muted })).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(tile).palette.border_subtle) }))
+                  let _ = line_text(tile, fn() -> String { lbl }, size=12.0, ink=fn() -> Int64 { arc_tokens::tokens(tile).palette.text_muted })
+                  let _ = arc_data::animated_counter_node(tile, v, size=24.0, weight=600, ink=tone_fn)
+                })
+              }
+              stat("Created", fn() -> Double { live_counts().created.to_double() }, fn() -> Int64 { arc_tokens::tokens(stats).palette.success })
+              stat("Updated", fn() -> Double { live_counts().updated.to_double() }, fn() -> Int64 { arc_tokens::tokens(stats).palette.info })
+              stat("Skipped", fn() -> Double { live_counts().skipped.to_double() }, fn() -> Int64 { arc_tokens::tokens(stats).palette.warning })
+            })
+            let _ = body.show(fn() -> Bool { !imported.get() }, fn(b : view::View) -> Unit {
+              let _ = arc_actions::button_node(b, fn() -> String { if importing.get() { "Importing..." } else { "Run batch import" } }, fn() -> Unit { run_import(card) }, leading="upload", loading=fn() -> Bool { importing.get() }, disabled=fn() -> Bool { importing.get() })
+            })
+            let _ = body.show(fn() -> Bool { imported.get() }, fn(b : view::View) -> Unit {
+              let _ = arc_feedback::alert_node(b, fn() -> String { "Import complete" }, tone=fn() -> arc_feedback::ArcFeedbackTone { arc_feedback::ArcFeedbackTone::Success }, body=fn() -> String { "Processed \{rows.get().length()} rows from \{file_name.get()}." })
+            })
+          }
+        })
+        block_hairline(card)
+        let _ = card.box(fn(ftr : view::View) -> Unit {
+          let _ = ftr.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).padding(view::Live::Is((20.0, 12.0, 20.0, 12.0))).gap(view::Live::Is(10.0))
+          let _ = ftr.show(fn() -> Bool { step.get() > 0 }, fn(b : view::View) -> Unit {
+            let _ = arc_actions::button_node(b, fn() -> String { "Back" }, fn() -> Unit { step.set(step.untracked() - 1) }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Secondary })
+          })
+          spacer(ftr)
+          let _ = ftr.show(fn() -> Bool { step.get() < 3 }, fn(b : view::View) -> Unit {
+            let _ = arc_actions::button_node(
+              b,
+              fn() -> String { "Continue" },
+              fn() -> Unit {
+                let next = step.untracked() + 1
+                if can_go(next) {
+                  step.set(next)
+                }
+              },
+              disabled=fn() -> Bool { step.get() == 0 && !has_file.get() },
+              trailing="arrow-right",
+            )
+          })
+        })
+      })
+      live_status(root, fn() -> String {
+        if !has_file.get() { "Waiting for CSV upload" } else { "\{count_issues(rows.get())} issues remaining" }
+      })
+    })
+  })
+}
+
+/// `<ImportWizard on_complete={...} />`
+pub fn ImportWizard(
+  parent : view::View,
+  initial_step~ : Int = 0,
+  default_csv_text? : String,
+  targets~ : Array[ArcImportTarget] = [],
+  existing_emails~ : Array[String] = ["maya@example.com"],
+  batch_size~ : Int = 2,
+  on_read_file? : (arc_pickers::ArcFileItem) -> String,
+  on_import_batch? : (Array[ArcImportRecord]) -> Unit,
+  on_batch? : (Array[ArcImportRecord], Int, Int, ArcImportResult) -> Unit,
+  on_complete~ : (ArcImportResult) -> Unit = fn(_r : ArcImportResult) -> Unit { () },
+  noun~ : String = "contacts",
+  loc~ : String = "",
+) -> view::View {
+  import_wizard_node(
+    parent,
+    initial_step=initial_step,
+    default_csv_text?=default_csv_text,
+    targets=targets,
+    existing_emails=existing_emails,
+    batch_size=batch_size,
+    on_read_file?=on_read_file,
+    on_import_batch?=on_import_batch,
+    on_batch?=on_batch,
+    on_complete=on_complete,
+    noun=noun,
+    loc=loc,
+  )
+}

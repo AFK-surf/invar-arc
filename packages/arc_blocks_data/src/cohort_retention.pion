@@ -1,0 +1,492 @@
+// CohortRetention: signup cohort retention triangle that switches to overlaid retention curves,
+// filters by segment (All / Self-serve / Sales-led) with real weighted averages & deltas computed
+// from cohort sizes and retained counts, and supports keyboard cell cursor navigation.
+
+import "arc_charts"
+import "arc_parts"
+import "arc_pickers"
+import "arc_tokens"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// One signup cohort row (size + monthly retained counts).
+#derive(Eq)
+pub struct CohortRow {
+  pub label : String
+  pub size : Int
+  pub retained : Array[Int]
+}
+
+fn cohort_base_all() -> Array[CohortRow] {
+  [
+    CohortRow::{ label: "Aug 2025", size: 360, retained: [263, 227, 198, 180, 166, 155, 151, 148, 140, 140, 140, 137] },
+    CohortRow::{ label: "Sep 2025", size: 386, retained: [286, 243, 212, 197, 181, 174, 166, 158, 158, 154, 151] },
+    CohortRow::{ label: "Oct 2025", size: 402, retained: [297, 257, 225, 205, 189, 177, 173, 169, 161, 157] },
+    CohortRow::{ label: "Nov 2025", size: 416, retained: [312, 270, 237, 220, 200, 191, 183, 175, 171] },
+    CohortRow::{ label: "Dec 2025", size: 395, retained: [300, 261, 229, 209, 194, 182, 178, 174] },
+    CohortRow::{ label: "Jan 2026", size: 398, retained: [287, 251, 227, 207, 191, 183, 175] },
+    CohortRow::{ label: "Feb 2026", size: 461, retained: [355, 309, 272, 249, 231, 221] },
+    CohortRow::{ label: "Mar 2026", size: 434, retained: [334, 295, 260, 234, 221] },
+    CohortRow::{ label: "Apr 2026", size: 459, retained: [363, 312, 280, 252] },
+    CohortRow::{ label: "May 2026", size: 502, retained: [392, 336, 301] },
+    CohortRow::{ label: "Jun 2026", size: 495, retained: [386, 342] },
+    CohortRow::{ label: "Jul 2026", size: 491, retained: [393] },
+  ]
+}
+
+/// Derive segment cohorts cleanly so All, Self-serve, and Sales-led stay mathematically consistent.
+pub fn cohorts_for_segment(segment : String) -> Array[CohortRow] {
+  let all = cohort_base_all()
+  if segment == "self" {
+    let out : Array[CohortRow] = []
+    for r in all {
+      let sz = (r.size.to_double() * 0.64).round().to_int()
+      let ret : Array[Int] = []
+      for c in r.retained {
+        let rc = (c.to_double() * 0.59).round().to_int()
+        ret.push(imin(sz, rc))
+      }
+      out.push(CohortRow::{ label: r.label, size: sz, retained: ret })
+    }
+    out
+  } else if segment == "sales" {
+    let out : Array[CohortRow] = []
+    for r in all {
+      let sz_s = (r.size.to_double() * 0.64).round().to_int()
+      let sz = imax(1, r.size - sz_s)
+      let ret : Array[Int] = []
+      for c in r.retained {
+        let rc_s = (c.to_double() * 0.59).round().to_int()
+        ret.push(imin(sz, imax(0, c - rc_s)))
+      }
+      out.push(CohortRow::{ label: r.label, size: sz, retained: ret })
+    }
+    out
+  } else {
+    all
+  }
+}
+
+/// Weighted average retention share for 0-based month `m`.
+pub fn weighted_month_rate(rows : Array[CohortRow], m : Int) -> Double {
+  let mut num = 0.0
+  let mut den = 0.0
+  for r in rows {
+    if m >= 0 && m < r.retained.length() && r.size > 0 {
+      num = num + r.retained[m].to_double()
+      den = den + r.size.to_double()
+    }
+  }
+  arc_charts::safe_div(num, den)
+}
+
+/// Compare latest 3 vs first 3 available cohorts at month `m` (in percentage points).
+pub fn month_delta_pts(rows : Array[CohortRow], m : Int) -> Double {
+  let rates : Array[Double] = []
+  for r in rows {
+    if m >= 0 && m < r.retained.length() && r.size > 0 {
+      rates.push(r.retained[m].to_double() / r.size.to_double())
+    }
+  }
+  if rates.length() < 4 {
+    return 0.0
+  }
+  let k = imin(3, rates.length() / 2)
+  let mut first = 0.0
+  let mut last = 0.0
+  for i in 0..<k {
+    first = first + rates[i]
+    last = last + rates[rates.length() - k + i]
+  }
+  (last / k.to_double() - first / k.to_double()) * 100.0
+}
+
+fn total_signups(rows : Array[CohortRow]) -> Int {
+  let mut s = 0
+  for r in rows { s = s + r.size }
+  s
+}
+
+fn cell_fill(p : arc_tokens::ArcPalette, dark : Bool, rate : Double) -> Int64 {
+  let t = arc_parts::clamp01((rate - 0.20) / 0.65)
+  if dark {
+    arc_charts::mix(arc_charts::mix(p.surface, p.series_1, 0.16), p.series_1, t * 0.85)
+  } else {
+    arc_charts::mix(arc_charts::mix(p.surface, p.series_1, 0.16), p.series_1, t * 0.82)
+  }
+}
+
+fn cell_ink(p : arc_tokens::ArcPalette, dark : Bool, rate : Double) -> Int64 {
+  if dark {
+    if rate >= 0.48 { 0xFFFFFFFFL } else { p.foreground }
+  } else {
+    if rate >= 0.46 { 0xFFFFFFFFL } else { p.foreground }
+  }
+}
+
+/// CohortRetention builder.
+pub fn cohort_retention_node(
+  parent : view::View,
+  title~ : String = "Cohort retention",
+  default_segment~ : String = "all",
+  default_mode~ : String = "heatmap",
+  loc~ : String = "",
+) -> view::View {
+  let segment = signals::signal(default_segment)
+  let mode = signals::signal(default_mode) // "heatmap" | "curves"
+  let sel_row = signals::signal(-1)
+  let sel_col = signals::signal(-1)
+  let cell_sel : Array[signals::Signal[Bool]] = []
+  for _ in 0..<144 { cell_sel.push(signals::signal(false)) }
+  let prev_cell_key : signals::Ref[Int] = ui::ref_new(-1)
+  let set_cell_sel = fn(nr : Int, nc : Int) -> Unit {
+    if prev_cell_key.v >= 0 && prev_cell_key.v < cell_sel.length() {
+      cell_sel[prev_cell_key.v].set(false)
+    }
+    if nr >= 0 && nr < 12 && nc >= 0 && nc < 12 {
+      let nk = nr * 12 + nc
+      cell_sel[nk].set(true)
+      prev_cell_key.v = nk
+    } else {
+      prev_cell_key.v = -1
+    }
+    sel_row.set(nr)
+    sel_col.set(nc)
+  }
+  let live_msg = signals::signal("")
+
+  let rows_fn = fn() -> Array[CohortRow] { cohorts_for_segment(segment.get()) }
+
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(root).palette }
+    let dark = fn() -> Bool { arc_tokens::tokens(root).dark() }
+    let _ = root.fills_across(view::Live::Is(true)).gap(view::Live::Is(18.0))
+
+    // Header
+    let _ = block_header(
+      root,
+      title,
+      fn() -> String { "Monthly activity after signup through August 2026." },
+      fn(r : view::View) -> Unit {
+        let _ = arc_pickers::segmented_control_node(
+          r,
+          [
+            arc_pickers::ArcSegment::new("all", "All"),
+            arc_pickers::ArcSegment::new("self", "Self-serve"),
+            arc_pickers::ArcSegment::new("sales", "Sales-led"),
+          ],
+          value=fn() -> String { segment.get() },
+          on_value_change=fn(v : String) -> Unit {
+            segment.set(v)
+            live_msg.set("Segment " + v + ", Month 1 retention " + fmt_pct_ratio(weighted_month_rate(cohorts_for_segment(v), 0)))
+          },
+          label=fn() -> String { "Segment" },
+        )
+      },
+    )
+
+    // 3 KPI summary columns
+    let _ = root.box(fn(kpis : view::View) -> Unit {
+      let _ = kpis.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(24.0))
+      let kpi_col = fn(lbl : String, value : () -> String, sub : () -> String, tone_ink : () -> Int64, arrow : Bool) -> Unit {
+        let _ = kpis.box(fn(c : view::View) -> Unit {
+          let _ = c.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).gap(view::Live::Is(3.0))
+          let _ = stxt(c, lbl, 12.5, fn() -> Int64 { p().text_secondary })
+          let _ = txt(c, value, 26.0, fn() -> Int64 { p().foreground }, weight=600, tabular=true, tracking=-0.03)
+          let _ = c.box(fn(sr : view::View) -> Unit {
+            let _ = sr.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0))
+            if arrow {
+              let _ = data_icon(sr, "arrow-up-right", 12.0, tone_ink, width=1.8)
+              let _ = txt(sr, sub, 12.0, tone_ink, weight=500, tabular=true)
+              let _ = stxt(sr, "latest 3 vs first 3 cohorts", 12.0, fn() -> Int64 { p().text_muted })
+            } else {
+              let _ = txt(sr, sub, 12.0, fn() -> Int64 { p().text_muted })
+            }
+          })
+        })
+      }
+      kpi_col(
+        "Month 1 retention",
+        fn() -> String { fmt_pct_ratio(weighted_month_rate(rows_fn(), 0), decimals=1) },
+        fn() -> String { fmt_pts(month_delta_pts(rows_fn(), 0)) },
+        fn() -> Int64 { if month_delta_pts(rows_fn(), 0) >= 0.0 { p().success } else { p().danger } },
+        true,
+      )
+      kpi_col(
+        "Month 6 retention",
+        fn() -> String { fmt_pct_ratio(weighted_month_rate(rows_fn(), 5), decimals=1) },
+        fn() -> String { fmt_pts(month_delta_pts(rows_fn(), 5)) },
+        fn() -> Int64 { if month_delta_pts(rows_fn(), 5) >= 0.0 { p().success } else { p().danger } },
+        true,
+      )
+      kpi_col(
+        "New workspaces",
+        fn() -> String { fmt_int(total_signups(rows_fn())) },
+        fn() -> String { "Signed up Aug 2025 to Jul 2026" },
+        fn() -> Int64 { p().text_muted },
+        false,
+      )
+    })
+
+    // Legend ramp + view switch (Heatmap / Curves)
+    let _ = root.box(fn(bar : view::View) -> Unit {
+      let _ = bar.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0))
+      let _ = stxt(bar, "% retained", 12.0, fn() -> Int64 { p().text_muted })
+      let _ = bar.box(fn(ramp : view::View) -> Unit {
+        let _ = ramp.gap(view::Live::Is(2.0))
+        let _ = ramp.box(fn(sws : view::View) -> Unit {
+          let _ = sws.row(view::Live::Is(true)).gap(view::Live::Is(2.0))
+          for r_val in [0.20, 0.35, 0.50, 0.65, 0.80] {
+            let _ = sws.box(fn(sw : view::View) -> Unit {
+              let _ = sw.size(28.0, 8.0).radius(view::Live::Is(2.0)).ground(view::Live::By(fn() -> Int64 { cell_fill(p(), dark(), r_val) }))
+            })
+          }
+        })
+        let _ = ramp.box(fn(lbs : view::View) -> Unit {
+          let _ = lbs.row(view::Live::Is(true)).gap(view::Live::Is(2.0))
+          for lb in ["20", "35", "50", "65", "80"] {
+            let _ = lbs.box(fn(c : view::View) -> Unit {
+              let _ = c.width(view::Live::Is(Some(28.0))).center()
+              let _ = stxt(c, lb, 10.5, fn() -> Int64 { p().text_muted }, tabular=true)
+            })
+          }
+        })
+      })
+      let _ = bar.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+      let _ = arc_pickers::segmented_control_node(
+        bar,
+        [
+          arc_pickers::ArcSegment::new("heatmap", "Heatmap"),
+          arc_pickers::ArcSegment::new("curves", "Curves"),
+        ],
+        value=fn() -> String { mode.get() },
+        on_value_change=fn(v : String) -> Unit { mode.set(v) },
+        label=fn() -> String { "Display mode" },
+      )
+    })
+
+    // Main focusable visualization container (triangle heatmap or curves)
+    let _ = root.box(fn(stage : view::View) -> Unit {
+      let _ = stage.fills_across(view::Live::Is(true)).focusable(view::Live::Is(true), keys=0)
+      .radius(view::Live::Is(12.0))
+      .says(view::Live::By(fn() -> Option[view::Said] {
+        let sr = sel_row.get()
+        let sc = sel_col.get()
+        let rows = rows_fn()
+        let lbl = if sr >= 0 && sr < rows.length() && sc >= 0 && sc < rows[sr].retained.length() {
+          "Cohort retention, " + rows[sr].label + " month " + (sc + 1).to_string()
+        } else {
+          "Cohort retention " + mode.get()
+        }
+        Some(view::said(view::Role::Group, label=lbl))
+      }))
+      .on_key(fn(k : view::Key) -> Bool {
+        if !stage.focused() { return false }
+        let rows = rows_fn()
+        if rows.length() == 0 { return false }
+        let r = if sel_row.untracked() < 0 { 0 } else { arc_charts::clampi(sel_row.untracked(), rows.length()) }
+        let max_c = imax(0, rows[r].retained.length() - 1)
+        let c = if sel_col.untracked() < 0 { 0 } else { arc_charts::clampi(sel_col.untracked(), max_c + 1) }
+        let set_sel = fn(nr : Int, nc : Int) -> Unit {
+          set_cell_sel(nr, nc)
+          let cr = rows[nr]
+          let rt = arc_charts::safe_div(cr.retained[nc].to_double(), cr.size.to_double())
+          live_msg.set(cr.label + " month " + (nc + 1).to_string() + ": " + fmt_pct_ratio(rt, decimals=1))
+        }
+        if k.code == ui::key_code_right {
+          set_sel(r, imin(c + 1, max_c))
+          true
+        } else if k.code == ui::key_code_left {
+          set_sel(r, imax(c - 1, 0))
+          true
+        } else if k.code == ui::key_code_down {
+          let nr = imin(r + 1, rows.length() - 1)
+          set_sel(nr, imin(c, imax(0, rows[nr].retained.length() - 1)))
+          true
+        } else if k.code == ui::key_code_up {
+          let nr = imax(r - 1, 0)
+          set_sel(nr, imin(c, imax(0, rows[nr].retained.length() - 1)))
+          true
+        } else if k.code == ui::key_code_home {
+          set_sel(r, 0); true
+        } else if k.code == ui::key_code_end {
+          set_sel(r, max_c); true
+        } else if k.code == ui::key_escape {
+          set_cell_sel(-1, -1); live_msg.set(""); true
+        } else {
+          false
+        }
+      })
+      arc_parts::focus_outline(stage, fn() -> Bool { stage.focus_shown() }, fn() -> Double { 12.0 })
+
+      // Heatmap triangle
+      let _ = stage.show(fn() -> Bool { mode.get() == "heatmap" }, fn(grid : view::View) -> Unit {
+        let _ = grid.fills_across(view::Live::Is(true)).gap(view::Live::Is(4.0))
+        let rows_now = cohort_base_all()
+        for ri in 0..<rows_now.length() {
+          let _ = grid.box(fn(row : view::View) -> Unit {
+            let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0))
+            let _ = row.box(fn(lbl : view::View) -> Unit {
+              let _ = lbl.width(view::Live::Is(Some(72.0))).shrink(view::Live::Is(0.0))
+              let _ = stxt(lbl, rows_now[ri].label, 12.5, fn() -> Int64 { p().text_secondary }, tabular=true)
+            })
+            let _ = row.box(fn(sz : view::View) -> Unit {
+              let _ = sz.width(view::Live::Is(Some(50.0))).row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 0.0, 10.0, 0.0)))
+              let _ = sz.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+              let _ = txt(sz, fn() -> String { fmt_int(rows_fn()[ri].size) }, 12.5, fn() -> Int64 { p().text_muted }, tabular=true)
+            })
+            for ci in 0..<12 {
+              let _ = row.box(fn(cell : view::View) -> Unit {
+                let exists = ci < rows_now[ri].retained.length()
+                let _ = cell.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(30.0))).radius(view::Live::Is(5.0)).center()
+                if exists {
+                  let rate_fn = fn() -> Double {
+                    let cr = rows_fn()[ri]
+                    arc_charts::safe_div(cr.retained[ci].to_double(), cr.size.to_double())
+                  }
+                  let cell_key = ri * 12 + ci
+                  let is_sel = fn() -> Bool {
+                    if cell_key >= 0 && cell_key < cell_sel.length() { cell_sel[cell_key].get() } else { false }
+                  }
+                  let _ = cell.ground(view::Live::By(fn() -> Int64 { cell_fill(p(), dark(), rate_fn()) }))
+                  .edge(view::Live::By(fn() -> (Double, Int64) { if is_sel() { (1.5, p().accent) } else { (0.0, 0L) } }))
+                  .presses(view::Live::Is(true))
+                  .on_press(fn() -> Unit {
+                    let _ = stage.ask_focus(visible=true)
+                    set_cell_sel(ri, ci)
+                    live_msg.set(rows_now[ri].label + " month " + (ci + 1).to_string() + ": " + fmt_pct_ratio(rate_fn(), decimals=1))
+                  })
+                  let _ = txt(cell, fn() -> String { iround(rate_fn() * 100.0).to_string() }, 12.0, fn() -> Int64 { cell_ink(p(), dark(), rate_fn()) }, weight=500, tabular=true)
+                }
+              })
+            }
+          })
+        }
+
+        // Average summary row
+        let _ = grid.box(fn(avg : view::View) -> Unit {
+          let _ = avg.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0)).margin(view::Live::Is((0.0, 6.0, 0.0, 0.0)))
+          let _ = avg.box(fn(lbl : view::View) -> Unit {
+            let _ = lbl.width(view::Live::Is(Some(72.0))).shrink(view::Live::Is(0.0))
+            let _ = stxt(lbl, "Average", 12.5, fn() -> Int64 { p().foreground }, weight=600)
+          })
+          let _ = avg.box(fn(sz : view::View) -> Unit {
+            let _ = sz.width(view::Live::Is(Some(50.0))).row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 0.0, 10.0, 0.0)))
+            let _ = sz.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+            let _ = txt(sz, fn() -> String { fmt_int(total_signups(rows_fn())) }, 12.5, fn() -> Int64 { p().text_muted }, tabular=true)
+          })
+          for ci in 0..<12 {
+            let r_fn = fn() -> Double { weighted_month_rate(rows_fn(), ci) }
+            let _ = avg.box(fn(cell : view::View) -> Unit {
+              let _ = cell.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(30.0))).radius(view::Live::Is(5.0)).center()
+              .ground(view::Live::By(fn() -> Int64 { cell_fill(p(), dark(), r_fn()) }))
+              let _ = txt(cell, fn() -> String { iround(r_fn() * 100.0).to_string() }, 12.0, fn() -> Int64 { cell_ink(p(), dark(), r_fn()) }, weight=600, tabular=true)
+            })
+          }
+        })
+
+        // Month axis footer
+        let _ = grid.box(fn(foot : view::View) -> Unit {
+          let _ = foot.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0)).margin(view::Live::Is((0.0, 4.0, 0.0, 0.0)))
+          let _ = foot.box(fn(lbl : view::View) -> Unit {
+            let _ = lbl.width(view::Live::Is(Some(126.0))).shrink(view::Live::Is(0.0))
+            let _ = stxt(lbl, "Months since signup", 12.0, fn() -> Int64 { p().text_muted })
+          })
+          for ci in 0..<12 {
+            let _ = foot.box(fn(c : view::View) -> Unit {
+              let _ = c.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).center()
+              let _ = stxt(c, (ci + 1).to_string(), 12.0, fn() -> Int64 { p().text_muted }, tabular=true)
+            })
+          }
+        })
+      })
+
+      // Overlaid retention curves view
+      let _ = stage.show(fn() -> Bool { mode.get() == "curves" }, fn(plot : view::View) -> Unit {
+        let ph = 380.0
+        let pad_l = 44.0
+        let pad_r = 24.0
+        let pad_t = 18.0
+        let pad_b = 34.0
+        let _ = plot.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(ph))).points(view::Live::Is(false))
+        .lines(view::Live::By(fn() -> Array[paint::Line] {
+          let w = match plot.laid_size_told() { Some((lw, _)) => lw, None => 960.0 }
+          let out : Array[paint::Line] = []
+          for pct in [0.2, 0.4, 0.6, 0.8, 1.0] {
+            let y = pad_t + (1.0 - pct) * (ph - pad_t - pad_b)
+            out.push(paint::line([(pad_l, y.round() + 0.5), (w - pad_r, y.round() + 0.5)], width=1.0, color=p().border_subtle))
+          }
+          out
+        }))
+        .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+          let w = match plot.laid_size_told() { Some((lw, _)) => lw, None => 960.0 }
+          let pw = arc_parts::dmax(w - pad_l - pad_r, 120.0)
+          let ph_in = ph - pad_t - pad_b
+          let rows = rows_fn()
+          let out : Array[paint::Shape] = []
+          for ri in 0..<rows.length() {
+            let r = rows[ri]
+            if r.retained.length() < 2 { continue }
+            let flat : Array[Double] = []
+            for ci in 0..<r.retained.length() {
+              let x = pad_l + ci.to_double() / 11.0 * pw
+              let rate = arc_charts::safe_div(r.retained[ci].to_double(), r.size.to_double())
+              let y = pad_t + (1.0 - arc_parts::clamp01(rate)) * ph_in
+              flat.push(x); flat.push(y)
+            }
+            let alpha = 0.25 + ri.to_double() / rows.length().to_double() * 0.45
+            out.push(paint::shape_of([(flat, false)], stroke=arc_charts::with_alpha(p().text_secondary, alpha), width=1.4))
+          }
+          // Bold weighted average curve
+          let avg_flat : Array[Double] = []
+          for ci in 0..<12 {
+            let x = pad_l + ci.to_double() / 11.0 * pw
+            let rate = weighted_month_rate(rows, ci)
+            avg_flat.push(x); avg_flat.push(pad_t + (1.0 - arc_parts::clamp01(rate)) * ph_in)
+          }
+          out.push(paint::shape_of([(avg_flat, false)], stroke=p().series_1, width=2.6))
+          out
+        }))
+        for pct in [0.2, 0.4, 0.6, 0.8, 1.0] {
+          let _ = arc_charts::words_at(
+            plot,
+            fn() -> String { iround(pct * 100.0).to_string() + "%" },
+            fn() -> (Double, Double) { (36.0, pad_t + (1.0 - pct) * (ph - pad_t - pad_b)) },
+            size=11.5,
+            ink=fn() -> Int64 { p().text_muted },
+            h=arc_charts::ArcAnchor::End,
+            tabular=true,
+          )
+        }
+        for ci in 0..<12 {
+          let _ = arc_charts::words_at(
+            plot,
+            fn() -> String { "M" + (ci + 1).to_string() },
+            fn() -> (Double, Double) {
+              let w = match plot.laid_size_told() { Some((lw, _)) => lw, None => 960.0 }
+              (pad_l + ci.to_double() / 11.0 * arc_parts::dmax(w - pad_l - pad_r, 120.0), ph - 14.0)
+            },
+            size=11.5,
+            ink=fn() -> Int64 { p().text_muted },
+            h=arc_charts::ArcAnchor::Middle,
+            tabular=true,
+          )
+        }
+      })
+    })
+    arc_charts::live_region(root, fn() -> String { live_msg.get() })
+  })
+}
+
+/// CohortRetention JSX tag.
+pub fn CohortRetention(
+  parent : view::View,
+  title~ : String = "Cohort retention",
+  default_segment~ : String = "all",
+  default_mode~ : String = "heatmap",
+  loc~ : String = "",
+) -> view::View {
+  cohort_retention_node(parent, title=title, default_segment=default_segment, default_mode=default_mode, loc=loc)
+}

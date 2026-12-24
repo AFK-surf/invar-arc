@@ -59,9 +59,11 @@ def parse_local_glyphs(rel_path: str) -> set[str]:
     if not path.exists():
         return set()
     text = path.read_text(encoding="utf-8")
-    m = re.search(r"pub fn glyph\([^)]*\).*?match name \{(.*?)\n  \}", text, re.S)
-    if not m:
-        m = re.search(r"fn glyph\([^)]*\).*?match name \{(.*?)\n  \}", text, re.S)
+    m = re.search(
+        r"(?:pub\s+)?fn\s+(?:glyph|[a-z_]*glyph_path|extra_icon_path)\([^)]*\).*?match name \{(.*?)\n  \}",
+        text,
+        re.S,
+    )
     if not m:
         return set()
     names: set[str] = set()
@@ -423,7 +425,40 @@ def is_in_icon_lt_call(text: str, pos: int) -> bool:
     return False
 
 
-def scan_source(rel_str: str, pkg_valid: set[str], raw_text: str) -> tuple[int, list[str]]:
+def is_in_cross_pkg_icon_call(text: str, pos: int) -> bool:
+    """Return True if `pos` sits inside an `arc_actions::menu_item(...)` or `menu_item(...)` call."""
+    paren = 0
+    brace = 0
+    bracket = 0
+    i = pos - 1
+    in_str = False
+    while i >= 0:
+        ch = text[i]
+        if ch == '"' and (i == 0 or text[i - 1] != "\\"):
+            in_str = not in_str
+        elif not in_str:
+            if ch == ")":
+                paren += 1
+            elif ch == "(":
+                if paren == 0 and brace == 0 and bracket == 0:
+                    head = text[max(0, i - 32) : i + 1]
+                    return bool(re.search(r"\bmenu_item\s*\($", head))
+                paren -= 1
+            elif ch == "}":
+                brace += 1
+            elif ch == "{":
+                if brace > 0:
+                    brace -= 1
+            elif ch == "]":
+                bracket += 1
+            elif ch == "[":
+                if bracket > 0:
+                    bracket -= 1
+        i -= 1
+    return False
+
+
+def scan_source(rel_str: str, pkg_valid: set[str], arc_valid: set[str], raw_text: str) -> tuple[int, list[str]]:
     cleaned = strip_comments_preserve_lines(raw_text)
     bindings = parse_local_bindings(cleaned)
     errors: list[str] = []
@@ -458,11 +493,12 @@ def scan_source(rel_str: str, pkg_valid: set[str], raw_text: str) -> tuple[int, 
             expr = cleaned[val_start + 1 : end]
         else:
             expr, _ = read_arg_expr(cleaned, val_start)
+        target_valid = arc_valid if is_in_cross_pkg_icon_call(cleaned, m.start()) else pkg_valid
         for name in extract_branch_icon_literals(expr, bindings, m.start()):
             if not name or (rel_str, name) in NON_ICON_PROPS:
                 continue
             checked += 1
-            if name not in pkg_valid:
+            if name not in target_valid:
                 errors.append(f"{rel_str}:{line_of(cleaned, m.start())}: unknown icon prop {name!r}")
 
     # 3. `leading=` / `trailing=` on known icon-accepting button/action calls.
@@ -477,11 +513,12 @@ def scan_source(rel_str: str, pkg_valid: set[str], raw_text: str) -> tuple[int, 
             expr = cleaned[val_start + 1 : end]
         else:
             expr, _ = read_arg_expr(cleaned, val_start)
+        target_valid = arc_valid if is_in_cross_pkg_icon_call(cleaned, m.start()) else pkg_valid
         for name in extract_branch_icon_literals(expr, bindings, m.start()):
             if not name or (rel_str, name) in NON_ICON_PROPS:
                 continue
             checked += 1
-            if name not in pkg_valid:
+            if name not in target_valid:
                 errors.append(f"{rel_str}:{line_of(cleaned, m.start())}: unknown icon prop {name!r}")
 
     return checked, errors
@@ -492,6 +529,11 @@ def main() -> int:
     local_by_pkg = {
         "arc_surfaces": parse_local_glyphs("packages/arc_surfaces/src/00_parts.pion"),
         "arc_audio": parse_local_glyphs("packages/arc_audio/src/00_parts.pion"),
+        "arc_blocks_commerce": parse_local_glyphs("packages/arc_blocks_commerce/src/00_parts.pion"),
+        "arc_blocks_data": parse_local_glyphs("packages/arc_blocks_data/src/00_parts.pion"),
+        "arc_blocks_workspace": parse_local_glyphs("packages/arc_blocks_workspace/src/00_parts.pion"),
+        "arc_blocks_ai": parse_local_glyphs("packages/arc_blocks_ai/src/00_parts.pion"),
+        "arc_screens": parse_local_glyphs("packages/arc_screens/src/00_parts.pion"),
     }
     arc_valid = INVAR_ICONS | glyph_keys | set(aliases.keys())
     errors: list[str] = []
@@ -511,7 +553,7 @@ def main() -> int:
         rel_str = rel.as_posix()
         pkg = rel.parts[1]
         pkg_valid = arc_valid | local_by_pkg.get(pkg, set())
-        file_checked, file_errors = scan_source(rel_str, pkg_valid, path.read_text(encoding="utf-8"))
+        file_checked, file_errors = scan_source(rel_str, pkg_valid, arc_valid, path.read_text(encoding="utf-8"))
         checked += file_checked
         errors.extend(file_errors)
 

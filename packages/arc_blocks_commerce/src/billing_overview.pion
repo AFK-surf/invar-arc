@@ -1,0 +1,799 @@
+// BillingOverview: subscription billing settings page with a plan card that morphs into a radio picker,
+// draft-vs-active billing period handling, cross-period proration, seat-cap enforcement, inline payment-method
+// editing with validation, dynamic usage meters, and responsive invoice history with Pay now and Download.
+
+import "arc_actions"
+import "arc_data"
+import "arc_inputs"
+import "arc_parts"
+import "arc_pickers"
+import "arc_tokens"
+import "signals"
+import "ui"
+import "view"
+
+struct BillingPlan {
+  id : String
+  name : String
+  monthly : Int64
+  yearly : Int64
+  seats : Int
+  calls_limit : Int64
+  calls_label : String
+  storage_gb : Double
+  storage_label : String
+}
+
+let billing_used_seats : Int = 12
+let billing_used_calls : Int64 = 912480L
+let billing_used_storage_gb : Double = 38.4
+let billing_days_left : Int64 = 18L
+let billing_cycle_days : Int64 = 30L
+
+fn billing_plans() -> Array[BillingPlan] {
+  [
+    BillingPlan::{ id: "starter", name: "Starter", monthly: 4900L, yearly: 3900L, seats: 5, calls_limit: 250000L, calls_label: "250K API calls", storage_gb: 20.0, storage_label: "20 GB" },
+    BillingPlan::{ id: "growth", name: "Growth", monthly: 19900L, yearly: 15900L, seats: 15, calls_limit: 1000000L, calls_label: "1M API calls", storage_gb: 100.0, storage_label: "100 GB" },
+    BillingPlan::{ id: "scale", name: "Scale", monthly: 49900L, yearly: 39900L, seats: 50, calls_limit: 5000000L, calls_label: "5M API calls", storage_gb: 500.0, storage_label: "500 GB" },
+  ]
+}
+
+fn find_billing_plan(plans : Array[BillingPlan], id : String) -> BillingPlan {
+  for p in plans {
+    if p.id == id {
+      return p
+    }
+  }
+  plans[1]
+}
+
+/// Compute prorated charge today in cents (negative means credit applied to the next cycle).
+/// Same billing period prorates the difference over remaining days; switching billing period starts a new
+/// period today at full new-cycle price minus the unused portion of the active period.
+fn billing_proration_cents(old_p : BillingPlan, old_period : String, new_p : BillingPlan, new_period : String) -> Int64 {
+  let old_cycle = if old_period == "yearly" { old_p.yearly * 12L } else { old_p.monthly }
+  let new_cycle = if new_period == "yearly" { new_p.yearly * 12L } else { new_p.monthly }
+  if old_period == new_period {
+    (new_cycle - old_cycle) * billing_days_left / billing_cycle_days
+  } else {
+    let remaining_credit = old_cycle * billing_days_left / billing_cycle_days
+    new_cycle - remaining_credit
+  }
+}
+
+#derive(Eq)
+struct BillingInvoice {
+  id : String
+  date : String
+  title : String
+  subtitle : String
+  amount_cents : Int64
+  status : String
+}
+
+fn initial_invoices() -> Array[BillingInvoice] {
+  [
+    BillingInvoice::{ id: "inv-1", date: "Sep 14, 2026", title: "Growth plan", subtitle: "Sep 14 " + en_dash + " Oct 13", amount_cents: 19900L, status: "Paid" },
+    BillingInvoice::{ id: "inv-2", date: "Sep 3, 2026", title: "Log retention add-on", subtitle: "Card declined by the bank", amount_cents: 3600L, status: "Failed" },
+    BillingInvoice::{ id: "inv-3", date: "Aug 28, 2026", title: "Onboarding workshop", subtitle: "Bank transfer, due Sep 27", amount_cents: 60000L, status: "Due" },
+    BillingInvoice::{ id: "inv-4", date: "Aug 14, 2026", title: "Growth plan", subtitle: "Aug 14 " + en_dash + " Sep 13", amount_cents: 19900L, status: "Paid" },
+  ]
+}
+
+fn valid_card_expiry(raw : String) -> Bool {
+  let t = arc_parts::trim_spaces(raw)
+  if t.length() != 5 || t.code_unit_at(2) != 47 {
+    return false
+  }
+  let mm = t.view(0, 2).to_string()
+  let yy = t.view(3, 5).to_string()
+  if !all_digits(mm) || !all_digits(yy) {
+    return false
+  }
+  let m = (mm.code_unit_at(0) - 48) * 10 + (mm.code_unit_at(1) - 48)
+  m >= 1 && m <= 12
+}
+
+/// Miniature dark business payment card graphic (procedural chip grid + digits).
+fn business_card_graphic(parent : view::View, last4 : () -> String, expiry : () -> String) -> view::View {
+  parent.box(fn(card : view::View) -> Unit {
+    let _ = card
+    .size(148.0, 92.0)
+    .shrink(view::Live::Is(0.0))
+    .padding(view::Live::Is((13.0, 10.0, 13.0, 10.0)))
+    .radius(view::Live::Is(12.0))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(card).palette.foreground }))
+    .points(view::Live::Is(false))
+    let _ = card.box(fn(top : view::View) -> Unit {
+      let _ = top.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).fills_across(view::Live::Is(true))
+      let _ = top.box(fn(chip : view::View) -> Unit {
+        let _ = chip
+        .size(28.0, 20.0)
+        .radius(view::Live::Is(4.0))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_parts::fade_ink(arc_tokens::tokens(chip).palette.background, 0.52)) }))
+        .points(view::Live::Is(false))
+        let _ = chip.box(fn(h : view::View) -> Unit {
+          let _ = h.over(view::Live::Is(true), edges=(Some(0.0), Some(10.0), Some(0.0), None)).height(view::Live::Is(Some(1.0))).ground(view::Live::By(fn() -> Int64 { arc_parts::fade_ink(arc_tokens::tokens(h).palette.background, 0.40) }))
+        })
+        let _ = chip.box(fn(v : view::View) -> Unit {
+          let _ = v.over(view::Live::Is(true), edges=(Some(14.0), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(1.0))).ground(view::Live::By(fn() -> Int64 { arc_parts::fade_ink(arc_tokens::tokens(v).palette.background, 0.40) }))
+        })
+      })
+      spacer(top)
+      let _ = stxt(top, "Business", 10.0, fn() -> Int64 { arc_parts::fade_ink(arc_tokens::tokens(top).palette.background, 0.72) }, weight=500)
+    })
+    spacer(card)
+    let _ = stxt(card, "Fieldnote Labs", 10.0, fn() -> Int64 { arc_parts::fade_ink(arc_tokens::tokens(card).palette.background, 0.65) }, weight=400)
+    let _ = card.box(fn(bot : view::View) -> Unit {
+      let _ = bot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).fills_across(view::Live::Is(true)).margin(view::Live::Is((0.0, 2.0, 0.0, 0.0)))
+      let _ = txt(bot, fn() -> String { "\u{2022}\u{2022}\u{2022}\u{2022} " + last4() }, 12.0, fn() -> Int64 { arc_tokens::tokens(bot).palette.background }, weight=500, tabular=true)
+      spacer(bot)
+      let _ = txt(bot, expiry, 11.0, fn() -> Int64 { arc_parts::fade_ink(arc_tokens::tokens(bot).palette.background, 0.78) }, weight=400, tabular=true)
+    })
+  })
+}
+
+/// One reactive usage meter column inside BillingOverview.
+fn billing_meter_col(
+  parent : view::View,
+  label : String,
+  value_text : String,
+  limit_text : () -> String,
+  ratio : () -> Double,
+  caption : () -> String,
+  warning : () -> Bool,
+) -> Unit {
+  let _ = parent.box(fn(col : view::View) -> Unit {
+    let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(6.0))
+    let _ = col.box(fn(head : view::View) -> Unit {
+      let _ = head.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(24.0)))
+      let _ = stxt(head, label, 13.0, sec_of(head), weight=400)
+      spacer(head)
+      let _ = head.show(warning, fn(w : view::View) -> Unit {
+        let _ = w
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(4.0))
+        .padding(view::Live::Is((8.0, 2.0, 8.0, 2.0)))
+        .radius(view::Live::Is(999.0))
+        .ground(view::Live::By(fn() -> Int64 { arc_parts::fade_ink(arc_tokens::tokens(w).palette.warning, 0.12) }))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_parts::fade_ink(arc_tokens::tokens(w).palette.warning, 0.30)) }))
+        let _ = comm_icon(w, "alert-triangle", 12.0, fn() -> Int64 { arc_tokens::tokens(w).palette.warning })
+        let _ = stxt(w, "Near limit", 11.5, fn() -> Int64 { arc_tokens::tokens(w).palette.warning }, weight=500)
+      })
+    })
+    let _ = col.box(fn(val_row : view::View) -> Unit {
+      let _ = val_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(6.0))
+      let _ = stxt(val_row, value_text, 17.0, fg_of(val_row), weight=500, tabular=true)
+      let _ = txt(val_row, limit_text, 13.0, muted_of(val_row), weight=400, tabular=true)
+    })
+    let _ = col.box(fn(track : view::View) -> Unit {
+      let _ = track
+      .height(view::Live::Is(Some(4.0)))
+      .fills_across(view::Live::Is(true))
+      .radius(view::Live::Is(2.0))
+      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(track).palette.border_subtle }))
+      .points(view::Live::Is(false))
+      let _ = track.box(fn(fill : view::View) -> Unit {
+        let _ = fill
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+        .width(view::Live::By(fn() -> Option[Double] {
+          let pct = arc_parts::clamp01(ratio())
+          match track.laid_size_told() {
+            Some((tw, _)) => Some(tw * pct)
+            None => Some(0.0)
+          }
+        }))
+        .radius(view::Live::Is(2.0))
+        .ground(view::Live::By(fn() -> Int64 {
+          let p = arc_tokens::tokens(fill).palette
+          if warning() { p.warning } else { p.accent }
+        }))
+        .points(view::Live::Is(false))
+      })
+    })
+    let _ = txt(col, caption, 12.0, muted_of(col), weight=400)
+  })
+}
+
+/// Billing overview builder.
+pub fn billing_overview_node(parent : view::View, loc~ : String = "") -> view::View {
+  let plans = billing_plans()
+  let active_plan = signals::signal("growth")
+  let active_period = signals::signal("monthly")
+  let draft_plan = signals::signal("growth")
+  let draft_period = signals::signal("monthly")
+  let picking_plan = signals::signal(false)
+  let editing_card = signals::signal(false)
+  let card_last4 = signals::signal("7719")
+  let card_expiry = signals::signal("04/28")
+  let card_draft_num = signals::signal("")
+  let card_draft_exp = signals::signal("04/28")
+  let card_error = signals::signal("")
+  let invoices = signals::signal(initial_invoices())
+  let status_note = signals::signal("")
+
+  let plan_eligible = fn(pl : BillingPlan) -> Bool { pl.seats >= billing_used_seats }
+
+  let discard_picker = fn() -> Unit {
+    draft_plan.set(active_plan.untracked())
+    draft_period.set(active_period.untracked())
+    picking_plan.set(false)
+  }
+
+  let cur_plan = fn() -> BillingPlan { find_billing_plan(plans, active_plan.get()) }
+
+  let move_draft_plan = fn(step : Int, jump : Int) -> Unit {
+    let eligible : Array[BillingPlan] = []
+    for pl in plans {
+      if plan_eligible(pl) {
+        eligible.push(pl)
+      }
+    }
+    if eligible.length() == 0 {
+      return
+    }
+    if jump == -1 {
+      draft_plan.set(eligible[0].id)
+      return
+    }
+    if jump == 1 {
+      draft_plan.set(eligible[eligible.length() - 1].id)
+      return
+    }
+    let cur = draft_plan.untracked()
+    let mut idx = 0
+    for i in 0..<eligible.length() {
+      if eligible[i].id == cur {
+        idx = i
+      }
+    }
+    let next_i = (idx + step + eligible.length()) % eligible.length()
+    draft_plan.set(eligible[next_i].id)
+  }
+
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let narrow_band = fn() -> Bool { is_narrow(root, 780.0) }
+    let narrow_meters = fn() -> Bool { is_narrow(root, 700.0) }
+    let narrow_invs = fn() -> Bool { is_narrow(root, 700.0) }
+    let narrow_quote = fn() -> Bool { is_narrow(root, 480.0) }
+
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .radius(view::Live::Is(20.0))
+    .clips(view::Live::Is(true))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(root).palette.surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(root).palette.border_subtle) }))
+    .says(view::Live::Is(Some(view::said(view::Role::Region, label="Billing overview"))))
+    .on_key(fn(k : view::Key) -> Bool {
+      if !arc_parts::focus_in(root) {
+        return false
+      }
+      if k.code == ui::key_escape && k.mods == 0 {
+        if picking_plan.untracked() {
+          discard_picker()
+          return true
+        }
+        if editing_card.untracked() {
+          card_error.set("")
+          editing_card.set(false)
+          return true
+        }
+      }
+      false
+    })
+
+    // Top bar
+    let _ = root.box(fn(top : view::View) -> Unit {
+      let _ = top
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .fills_across(view::Live::Is(true))
+      .padding(view::Live::Is((22.0, 12.0, 22.0, 12.0)))
+      let _ = stxt(top, "Billing", 16.0, fg_of(top), weight=600, tracking=-0.02)
+      spacer(top)
+      let _ = txt(top, fn() -> String {
+        let s = status_note.get()
+        if s != "" { s } else { "Fieldnote Labs" + mid_dot + "Demo" }
+      }, 13.0, muted_of(top), weight=400)
+    })
+    hline(root)
+
+    // Current plan + Payment method split band (stacks vertically below 780pt)
+    let _ = root.box(fn(band : view::View) -> Unit {
+      let _ = band
+      .row(view::Live::By(fn() -> Bool { !narrow_band() }))
+      .fills_across(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Start)))
+
+      // Left column: Current plan / Plan picker morph
+      let _ = band.box(fn(left : view::View) -> Unit {
+        let _ = left
+        .grow(view::Live::By(fn() -> Double { if narrow_band() { 0.0 } else { 1.25 } }))
+        .shrink(view::Live::Is(1.0))
+        .basis(view::Live::By(fn() -> Option[Double] { if narrow_band() { None } else { Some(0.0) } }))
+        .fills_across(view::Live::Is(true))
+        .min_width(view::Live::Is(Some(0.0)))
+        .padding(view::Live::Is((22.0, 14.0, 22.0, 14.0)))
+        .gap(view::Live::Is(10.0))
+        let _ = left.box(fn(lhead : view::View) -> Unit {
+          let _ = lhead.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).fills_across(view::Live::Is(true))
+          let _ = stxt(lhead, "Current plan", 13.0, fg_of(lhead), weight=600)
+          spacer(lhead)
+          let _ = txt(lhead, fn() -> String {
+            if active_period.get() == "yearly" { "Billed yearly" } else { "Billed monthly" }
+          }, 12.0, muted_of(lhead), weight=400)
+        })
+
+        // Resting plan card
+        let _ = left.show(fn() -> Bool { !picking_plan.get() }, fn(cur : view::View) -> Unit {
+          let _ = cur.gap(view::Live::Is(10.0)).fills_across(view::Live::Is(true))
+          let _ = cur.box(fn(r1 : view::View) -> Unit {
+            let _ = r1.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).fills_across(view::Live::Is(true))
+            let _ = txt(r1, fn() -> String { cur_plan().name }, 26.0, fg_of(r1), weight=500, tracking=-0.025)
+            spacer(r1)
+            let _ = r1.box(fn(price : view::View) -> Unit {
+              let _ = price.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(4.0))
+              let _ = arc_data::animated_counter_node(
+                price,
+                fn() -> Double {
+                  let pl = cur_plan()
+                  (if active_period.get() == "yearly" { pl.yearly } else { pl.monthly }).to_double() / 100.0
+                },
+                prefix="$",
+                decimals=0,
+                size=26.0,
+                weight=500,
+              )
+              let _ = stxt(price, "/ month", 13.0, muted_of(price), weight=400)
+            })
+          })
+          let _ = cur.box(fn(r2 : view::View) -> Unit {
+            let _ = r2.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).fills_across(view::Live::Is(true))
+            let _ = r2.box(fn(meta : view::View) -> Unit {
+              let _ = meta.gap(view::Live::Is(4.0)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let _ = stxt(meta, "Renews Oct 14, 2026", 13.0, fg_of(meta), weight=400)
+              let _ = txt(meta, fn() -> String {
+                let pl = cur_plan()
+                "\{pl.seats} seats" + mid_dot + pl.calls_label + mid_dot + pl.storage_label
+              }, 12.0, muted_of(meta), weight=400, wrap=true)
+            })
+            let _ = arc_actions::Button(r2, label="Upgrade", size=.Sm, on_press=fn() -> Unit {
+              draft_plan.set(active_plan.untracked())
+              draft_period.set(active_period.untracked())
+              picking_plan.set(true)
+            })
+          })
+        })
+
+        // Plan picker morphed state (edits draft_plan / draft_period until Confirm plan)
+        let _ = left.show(fn() -> Bool { picking_plan.get() }, fn(pick : view::View) -> Unit {
+          let _ = pick
+          .gap(view::Live::Is(12.0))
+          .fills_across(view::Live::Is(true))
+          .says(view::Live::Is(Some(view::said(view::Role::RadioGroup, label="Choose a plan"))))
+          .on_key(fn(k : view::Key) -> Bool {
+            if !arc_parts::focus_in(pick) || k.mods != 0 {
+              return false
+            }
+            if k.code == ui::key_code_right || k.code == ui::key_code_down {
+              move_draft_plan(1, 0)
+              return true
+            } else if k.code == ui::key_code_left || k.code == ui::key_code_up {
+              move_draft_plan(-1, 0)
+              return true
+            } else if k.code == ui::key_code_home {
+              move_draft_plan(0, -1)
+              return true
+            } else if k.code == ui::key_code_end {
+              move_draft_plan(0, 1)
+              return true
+            }
+            false
+          })
+          let _ = arc_pickers::SegmentedControl(
+            pick,
+            label="Billing period",
+            options=[arc_pickers::ArcSegment::new("monthly", "Monthly"), arc_pickers::ArcSegment::new("yearly", "Yearly (save 20%)")],
+            value_by=fn() -> String { draft_period.get() },
+            on_value_change=fn(v : String) -> Unit { draft_period.set(v) },
+          )
+          let _ = pick.box(fn(row : view::View) -> Unit {
+            let _ = row.row(view::Live::By(fn() -> Bool { !narrow_quote() })).gap(view::Live::Is(8.0)).fills_across(view::Live::Is(true))
+            for pl in plans {
+              let pid = pl.id
+              let ok = plan_eligible(pl)
+              let _ = row.box(fn(opt : view::View) -> Unit {
+                let selected = fn() -> Bool { draft_plan.get() == pid && ok }
+                let _ = opt
+                .grow(view::Live::By(fn() -> Double { if narrow_quote() { 0.0 } else { 1.0 } }))
+                .shrink(view::Live::Is(1.0))
+                .basis(view::Live::By(fn() -> Option[Double] { if narrow_quote() { None } else { Some(0.0) } }))
+                .fills_across(view::Live::Is(true))
+                .min_width(view::Live::Is(Some(0.0)))
+                .padding(view::Live::Is((12.0, 10.0, 12.0, 10.0)))
+                .gap(view::Live::Is(2.0))
+                .radius(view::Live::Is(12.0))
+                .focusable(view::Live::Is(ok))
+                .presses(view::Live::Is(ok))
+                .alpha(view::Live::Is(if ok { 1.0 } else { 0.5 }))
+                .cursor(view::Live::Is(Some(if ok { view::Cursor::Hand } else { view::Cursor::Arrow })))
+                .says(view::Live::By(fn() -> Option[view::Said] {
+                  let lbl = if ok { pl.name } else { pl.name + " (unavailable, max \{pl.seats} seats)" }
+                  Some(view::said(view::Role::Radio, label=lbl, check=if selected() { view::Check::On } else { view::Check::Off }))
+                }))
+                .ground(view::Live::By(fn() -> Int64 {
+                  let p = arc_tokens::tokens(opt).palette
+                  if selected() { p.surface_muted } else { p.surface }
+                }))
+                .edge(view::Live::By(fn() -> (Double, Int64) {
+                  let p = arc_tokens::tokens(opt).palette
+                  if selected() { (1.5, p.accent) } else { (1.0, p.border) }
+                }))
+                .on_press(fn() -> Unit {
+                  if ok {
+                    draft_plan.set(pid)
+                  }
+                })
+                let _ = stxt(opt, pl.name, 13.0, fg_of(opt), weight=600)
+                let _ = txt(opt, fn() -> String {
+                  let amt = if draft_period.get() == "yearly" { pl.yearly } else { pl.monthly }
+                  fmt_cents(amt, show_cents=false) + "/mo"
+                }, 12.0, sec_of(opt), tabular=true)
+                if !ok {
+                  let _ = stxt(opt, "Max \{pl.seats} seats", 11.0, muted_of(opt))
+                }
+              })
+            }
+          })
+          let _ = pick.box(fn(actions : view::View) -> Unit {
+            let _ = actions
+            .row(view::Live::By(fn() -> Bool { !narrow_quote() }))
+            .gap(view::Live::Is(8.0))
+            .lines_up(view::Live::By(fn() -> Option[view::Along] { Some(if narrow_quote() { view::Along::Start } else { view::Along::Middle }) }))
+            .fills_across(view::Live::Is(true))
+            let _ = txt(actions, fn() -> String {
+              let old_p = find_billing_plan(plans, active_plan.get())
+              let old_per = active_period.get()
+              let new_p = find_billing_plan(plans, draft_plan.get())
+              let new_per = draft_period.get()
+              let diff = billing_proration_cents(old_p, old_per, new_p, new_per)
+              if old_p.id == new_p.id && old_per == new_per {
+                "No change today"
+              } else if diff > 0L {
+                (if old_per != new_per { "Due today (new cycle): " } else { "Prorated today: " }) + fmt_cents(diff)
+              } else if diff < 0L {
+                "Credit next cycle: " + fmt_cents(-diff)
+              } else {
+                "No charge today"
+              }
+            }, 12.0, sec_of(actions), tabular=true, grow=true)
+            let _ = actions.box(fn(btns : view::View) -> Unit {
+              let _ = btns.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).shrink(view::Live::Is(0.0))
+              let _ = arc_actions::Button(btns, label="Cancel", variant=.Secondary, size=.Sm, on_press=discard_picker)
+              let _ = arc_actions::Button(
+                btns,
+                label="Confirm plan",
+                size=.Sm,
+                disabled_by=fn() -> Bool { !plan_eligible(find_billing_plan(plans, draft_plan.get())) },
+                on_press=fn() -> Unit {
+                  let np_id = draft_plan.untracked()
+                  let np = find_billing_plan(plans, np_id)
+                  if !plan_eligible(np) {
+                    status_note.set("Too many seats for " + np.name)
+                    return
+                  }
+                  let nper = draft_period.untracked()
+                  active_plan.set(np_id)
+                  active_period.set(nper)
+                  picking_plan.set(false)
+                  status_note.set("Switched to " + np.name + " (" + nper + ")")
+                },
+              )
+            })
+          })
+        })
+      })
+
+      // Fixed 148pt vertical divider on desktop (prevents sizes_steady jump on picker morph); horizontal when stacked
+      let _ = band.box(fn(div : view::View) -> Unit {
+        let _ = div
+        .width(view::Live::By(fn() -> Option[Double] { if narrow_band() { None } else { Some(1.0) } }))
+        .height(view::Live::By(fn() -> Option[Double] { if narrow_band() { Some(1.0) } else { Some(148.0) } }))
+        .fills_across(view::Live::By(narrow_band))
+        .margin(view::Live::By(fn() -> (Double, Double, Double, Double) { if narrow_band() { (0.0, 0.0, 0.0, 0.0) } else { (0.0, 22.0, 0.0, 22.0) } }))
+        .shrink(view::Live::Is(0.0))
+        .points(view::Live::Is(false))
+        .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(div).palette.border }))
+      })
+
+      // Right column: Payment method + inline editor
+      let _ = band.box(fn(right : view::View) -> Unit {
+        let _ = right
+        .grow(view::Live::By(fn() -> Double { if narrow_band() { 0.0 } else { 1.0 } }))
+        .shrink(view::Live::Is(1.0))
+        .basis(view::Live::By(fn() -> Option[Double] { if narrow_band() { None } else { Some(0.0) } }))
+        .fills_across(view::Live::Is(true))
+        .min_width(view::Live::Is(Some(0.0)))
+        .padding(view::Live::Is((22.0, 14.0, 22.0, 14.0)))
+        .gap(view::Live::Is(10.0))
+        let _ = stxt(right, "Payment method", 13.0, fg_of(right), weight=600)
+
+        let _ = right.show(fn() -> Bool { !editing_card.get() }, fn(card_row : view::View) -> Unit {
+          let _ = card_row.row(view::Live::Is(true)).gap(view::Live::Is(18.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let _ = business_card_graphic(card_row, fn() -> String { card_last4.get() }, fn() -> String { card_expiry.get() })
+          let _ = card_row.box(fn(info : view::View) -> Unit {
+            let _ = info.gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Start)))
+            let _ = txt(info, fn() -> String { "Card ending " + card_last4.get() }, 14.0, fg_of(info), weight=500, tabular=true)
+            let _ = txt(info, fn() -> String { "Expires " + card_expiry.get() }, 12.0, muted_of(info), tabular=true)
+            let _ = info.box(fn(sp : view::View) -> Unit {
+              let _ = sp.margin(view::Live::Is((0.0, 6.0, 0.0, 0.0)))
+              let _ = arc_actions::Button(sp, label="Update", variant=.Secondary, size=.Sm, on_press=fn() -> Unit {
+                card_draft_num.set("")
+                card_draft_exp.set(card_expiry.untracked())
+                card_error.set("")
+                editing_card.set(true)
+              })
+            })
+          })
+        })
+
+        let _ = right.show(fn() -> Bool { editing_card.get() }, fn(form : view::View) -> Unit {
+          let _ = form.gap(view::Live::Is(10.0)).fills_across(view::Live::Is(true))
+          let _ = arc_inputs::Input(form, label="Card number", placeholder="4242 4242 4242 4242", value_by=fn() -> String { card_draft_num.get() }, on_value_change=fn(s : String) -> Unit {
+            card_draft_num.set(s)
+            card_error.set("")
+          })
+          let _ = arc_inputs::Input(form, label="Expiry", placeholder="MM/YY", value_by=fn() -> String { card_draft_exp.get() }, on_value_change=fn(s : String) -> Unit {
+            card_draft_exp.set(s)
+            card_error.set("")
+          })
+          let _ = form.show(fn() -> Bool { card_error.get() != "" }, fn(e : view::View) -> Unit {
+            let _ = txt(e, fn() -> String { card_error.get() }, 12.0, fn() -> Int64 { arc_tokens::tokens(e).palette.danger })
+          })
+          let _ = form.box(fn(btns : view::View) -> Unit {
+            let _ = btns.row(view::Live::Is(true)).gap(view::Live::Is(8.0))
+            let _ = arc_actions::Button(btns, label="Save card", size=.Sm, on_press=fn() -> Unit {
+              let digits = strip_card_sep(card_draft_num.untracked())
+              if !all_digits(digits) || digits.length() < 13 || digits.length() > 19 {
+                card_error.set("Enter a valid 13 to 19 digit card number.")
+                return
+              }
+              let exp = arc_parts::trim_spaces(card_draft_exp.untracked())
+              if !valid_card_expiry(exp) {
+                card_error.set("Enter expiry as MM/YY.")
+                return
+              }
+              card_last4.set(digits.view(digits.length() - 4, digits.length()).to_string())
+              card_expiry.set(exp)
+              card_error.set("")
+              editing_card.set(false)
+              status_note.set("Payment method updated")
+            })
+            let _ = arc_actions::Button(btns, label="Cancel", variant=.Secondary, size=.Sm, on_press=fn() -> Unit {
+              card_error.set("")
+              editing_card.set(false)
+            })
+          })
+        })
+      })
+    })
+    hline(root)
+
+    // Usage this period band (live-bound to active_plan limits!)
+    let _ = root.box(fn(usage : view::View) -> Unit {
+      let _ = usage.fills_across(view::Live::Is(true)).padding(view::Live::Is((22.0, 14.0, 22.0, 14.0))).gap(view::Live::Is(12.0))
+      let _ = usage.box(fn(uh : view::View) -> Unit {
+        let _ = uh.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).fills_across(view::Live::Is(true))
+        let _ = stxt(uh, "Usage this period", 13.0, fg_of(uh), weight=600)
+        spacer(uh)
+        let _ = stxt(uh, "Sep 14 " + en_dash + " Oct 13", 12.0, muted_of(uh), weight=400)
+      })
+      let _ = usage.box(fn(meters : view::View) -> Unit {
+        let _ = meters
+        .row(view::Live::By(fn() -> Bool { !narrow_meters() }))
+        .gap(view::Live::By(fn() -> Double { if narrow_meters() { 20.0 } else { 36.0 } }))
+        .fills_across(view::Live::Is(true))
+        .lines_up(view::Live::By(fn() -> Option[view::Along] { Some(if narrow_meters() { view::Along::Start } else { view::Along::End }) }))
+        billing_meter_col(
+          meters,
+          "Seats",
+          "\{billing_used_seats}",
+          fn() -> String { "of \{cur_plan().seats}" },
+          fn() -> Double { billing_used_seats.to_double() / cur_plan().seats.to_double() },
+          fn() -> String {
+            let cap = cur_plan().seats
+            let pct = (billing_used_seats.to_double() / cap.to_double() * 100.0).round().to_int()
+            let left = arc_parts::imax(0, cap - billing_used_seats)
+            "\{pct}% used" + mid_dot + "\{left} seats left"
+          },
+          fn() -> Bool { billing_used_seats.to_double() / cur_plan().seats.to_double() >= 0.9 },
+        )
+        billing_meter_col(
+          meters,
+          "API calls",
+          group_i64(billing_used_calls),
+          fn() -> String {
+            let lim = cur_plan().calls_limit
+            if lim >= 1000000L {
+              "of \{lim / 1000000L}M"
+            } else {
+              "of \{lim / 1000L}K"
+            }
+          },
+          fn() -> Double { billing_used_calls.to_double() / cur_plan().calls_limit.to_double() },
+          fn() -> String {
+            let lim = cur_plan().calls_limit
+            let pct = (billing_used_calls.to_double() / lim.to_double() * 100.0).round().to_int()
+            let left = if lim > billing_used_calls { lim - billing_used_calls } else { 0L }
+            "\{pct}% used" + mid_dot + group_i64(left) + " calls left"
+          },
+          fn() -> Bool { billing_used_calls.to_double() / cur_plan().calls_limit.to_double() >= 0.9 },
+        )
+        billing_meter_col(
+          meters,
+          "Storage",
+          fmt_fixed(billing_used_storage_gb, decimals=1) + " GB",
+          fn() -> String { "of \{cur_plan().storage_gb.round().to_int()}GB" },
+          fn() -> Double { billing_used_storage_gb / cur_plan().storage_gb },
+          fn() -> String {
+            let cap = cur_plan().storage_gb
+            let pct = (billing_used_storage_gb / cap * 100.0).round().to_int()
+            let left = arc_parts::dmax(0.0, cap - billing_used_storage_gb)
+            "\{pct}% used" + mid_dot + fmt_fixed(left, decimals=1) + " GB left"
+          },
+          fn() -> Bool { billing_used_storage_gb / cur_plan().storage_gb >= 0.9 },
+        )
+      })
+    })
+    hline(root)
+
+    // Invoices band (reflows cleanly below 640pt)
+    let _ = root.box(fn(invs : view::View) -> Unit {
+      let _ = invs.fills_across(view::Live::Is(true)).padding(view::Live::Is((22.0, 14.0, 22.0, 12.0))).gap(view::Live::Is(2.0))
+      let _ = invs.box(fn(ih : view::View) -> Unit {
+        let _ = ih.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).fills_across(view::Live::Is(true)).margin(view::Live::Is((0.0, 0.0, 0.0, 6.0)))
+        let _ = stxt(ih, "Invoices", 13.0, fg_of(ih), weight=600)
+        spacer(ih)
+        let _ = arc_parts::mesh_avatar(ih, 24.0, 0)
+        let _ = ih.box(fn(sp : view::View) -> Unit {
+          let _ = sp.margin(view::Live::Is((8.0, 0.0, 0.0, 0.0)))
+          let _ = stxt(sp, "Emma Collins", 12.0, muted_of(sp), weight=400)
+        })
+      })
+      hline(invs)
+
+      invs.each(
+        fn() -> Array[BillingInvoice] { invoices.get() },
+        fn(it : BillingInvoice) -> String { it.id },
+        fn(row_wrap : view::View, sig : signals::Signal[BillingInvoice]) -> Unit {
+          let item = sig.untracked()
+          let cur_st = fn() -> String { sig.get().status }
+          let pay_invoice = fn() -> Unit {
+            let list = invoices.untracked()
+            let next : Array[BillingInvoice] = []
+            for x in list {
+              if x.id == item.id {
+                next.push(BillingInvoice::{ ..x, status: "Paid", subtitle: "Paid just now" })
+              } else {
+                next.push(x)
+              }
+            }
+            invoices.set(next)
+            status_note.set("Paid " + item.title)
+          }
+          let _ = row_wrap.fills_across(view::Live::Is(true))
+          row_wrap.pick(narrow_invs, fn(slot : view::View, is_n : Bool) -> Unit {
+            let _ = slot.fills_across(view::Live::Is(true))
+            if is_n {
+              let _ = slot.box(fn(nr : view::View) -> Unit {
+                let _ = nr.fills_across(view::Live::Is(true)).padding(view::Live::Is((0.0, 12.0, 0.0, 12.0))).gap(view::Live::Is(8.0))
+                let _ = nr.box(fn(top_l : view::View) -> Unit {
+                  let _ = top_l.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(12.0)).fills_across(view::Live::Is(true))
+                  let _ = top_l.box(fn(mc : view::View) -> Unit {
+                    let _ = mc.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+                    let _ = stxt(mc, item.title, 13.0, fg_of(mc), weight=500)
+                    let _ = stxt(mc, item.subtitle, 12.0, muted_of(mc), weight=400, wrap=true)
+                  })
+                  let _ = stxt(top_l, fmt_cents(item.amount_cents), 13.0, fg_of(top_l), weight=500, tabular=true)
+                })
+                let _ = nr.box(fn(bot_l : view::View) -> Unit {
+                  let _ = bot_l.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0)).fills_across(view::Live::Is(true))
+                  let _ = stxt(bot_l, item.date, 12.0, muted_of(bot_l), tabular=true)
+                  let _ = bot_l.box(fn(sc : view::View) -> Unit {
+                    let st_tone = fn() -> Int64 {
+                      let p = arc_tokens::tokens(sc).palette
+                      let st = cur_st()
+                      if st == "Failed" { p.danger } else if st == "Due" { p.warning } else { p.success }
+                    }
+                    let _ = sc
+                    .row(view::Live::Is(true))
+                    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                    .gap(view::Live::Is(4.0))
+                    .padding(view::Live::Is((9.0, 3.0, 9.0, 3.0)))
+                    .radius(view::Live::Is(999.0))
+                    .ground(view::Live::By(fn() -> Int64 { arc_parts::fade_ink(st_tone(), 0.11) }))
+                    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_parts::fade_ink(st_tone(), 0.25)) }))
+                    sc.pick(cur_st, fn(ic_slot : view::View, st : String) -> Unit {
+                      let ic_name = if st == "Failed" { "alert-circle" } else if st == "Due" { "clock" } else { "check" }
+                      let _ = comm_icon(ic_slot, ic_name, 12.0, st_tone)
+                    })
+                    let _ = txt(sc, cur_st, 11.5, st_tone, weight=500)
+                  })
+                  spacer(bot_l)
+                  let _ = bot_l.show(fn() -> Bool { sig.get().status == "Failed" }, fn(pb : view::View) -> Unit {
+                    let _ = arc_actions::Button(pb, label="Pay now", variant=.Secondary, size=.Sm, on_press=pay_invoice)
+                  })
+                  let _ = icon_btn(bot_l, fn() -> String { "Download " + item.title }, "download", fn() -> Unit {
+                    status_note.set("Downloaded " + item.title + " PDF")
+                  })
+                })
+              })
+            } else {
+              let _ = slot.box(fn(r : view::View) -> Unit {
+                let _ = r
+                .row(view::Live::Is(true))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .fills_across(view::Live::Is(true))
+                .padding(view::Live::Is((0.0, 8.0, 0.0, 8.0)))
+                .gap(view::Live::Is(14.0))
+                let _ = r.box(fn(dc : view::View) -> Unit {
+                  let _ = dc.width(view::Live::Is(Some(104.0))).shrink(view::Live::Is(0.0))
+                  let _ = stxt(dc, item.date, 13.0, muted_of(dc), tabular=true)
+                })
+                let _ = r.box(fn(mc : view::View) -> Unit {
+                  let _ = mc.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+                  let _ = stxt(mc, item.title, 13.0, fg_of(mc), weight=500)
+                  let _ = stxt(mc, item.subtitle, 12.0, muted_of(mc), weight=400)
+                })
+                let _ = r.box(fn(ac : view::View) -> Unit {
+                  let _ = ac.width(view::Live::Is(Some(84.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::End)))
+                  let _ = stxt(ac, fmt_cents(item.amount_cents), 13.0, fg_of(ac), weight=500, tabular=true)
+                })
+                let _ = r.box(fn(sc_wrap : view::View) -> Unit {
+                  let _ = sc_wrap.width(view::Live::Is(Some(84.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Start)))
+                  let _ = sc_wrap.box(fn(sc : view::View) -> Unit {
+                    let st_tone = fn() -> Int64 {
+                      let p = arc_tokens::tokens(sc).palette
+                      let st = cur_st()
+                      if st == "Failed" { p.danger } else if st == "Due" { p.warning } else { p.success }
+                    }
+                    let _ = sc
+                    .row(view::Live::Is(true))
+                    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                    .gap(view::Live::Is(4.0))
+                    .padding(view::Live::Is((9.0, 3.0, 9.0, 3.0)))
+                    .radius(view::Live::Is(999.0))
+                    .ground(view::Live::By(fn() -> Int64 { arc_parts::fade_ink(st_tone(), 0.11) }))
+                    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_parts::fade_ink(st_tone(), 0.25)) }))
+                    sc.pick(cur_st, fn(ic_slot : view::View, st : String) -> Unit {
+                      let ic_name = if st == "Failed" { "alert-circle" } else if st == "Due" { "clock" } else { "check" }
+                      let _ = comm_icon(ic_slot, ic_name, 12.0, st_tone)
+                    })
+                    let _ = txt(sc, cur_st, 11.5, st_tone, weight=500)
+                  })
+                })
+                let _ = r.box(fn(act : view::View) -> Unit {
+                  let _ = act.row(view::Live::Is(true)).width(view::Live::Is(Some(124.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+                  spacer(act)
+                  let _ = act.show(fn() -> Bool { sig.get().status == "Failed" }, fn(pb : view::View) -> Unit {
+                    let _ = arc_actions::Button(pb, label="Pay now", variant=.Secondary, size=.Sm, on_press=pay_invoice)
+                  })
+                  let _ = icon_btn(act, fn() -> String { "Download " + item.title }, "download", fn() -> Unit {
+                    status_note.set("Downloaded " + item.title + " PDF")
+                  })
+                })
+              })
+            }
+          })
+          hline(row_wrap)
+        },
+      )
+    })
+  })
+}
+
+/// `<BillingOverview />`
+pub fn BillingOverview(parent : view::View, loc~ : String = "") -> view::View {
+  billing_overview_node(parent, loc=loc)
+}

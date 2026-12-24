@@ -1,0 +1,416 @@
+// ModelArena: blind side-by-side LLM comparison card with prompt bar + sample chips, dual answer panes (with TTFT,
+// tok/s, cost metrics), blind toggle, Leaderboard popover with dynamic win-rate standings, vote reveal, and guarded
+// Ctrl/Cmd+Enter & Escape shortcuts.
+
+import "arc_actions"
+import "arc_data"
+import "arc_disclosure"
+import "arc_inputs"
+import "arc_parts"
+import "arc_pickers"
+import "arc_tokens"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+/// One contestant model in `ModelArena`.
+#derive(Eq)
+pub struct AiArenaModel {
+  pub id : String
+  pub name : String
+  pub provider : String
+  pub ttft_ms : Int
+  pub tps : Int
+  pub cost_usd : Double
+  pub answer : String
+  pub sql : String
+}
+
+/// One preset prompt chip inside `ModelArena`.
+#derive(Eq)
+pub struct AiArenaPrompt {
+  pub label : String
+  pub prompt : String
+}
+
+/// Leaderboard record for one model.
+#derive(Eq)
+pub struct AiArenaStanding {
+  pub model_id : String
+  pub name : String
+  pub provider : String
+  pub wins : Int
+  pub ties : Int
+  pub losses : Int
+}
+
+/// Compute win rate percentage `(wins + 0.5 * ties) / total * 100`.
+pub fn arn_win_rate(s : AiArenaStanding) -> Double {
+  let tot = s.wins + s.ties + s.losses
+  if tot == 0 { 0.0 } else { (s.wins.to_double() + s.ties.to_double() * 0.5) * 100.0 / tot.to_double() }
+}
+
+fn arn_sample_models() -> Array[AiArenaModel] {
+  [
+    AiArenaModel::{
+      id: "claude-opus-5-5",
+      name: "Claude Opus 5.5",
+      provider: "anthropic",
+      ttft_ms: 420,
+      tps: 92,
+      cost_usd: 0.0084,
+      sql: "SELECT\n  customer_id,\n  SUM(amount_cents) / 100.0 AS ltv\nFROM invoices\nWHERE status = 'paid'\nGROUP BY customer_id\nORDER BY ltv DESC\nLIMIT 10;",
+      answer: "Use a filtered aggregate on `paid` invoices and add a covering index on `(status, customer_id, amount_cents)` so Postgres avoids a full heap scan.",
+    },
+    AiArenaModel::{
+      id: "gpt-6-1-sol",
+      name: "GPT-6.1 Sol",
+      provider: "openai",
+      ttft_ms: 310,
+      tps: 118,
+      cost_usd: 0.0062,
+      sql: "SELECT\n  customer_id,\n  ROUND(\n    SUM(amount_cents)::numeric\n    / 100, 2\n  ) AS total\nFROM invoices\nWHERE status = 'paid'\nGROUP BY 1\nORDER BY 2 DESC\nLIMIT 10;",
+      answer: "Aggregate paid invoices first, round to two decimals with `numeric` precision to prevent float drift, and return the top ten customers.",
+    },
+  ]
+}
+
+fn arn_init_standings() -> Array[AiArenaStanding] {
+  [
+    AiArenaStanding::{ model_id: "claude-opus-5-5", name: "Claude Opus 5.5", provider: "anthropic", wins: 12, ties: 3, losses: 5 },
+    AiArenaStanding::{ model_id: "gpt-6-1-sol", name: "GPT-6.1 Sol", provider: "openai", wins: 11, ties: 4, losses: 5 },
+    AiArenaStanding::{ model_id: "gemini-4-argon", name: "Gemini 4 Argon", provider: "google", wins: 9, ties: 2, losses: 7 },
+    AiArenaStanding::{ model_id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", provider: "anthropic", wins: 8, ties: 4, losses: 6 },
+  ]
+}
+
+fn arn_init_standings_for(pool : Array[AiArenaModel], has_custom : Bool) -> Array[AiArenaStanding] {
+  if !has_custom {
+    return arn_init_standings()
+  }
+  let out : Array[AiArenaStanding] = []
+  for m in pool {
+    out.push(AiArenaStanding::{ model_id: m.id, name: m.name, provider: m.provider, wins: 0, ties: 0, losses: 0 })
+  }
+  out
+}
+
+fn arn_default_prompt() -> String {
+  "Find the top 10 customers by paid invoice total in Postgres."
+}
+
+fn arn_output_for(m : AiArenaModel, side : Int, prompt : String, round : Int) -> (String, String, Int, Int, Double) {
+  let clean_p = arc_parts::trim_spaces(prompt)
+  if round == 1 && clean_p == arn_default_prompt() {
+    return (m.sql, m.answer, m.ttft_ms, m.tps, m.cost_usd)
+  }
+  let ttft = m.ttft_ms + (round - 1) * 18 + (if side == 0 { 12 } else { 0 })
+  let tps = ai_clamp_int(m.tps + (round % 3) * 4 - 2, 20, 400)
+  let cost = m.cost_usd * (1.0 + (round - 1).to_double() * 0.08)
+  if ai_contains_ci(clean_p, "retry") || ai_contains_ci(clean_p, "429") || ai_contains_ci(clean_p, "debug") {
+    let code = if side == 0 {
+      "// Round \{round}: inspect Retry-After header\nlet delay = max(backoff_ms, retry_after_ms)\nschedule_after(delay, attempt + 1)"
+    } else {
+      "// Round \{round}: cap jittered backoff + circuit break\nif attempts >= 5 { return Err(\"rate_limited\") }\nsleep(min(30000, base * 2^attempts + jitter))"
+    }
+    let ans = "Round \{round} analysis for \"\{clean_p}\": " + (if side == 0 { "honoring `Retry-After` avoids blind retry storms." } else { "bounding exponential backoff with jitter prevents synchronized stalls." })
+    (code, ans, ttft, tps, cost)
+  } else if ai_contains_ci(clean_p, "shorten") || ai_contains_ci(clean_p, "changelog") || ai_contains_ci(clean_p, "rewrite") {
+    let code = if side == 0 {
+      "Offline sync now queues edits locally\nand replays them automatically when online."
+    } else {
+      "Edits save offline and sync back\nthe moment your connection returns."
+    }
+    let ans = "Round \{round} rewrite for \"\{clean_p}\": " + (if side == 0 { "keeps mechanics explicit in two short lines." } else { "uses tighter plain-spoken phrasing." })
+    (code, ans, ttft, tps, cost)
+  } else {
+    let code = if side == 0 {
+      "-- Round \{round} response (\{m.id})\nSELECT *\nFROM events\nWHERE topic ILIKE '%\{clean_p.view(0, if clean_p.length() < 18 { clean_p.length() } else { 18 }).to_string()}%'\nLIMIT 10;"
+    } else {
+      "-- Round \{round} variant (\{m.id})\nSELECT id, created_at, summary\nFROM records\nORDER BY created_at DESC\nLIMIT 10;"
+    }
+    let ans = "Round \{round} answer for \"\{clean_p}\": " + (if side == 0 { "prefers a direct filtered scan with explicit ordering." } else { "adds a tighter projection to reduce payload size." })
+    (code, ans, ttft, tps, cost)
+  }
+}
+
+pub fn model_arena_node(
+  parent : view::View,
+  contestants~ : Array[AiArenaModel] = [],
+  prompts~ : Array[AiArenaPrompt] = [],
+  initial_standings~ : Array[AiArenaStanding] = [],
+  run? : (AiArenaModel, String) -> (String, String),
+  default_blind~ : Bool = true,
+  auto_start~ : Bool = true,
+  on_vote~ : (String, Int) -> Unit = fn(_choice : String, _round : Int) -> Unit { () },
+  on_vote_detail~ : (String, Int, String, String) -> Unit = fn(_choice : String, _round : Int, _left_id : String, _right_id : String) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let has_custom = contestants.length() >= 2
+  let pool = if has_custom { contestants } else { arn_sample_models() }
+  let prompt_list = if prompts.length() > 0 {
+    prompts
+  } else {
+    [
+      AiArenaPrompt::{ label: "SQL query", prompt: "Find the top 10 customers by paid invoice total in Postgres." },
+      AiArenaPrompt::{ label: "Rewrite copy", prompt: "Shorten our changelog note about offline sync." },
+      AiArenaPrompt::{ label: "Debug trace", prompt: "Why would a retry worker stall after HTTP 429?" },
+    ]
+  }
+  let init_p = prompt_list[0].prompt
+  let arena_state = signals::signal(if auto_start { "done" } else { "idle" }) // "idle" | "writing" | "done"
+  let round = signals::signal(1)
+  let blind = signals::signal(default_blind)
+  let draft_prompt = signals::signal(init_p)
+  let run_prompt = signals::signal(init_p)
+  let voted = signals::signal("") // "" | "a" | "b" | "tie" | "bad"
+  let board_open = signals::signal(false)
+  let standings = signals::signal(if initial_standings.length() > 0 { initial_standings } else { arn_init_standings_for(pool, has_custom) })
+
+  let revealed = fn() -> Bool { !blind.get() || voted.get() != "" }
+
+  let record_vote = fn(choice : String) -> Unit {
+    if signals::untracked(fn() -> String { voted.get() }) != "" { return }
+    voted.set(choice)
+    let r = signals::untracked(fn() -> Int { round.get() })
+    let a_id = pool[0].id
+    let b_id = pool[1].id
+    on_vote(choice, r)
+    on_vote_detail(choice, r, a_id, b_id)
+    let cur = signals::untracked(fn() -> Array[AiArenaStanding] { standings.get() })
+    let next : Array[AiArenaStanding] = []
+    for s in cur {
+      if s.model_id == a_id {
+        let w = s.wins + (if choice == "a" { 1 } else { 0 })
+        let t = s.ties + (if choice == "tie" { 1 } else { 0 })
+        let l = s.losses + (if choice == "b" || choice == "bad" { 1 } else { 0 })
+        next.push(AiArenaStanding::{ ..s, wins: w, ties: t, losses: l })
+      } else if s.model_id == b_id {
+        let w = s.wins + (if choice == "b" { 1 } else { 0 })
+        let t = s.ties + (if choice == "tie" { 1 } else { 0 })
+        let l = s.losses + (if choice == "a" || choice == "bad" { 1 } else { 0 })
+        next.push(AiArenaStanding::{ ..s, wins: w, ties: t, losses: l })
+      } else {
+        next.push(s)
+      }
+    }
+    standings.set(next)
+  }
+
+  let next_round = fn() -> Unit {
+    run_prompt.set(signals::untracked(fn() -> String { draft_prompt.get() }))
+    round.set(signals::untracked(fn() -> Int { round.get() }) + 1)
+    voted.set("")
+    arena_state.set("done")
+  }
+
+  let root = parent.box(loc=loc, fn(outer : view::View) -> Unit {
+    let _ = outer.fills_across(view::Live::Is(true)).max_width(view::Live::Is(Some(800.0)))
+    let narrow = fn() -> Bool { ai_is_narrow(outer, 640.0) }
+    let _ = ai_card(outer, radius=20.0, fn(card : view::View) -> Unit {
+      // Header bar
+      let _ = card.box(fn(head : view::View) -> Unit {
+        let _ = head.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).padding(view::Live::Is((20.0, 12.0, 20.0, 10.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0))
+        let _ = ai_label(head, fn() -> String { "Arena · Round \{round.get()}" }, size=15.5, weight=600, tabular=true)
+        ai_spacer(head)
+        let _ = arc_disclosure::popover_node(
+          head,
+          fn() -> String { "Leaderboard" },
+          fn(pop : view::View) -> Unit {
+            let _ = pop.width(view::Live::Is(Some(280.0))).pad_all(12.0).gap(view::Live::Is(8.0))
+            let _ = ai_label(pop, fn() -> String { "Win rates" }, size=13.0, weight=600)
+            pop.each(fn() -> Array[AiArenaStanding] { standings.get() }, fn(s : AiArenaStanding) -> String { s.model_id }, fn(rh : view::View, ssig : signals::Signal[AiArenaStanding]) -> Unit {
+              let s = ssig.untracked()
+              let _ = rh.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+              let _ = ai_model_mark(rh, s.provider, size=13.5)
+              let _ = ai_label(rh, fn() -> String { s.name }, size=12.5, weight=500, grow=true, max_lines=1)
+              let _ = ai_label(rh, fn() -> String { ai_fmt_pct1(arn_win_rate(s)) }, size=12.0, weight=600, tabular=true, secondary=true)
+            })
+          },
+          open_by=fn() -> Bool { board_open.get() },
+          on_open_change=fn(o : Bool) -> Unit { board_open.set(o) },
+          align=arc_disclosure::ArcAlign::End,
+        )
+        let _ = ai_label(head, fn() -> String { "Blind" }, size=12.5, weight=500, secondary=true)
+        let _ = arc_pickers::switch_node(head, checked=fn() -> Bool { blind.get() }, on_checked_change=fn(v : Bool) -> Unit { blind.set(v) }, aria_label="Blind mode")
+      })
+      ai_hairline(card)
+      // Prompt input + chips
+      let pbox = card.box(fn(pb : view::View) -> Unit {
+        let _ = pb.fills_across(view::Live::Is(true)).padding(view::Live::Is((16.0, 10.0, 16.0, 10.0))).gap(view::Live::Is(8.0))
+        let _ = pb.box(fn(pr : view::View) -> Unit {
+          let _ = pr.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+          let _ = pr.box(fn(iw : view::View) -> Unit {
+            let _ = iw.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+            let _ = arc_inputs::input_node(
+              iw,
+              fn() -> String { "Arena prompt" },
+              value=fn() -> String { draft_prompt.get() },
+              on_value_change=fn(s : String) -> Unit {
+                draft_prompt.set(s)
+              },
+              on_submit=fn(_s : String) -> Unit { next_round() },
+              hide_label=true,
+            )
+          })
+          let _ = arc_actions::button_node(pr, fn() -> String { "Run" }, next_round, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Primary }, size=arc_actions::ArcButtonSize::Sm)
+        })
+        let _ = pb.box(fn(chips : view::View) -> Unit {
+          let _ = chips.row(view::Live::By(fn() -> Bool { !narrow() })).gap(view::Live::Is(6.0))
+          for ch in prompt_list {
+            let p_txt = ch.prompt
+            let _ = ai_chip_btn(chips, fn() -> String { ch.label }, fn() -> Unit { draft_prompt.set(p_txt) }, active=fn() -> Bool { draft_prompt.get() == p_txt }, height=30.0)
+          }
+        })
+      })
+      let _ = pbox.on_key_first(fn(k : view::Key) -> Bool {
+        if !signals::untracked(fn() -> Bool { arc_parts::focus_in(pbox) }) {
+          return false
+        }
+        if k.code == ui::key_enter && (k.mods & (ui::mod_ctrl | ui::mod_cmd)) != 0 {
+          next_round()
+          true
+        } else if k.code == ui::key_escape && k.mods == 0 && signals::untracked(fn() -> Bool { board_open.get() }) {
+          board_open.set(false)
+          true
+        } else {
+          false
+        }
+      })
+      ai_hairline(card)
+      // Side-by-side answer panes (stacked vertically below 640pt)
+      let _ = card.box(fn(panes : view::View) -> Unit {
+        let _ = panes.row(view::Live::By(fn() -> Bool { !narrow() })).fills_across(view::Live::Is(true)).padding(view::Live::Is((14.0, 10.0, 14.0, 10.0))).gap(view::Live::Is(12.0))
+        for side in [(0, "Model A", "Done"), (1, "Model B", "Finished first")] {
+          let m = pool[side.0]
+          let is_win = fn() -> Bool {
+            let v = voted.get()
+            (side.0 == 0 && v == "a") || (side.0 == 1 && v == "b")
+          }
+          let out_fn = fn() -> (String, String, Int, Int, Double) {
+            match run {
+              Some(run_fn) => {
+                let (c, a) = run_fn(m, run_prompt.get())
+                (c, a, m.ttft_ms, m.tps, m.cost_usd)
+              }
+              None => arn_output_for(m, side.0, run_prompt.get(), round.get())
+            }
+          }
+          let _ = panes.box(fn(pane : view::View) -> Unit {
+            let _ = pane
+            .grow(view::Live::By(fn() -> Double { if narrow() { 0.0 } else { 1.0 } }))
+            .fills_across(view::Live::By(narrow))
+            .min_width(view::Live::Is(Some(0.0)))
+            .padding(view::Live::Is((14.0, 12.0, 14.0, 12.0)))
+            .radius(view::Live::Is(14.0))
+            .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(pane).palette.surface_muted }))
+            .edge(view::Live::By(fn() -> (Double, Int64) {
+              let p = arc_tokens::tokens(pane).palette
+              (1.2, if is_win() { p.success } else { p.border })
+            }))
+            .gap(view::Live::Is(10.0))
+            let _ = pane.box(fn(ph : view::View) -> Unit {
+              let _ = ph.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(7.0))
+              ph.show(revealed, fn(mk : view::View) -> Unit {
+                let _ = ai_model_mark(mk, m.provider, size=14.0)
+              })
+              let _ = ai_label(ph, fn() -> String {
+                if revealed() { m.name } else { side.1 }
+              }, size=13.0, weight=600)
+              ai_spacer(ph)
+              let _ = ai_status_pill(ph, fn() -> String {
+                if arena_state.get() == "idle" { "Ready" } else { side.2 }
+              }, fn() -> String {
+                if arena_state.get() == "idle" { "clock" } else if side.0 == 1 { "zap" } else { "check-circle" }
+              }, fn() -> String {
+                if arena_state.get() == "idle" { "muted" } else if side.0 == 1 { "info" } else { "success" }
+              })
+            })
+            pane.show(fn() -> Bool { arena_state.get() == "idle" }, fn(idw : view::View) -> Unit {
+              let _ = ai_label(idw, fn() -> String { "Press Run to compare both models on this prompt." }, size=12.0, weight=400, muted=true)
+            })
+            pane.show(fn() -> Bool { arena_state.get() != "idle" }, fn(outw : view::View) -> Unit {
+              let _ = outw.fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0))
+              let _ = arc_data::code_block_node(outw, fn() -> String { out_fn().0 }, language=fn() -> String { "sql" })
+              let _ = ai_rich_text(outw, fn() -> String { out_fn().1 }, size=12.5, secondary=true)
+            })
+            let _ = ai_label(pane, fn() -> String {
+              let o = out_fn()
+              "TTFT \{o.2}ms · \{o.3} tok/s · \{ai_fmt_usd(o.4, decimals=4)}"
+            }, size=11.0, weight=400, muted=true, tabular=true)
+          })
+        }
+      })
+      ai_hairline(card)
+      // Vote footer
+      let _ = card.box(fn(foot : view::View) -> Unit {
+        let _ = foot.fills_across(view::Live::Is(true)).padding(view::Live::Is((20.0, 12.0, 20.0, 14.0))).gap(view::Live::Is(8.0))
+        foot.show(fn() -> Bool { voted.get() == "" }, fn(vg : view::View) -> Unit {
+          let _ = vg.row(view::Live::By(fn() -> Bool { !narrow() })).fills_across(view::Live::Is(true)).lines_up(view::Live::By(fn() -> Option[view::Along] { if narrow() { Some(view::Along::Start) } else { Some(view::Along::Middle) } })).gap(view::Live::Is(8.0))
+          let _ = ai_label(vg, fn() -> String { "Which answer is better?" }, size=12.5, weight=500, muted=true)
+          vg.show(fn() -> Bool { !narrow() }, ai_spacer)
+          vg.show(fn() -> Bool { !narrow() }, fn(vbtns : view::View) -> Unit {
+            let _ = vbtns.row(view::Live::Is(true)).gap(view::Live::Is(6.0))
+            let _ = arc_actions::button_node(vbtns, fn() -> String { "← A is better" }, fn() -> Unit { record_vote("a") }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Secondary }, size=arc_actions::ArcButtonSize::Sm)
+            let _ = arc_actions::button_node(vbtns, fn() -> String { "= Tie" }, fn() -> Unit { record_vote("tie") }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Ghost }, size=arc_actions::ArcButtonSize::Sm)
+            let _ = arc_actions::button_node(vbtns, fn() -> String { "B is better →" }, fn() -> Unit { record_vote("b") }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Secondary }, size=arc_actions::ArcButtonSize::Sm)
+            let _ = arc_actions::button_node(vbtns, fn() -> String { "Both bad" }, fn() -> Unit { record_vote("bad") }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Ghost }, size=arc_actions::ArcButtonSize::Sm)
+          })
+          vg.show(narrow, fn(vn : view::View) -> Unit {
+            let _ = vn.fills_across(view::Live::Is(true)).gap(view::Live::Is(6.0))
+            let _ = vn.box(fn(r1 : view::View) -> Unit {
+              let _ = r1.row(view::Live::Is(true)).gap(view::Live::Is(6.0))
+              let _ = arc_actions::button_node(r1, fn() -> String { "← A is better" }, fn() -> Unit { record_vote("a") }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Secondary }, size=arc_actions::ArcButtonSize::Sm)
+              let _ = arc_actions::button_node(r1, fn() -> String { "B is better →" }, fn() -> Unit { record_vote("b") }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Secondary }, size=arc_actions::ArcButtonSize::Sm)
+            })
+            let _ = vn.box(fn(r2 : view::View) -> Unit {
+              let _ = r2.row(view::Live::Is(true)).gap(view::Live::Is(6.0))
+              let _ = arc_actions::button_node(r2, fn() -> String { "= Tie" }, fn() -> Unit { record_vote("tie") }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Ghost }, size=arc_actions::ArcButtonSize::Sm)
+              let _ = arc_actions::button_node(r2, fn() -> String { "Both bad" }, fn() -> Unit { record_vote("bad") }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Ghost }, size=arc_actions::ArcButtonSize::Sm)
+            })
+          })
+        })
+        foot.show(fn() -> Bool { voted.get() != "" }, fn(res : view::View) -> Unit {
+          let _ = res.row(view::Live::By(fn() -> Bool { !narrow() })).fills_across(view::Live::Is(true)).lines_up(view::Live::By(fn() -> Option[view::Along] { if narrow() { Some(view::Along::Start) } else { Some(view::Along::Middle) } })).gap(view::Live::Is(10.0))
+          let _ = ai_label(res, fn() -> String {
+            let v = voted.get()
+            if v == "a" { "Revealed: \{pool[0].name} won this round" }
+            else if v == "b" { "Revealed: \{pool[1].name} won this round" }
+            else if v == "tie" { "Recorded tie: \{pool[0].name} vs \{pool[1].name}" }
+            else { "Both marked bad" }
+          }, size=13.0, weight=500, secondary=true)
+          res.show(fn() -> Bool { !narrow() }, ai_spacer)
+          let _ = arc_actions::button_node(res, fn() -> String { "Next round" }, next_round, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Primary }, size=arc_actions::ArcButtonSize::Sm)
+        })
+      })
+    })
+  })
+  root
+}
+
+pub fn ModelArena(
+  parent : view::View,
+  contestants~ : Array[AiArenaModel] = [],
+  prompts~ : Array[AiArenaPrompt] = [],
+  initial_standings~ : Array[AiArenaStanding] = [],
+  run? : (AiArenaModel, String) -> (String, String),
+  default_blind~ : Bool = true,
+  auto_start~ : Bool = true,
+  on_vote~ : (String, Int) -> Unit = fn(_choice : String, _round : Int) -> Unit { () },
+  on_vote_detail~ : (String, Int, String, String) -> Unit = fn(_choice : String, _round : Int, _left_id : String, _right_id : String) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  model_arena_node(
+    parent,
+    contestants=contestants,
+    prompts=prompts,
+    initial_standings=initial_standings,
+    run?=run,
+    default_blind=default_blind,
+    auto_start=auto_start,
+    on_vote=on_vote,
+    on_vote_detail=on_vote_detail,
+    loc=loc,
+  )
+}

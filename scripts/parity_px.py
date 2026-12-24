@@ -94,6 +94,31 @@ WAVES = {
         "toggle-group", "billing-toggle", "accordion", "breadcrumb", "tree-view", "dialog", "toast", "model-card",
         "upgrade-prompt", "dot-matrix-loader", "kbd", "shortcut-recorder", "orbit-menu", "theme-switch",
     ]),
+    "v2-blocks": ("content", [
+        "account-health", "activity-feed", "activity-terrain", "agent-approvals", "agent-orchestrator",
+        "agent-routines", "agent-run", "agent-tasks", "ai-answer", "ai-chat", "ai-composer", "ai-feature-launch",
+        "ai-inline-edit", "ai-insight-card", "ai-search-bar", "ai-side-panel", "api-keys", "billing-overview",
+        "budget-variance", "call-insights", "cancel-flow", "checkout-live", "checkout-summary",
+        "choropleth-explorer", "code-review", "cohort-retention", "command-palette", "comparison-table",
+        "connected-scatter", "contact-section", "crm-contacts", "cta-section", "customer-galaxy",
+        "delivery-tracker", "docs-sidebar", "docs-site", "document-extract", "domain-verify", "empty-states",
+        "env-variables", "eval-suite", "exploded-view", "faq-section", "feature-voting", "feedback-board",
+        "gantt-timeline", "glass-split-signin", "goal-tracker", "help-center", "horizon-chart", "import-wizard",
+        "inbox-sidebar", "inbox-triage", "invite-people", "invoice-studio", "journey-flow", "kanban-board",
+        "knowledge-base", "kpi-drilldown", "layout-morph", "lead-scoring", "line-replay", "login-centered",
+        "login-split", "logo-field", "logo-marquee", "magic-link", "manifesto-scroll", "market-terminal",
+        "mcp-servers", "metric-explorer", "metrics-dashboard", "model-arena", "model-picker", "month-calendar",
+        "mrr-waterfall", "multi-step-form", "notification-center", "notification-preferences", "offices-map",
+        "onboarding-illustration", "onboarding-survey", "onboarding-tour", "otp-input", "page-header",
+        "pivot-builder", "plan-comparison", "pricing-calculator", "product-listing", "profile-page",
+        "project-board", "prompt-studio", "release-readiness", "revenue-explorer", "revenue-globe",
+        "roles-permissions", "seat-manager", "seat-map", "security-settings", "selection-toolbar",
+        "semantic-zoom", "settings-command", "sidebar-rail", "signup-form", "site-footer", "small-multiples",
+        "smart-scheduler", "spend-alert", "stats-band", "support-conversation", "support-widget",
+        "team-directory", "team-members", "team-showcase", "testimonial-stage", "turntable-viewer",
+        "two-factor-setup", "uptime-status", "usage-billing", "usage-forecast", "wallet-card", "webhook-tester",
+        "webhooks", "week-calendar", "workspace-sidebar",
+    ]),
 }
 
 # Slugs compared in several states: each state's reference is the capture_uiarc_ref.mjs cell of the whole preview
@@ -105,6 +130,9 @@ PX_CASES = {
     "glass-magnifier": ["rest", "hover_settled"],
     "agent-console": ["rest", "stopped", "expanded"],
 }
+_V2_STATIC_BLOCKS = {"call-insights", "domain-verify", "manifesto-scroll", "otp-input", "stats-band"}
+for _s in WAVES["v2-blocks"][1]:
+    PX_CASES[_s] = ["rest"] if _s in _V2_STATIC_BLOCKS else ["rest", "act1_mid", "act1_settled"]
 
 INSET = 24  # pixels kept off the preview frame's edge when looking for content
 
@@ -272,6 +300,11 @@ def run_content(a, slugs):
             for theme in a.themes.split(","):
                 ref = resolve_content_ref(a.ref, slug, theme, a.accent, case)
                 cand = os.path.join(a.cand, f"px-{name}-{theme}.png")
+                if not os.path.exists(cand):
+                    alt_case = case or "rest"
+                    alt_cand = os.path.join(a.cand, f"v2-{slug}-{theme}-{alt_case}.png")
+                    if os.path.exists(alt_cand):
+                        cand = alt_cand
                 if not os.path.exists(ref) or not os.path.exists(cand):
                     kind = "reference" if not os.path.exists(ref) else "candidate"
                     msg = f"{name} {theme}: missing {kind} ({ref if kind == 'reference' else cand})"

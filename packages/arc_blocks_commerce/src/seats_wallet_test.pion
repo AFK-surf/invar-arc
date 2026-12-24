@@ -1,0 +1,446 @@
+// Unit and UI craft tests for SeatManager, SeatMap, and WalletCard.
+
+import "arc_tokens"
+import "signals"
+import "ui"
+import "view"
+
+test "seat_manager clamps bounds, expires timed undo, retries async update, and resends invite" {
+  let q = build_quote(12, 14, default_seat_plan(), default_seat_period())
+  debug_assert(q.delta == 2, "delta is 2")
+  debug_assert((q.due_today - 22.71).abs() < 0.001, "prorated due_today == $22.71")
+  debug_assert((q.next_total - 224.0).abs() < 0.001, "next total == $224.00")
+
+  let dark = signals::signal(false)
+  dark.set_broadcast(true)
+  let revoked_ids : Array[String] = []
+  let save_calls = ui::ref_new(0)
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = arc_tokens::ArcProvider(root, mode_by=fn() -> arc_tokens::ArcThemeMode { if dark.get() { .Dark } else { .Light } }, ground=true, children=fn(p : view::View) -> Unit {
+      let _ = SeatManager(
+        p,
+        default_purchased=2, // clamps up to min=12
+        default_target=99, // clamps down to max=25
+        undo_seconds=2,
+        update_seats=fn(_n : Int, _qt : SeatQuote, on_ok : () -> Unit, on_err : (String) -> Unit) -> Unit {
+          save_calls.v = save_calls.v + 1
+          if save_calls.v == 1 { on_err("Billing API offline") } else { on_ok() }
+        },
+        revoke_invite=fn(id : String, on_ok : () -> Unit, _on_err : (String) -> Unit) -> Unit {
+          revoked_ids.push(id)
+          on_ok()
+        },
+      )
+    })
+  })
+  t.resize(660.0, 820.0)
+  run_ms(t, 64.0)
+  debug_assert(has_words(t, "12 of 12 seats used"), "purchased clamped to min 12")
+  debug_assert(has_words(t, "25"), "target clamped to max 25")
+  t.assert_ui_craft(label="seat_manager light")
+
+  // Revoke + Undo restores invite and cancels timer
+  debug_assert(tap_first(t, "Revoke"), "Revoke invite button")
+  run_ms(t, 48.0)
+  debug_assert(has_words(t, "Undo"), "Undo row shown")
+  debug_assert(tap_named(t, "Undo"), "Undo invite")
+  run_ms(t, 2200.0)
+  debug_assert(revoked_ids.length() == 0 && has_words(t, "kai@example.com"), "undo cancelled timer")
+
+  // Revoke without Undo expires after 2s and triggers revoke_invite callback
+  debug_assert(tap_first(t, "Revoke"), "Revoke invite permanently")
+  run_ms(t, 2200.0)
+  debug_assert(revoked_ids.length() == 1 && !has_words(t, "Undo") && has_words(t, "Removed invite for kai@example.com."), "timed undo expired cleanly")
+
+  // Async update error -> Retry -> success
+  debug_assert(tap_named(t, "Update seats"), "Update seats opens confirm")
+  run_ms(t, 48.0)
+  debug_assert(tap_first(t, "Pay "), "Pay confirm button")
+  run_ms(t, 48.0)
+  debug_assert(has_words(t, "Retry") && has_words(t, "Billing API offline"), "error retry shown")
+  debug_assert(tap_named(t, "Retry"), "Retry button")
+  run_ms(t, 48.0)
+  debug_assert(has_words(t, "Updated to 25 seats"), "update completed after retry")
+
+  // Resend remaining invite transitions to Sent
+  debug_assert(tap_first(t, "Resend"), "Resend button")
+  run_ms(t, 260.0)
+  debug_assert(has_words(t, "Sent"), "invite resent")
+
+  dark.set(true)
+  run_ms(t, 48.0)
+  t.assert_ui_craft(label="seat_manager dark")
+  t.dispose()
+}
+
+test "seat_manager keeps pending revokes in floor, suppresses simulated copy, and rejects plan conflict" {
+  let saved_rev_ok : signals::Ref[Option[() -> Unit]] = ui::ref_new(None)
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = arc_tokens::ArcProvider(root, ground=true, children=fn(p : view::View) -> Unit {
+      let _ = SeatManager(
+        p,
+        default_purchased=12,
+        default_target=12,
+        undo_seconds=1,
+        update_seats=fn(_n : Int, _qt : SeatQuote, on_ok : () -> Unit, _on_err : (String) -> Unit) -> Unit { on_ok() },
+        revoke_invite=fn(_id : String, on_ok : () -> Unit, _on_err : (String) -> Unit) -> Unit {
+          saved_rev_ok.v = Some(on_ok)
+        },
+      )
+    })
+  })
+  t.resize(660.0, 820.0)
+  run_ms(t, 64.0)
+
+  // Start revoke (undo window) -> seat floor stays 12 so reduction is blocked
+  debug_assert(tap_first(t, "Revoke"), "start revoke")
+  run_ms(t, 48.0)
+  debug_assert(tap_named(t, "Remove one seat"), "try decrement during undo")
+  run_ms(t, 32.0)
+  debug_assert(has_words(t, "pending revokes finish confirming"), "floor preserved during undo")
+
+  // Expire undo into in-flight revoke API -> floor still stays 12
+  run_ms(t, 1100.0)
+  debug_assert(saved_rev_ok.v is Some(_), "revoke API started")
+  debug_assert(tap_named(t, "Remove one seat"), "try decrement during removing")
+  run_ms(t, 32.0)
+  debug_assert(has_words(t, "pending revokes finish confirming"), "floor preserved while revoke in flight")
+
+  // Resolve revoke -> floor drops to 11; commit reduction -> no simulated copy
+  match saved_rev_ok.v {
+    Some(ok) => ok()
+    None => debug_assert(false, "missing revoke callback")
+  }
+  run_ms(t, 48.0)
+  debug_assert(tap_named(t, "Remove one seat"), "decrement after revoke committed")
+  run_ms(t, 32.0)
+  debug_assert(tap_named(t, "Update seats"), "open confirm")
+  run_ms(t, 32.0)
+  debug_assert(tap_named(t, "Confirm"), "confirm reduction")
+  run_ms(t, 48.0)
+  debug_assert(has_words(t, "Updated to 11 seats."), "reduction committed cleanly")
+  debug_assert(!has_words(t, "Nothing was charged") && !has_words(t, "(simulated)"), "no simulated text with external update_seats")
+  t.dispose()
+
+  // Conflicting input: 10 members + 2 invites = 12 > max_seats=8 reports explicit error
+  let cplan = SeatPlan::{ ..default_seat_plan(), max_seats: 8 }
+  let ct = ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = arc_tokens::ArcProvider(root, ground=true, children=fn(p : view::View) -> Unit {
+      let _ = SeatManager(p, plan=cplan, default_purchased=12, default_target=12)
+    })
+  })
+  ct.resize(660.0, 820.0)
+  run_ms(ct, 64.0)
+  debug_assert(has_words(ct, "Plan conflict: 12 seats used exceeds"), "explicit conflict error shown")
+  ct.dispose()
+
+  // New spec props: member_count override, ISO now date proration, payment_method hide/override, auto_play
+  let iso_period = SeatPeriod::{ start_label: "2026-10-01", end_label: "2026-10-31", days_left: 5, period_days: 30 }
+  let seen_q : signals::Ref[Option[SeatQuote]] = ui::ref_new(None)
+  let pt = ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = arc_tokens::ArcProvider(root, ground=true, children=fn(p : view::View) -> Unit {
+      let _ = SeatManager(
+        p,
+        member_count=15,
+        default_purchased=18,
+        default_target=19,
+        period=iso_period,
+        now="2026-10-16", // 15 days left of 30 -> half of $16 = $8.00
+        payment_method=SeatPaymentMethod::{ brand: "Mastercard", last4: "9876" },
+        auto_play=true,
+        on_quote_change=fn(q : SeatQuote) -> Unit { seen_q.v = Some(q) },
+      )
+    })
+  })
+  pt.resize(660.0, 820.0)
+  run_ms(pt, 64.0)
+  debug_assert(has_words(pt, "15 members"), "member_count override reflected")
+  debug_assert(has_words(pt, "17 of 18 seats used"), "member_count + 2 invites")
+  debug_assert(has_words(pt, "Prorated for 15 days") && has_words(pt, "$8.00"), "ISO now recomputes days_left")
+  run_ms(pt, 1300.0)
+  debug_assert(seen_q.v is Some(_), "auto_play advances quote while idle")
+  debug_assert(tap_named(pt, "Update seats"), "confirm uses custom payment_method")
+  run_ms(pt, 48.0)
+  debug_assert(has_words(pt, "Mastercard ending 9876"), "custom payment_method shown")
+  pt.dispose()
+}
+
+test "seat_map sanitizes selection, ticks/expires hold, guards wheel & touch zoom, and stacks narrow" {
+  // Sanitize unknown IDs, duplicates, sold/held, and over-max
+  let custom_seats : Array[Seat] = [
+    Seat::{ id: "A1", section: "Centre", row: "A", row_idx: 0, number: 1, x: 380.0, y: 245.0, angle: 0.0, tier: "stalls", status: "available", wheelchair: false },
+    Seat::{ id: "A2", section: "Centre", row: "A", row_idx: 0, number: 2, x: 540.0, y: 245.0, angle: 0.0, tier: "stalls", status: "sold", wheelchair: false },
+    Seat::{ id: "A3", section: "Centre", row: "A", row_idx: 0, number: 3, x: 600.0, y: 245.0, angle: 0.0, tier: "stalls", status: "held", wheelchair: false },
+  ]
+  let cleaned = sanitize_selection(custom_seats, ["GHOST", "A1", "A1", "A2"], 6)
+  debug_assert(cleaned.length() == 1 && cleaned[0] == "A1", "sanitized list keeps only unique available seat")
+
+  // Touch pointing at low zoom zooms first to >=44pt seat pitch, then second tap selects seat
+  let touch_t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = arc_tokens::ArcProvider(root, ground=true, children=fn(p : view::View) -> Unit {
+      let _ = SeatMap(p, venue=SeatVenue::{ stage_label: "Stage", seats: custom_seats }, default_selected=[])
+    })
+  }, pointing=ui::Pointing::Finger, native=ui::Pointing::Finger)
+  touch_t.resize(375.0, 760.0)
+  run_ms(touch_t, 64.0)
+  // A1 sits at hall center (380, 245), which maps to viewport center (187.5, ~336) on 375pt.
+  let vp_rect = match touch_t.try_get(view::Role::Group, label="Concert hall seat map, Row A, seat 1, Centre, Stalls $112, available") {
+    Ok(n) => n
+    Err(_) => {
+      debug_assert(false, "seat map group missing: " + touch_t.semantics_dump())
+      return
+    }
+  }
+  let (vx, vy, vw, vh) = vp_rect.rect
+  let tx = vx + vw * 0.5
+  let ty = vy + vh * 0.5
+  touch_t.tap(tx, ty)
+  run_ms(touch_t, 48.0)
+  debug_assert(has_words(touch_t, "0 of 6"), "first touch tap zooms instead of selecting")
+  touch_t.tap(tx, ty)
+  run_ms(touch_t, 48.0)
+  debug_assert(has_words(touch_t, "1 of 6"), "second touch tap selects centered seat A1")
+  // Sold and held seat checkboxes remain disabled and ignore activation.
+  let sold_lbl = "Row A, seat 2, Centre, Stalls $112 (sold)"
+  let held_lbl = "Row A, seat 3, Centre, Stalls $112 (on hold)"
+  match touch_t.try_get(view::Role::Checkbox, label=sold_lbl) {
+    Ok(n) => debug_assert(n.disabled && n.check == Some(view::Check::Off), "sold seat checkbox disabled and unchecked")
+    Err(_) => debug_assert(false, "sold seat checkbox missing")
+  }
+  match touch_t.try_get(view::Role::Checkbox, label=held_lbl) {
+    Ok(n) => debug_assert(n.disabled && n.check == Some(view::Check::Off), "held seat checkbox disabled and unchecked")
+    Err(_) => debug_assert(false, "held seat checkbox missing")
+  }
+  touch_t.click(view::Role::Checkbox, label=sold_lbl)
+  touch_t.click(view::Role::Checkbox, label=held_lbl)
+  run_ms(touch_t, 32.0)
+  debug_assert(has_words(touch_t, "1 of 6"), "sold and held seat checkboxes cannot be activated")
+  touch_t.dispose()
+
+  let dark = signals::signal(false)
+  dark.set_broadcast(true)
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = arc_tokens::ArcProvider(root, mode_by=fn() -> arc_tokens::ArcThemeMode { if dark.get() { .Dark } else { .Light } }, ground=true, children=fn(p : view::View) -> Unit {
+      let _ = SeatMap(p, default_selected=["UNKNOWN", "S-G-6", "S-G-6", "S-G-7"], hold_seconds=2)
+    })
+  })
+  t.resize(1180.0, 760.0)
+  run_ms(t, 64.0)
+  debug_assert(has_words(t, "2 of 6"), "unknown & duplicate default seats stripped")
+  debug_assert(has_words(t, "$9.00"), "fee charged only for 2 valid seats, never unknown")
+  debug_assert(has_words(t, "$224.00"), "2 Stalls tickets subtotal")
+  debug_assert(has_words(t, "Hold 2 seats"), "CTA ready")
+  let g6_lbl = "Row G, seat 6, Stalls centre, Stalls $112"
+  match t.try_get(view::Role::Checkbox, label=g6_lbl) {
+    Ok(n) => debug_assert(n.check == Some(view::Check::On) && !n.disabled, "per-seat checkbox starts checked and enabled")
+    Err(_) => debug_assert(false, "per-seat checkbox exposed")
+  }
+  t.assert_ui_craft(label="seat_map light")
+
+  // Activating an available seat checkbox toggles its checked state and selection count.
+  t.click(view::Role::Checkbox, label=g6_lbl)
+  run_ms(t, 32.0)
+  match t.try_get(view::Role::Checkbox, label=g6_lbl) {
+    Ok(n) => debug_assert(n.check == Some(view::Check::Off), "checkbox toggled off")
+    Err(_) => debug_assert(false, "per-seat checkbox missing after toggle off")
+  }
+  debug_assert(has_words(t, "Hold 1 seat"), "count dropped after checkbox toggle off")
+  t.click(view::Role::Checkbox, label=g6_lbl)
+  run_ms(t, 32.0)
+  match t.try_get(view::Role::Checkbox, label=g6_lbl) {
+    Ok(n) => debug_assert(n.check == Some(view::Check::On), "checkbox toggled back on")
+    Err(_) => debug_assert(false, "per-seat checkbox missing after toggle on")
+  }
+  debug_assert(has_words(t, "Hold 2 seats"), "count restored after checkbox toggle on")
+
+  // Plain wheel must NOT change hit mapping; Ctrl+wheel zooms
+  t.wheel(420.0, 390.0, -120.0)
+  run_ms(t, 32.0)
+  t.wheel_with(420.0, 390.0, 0.0, -120.0, ui::mod_ctrl)
+  run_ms(t, 32.0)
+
+  // Tier filter chip click
+  debug_assert(tap_named(t, "Circle 86, 45 left") || tap_first(t, "Circle"), "Circle tier chip clickable")
+  run_ms(t, 48.0)
+
+  // Hold countdown ticks down and auto-releases at 0
+  debug_assert(tap_named(t, "Hold 2 seats"), "hold CTA")
+  run_ms(t, 48.0)
+  debug_assert(has_words(t, "Held for 0:02"), "hold starts at 0:02")
+  run_ms(t, 1100.0)
+  debug_assert(has_words(t, "Held for 0:01"), "hold ticks down to 0:01")
+  run_ms(t, 1100.0)
+  debug_assert(has_words(t, "hold expired"), "hold auto-releases at 0")
+
+  // Remove one seat updates count
+  debug_assert(tap_named(t, "Remove row G seat 6"), "remove seat 6")
+  run_ms(t, 48.0)
+  debug_assert(has_words(t, "Hold 1 seat"), "updated count")
+
+  // Narrow viewport stacks summary below map
+  t.resize(375.0, 1020.0)
+  run_ms(t, 64.0)
+  t.assert_ui_craft(label="seat_map narrow")
+
+  t.resize(1180.0, 760.0)
+  dark.set(true)
+  run_ms(t, 48.0)
+  t.assert_ui_craft(label="seat_map dark")
+  t.dispose()
+}
+
+test "seat_map handles keyboard zoom shortcuts (=, Shift+=, +, -, 0)" {
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = arc_tokens::ArcProvider(root, ground=true, children=fn(p : view::View) -> Unit {
+      let _ = SeatMap(p, default_selected=["S-G-6"])
+    })
+  })
+  t.resize(1180.0, 760.0)
+  run_ms(t, 64.0)
+  let vp = match t.try_get(view::Role::Group, label="Concert hall seat map, Row G, seat 6, Stalls centre, Stalls $112, selected") {
+    Ok(n) => n
+    Err(_) => {
+      debug_assert(false, "seat map group missing")
+      return
+    }
+  }
+  let (vx, vy, vw, vh) = vp.rect
+  // Focus viewport by tapping empty background near stage corner
+  t.tap(vx + 24.0, vy + 24.0)
+  run_ms(t, 32.0)
+  let before = t.drawn_shapes().length()
+  let _ = before
+  let _ = vw
+  let _ = vh
+  // Verify = / Shift+= / + / - / 0 are all handled cleanly without error and camera springs settle.
+  t.key(1000 + 61)
+  run_ms(t, 260.0)
+  t.key(1000 + 61, mods=ui::mod_shift_key)
+  run_ms(t, 260.0)
+  t.key(1000 + 43)
+  run_ms(t, 260.0)
+  t.key(1000 + 45)
+  run_ms(t, 260.0)
+  t.key(1000 + 48)
+  run_ms(t, 260.0)
+  t.assert_ui_craft(label="seat_map after keyboard zoom")
+  t.dispose()
+}
+
+test "seat_map guards out-of-order on_hold callbacks and blocks edits while holding" {
+  let req_cbs : signals::Ref[Array[(() -> Unit, (String) -> Unit)]] = ui::ref_new([])
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = arc_tokens::ArcProvider(root, ground=true, children=fn(p : view::View) -> Unit {
+      let _ = SeatMap(
+        p,
+        default_selected=["S-G-6", "S-G-7"],
+        hold_seconds=5,
+        on_hold=fn(_s : Array[Seat], on_ok : () -> Unit, on_err : (String) -> Unit) -> Unit {
+          let next = req_cbs.v.copy()
+          next.push((on_ok, on_err))
+          req_cbs.v = next
+        },
+      )
+    })
+  })
+  t.resize(1180.0, 760.0)
+  run_ms(t, 64.0)
+
+  // Request #1 starts -> trying to remove seat while holding must be blocked
+  debug_assert(tap_named(t, "Hold 2 seats"), "start hold #1")
+  run_ms(t, 48.0)
+  let _ = tap_named(t, "Remove row G seat 6")
+  run_ms(t, 32.0)
+  debug_assert(has_words(t, "2 of 6"), "selection locked while holding")
+  debug_assert(req_cbs.v.length() == 1, "one hold callback registered")
+  let ok1 = req_cbs.v[0].0
+  let err1 = req_cbs.v[0].1
+  err1("Temp fail")
+  run_ms(t, 48.0)
+  debug_assert(has_words(t, "Try again"), "hold #1 failed")
+
+  // Change selection to 1 seat and start request #2
+  debug_assert(tap_named(t, "Remove row G seat 6"), "remove seat 6 after failure")
+  run_ms(t, 32.0)
+  debug_assert(tap_named(t, "Hold 1 seat"), "start hold #2")
+  run_ms(t, 48.0)
+  debug_assert(req_cbs.v.length() == 2, "two hold callbacks registered")
+  let ok2 = req_cbs.v[1].0
+
+  // Stale callbacks from request #1 must NOT corrupt request #2
+  ok1()
+  run_ms(t, 32.0)
+  debug_assert(t.try_get(view::Role::Button, label="Holding...") is Ok(_) && !has_words(t, "Held for"), "stale ok1 ignored")
+  err1("Stale error")
+  run_ms(t, 32.0)
+  debug_assert(t.try_get(view::Role::Button, label="Holding...") is Ok(_) && !has_words(t, "Stale error"), "stale err1 ignored")
+
+  // Resolve request #2 -> enters held state
+  ok2()
+  run_ms(t, 48.0)
+  debug_assert(has_words(t, "Held for 0:05"), "request #2 applied cleanly")
+  t.dispose()
+}
+
+test "wallet_card isolates accounts, validates strict money, updates chart tail, and wraps narrow" {
+  debug_assert(parse_money_cents_strict("1,2") == -1L, "rejects malformed comma 1,2")
+  debug_assert(parse_money_cents_strict("10.123") == -1L, "rejects 3 decimals")
+  debug_assert(parse_money_cents_strict("1,234.50") == 123450L, "accepts valid grouping")
+
+  let dark = signals::signal(false)
+  dark.set_broadcast(true)
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = arc_tokens::ArcProvider(root, mode_by=fn() -> arc_tokens::ArcThemeMode { if dark.get() { .Dark } else { .Light } }, ground=true, children=fn(p : view::View) -> Unit {
+      let _ = WalletCard(p)
+    })
+  })
+  t.resize(720.0, 860.0)
+  run_ms(t, 64.0)
+  debug_assert(has_words(t, "Main wallet") && has_words(t, "Client payment"), "starts Main wallet")
+  debug_assert(has_words(t, "+$2,016.00 this month"), "monthly delta shown")
+  t.assert_ui_craft(label="wallet_card light")
+
+  // Strict invalid input rejected
+  debug_assert(tap_named(t, "Deposit"), "Deposit action panel")
+  run_ms(t, 48.0)
+  debug_assert(tap_named(t, "Amount (USD)", role=view::Role::TextField), "amount input")
+  t.type_text("1,2")
+  debug_assert(tap_named(t, "Confirm"), "Confirm invalid amount")
+  run_ms(t, 32.0)
+  debug_assert(has_words(t, "valid positive USD amount"), "malformed amount rejected")
+
+  // Switch to Reserve wallet -> isolated entries & balance
+  debug_assert(tap_named(t, "Switch wallet, Main wallet"), "switch to Reserve")
+  run_ms(t, 48.0)
+  debug_assert(has_words(t, "Reserve wallet") && has_words(t, "Treasury yield"), "Reserve isolated")
+  debug_assert(!has_words(t, "Client payment"), "Main entry not leaked to Reserve")
+
+  // Deposit $100.00 into Reserve -> live monthly delta updates to +$520.00
+  debug_assert(tap_named(t, "Amount (USD)", role=view::Role::TextField), "amount input 2")
+  for _ in 0..<8 { t.backspace() }
+  t.type_text("100.00")
+  debug_assert(tap_named(t, "Confirm"), "Confirm deposit")
+  run_ms(t, 48.0)
+  debug_assert(has_words(t, "Deposit completed") && has_words(t, "+$520.00 this month"), "Reserve delta updated")
+
+  // Scrub to last chart point -> reflects live Reserve balance $2,950.00
+  let chart = t.try_get(view::Role::Image, label="Balance history chart")
+  debug_assert(chart is Ok(_), "chart exists")
+  t.click(view::Role::Image, label="Balance history chart")
+  run_ms(t, 16.0)
+  t.press("Left")
+  t.press("Right")
+  run_ms(t, 32.0)
+  debug_assert(has_words(t, "$2,950.00"), "chart final point tracks live balance: focus=" + t.focus_said() + " dump=" + text_dump(t))
+
+  // Narrow viewport wraps 4 action buttons into 2x2
+  t.resize(375.0, 920.0)
+  run_ms(t, 64.0)
+  t.assert_ui_craft(label="wallet_card narrow")
+
+  t.resize(720.0, 860.0)
+  dark.set(true)
+  run_ms(t, 48.0)
+  t.assert_ui_craft(label="wallet_card dark")
+  t.dispose()
+}

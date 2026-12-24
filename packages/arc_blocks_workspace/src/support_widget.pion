@@ -1,0 +1,683 @@
+// SupportWidget: an in-app help launcher floating over a sample app stage, expanding into live article search
+// (with scoped Arrow/Enter keyboard focus movement and Up-from-first back to search), an article reader with
+// helpfulness feedback, a support chat thread, and Escape closing with focus restoration to the launcher.
+
+import "arc_inputs"
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+#derive(Eq)
+struct HelpArticle {
+  id : String
+  icon : String
+  title : String
+  summary : String
+  steps : Array[String]
+}
+
+#derive(Eq)
+struct SupportMsg {
+  from_team : Bool
+  sender : String
+  text : String
+  time : String
+}
+
+fn help_articles() -> Array[HelpArticle] {
+  [
+    {
+      id: "export-missing",
+      icon: "mail",
+      title: "Why didn't my scheduled export arrive?",
+      summary: "Check the run history, the recipient list, and your email provider's spam filter.",
+      steps: [
+        "Open Exports and select the schedule to inspect its last three delivery runs.",
+        "Confirm each recipient address is still active and has permission to view the underlying report.",
+        "Ask your email administrator to allowlist notifications from your workspace domain.",
+      ],
+    },
+    {
+      id: "recurring-export",
+      icon: "calendar",
+      title: "Schedule a recurring export",
+      summary: "Send any report as a CSV or PDF every day, week, or month.",
+      steps: [
+        "Open the report you want to share and choose Schedule export from the top-right menu.",
+        "Pick CSV or PDF, select a UTC delivery window, and choose daily, weekly, or monthly cadence.",
+        "Add teammates or distribution lists, then save to trigger a confirmation check.",
+      ],
+    },
+    {
+      id: "okta-sso",
+      icon: "shield",
+      title: "Set up single sign-on with Okta",
+      summary: "Connect Okta over SAML 2.0 and require it for your whole workspace.",
+      steps: [
+        "Create a new SAML 2.0 app integration inside Okta and copy the ACS URL from Workspace Security.",
+        "Paste the IdP metadata URL and X.509 certificate into Harbor Security settings.",
+        "Test sign-in with an admin account before turning on enforced SSO for all members.",
+      ],
+    },
+    {
+      id: "invite-roles",
+      icon: "users-round",
+      title: "Invite teammates and choose roles",
+      summary: "Owners, editors, and viewers, and what each of them can change.",
+      steps: [
+        "Visit Settings → Members and choose Invite teammates.",
+        "Assign Owner for billing and SSO, Editor for report changes, or Viewer for read-only dashboards.",
+        "Pending invitations expire after 14 days and can be resent in one click.",
+      ],
+    },
+    {
+      id: "billing-cycle",
+      icon: "credit-card-box",
+      title: "Change your plan or billing cycle",
+      summary: "Upgrades are prorated right away. Downgrades apply at renewal.",
+      steps: [
+        "Open Billing → Plan and compare monthly versus annual commitments.",
+        "Select your new tier to preview the prorated adjustment before confirming.",
+        "Invoices update automatically and are emailed to every workspace Owner.",
+      ],
+    },
+  ]
+}
+
+fn reply_for(prompt : String) -> String {
+  let q = arc_parts::lower_ascii(prompt)
+  if q.contains("export") || q.contains("csv") || q.contains("pdf") {
+    "I checked the export scheduler docs. If a run shows Paused, re-save the delivery time and send yourself a test run — want me to open that guide?"
+  } else if q.contains("sso") || q.contains("okta") || q.contains("login") {
+    "For Okta SAML 2.0, make sure the NameID format is set to EmailAddress and test with an Owner account before enforcing SSO."
+  } else if q.contains("bill") || q.contains("plan") || q.contains("invoice") {
+    "Plan upgrades take effect immediately with proration. If you need a PO number added to an invoice, share the billing reference here."
+  } else {
+    "Thanks for reaching out — a teammate will follow up in about 4 minutes. In the meantime, I have attached your note to this thread."
+  }
+}
+
+pub fn support_widget_node(
+  parent : view::View,
+  default_open~ : Bool = true,
+  on_open_change~ : (Bool) -> Unit = fn(_o : Bool) -> Unit { () },
+  on_send~ : (String) -> Unit = fn(_m : String) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let open = signals::signal(default_open)
+  let route = signals::signal("home")
+  let query = signals::signal("")
+  let active_article = signals::signal("export-missing")
+  let helpful = signals::signal("")
+  let draft = signals::signal("")
+  let unread = signals::signal(if default_open { 0 } else { 1 })
+  let selected_idx = signals::signal(0)
+  let pending_launcher_focus : signals::Ref[Bool] = signals::ref_new(false)
+  let search_field_ref : signals::Ref[Option[ui::Field]] = signals::ref_new(None)
+  let article_btns : signals::Ref[Array[Option[view::View]]] = signals::ref_new([None, None, None, None, None])
+  let messages : signals::Signal[Array[SupportMsg]] = signals::signal([
+    {
+      from_team: true,
+      sender: "Emma Carter",
+      text: "Hi there — ask us anything about exports, billing, or workspace access.",
+      time: "Now",
+    },
+  ])
+  let articles = help_articles()
+  let team_names = ["Emma Carter", "Marcus Johnson", "Chloe Park"]
+
+  let set_open = fn(next : Bool, restore_launcher : Bool) -> Unit {
+    if !next && restore_launcher {
+      pending_launcher_focus.v = true
+    }
+    open.set(next)
+    if next {
+      unread.set(0)
+    }
+    on_open_change(next)
+  }
+
+  let send_msg = fn(text : String) -> Unit {
+    let trimmed = arc_parts::trim_spaces(text)
+    if trimmed == "" {
+      return
+    }
+    let list = signals::untracked(fn() -> Array[SupportMsg] { messages.get() }).copy()
+    list.push({ from_team: false, sender: "You", text: trimmed, time: "Just now" })
+    list.push({ from_team: true, sender: "Emma Carter", text: reply_for(trimmed), time: "Just now" })
+    messages.set(list)
+    draft.set("")
+    on_send(trimmed)
+  }
+
+  let matching_indices = fn() -> Array[Int] {
+    let q = arc_parts::trim_spaces(query.get())
+    let out : Array[Int] = []
+    for i in 0..<articles.length() {
+      let a = articles[i]
+      if q == "" || contains_ci(a.title, q) || contains_ci(a.summary, q) {
+        out.push(i)
+      }
+    }
+    out
+  }
+
+  let focus_article_pos = fn(pos : Int) -> Bool {
+    let ms = signals::untracked(matching_indices)
+    if pos < 0 || pos >= ms.length() {
+      return false
+    }
+    let ai = ms[pos]
+    selected_idx.set(pos)
+    match article_btns.v[ai] {
+      Some(b) => {
+        let _ = b.ask_focus(visible=true)
+        true
+      }
+      None => false
+    }
+  }
+
+  parent.box(loc=loc, fn(stage : view::View) -> Unit {
+    let _ = stage
+    .fills_across(view::Live::Is(true))
+    .grow(view::Live::Is(1.0))
+    .shrink(view::Live::Is(1.0))
+    .min_height(view::Live::Is(Some(420.0)))
+    .radius(view::Live::Is(20.0))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(stage).palette.background }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(stage).palette.border) }))
+    .clips(view::Live::Is(true))
+
+    // Background sample SaaS workspace stage ("Harbor · Scheduled exports")
+    let _ = stage.box(fn(bg : view::View) -> Unit {
+      let _ = bg.fill()
+      // Top nav bar
+      let _ = bg.box(fn(nav : view::View) -> Unit {
+        let _ = nav
+        .row(view::Live::Is(true))
+        .fills_across(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .height(view::Live::Is(Some(56.0)))
+        .padding(view::Live::Is((36.0, 0.0, 36.0, 0.0)))
+        .gap(view::Live::Is(22.0))
+        let _ = ws_label(nav, fn() -> String { "Harbor" }, size=14.0, weight=700)
+        for item in [("Dashboards", false), ("Reports", false), ("Exports", true)] {
+          let _ = nav.box(fn(nt : view::View) -> Unit {
+            let _ = nt
+            .shrink(view::Live::Is(0.0))
+            .words(view::Live::Is(item.0), look=arc_parts::label_look(13.5, weight=if item.1 { 500 } else { 400 }))
+            .ink(view::Live::By(fn() -> Int64 {
+              let p = arc_tokens::tokens(nt).palette
+              if item.1 { p.accent } else { p.text_secondary }
+            }))
+          })
+        }
+        let _ = nav.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+        let _ = ws_label(nav, fn() -> String { "Fieldstone Roasters" }, size=13.0, weight=400, muted=true)
+      })
+      ws_hairline(bg)
+
+      // Scheduled exports table
+      let _ = bg.box(fn(content : view::View) -> Unit {
+        let _ = content
+        .max_width(view::Live::Is(Some(560.0)))
+        .padding(view::Live::Is((36.0, 36.0, 24.0, 36.0)))
+        .gap(view::Live::Is(4.0))
+        let _ = ws_label(content, fn() -> String { "Scheduled exports" }, size=20.0, weight=600)
+        let _ = content.box(fn(sub : view::View) -> Unit {
+          let _ = sub.padding(view::Live::Is((0.0, 0.0, 0.0, 22.0)))
+          let _ = ws_label(sub, fn() -> String { "4 schedules · times in UTC" }, size=13.0, weight=400, muted=true)
+        })
+        let schedules = [
+          ("Weekly revenue summary", "PDF · Mondays at 6:00", "check", "Delivered Sep 21", false),
+          ("Churned accounts", "CSV · Daily at 6:00", "alert-triangle", "Paused Sep 21", true),
+          ("Wholesale orders", "CSV · Fridays at 6:00", "check", "Delivered Sep 18", false),
+          ("Board metrics pack", "PDF · 1st of the month", "check", "Delivered Sep 1", false),
+        ]
+        for i in 0..<schedules.length() {
+          let row_data = schedules[i]
+          let _ = content.box(fn(row : view::View) -> Unit {
+            let _ = row
+            .row(view::Live::Is(true))
+            .fills_across(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .height(view::Live::Is(Some(70.0)))
+            .gap(view::Live::Is(16.0))
+            let _ = row.box(fn(left : view::View) -> Unit {
+              let _ = left.grow(view::Live::Is(1.0)).gap(view::Live::Is(3.0))
+              let _ = ws_label(left, fn() -> String { row_data.0 }, size=14.0, weight=500)
+              let _ = ws_label(left, fn() -> String { row_data.1 }, size=12.5, weight=400, muted=true)
+            })
+            let _ = ws_status_chip(
+              row,
+              row_data.2,
+              fn() -> String { row_data.3 },
+              fn() -> Int64 {
+                let p = arc_tokens::tokens(row).palette
+                if row_data.4 { p.warning } else { p.text_secondary }
+              },
+            )
+          })
+          if i + 1 < schedules.length() {
+            ws_hairline(content)
+          }
+        }
+      })
+    })
+
+    // Collapsed launcher pill (bottom-right)
+    stage.show(fn() -> Bool { !open.get() }, fn(dock_host : view::View) -> Unit {
+      let btn = headless::button(dock_host, fn() -> String {
+        let u = unread.get()
+        if u > 0 { "Open help, \{u} unread reply" } else { "Open help" }
+      }, fn(_b : view::View) -> Unit { set_open(true, false) }, fn(dock : view::View, _hb : headless::Button) -> Unit {
+        let _ = dock
+        .over(view::Live::Is(true), edges=(None, None, Some(28.0), Some(24.0)))
+        .row(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .height(view::Live::Is(Some(48.0)))
+        .padding(view::Live::Is((10.0, 0.0, 18.0, 0.0)))
+        .gap(view::Live::Is(10.0))
+        .radius(view::Live::Is(999.0))
+        .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(dock).palette.foreground }))
+        .shadow(view::Live::By(fn() -> (Double, Double, Int64) { arc_tokens::tokens(stage).shadow_resting() }))
+        let _ = ws_avatar_stack(dock, team_names, 26.0, limit=3)
+        let _ = dock.box(fn(tx : view::View) -> Unit {
+          let _ = tx.shrink(view::Live::Is(0.0)).words(view::Live::Is("Help"), look=arc_parts::label_look(14.0, weight=600)).ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(tx).palette.background }))
+        })
+        dock.show(fn() -> Bool { unread.get() > 0 }, fn(dot : view::View) -> Unit {
+          let _ = dot
+          .size(18.0, 18.0)
+          .radius(view::Live::Is(9.0))
+          .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(dot).palette.danger }))
+          .center()
+          let _ = dot.box(fn(n : view::View) -> Unit {
+            let _ = n.words(view::Live::By(fn() -> String { unread.get().to_string() }), look=arc_parts::label_look(11.0, weight=700)).ink(view::Live::Is(0xFFFFFFFFL))
+          })
+        })
+        arc_parts::focus_outline(dock, fn() -> Bool { arc_parts::focus_shown_in(dock) }, fn() -> Double { 999.0 })
+      })
+      if pending_launcher_focus.v {
+        pending_launcher_focus.v = false
+        let _ = btn.ask_focus(visible=true)
+      }
+    })
+
+    // Expanded support panel (bottom-right) — Escape scoped solely inside panel_wrap.
+    stage.show(fn() -> Bool { open.get() }, fn(panel_wrap : view::View) -> Unit {
+      let _ = panel_wrap
+      .over(view::Live::Is(true), edges=(None, Some(68.0), Some(28.0), Some(20.0)))
+      .width(view::Live::By(fn() -> Option[Double] {
+        let sw = match stage.laid_size_told() {
+          Some((w, _)) => if w > 0.0 { w - 24.0 } else { 356.0 }
+          None => 356.0
+        }
+        Some(arc_parts::dmin(356.0, arc_parts::dmax(280.0, sw)))
+      }))
+      .radius(view::Live::Is(20.0))
+      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(panel_wrap).palette.surface }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(panel_wrap).palette.border) }))
+      .shadow(view::Live::By(fn() -> (Double, Double, Int64) { arc_tokens::tokens(stage).shadow_resting() }))
+      .clips(view::Live::Is(true))
+      .says(view::Live::By(fn() -> Option[view::Said] {
+        let lbl = if route.get() == "chat" { "Support conversation" } else { "Help" }
+        Some(view::said(view::Role::Dialog, label=lbl))
+      }))
+      .on_key(fn(k : view::Key) -> Bool {
+        if !arc_parts::focus_in(panel_wrap) {
+          return false
+        }
+        if ws_key_is(k, "Escape") {
+          set_open(false, true)
+          return true
+        }
+        false
+      })
+      let _ = arc_parts::springs(panel_wrap, fn() -> Double { if open.get() { 1.0 } else { 0.96 } }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+
+      // Header
+      let _ = panel_wrap.box(fn(hdr : view::View) -> Unit {
+        let _ = hdr
+        .row(view::Live::Is(true))
+        .fills_across(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .height(view::Live::Is(Some(58.0)))
+        .padding(view::Live::Is((18.0, 0.0, 10.0, 0.0)))
+        .gap(view::Live::Is(8.0))
+        hdr.show(fn() -> Bool { route.get() != "home" }, fn(back_slot : view::View) -> Unit {
+          let _ = ws_icon_btn(back_slot, "arrow-left", "Back to help home", fn() -> Unit { route.set("home") }, size=36.0, icon_size=15.0)
+        })
+        let _ = hdr.box(fn(ht : view::View) -> Unit {
+          let _ = ht.grow(view::Live::Is(1.0)).gap(view::Live::Is(1.0))
+          let _ = ws_label(
+            ht,
+            fn() -> String {
+              match route.get() {
+                "chat" => "Talk to us"
+                "article" => "Help article"
+                _ => "How can we help?"
+              }
+            },
+            size=14.5,
+            weight=600,
+          )
+          ht.show(fn() -> Bool { route.get() == "chat" }, fn(sub_slot : view::View) -> Unit {
+            let _ = ws_label(sub_slot, fn() -> String { "Typically replies in 4 min" }, size=11.5, weight=400, muted=true)
+          })
+        })
+        let _ = ws_icon_btn(hdr, "chevron-down", "Close help", fn() -> Unit { set_open(false, true) }, size=36.0, icon_size=16.0)
+      })
+      ws_hairline(panel_wrap)
+
+      // Body (scrolls internally so header and bottom CTA remain pinned at 640-720 pt).
+      let _ = panel_wrap.box(fn(body : view::View) -> Unit {
+        let _ = body.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0))).fills_across(view::Live::Is(true)).clips(view::Live::Is(true))
+
+        // Home: live article search + scoped keyboard navigation
+        body.show(fn() -> Bool { route.get() == "home" }, fn(home : view::View) -> Unit {
+          let _ = home.fill().min_height(view::Live::Is(Some(0.0))).padding(view::Live::Is((16.0, 12.0, 16.0, 6.0))).gap(view::Live::Is(10.0))
+          let _ = ws_search_box(
+            home,
+            "Search help articles",
+            fn() -> String { query.get() },
+            fn(s : String) -> Unit {
+              query.set(s)
+              selected_idx.set(0)
+            },
+            on_submit=fn(_s : String) -> Unit {
+              let ms = signals::untracked(matching_indices)
+              if ms.length() > 0 {
+                active_article.set(articles[ms[0]].id)
+                helpful.set("")
+                route.set("article")
+              }
+            },
+            on_nav_key=fn(k : view::Key) -> Bool {
+              if ws_key_is(k, "ArrowDown") {
+                return focus_article_pos(0)
+              }
+              if ws_key_is(k, "Enter") {
+                let ms = signals::untracked(matching_indices)
+                if ms.length() > 0 {
+                  active_article.set(articles[ms[0]].id)
+                  helpful.set("")
+                  route.set("article")
+                  return true
+                }
+              }
+              false
+            },
+            field_out=Some(search_field_ref),
+            placeholder=fn() -> String { "Search for answers" },
+            height=40.0,
+          )
+          let _ = ws_label(
+            home,
+            fn() -> String {
+              if arc_parts::trim_spaces(query.get()) == "" { "Popular articles" } else { "Matching articles" }
+            },
+            size=12.5,
+            weight=500,
+            muted=true,
+          )
+          let _ = home.box(fn(list_wrap : view::View) -> Unit {
+            let _ = list_wrap.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0))).fills_across(view::Live::Is(true)).clips(view::Live::Is(true))
+            let _ = list_wrap.scroll_column(fn(list : view::View) -> Unit {
+              let _ = list.fills_across(view::Live::Is(true)).gap(view::Live::Is(0.0))
+              for i in 0..<articles.length() {
+                let art = articles[i]
+                list.show(fn() -> Bool {
+                  let q = arc_parts::trim_spaces(query.get())
+                  q == "" || contains_ci(art.title, q) || contains_ci(art.summary, q)
+                }, fn(slot : view::View) -> Unit {
+                  let _ = slot.fills_across(view::Live::Is(true)).on_leaving(fn() -> Unit {
+                    article_btns.v[i] = None
+                  })
+                  let btn = headless::button(slot, fn() -> String { art.title }, fn(_b : view::View) -> Unit {
+                    active_article.set(art.id)
+                    helpful.set("")
+                    route.set("article")
+                  }, fn(row : view::View, hb : headless::Button) -> Unit {
+                    let _ = row
+                    .row(view::Live::Is(true))
+                    .fills_across(view::Live::Is(true))
+                    .lines_up(view::Live::Is(Some(view::Along::Start)))
+                    .padding(view::Live::Is((6.0, 9.0, 6.0, 9.0)))
+                    .gap(view::Live::Is(10.0))
+                    .radius(view::Live::Is(10.0))
+                    .ground(view::Live::By(fn() -> Int64 {
+                      let p = arc_tokens::tokens(row).palette
+                      if hb.hovered() { arc_tokens::faded(p.surface_muted, 0.72) } else { 0L }
+                    }))
+                    .on_key(fn(k : view::Key) -> Bool {
+                      if !arc_parts::focus_in(row) {
+                        return false
+                      }
+                      let ms = signals::untracked(matching_indices)
+                      let mut pos = -1
+                      for j in 0..<ms.length() {
+                        if ms[j] == i { pos = j }
+                      }
+                      if pos < 0 {
+                        return false
+                      }
+                      if ws_key_is(k, "ArrowDown") {
+                        let next_p = if pos + 1 < ms.length() { pos + 1 } else { pos }
+                        return focus_article_pos(next_p)
+                      }
+                      if ws_key_is(k, "ArrowUp") {
+                        if pos == 0 {
+                          match search_field_ref.v {
+                            Some(sf) => sf.focus()
+                            None => ()
+                          }
+                          return true
+                        }
+                        return focus_article_pos(pos - 1)
+                      }
+                      if ws_key_is(k, "Home") {
+                        return focus_article_pos(0)
+                      }
+                      if ws_key_is(k, "End") {
+                        return focus_article_pos(ms.length() - 1)
+                      }
+                      false
+                    })
+                    let _ = row.box(fn(ic : view::View) -> Unit {
+                      let _ = ic.padding(view::Live::Is((0.0, 2.0, 0.0, 0.0))).shrink(view::Live::Is(0.0))
+                      let _ = ws_icon(ic, art.icon, 16.0, fn() -> Int64 { arc_tokens::tokens(ic).palette.text_muted }, stroke=1.6)
+                    })
+                    let _ = row.box(fn(tx : view::View) -> Unit {
+                      let _ = tx.grow(view::Live::Is(1.0)).gap(view::Live::Is(2.0))
+                      let _ = ws_label(tx, fn() -> String { art.title }, size=13.0, weight=600)
+                      let _ = ws_body(tx, fn() -> String { art.summary }, size=12.0, muted=true)
+                    })
+                    let _ = row.box(fn(cv : view::View) -> Unit {
+                      let _ = cv.padding(view::Live::Is((0.0, 3.0, 0.0, 0.0))).shrink(view::Live::Is(0.0))
+                      let _ = ws_icon(cv, "chevron-right", 14.0, fn() -> Int64 { arc_tokens::tokens(cv).palette.text_muted })
+                    })
+                    arc_parts::focus_outline(row, fn() -> Bool { arc_parts::focus_shown_in(row) }, fn() -> Double { 10.0 }, inset=true)
+                  })
+                  article_btns.v[i] = Some(btn)
+                  if i + 1 < articles.length() {
+                    ws_hairline(slot)
+                  }
+                })
+              }
+            })
+          })
+        })
+
+        // Article reader (internally scrollable)
+        body.show(fn() -> Bool { route.get() == "article" }, fn(reader_wrap : view::View) -> Unit {
+          let _ = reader_wrap.fill().min_height(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+          let _ = reader_wrap.scroll_column(fn(reader : view::View) -> Unit {
+            let _ = reader.fills_across(view::Live::Is(true)).padding(view::Live::Is((18.0, 16.0, 18.0, 16.0))).gap(view::Live::Is(14.0))
+            for art in articles {
+              reader.show(fn() -> Bool { active_article.get() == art.id }, fn(doc : view::View) -> Unit {
+                let _ = doc.fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0))
+                let _ = doc.box(fn(hd : view::View) -> Unit {
+                  let _ = hd.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+                  let _ = ws_icon(hd, art.icon, 16.0, fn() -> Int64 { arc_tokens::tokens(hd).palette.text_muted })
+                  let _ = ws_label(hd, fn() -> String { "Harbor Guide" }, size=12.0, weight=500, muted=true)
+                })
+                let _ = ws_body(doc, fn() -> String { art.title }, size=16.0, weight=600, secondary=false)
+                let _ = ws_body(doc, fn() -> String { art.summary }, size=13.0, secondary=true)
+                ws_hairline(doc)
+                for s_idx in 0..<art.steps.length() {
+                  let _ = doc.box(fn(step_row : view::View) -> Unit {
+                    let _ = step_row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(10.0))
+                    let _ = step_row.box(fn(num : view::View) -> Unit {
+                      let _ = num.size(22.0, 22.0).shrink(view::Live::Is(0.0)).radius(view::Live::Is(11.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(num).palette.surface_muted })).center()
+                      let _ = ws_label(num, fn() -> String { (s_idx + 1).to_string() }, size=11.5, weight=600)
+                    })
+                    let _ = step_row.box(fn(st : view::View) -> Unit {
+                      let _ = st.grow(view::Live::Is(1.0))
+                      let _ = ws_body(st, fn() -> String { art.steps[s_idx] }, size=12.5, secondary=true)
+                    })
+                  })
+                }
+                ws_hairline(doc)
+                let _ = doc.box(fn(fb : view::View) -> Unit {
+                  let _ = fb.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+                  let _ = fb.box(fn(l : view::View) -> Unit {
+                    let _ = l.grow(view::Live::Is(1.0))
+                    let _ = ws_label(
+                      l,
+                      fn() -> String {
+                        match helpful.get() {
+                          "yes" => "Glad that helped."
+                          "no" => "Let us help you in chat."
+                          _ => "Was this helpful?"
+                        }
+                      },
+                      size=12.5,
+                      weight=500,
+                      secondary=true,
+                    )
+                  })
+                  let _ = ws_small_btn(fb, fn() -> String { "Yes" }, fn() -> Unit { helpful.set("yes") }, h=36.0)
+                  let _ = ws_small_btn(fb, fn() -> String { "No" }, fn() -> Unit { helpful.set("no") }, h=36.0)
+                })
+              })
+            }
+          })
+        })
+
+        // Support chat thread (message list scrollable inside available height)
+        body.show(fn() -> Bool { route.get() == "chat" }, fn(chat : view::View) -> Unit {
+          let _ = chat.fill().min_height(view::Live::Is(Some(0.0))).padding(view::Live::Is((14.0, 12.0, 14.0, 14.0))).gap(view::Live::Is(10.0))
+          let _ = chat.box(fn(log_wrap : view::View) -> Unit {
+            let _ = log_wrap.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_height(view::Live::Is(Some(0.0))).fills_across(view::Live::Is(true)).clips(view::Live::Is(true))
+            let _ = log_wrap.scroll_column(fn(log_box : view::View) -> Unit {
+              let _ = log_box
+              .fills_across(view::Live::Is(true))
+              .gap(view::Live::Is(10.0))
+              .says(view::Live::Is(Some(view::said(view::Role::Region, label="Support messages"))))
+              log_box.each(
+                fn() -> Array[SupportMsg] { messages.get() },
+                fn(m : SupportMsg) -> String { m.sender + ":" + m.text },
+                fn(bubble_row : view::View, ms : signals::Signal[SupportMsg]) -> Unit {
+                  let m = ms.get()
+                  let _ = bubble_row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0))
+                  if m.from_team {
+                    let _ = ws_avatar(bubble_row, m.sender, 24.0)
+                  } else {
+                    let _ = bubble_row.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+                  }
+                  let _ = bubble_row.box(fn(bub : view::View) -> Unit {
+                    let _ = bub
+                    .max_width(view::Live::Is(Some(248.0)))
+                    .padding(view::Live::Is((12.0, 9.0, 12.0, 9.0)))
+                    .radius(view::Live::Is(14.0))
+                    .ground(view::Live::By(fn() -> Int64 {
+                      let p = arc_tokens::tokens(bub).palette
+                      if m.from_team { p.surface_muted } else { p.accent }
+                    }))
+                    let _ = bub.box(fn(tx : view::View) -> Unit {
+                      let _ = tx
+                      .fills_across(view::Live::Is(true))
+                      .words(view::Live::Is(m.text), look=view::WordsLook::of(12.5, line=18.0, wrap=true))
+                      .ink(view::Live::By(fn() -> Int64 {
+                        let p = arc_tokens::tokens(tx).palette
+                        if m.from_team { p.foreground } else { p.accent_foreground }
+                      }))
+                    })
+                  })
+                },
+                at_once=true,
+              )
+            })
+          })
+          // Quick suggestions
+          let _ = chat.box(fn(chips : view::View) -> Unit {
+            let _ = chips.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(6.0))
+            for sug in ["Export paused", "Okta SSO"] {
+              let _ = ws_small_btn(chips, fn() -> String { sug }, fn() -> Unit { send_msg(sug) }, h=36.0)
+            }
+          })
+          // Composer
+          let _ = chat.box(fn(comp : view::View) -> Unit {
+            let _ = comp.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+            let _ = comp.box(fn(fld : view::View) -> Unit {
+              let _ = fld.grow(view::Live::Is(1.0))
+              let _ = arc_inputs::input_node(
+                fld,
+                fn() -> String { "Message" },
+                value=fn() -> String { draft.get() },
+                on_value_change=fn(s : String) -> Unit { draft.set(s) },
+                on_submit=fn(s : String) -> Unit { send_msg(s) },
+                placeholder=fn() -> String { "Write a message..." },
+                hide_label=true,
+              )
+            })
+            let _ = ws_icon_btn(comp, "send", "Send message", fn() -> Unit { send_msg(signals::untracked(fn() -> String { draft.get() })) }, size=36.0, icon_size=15.0, edged=true)
+          })
+        })
+      })
+
+      // Bottom "Talk to us" pill pinned on home/article views
+      panel_wrap.show(fn() -> Bool { route.get() != "chat" }, fn(cta_wrap : view::View) -> Unit {
+        let _ = cta_wrap.shrink(view::Live::Is(0.0)).fills_across(view::Live::Is(true)).padding(view::Live::Is((16.0, 8.0, 16.0, 14.0)))
+        let _ = headless::button(cta_wrap, fn() -> String { "Talk to us, About 4 min" }, fn(_b : view::View) -> Unit { route.set("chat") }, fn(cta : view::View, hb : headless::Button) -> Unit {
+          let _ = cta
+          .row(view::Live::Is(true))
+          .fills_across(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .center()
+          .height(view::Live::Is(Some(44.0)))
+          .padding(view::Live::Is((16.0, 0.0, 16.0, 0.0)))
+          .gap(view::Live::Is(10.0))
+          .radius(view::Live::Is(999.0))
+          .ground(view::Live::By(fn() -> Int64 {
+            let p = arc_tokens::tokens(cta).palette
+            if hb.hovered() { arc_tokens::mix(p.accent, 0.86, p.background) } else { p.accent }
+          }))
+          let _ = ws_avatar_stack(cta, team_names, 26.0, limit=3)
+          let _ = cta.box(fn(t1 : view::View) -> Unit {
+            let _ = t1.shrink(view::Live::Is(0.0)).words(view::Live::Is("Talk to us"), look=arc_parts::label_look(13.5, weight=600)).ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(t1).palette.accent_foreground }))
+          })
+          let _ = cta.box(fn(t2 : view::View) -> Unit {
+            let _ = t2.shrink(view::Live::Is(0.0)).words(view::Live::Is("About 4 min"), look=arc_parts::label_look(12.5, weight=400)).ink(view::Live::By(fn() -> Int64 { arc_tokens::faded(arc_tokens::tokens(t2).palette.accent_foreground, 0.78) }))
+          })
+          arc_parts::focus_outline(cta, fn() -> Bool { arc_parts::focus_shown_in(cta) }, fn() -> Double { 999.0 })
+        })
+      })
+    })
+  })
+}
+
+pub fn SupportWidget(
+  parent : view::View,
+  default_open~ : Bool = true,
+  on_open_change~ : (Bool) -> Unit = fn(_o : Bool) -> Unit { () },
+  on_send~ : (String) -> Unit = fn(_m : String) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  support_widget_node(parent, default_open=default_open, on_open_change=on_open_change, on_send=on_send, loc=loc)
+}

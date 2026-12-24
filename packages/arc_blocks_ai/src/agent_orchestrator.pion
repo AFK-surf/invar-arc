@@ -1,0 +1,912 @@
+// AgentOrchestrator: multi-agent fan-out/fan-in card where a lead agent splits a goal into a plan, dispatches up to
+// `concurrency` parallel worker lanes over color-coded connectors, expands any lane's transcript in place, and merges
+// results into a summary with wall-time vs sequential speedup metrics and Copy summary.
+
+import "arc_actions"
+import "arc_parts"
+import "arc_pickers"
+import "arc_tokens"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+pub struct AiOrchLane {
+  pub id : String
+  pub model : String
+  pub provider : String
+  pub title : String
+  pub plan_line : String
+  pub status : String
+  pub snippet : String
+  pub transcript : String
+  pub tokens : Int
+  pub cost : Double
+  pub elapsed_s : Double
+  pub series_idx : Int
+}
+
+/// Result record for one worker lane included in `AiOrchResult`.
+#derive(Eq)
+pub struct AiOrchLaneResult {
+  pub id : String
+  pub model : String
+  pub title : String
+  pub status : String
+  pub text : String
+  pub tokens : Int
+  pub cost : Double
+  pub elapsed_ms : Double
+}
+
+/// Full completion payload emitted once per finished orchestration run.
+#derive(Eq)
+pub struct AiOrchResult {
+  pub summary : String
+  pub tokens : Int
+  pub cost : Double
+  pub wall_ms : Double
+  pub sequential_ms : Double
+  pub speedup : Double
+  pub lanes : Array[AiOrchLaneResult]
+}
+
+fn orch_default_lanes() -> Array[AiOrchLane] {
+  [
+    AiOrchLane::{
+      id: "notewise",
+      model: "Claude Sonnet 5.5",
+      provider: "anthropic",
+      title: "Notewise seat pricing",
+      plan_line: "Compare Notewise seat pricing and limits with our Team plan",
+      status: "Returned after 4 tool calls",
+      snippet: "Notewise undercuts our Tea...",
+      transcript: "Searched notewise.example/pricing -> Team plan is $10/seat billed yearly, includes SSO add-on.",
+      tokens: 31200,
+      cost: 0.079,
+      elapsed_s: 7.6,
+      series_idx: 0,
+    },
+    AiOrchLane::{
+      id: "paperlane",
+      model: "Claude Haiku 5.5",
+      provider: "anthropic",
+      title: "Paperlane free tier",
+      plan_line: "Check what the Paperlane free tier includes and caps",
+      status: "Returned after 4 tool calls",
+      snippet: "Paperlane fits 5 members on...",
+      transcript: "Read paperlane.example/plans -> Free tier allows 5 seats, unlimited drafts, 30-day history.",
+      tokens: 19500,
+      cost: 0.002,
+      elapsed_s: 6.6,
+      series_idx: 1,
+    },
+    AiOrchLane::{
+      id: "quillstack",
+      model: "Gemini 3.8 Flash",
+      provider: "google",
+      title: "Quillstack discounts",
+      plan_line: "Find the Quillstack annual discount and trial terms",
+      status: "Returned after 4 tool calls",
+      snippet: "Quillstack leads with a 20 pe...",
+      transcript: "Fetched quillstack.example/billing -> 20% annual discount highlighted above the fold, 14-day trial.",
+      tokens: 28900,
+      cost: 0.012,
+      elapsed_s: 8.2,
+      series_idx: 2,
+    },
+    AiOrchLane::{
+      id: "driftboard",
+      model: "GPT-6 Luna",
+      provider: "openai",
+      title: "Driftboard add-ons",
+      plan_line: "Map the Driftboard business tier and its paid add-ons",
+      status: "Returned after 4 tool calls",
+      snippet: "Driftboard sells SSO as a $4 ...",
+      transcript: "Checked driftboard.example/enterprise -> Base Business plan excludes SSO, billed separately at $4/seat.",
+      tokens: 24700,
+      cost: 0.012,
+      elapsed_s: 6.9,
+      series_idx: 3,
+    },
+  ]
+}
+
+fn orch_schedule_wall_time(lanes : Array[AiOrchLane], conc : Int) -> Double {
+  let limit = ai_clamp_int(conc, 1, if lanes.length() > 0 { lanes.length() } else { 1 })
+  let slots : Array[Double] = []
+  for _s in 0..<limit { slots.push(0.0) }
+  for l in lanes {
+    let mut best_i = 0
+    let mut best_t = slots[0]
+    for s in 1..<slots.length() {
+      if slots[s] < best_t {
+        best_t = slots[s]
+        best_i = s
+      }
+    }
+    slots[best_i] = best_t + arc_parts::dmax(0.1, l.elapsed_s)
+  }
+  let mut mx = 0.0
+  for t in slots {
+    if t > mx { mx = t }
+  }
+  2.5 + mx
+}
+
+fn orch_fmt_tenths(x : Double) -> String {
+  let t = (arc_parts::dmax(0.0, x) * 10.0 + 0.5).to_int()
+  "\{t / 10}.\{t % 10}s"
+}
+
+pub fn agent_orchestrator_node(
+  parent : view::View,
+  goal~ : String = "Compare pricing across four competitors",
+  lead_name~ : String = "Claude Opus 5.5",
+  lead? : String,
+  lanes~ : Array[AiOrchLane] = [],
+  plan~ : Array[AiOrchLane] = [],
+  workers~ : Array[AiOrchLane] = [],
+  concurrency? : () -> Int,
+  default_concurrency~ : Int = 4,
+  initial_failed_ids~ : Array[String] = [],
+  auto_start~ : Bool = true,
+  run? : (Int, Array[AiOrchLane]) -> Unit,
+  on_concurrency_change~ : (Int) -> Unit = fn(_c : Int) -> Unit { () },
+  on_run~ : (Int) -> Unit = fn(_c : Int) -> Unit { () },
+  on_complete~ : (Int, Double, Int, Double) -> Unit = fn(_done : Int, _wall_s : Double, _tokens : Int, _cost : Double) -> Unit { () },
+  on_complete_result? : (AiOrchResult) -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  let effective_lead = match lead { Some(l) => l, None => lead_name }
+  let base_lanes = if lanes.length() > 0 { lanes } else if plan.length() > 0 { plan } else { orch_default_lanes() }
+  let lane_data = if workers.length() > 0 {
+    let merged : Array[AiOrchLane] = []
+    for i in 0..<base_lanes.length() {
+      let l = base_lanes[i]
+      if i < workers.length() {
+        let w = workers[i]
+        merged.push(AiOrchLane::{ ..l, model: w.model, provider: w.provider })
+      } else {
+        merged.push(l)
+      }
+    }
+    merged
+  } else {
+    base_lanes
+  }
+  let conc = signals::signal(ai_clamp_int(default_concurrency, 1, 4))
+  let read_conc = fn() -> Int {
+    match concurrency {
+      Some(c_fn) => ai_clamp_int(c_fn(), 1, 4)
+      None => conc.get()
+    }
+  }
+  let init_states : Array[String] = []
+  let init_elapsed : Array[Double] = []
+  let init_results : Array[String] = []
+  let init_tokens : Array[Int] = []
+  let init_costs : Array[Double] = []
+  let mut init_done = 0
+  let mut init_failed = 0
+  for l in lane_data {
+    let is_failed = initial_failed_ids.contains(l.id)
+    if is_failed {
+      init_failed = init_failed + 1
+      init_states.push("failed")
+      init_elapsed.push(0.0)
+      init_results.push("Failed (retryable)")
+      init_tokens.push(0)
+      init_costs.push(0.0)
+    } else if initial_failed_ids.length() > 0 {
+      init_done = init_done + 1
+      init_states.push("done")
+      init_elapsed.push(l.elapsed_s)
+      init_results.push(l.status)
+      init_tokens.push(l.tokens)
+      init_costs.push(l.cost)
+    } else {
+      init_states.push("waiting")
+      init_elapsed.push(0.0)
+      init_results.push("Waiting")
+      init_tokens.push(0)
+      init_costs.push(0.0)
+    }
+  }
+  let running = signals::signal(false)
+  let run_state = signals::signal(if init_failed > 0 { "stopped" } else { "idle" }) // "idle" | "running" | "done" | "stopped"
+  let has_live_timing = signals::signal(false)
+  let done_count = signals::signal(init_done)
+  let open_lane = signals::signal("")
+  let lane_states = signals::signal(init_states)
+  let lane_elapsed = signals::signal(init_elapsed)
+  let lane_results = signals::signal(init_results)
+  let lane_tokens = signals::signal(init_tokens)
+  let lane_costs = signals::signal(init_costs)
+  let wall_s = signals::signal(if init_done > 0 { orch_schedule_wall_time(lane_data, ai_clamp_int(default_concurrency, 1, 4)) } else { 0.0 })
+  let active_gen = ui::ref_new(0)
+  let completed_gen = ui::ref_new(-1)
+  let auto_started = ui::ref_new(false)
+  let summary_text = "We charge more than Notewise and Quillstack for a smaller package, and our free plan is the tightest of the five. Three changes would close the gap:\n- Cut Team to $10 per seat on yearly billing to match Notewise.\n- Raise the free plan from 3 to 5 members, as Paperlane does.\n- Show the yearly saving on the page and sell SSO as a paid add-on."
+  let total_tokens = fn() -> Int {
+    let mut s = 15400
+    for t in lane_tokens.get() { s = s + t }
+    s
+  }
+  let total_cost = fn() -> Double {
+    let mut s = 0.085
+    for c in lane_costs.get() { s = s + c }
+    s
+  }
+  let seq_time = fn() -> Double {
+    let mut s = 2.5
+    for l in lane_data { s = s + l.elapsed_s }
+    s
+  }
+  let wall_time = fn() -> Double {
+    if running.get() || run_state.get() == "stopped" || has_live_timing.get() {
+      wall_s.get()
+    } else {
+      orch_schedule_wall_time(lane_data, read_conc())
+    }
+  }
+  let fire_complete = fn(done_n : Int, wall_val : Double) -> Unit {
+    if completed_gen.v == active_gen.v {
+      return
+    }
+    completed_gen.v = active_gen.v
+    let tot_tk = signals::untracked(total_tokens)
+    let tot_cs = signals::untracked(total_cost)
+    let seq_s = signals::untracked(seq_time)
+    let sp = ai_safe_div(seq_s, arc_parts::dmax(wall_val, 0.001))
+    on_complete(done_n, wall_val, tot_tk, tot_cs)
+    match on_complete_result {
+      Some(cb) => {
+        let cur_s = signals::untracked(fn() -> Array[String] { lane_states.get() })
+        let cur_r = signals::untracked(fn() -> Array[String] { lane_results.get() })
+        let cur_t = signals::untracked(fn() -> Array[Int] { lane_tokens.get() })
+        let cur_c = signals::untracked(fn() -> Array[Double] { lane_costs.get() })
+        let cur_e = signals::untracked(fn() -> Array[Double] { lane_elapsed.get() })
+        let lres : Array[AiOrchLaneResult] = []
+        for i in 0..<lane_data.length() {
+          let l = lane_data[i]
+          lres.push(AiOrchLaneResult::{
+            id: l.id,
+            model: l.model,
+            title: l.title,
+            status: if i < cur_s.length() { cur_s[i] } else { "done" },
+            text: if i < cur_r.length() { cur_r[i] } else { l.status },
+            tokens: if i < cur_t.length() { cur_t[i] } else { 0 },
+            cost: if i < cur_c.length() { cur_c[i] } else { 0.0 },
+            elapsed_ms: (if i < cur_e.length() { cur_e[i] } else { 0.0 }) * 1000.0,
+          })
+        }
+        cb(AiOrchResult::{
+          summary: summary_text,
+          tokens: tot_tk,
+          cost: tot_cs,
+          wall_ms: wall_val * 1000.0,
+          sequential_ms: seq_s * 1000.0,
+          speedup: sp,
+          lanes: lres,
+        })
+      }
+      None => ()
+    }
+  }
+  let speedup = fn() -> String {
+    let sp = ai_safe_div(seq_time(), wall_time())
+    let t = (sp * 10.0 + 0.5).to_int()
+    "\{t / 10}.\{t % 10}x"
+  }
+  let set_lane_state = fn(idx : Int, st : String, el : Double, res : String, tk : Int, cs : Double) -> Unit {
+    let ns : Array[String] = []
+    let cur_s = signals::untracked(fn() -> Array[String] { lane_states.get() })
+    for i in 0..<cur_s.length() { ns.push(if i == idx { st } else { cur_s[i] }) }
+    lane_states.set(ns)
+    let ne : Array[Double] = []
+    let cur_e = signals::untracked(fn() -> Array[Double] { lane_elapsed.get() })
+    for i in 0..<cur_e.length() { ne.push(if i == idx { el } else { cur_e[i] }) }
+    lane_elapsed.set(ne)
+    let nr : Array[String] = []
+    let cur_r = signals::untracked(fn() -> Array[String] { lane_results.get() })
+    for i in 0..<cur_r.length() { nr.push(if i == idx { res } else { cur_r[i] }) }
+    lane_results.set(nr)
+    let nt : Array[Int] = []
+    let cur_t = signals::untracked(fn() -> Array[Int] { lane_tokens.get() })
+    for i in 0..<cur_t.length() { nt.push(if i == idx { tk } else { cur_t[i] }) }
+    lane_tokens.set(nt)
+    let nc : Array[Double] = []
+    let cur_c = signals::untracked(fn() -> Array[Double] { lane_costs.get() })
+    for i in 0..<cur_c.length() { nc.push(if i == idx { cs } else { cur_c[i] }) }
+    lane_costs.set(nc)
+  }
+
+  let root_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  let tok_ref : signals::Ref[Option[AiTaskToken]] = ui::ref_new(None)
+  let run_t0_ref = ui::ref_new(0.0)
+  let lane_t0 : signals::Ref[Array[Double]] = ui::ref_new({
+    let arr : Array[Double] = []
+    for _l in lane_data { arr.push(0.0) }
+    arr
+  })
+  let stop_run = fn() -> Unit {
+    match tok_ref.v {
+      Some(t) => t.cancel()
+      None => ()
+    }
+    let cur_s = signals::untracked(fn() -> Array[String] { lane_states.get() })
+    let cur_e = signals::untracked(fn() -> Array[Double] { lane_elapsed.get() })
+    let cur_r = signals::untracked(fn() -> Array[String] { lane_results.get() })
+    let ns : Array[String] = []
+    let nr : Array[String] = []
+    let mut done_n = 0
+    for i in 0..<cur_s.length() {
+      if cur_s[i] == "done" {
+        ns.push("done")
+        nr.push(cur_r[i])
+        done_n = done_n + 1
+      } else if cur_s[i] == "failed" {
+        ns.push("failed")
+        nr.push(cur_r[i])
+      } else {
+        ns.push("stopped")
+        nr.push(if cur_s[i] == "running" { "Stopped mid-run" } else { "Cancelled in queue" })
+      }
+    }
+    lane_states.set(ns)
+    lane_results.set(nr)
+    done_count.set(done_n)
+    let mut max_el = 0.0
+    for e in cur_e {
+      if e > max_el { max_el = e }
+    }
+    wall_s.set(max_el)
+    has_live_timing.set(true)
+    running.set(false)
+    run_state.set("stopped")
+  }
+  let dispatch_ref : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+  dispatch_ref.v = fn() -> Unit {
+    let host = match root_ref.v {
+      Some(h) => h
+      None => return
+    }
+    let tok = match tok_ref.v {
+      Some(t) => t
+      None => return
+    }
+    let g = active_gen.v
+    if !tok.is_live(g, host) {
+      return
+    }
+    let n = lane_data.length()
+    // Dynamically read current concurrency on every dispatch iteration.
+    let limit = ai_clamp_int(signals::untracked(read_conc), 1, if n > 0 { n } else { 1 })
+    let snap = signals::untracked(fn() -> Array[String] { lane_states.get() })
+    let mut active_n = 0
+    for s in snap {
+      if s == "running" { active_n = active_n + 1 }
+    }
+    let reduced = arc_parts::tokens_now(host).motion.reduced
+    if reduced {
+      for i in 0..<n {
+        if i < snap.length() && snap[i] == "queued" {
+          let l = lane_data[i]
+          set_lane_state(i, "done", l.elapsed_s, l.status, l.tokens, l.cost)
+        }
+      }
+      let final_s = signals::untracked(fn() -> Array[String] { lane_states.get() })
+      let mut done_n = 0
+      for s in final_s { if s == "done" { done_n = done_n + 1 } }
+      done_count.set(done_n)
+      if done_n >= n {
+        let wt = orch_schedule_wall_time(lane_data, limit)
+        wall_s.set(wt)
+        has_live_timing.set(true)
+        running.set(false)
+        run_state.set("done")
+        fire_complete(done_n, wt)
+      } else {
+        running.set(false)
+        run_state.set("stopped")
+      }
+      return
+    }
+    let mut idx = 0
+    while active_n < limit && idx < n {
+      let cur_s = signals::untracked(fn() -> Array[String] { lane_states.get() })
+      if idx < cur_s.length() && cur_s[idx] == "queued" {
+        let lane_idx = idx
+        let l = lane_data[lane_idx]
+        let lane_ms = arc_parts::dmax(40.0, l.elapsed_s * 10.0)
+        active_n = active_n + 1
+        let started_at = host.cause_at()
+        if lane_idx < lane_t0.v.length() {
+          lane_t0.v[lane_idx] = started_at
+        }
+        set_lane_state(lane_idx, "running", 0.0, "Running tools...", 0, 0.0)
+        tok.later(host, g, arc_parts::dmax(20.0, lane_ms * 0.5), fn() -> Unit {
+          let st_now = signals::untracked(fn() -> Array[String] { lane_states.get() })
+          if lane_idx < st_now.length() && st_now[lane_idx] == "running" {
+            let elapsed_ms = arc_parts::dmax(0.0, host.cause_at() - started_at)
+            let frac = arc_parts::clamp01(ai_safe_div(elapsed_ms, lane_ms))
+            let el_s = elapsed_ms / 10.0
+            set_lane_state(lane_idx, "running", el_s, "Running tools...", (l.tokens.to_double() * frac).to_int(), l.cost * frac)
+            wall_s.set(arc_parts::dmax(signals::untracked(fn() -> Double { wall_s.get() }), el_s))
+          }
+        })
+        tok.later(host, g, lane_ms, fn() -> Unit {
+          // Record actual per-lane elapsed time from start to finish (never overwritten by static formula).
+          let actual_s = arc_parts::dmax(0.1, (host.cause_at() - started_at) / 10.0)
+          set_lane_state(lane_idx, "done", actual_s, l.status, l.tokens, l.cost)
+          let after_s = signals::untracked(fn() -> Array[String] { lane_states.get() })
+          let mut done_n = 0
+          let mut live_n = 0
+          let mut queued_n = 0
+          for s in after_s {
+            if s == "done" { done_n = done_n + 1 }
+            else if s == "running" { live_n = live_n + 1 }
+            else if s == "queued" { queued_n = queued_n + 1 }
+          }
+          done_count.set(done_n)
+          let elapsed_wall = arc_parts::dmax(actual_s, (host.cause_at() - run_t0_ref.v) / 10.0)
+          wall_s.set(arc_parts::dmax(signals::untracked(fn() -> Double { wall_s.get() }), elapsed_wall))
+          has_live_timing.set(true)
+          if done_n >= n {
+            running.set(false)
+            run_state.set("done")
+            fire_complete(done_n, signals::untracked(fn() -> Double { wall_s.get() }))
+          } else if queued_n > 0 {
+            (dispatch_ref.v)()
+          } else if live_n == 0 {
+            running.set(false)
+            run_state.set("stopped")
+          }
+        })
+      }
+      idx = idx + 1
+    }
+  }
+  let retry_lane = fn(idx : Int) -> Unit {
+    if idx < 0 || idx >= lane_data.length() {
+      return
+    }
+    let host = match root_ref.v {
+      Some(h) => h
+      None => return
+    }
+    let tok = match tok_ref.v {
+      Some(t) => t
+      None => return
+    }
+    let was_running = signals::untracked(fn() -> Bool { running.get() })
+    if !was_running {
+      active_gen.v = tok.next()
+      run_t0_ref.v = host.cause_at()
+      running.set(true)
+      run_state.set("running")
+      has_live_timing.set(true)
+    }
+    set_lane_state(idx, "queued", 0.0, "Queued", 0, 0.0)
+    (dispatch_ref.v)()
+  }
+  let start_run = fn() -> Unit {
+    if signals::untracked(fn() -> Bool { running.get() }) {
+      stop_run()
+      return
+    }
+    let host = match root_ref.v {
+      Some(h) => h
+      None => return
+    }
+    let tok = match tok_ref.v {
+      Some(t) => t
+      None => return
+    }
+    let c = ai_clamp_int(signals::untracked(read_conc), 1, if lane_data.length() > 0 { lane_data.length() } else { 1 })
+    active_gen.v = tok.next()
+    on_run(c)
+    match run {
+      Some(run_fn) => run_fn(c, lane_data)
+      None => ()
+    }
+    let n = lane_data.length()
+    let ns : Array[String] = []
+    let ne : Array[Double] = []
+    let nr : Array[String] = []
+    let nt : Array[Int] = []
+    let nc : Array[Double] = []
+    for _i in 0..<n {
+      ns.push("queued")
+      ne.push(0.0)
+      nr.push("Queued")
+      nt.push(0)
+      nc.push(0.0)
+    }
+    lane_states.set(ns)
+    lane_elapsed.set(ne)
+    lane_results.set(nr)
+    lane_tokens.set(nt)
+    lane_costs.set(nc)
+    done_count.set(0)
+    wall_s.set(0.0)
+    run_t0_ref.v = host.cause_at()
+    has_live_timing.set(true)
+    running.set(true)
+    run_state.set("running")
+    (dispatch_ref.v)()
+  }
+
+  let root = parent.box(loc=loc, fn(outer : view::View) -> Unit {
+    root_ref.v = Some(outer)
+    tok_ref.v = Some(AiTaskToken::new(outer))
+    let _ = outer.fills_across(view::Live::Is(true)).max_width(view::Live::Is(Some(800.0)))
+    let is_narrow = fn() -> Bool { ai_is_narrow(outer, 640.0) }
+    if auto_start && init_failed == 0 && !arc_parts::tokens_now(outer).motion.reduced {
+      let _ = ai_watch_in_view(outer, 0.4, fn() -> Unit {
+        if !auto_started.v && !arc_parts::tokens_now(outer).motion.reduced && signals::untracked(fn() -> String { run_state.get() }) == "idle" {
+          auto_started.v = true
+          start_run()
+        }
+      })
+    }
+    let _ = ai_card(outer, radius=20.0, pad=20.0, fn(card : view::View) -> Unit {
+      let _ = card.gap(view::Live::Is(12.0))
+      // Title + Concurrency + Run button
+      let _ = ai_label(card, fn() -> String { goal }, size=16.0, weight=600)
+      card.switch_by(is_narrow, fn(ctrl : view::View, narrow : Bool) -> Unit {
+        let _ = ctrl.fills_across(view::Live::Is(true)).gap(view::Live::Is(10.0))
+        if !narrow {
+          let _ = ctrl.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        }
+        let _ = ctrl.box(fn(cgrp : view::View) -> Unit {
+          let _ = cgrp.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0))
+          let _ = ai_label(cgrp, fn() -> String { "Concurrency" }, size=13.0, weight=400, muted=true)
+          let _ = arc_pickers::segmented_control_node(
+            cgrp,
+            [
+              arc_pickers::ArcSegment::new("1", "1"),
+              arc_pickers::ArcSegment::new("2", "2"),
+              arc_pickers::ArcSegment::new("3", "3"),
+              arc_pickers::ArcSegment::new("4", "4"),
+            ],
+            value=fn() -> String { read_conc().to_string() },
+            on_value_change=fn(v : String) -> Unit {
+              let n = if v == "1" { 1 } else if v == "2" { 2 } else if v == "3" { 3 } else { 4 }
+              conc.set(n)
+              on_concurrency_change(n)
+              if signals::untracked(fn() -> Bool { running.get() }) {
+                (dispatch_ref.v)()
+              }
+            },
+            label=fn() -> String { "Concurrency limit" },
+          )
+        })
+        if !narrow {
+          ai_spacer(ctrl)
+        }
+        ctrl.switch_by(fn() -> String { run_state.get() }, fn(bw : view::View, st : String) -> Unit {
+          let lbl = if st == "running" { "Stop" } else if st == "stopped" { "Retry" } else if st == "idle" { "Run" } else { "Run again" }
+          let ic = if st == "running" { "stop" } else if st == "idle" { "play" } else { "refresh" }
+          let _ = arc_actions::button_node(bw, fn() -> String { lbl }, start_run, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Primary }, leading=ic)
+        })
+      })
+      ai_hairline(card)
+      // Lead plan section
+      let _ = card.box(fn(lead : view::View) -> Unit {
+        let _ = lead.fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0))
+        let _ = lead.box(fn(lh : view::View) -> Unit {
+          let _ = lh.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+          let _ = ai_model_mark(lh, "anthropic", size=15.0)
+          let _ = ai_label(lh, fn() -> String { effective_lead }, size=13.5, weight=600)
+          let _ = ai_label(lh, fn() -> String { "Lead" }, size=13.0, weight=400, muted=true)
+          ai_spacer(lh)
+          lh.switch_by(fn() -> String { run_state.get() }, fn(dn : view::View, st : String) -> Unit {
+            if st == "running" {
+              let _ = ai_shimmer(dn, fn() -> String { "Dispatching..." }, fn() -> Bool { true }, size=12.5)
+            } else if st == "stopped" {
+              let _ = dn.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+              let _ = ai_icon(dn, "x-circle", 13.0, fn() -> Int64 { arc_tokens::tokens(dn).palette.warning })
+              let _ = ai_label(dn, fn() -> String { "Stopped" }, size=12.5, weight=500, secondary=true)
+              let _ = ai_label(dn, fn() -> String { orch_fmt_tenths(wall_time()) }, size=12.5, weight=400, muted=true, tabular=true)
+            } else if st == "idle" {
+              let _ = dn.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+              let _ = ai_icon(dn, "circle-dashed", 13.0, fn() -> Int64 { arc_tokens::tokens(dn).palette.text_muted })
+              let _ = ai_label(dn, fn() -> String { "Ready" }, size=12.5, weight=500, muted=true)
+            } else {
+              let _ = dn.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+              let _ = ai_icon(dn, "check", 13.0, fn() -> Int64 { arc_tokens::tokens(dn).palette.success })
+              let _ = ai_label(dn, fn() -> String { "Done" }, size=12.5, weight=500, secondary=true)
+              let _ = ai_label(dn, fn() -> String { ai_fmt_elapsed(wall_time()) }, size=12.5, weight=400, muted=true, tabular=true)
+            }
+          })
+        })
+        let _ = lead.box(fn(bullets : view::View) -> Unit {
+          let _ = bullets.fills_across(view::Live::Is(true)).padding(view::Live::Is((24.0, 0.0, 0.0, 0.0))).gap(view::Live::Is(4.0))
+          for l in lane_data {
+            let _ = bullets.box(fn(br : view::View) -> Unit {
+              let _ = br.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+              let _ = br.box(fn(dot : view::View) -> Unit {
+                let _ = dot.size(6.0, 6.0).radius(view::Live::Is(3.0)).ground(view::Live::By(fn() -> Int64 { ai_series_color(arc_tokens::tokens(dot).palette, l.series_idx) })).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+              })
+              let _ = ai_label(br, fn() -> String { l.plan_line }, size=13.0, weight=400, secondary=true)
+            })
+          }
+        })
+      })
+      // Top fan-out bus connectors (desktop multi-column only)
+      card.show(fn() -> Bool { !is_narrow() }, fn(bus : view::View) -> Unit {
+        let _ = bus.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(18.0))).points(view::Live::Is(false))
+        let _ = bus.box(fn(hline : view::View) -> Unit {
+          let _ = hline.over(view::Live::Is(true), edges=(Some(90.0), Some(8.0), Some(90.0), None)).height(view::Live::Is(Some(1.0))).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(hline).palette.border_strong })).points(view::Live::Is(false))
+        })
+        let _ = bus.box(fn(stems : view::View) -> Unit {
+          let _ = stems.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0))
+          for l in lane_data {
+            let _ = stems.box(fn(st : view::View) -> Unit {
+              let _ = st.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(18.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+              let _ = st.box(fn(vline : view::View) -> Unit {
+                let _ = vline.width(view::Live::Is(Some(1.5))).height(view::Live::Is(Some(10.0))).offset(view::Live::Is((0.0, 8.0))).ground(view::Live::By(fn() -> Int64 { ai_series_color(arc_tokens::tokens(vline).palette, l.series_idx) }))
+              })
+            })
+          }
+        })
+      })
+      // Worker lanes (4 side-by-side on desktop, stacked on <640pt)
+      card.switch_by(is_narrow, fn(row : view::View, narrow : Bool) -> Unit {
+        let _ = row.fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0))
+        if !narrow {
+          let _ = row.row(view::Live::Is(true))
+        }
+        for i in 0..<lane_data.length() {
+          let l = lane_data[i]
+          let st_of = fn() -> String {
+            let ss = lane_states.get()
+            if i < ss.length() { ss[i] } else { "done" }
+          }
+          let el_of = fn() -> Double {
+            let es = lane_elapsed.get()
+            if i < es.length() { es[i] } else { l.elapsed_s }
+          }
+          let res_of = fn() -> String {
+            let rs = lane_results.get()
+            if i < rs.length() { rs[i] } else { l.status }
+          }
+          let tk_of = fn() -> Int {
+            let ts = lane_tokens.get()
+            if i < ts.length() { ts[i] } else { l.tokens }
+          }
+          let cs_of = fn() -> Double {
+            let cs = lane_costs.get()
+            if i < cs.length() { cs[i] } else { l.cost }
+          }
+          let is_open = fn() -> Bool { open_lane.get() == l.id }
+          let _ = row.box(fn(slot : view::View) -> Unit {
+            if narrow {
+              let _ = slot.fills_across(view::Live::Is(true))
+            } else {
+              let _ = slot.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+            }
+            let _ = headless::button(slot, fn() -> String { "\{l.title}, \{l.model}" }, fn(_b : view::View) -> Unit {
+              open_lane.set(if signals::untracked(is_open) { "" } else { l.id })
+            }, fn(b : view::View, hb : headless::Button) -> Unit {
+              let _ = b
+              .fills_across(view::Live::Is(true))
+              .padding(view::Live::Is((12.0, 12.0, 12.0, 12.0)))
+              .radius(view::Live::Is(12.0))
+              .gap(view::Live::Is(6.0))
+              .ground(view::Live::By(fn() -> Int64 {
+                let p = arc_tokens::tokens(b).palette
+                if hb.hovered() { p.surface_muted } else { p.surface }
+              }))
+              .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(b).palette.border) }))
+              let _ = b.box(fn(mh : view::View) -> Unit {
+                let _ = mh.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(5.0))
+                let _ = ai_model_mark(mh, l.provider, size=12.5)
+                let _ = ai_label(mh, fn() -> String { l.model }, size=11.0, weight=500, muted=true, grow=true, max_lines=1)
+                let _ = ai_label(mh, fn() -> String { if st_of() == "queued" { "--" } else { orch_fmt_tenths(el_of()) } }, size=11.0, weight=400, muted=true, tabular=true)
+              })
+              let _ = ai_label(b, fn() -> String { l.title }, size=13.0, weight=600, max_lines=1)
+              let _ = b.box(fn(sr : view::View) -> Unit {
+                let _ = sr.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(5.0))
+                sr.switch_by(st_of, fn(iw : view::View, st : String) -> Unit {
+                  let ic = if st == "queued" { "clock" } else if st == "running" { "circle-dashed" } else if st == "stopped" || st == "failed" { "x-circle" } else { "check" }
+                  let _ = ai_icon(iw, ic, 11.5, fn() -> Int64 {
+                    let p = arc_tokens::tokens(iw).palette
+                    if st == "done" { p.success } else if st == "failed" { p.danger } else if st == "stopped" { p.warning } else if st == "running" { p.info } else { p.text_muted }
+                  })
+                })
+                let _ = ai_label(sr, fn() -> String {
+                  let st = st_of()
+                  if st == "queued" { "Queued (#\{i + 1})" } else { res_of() }
+                }, size=11.5, weight=400, secondary=true, grow=true, max_lines=1)
+              })
+              let _ = ai_label(b, fn() -> String {
+                if st_of() == "done" { l.snippet } else if st_of() == "failed" { "Lane failed" } else if st_of() == "stopped" { "Incomplete" } else if st_of() == "running" { "Collecting tool output..." } else { "Waiting for slot" }
+              }, size=11.5, weight=400, muted=true, max_lines=1)
+              let _ = b.box(fn(mf : view::View) -> Unit {
+                let _ = mf.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0))
+                let _ = ai_label(mf, fn() -> String { "\{ai_fmt_tokens(tk_of())} tokens  \{ai_fmt_usd(cs_of(), decimals=3)}" }, size=11.0, weight=400, muted=true, tabular=true, grow=true)
+                mf.switch_by(is_open, fn(iw : view::View, op : Bool) -> Unit {
+                  let _ = ai_icon(iw, if op { "chevron-up" } else { "chevron-down" }, 12.0, fn() -> Int64 { arc_tokens::tokens(iw).palette.text_muted })
+                })
+              })
+              arc_parts::focus_outline(b, fn() -> Bool { arc_parts::focus_shown_in(b) }, fn() -> Double { 12.0 }, inset=true)
+            })
+            slot.show(fn() -> Bool { st_of() == "failed" || st_of() == "stopped" }, fn(rw : view::View) -> Unit {
+              let _ = rw.fills_across(view::Live::Is(true)).padding(view::Live::Is((0.0, 6.0, 0.0, 0.0)))
+              let _ = arc_actions::button_node(
+                rw,
+                fn() -> String { "Retry \{l.title}" },
+                fn() -> Unit { retry_lane(i) },
+                variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Secondary },
+                size=arc_actions::ArcButtonSize::Sm,
+                leading="refresh",
+              )
+            })
+          })
+        }
+      })
+      // Expanded transcript drawer
+      card.show(fn() -> Bool { open_lane.get() != "" }, fn(tr : view::View) -> Unit {
+        let _ = tr.fills_across(view::Live::Is(true)).padding(view::Live::Is((14.0, 10.0, 14.0, 10.0))).radius(view::Live::Is(10.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(tr).palette.surface_muted })).gap(view::Live::Is(4.0))
+        let _ = ai_label(tr, fn() -> String {
+          for l in lane_data {
+            if l.id == open_lane.get() { return "\{l.title} transcript" }
+          }
+          "Transcript"
+        }, size=12.0, weight=600)
+        let _ = ai_body(tr, fn() -> String {
+          for l in lane_data {
+            if l.id == open_lane.get() { return l.transcript }
+          }
+          ""
+        }, size=12.5, secondary=true, mono=true)
+      })
+      // Bottom fan-in bus connectors (desktop multi-column only)
+      card.show(fn() -> Bool { !is_narrow() }, fn(fbus : view::View) -> Unit {
+        let _ = fbus.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(16.0))).points(view::Live::Is(false))
+        let _ = fbus.box(fn(hline : view::View) -> Unit {
+          let _ = hline.over(view::Live::Is(true), edges=(Some(90.0), Some(8.0), Some(90.0), None)).height(view::Live::Is(Some(1.0))).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(hline).palette.border_strong })).points(view::Live::Is(false))
+        })
+        let _ = fbus.box(fn(stems : view::View) -> Unit {
+          let _ = stems.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0))
+          for l in lane_data {
+            let _ = stems.box(fn(st : view::View) -> Unit {
+              let _ = st.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(16.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+              let _ = st.box(fn(dot : view::View) -> Unit {
+                let _ = dot.size(6.0, 6.0).offset(view::Live::Is((0.0, 5.0))).radius(view::Live::Is(3.0)).ground(view::Live::By(fn() -> Int64 { ai_series_color(arc_tokens::tokens(dot).palette, l.series_idx) }))
+              })
+            })
+          }
+        })
+      })
+      // Summary section
+      let _ = card.box(fn(sum : view::View) -> Unit {
+        let _ = sum.fills_across(view::Live::Is(true)).gap(view::Live::Is(5.0))
+        let _ = sum.box(fn(sh : view::View) -> Unit {
+          let _ = sh.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+          let _ = ai_model_mark(sh, "anthropic", size=15.0)
+          let _ = ai_label(sh, fn() -> String { "Summary" }, size=14.0, weight=600)
+          ai_spacer(sh)
+          sh.switch_by(fn() -> String { run_state.get() }, fn(ic : view::View, st : String) -> Unit {
+            let _ = ai_icon(ic, if st == "stopped" { "x-circle" } else if st == "running" { "circle-dashed" } else { "check" }, 13.0, fn() -> Int64 {
+              let p = arc_tokens::tokens(ic).palette
+              if st == "stopped" { p.warning } else if st == "running" { p.info } else { p.success }
+            })
+          })
+          let _ = ai_label(sh, fn() -> String {
+            if run_state.get() == "stopped" {
+              "Stopped after \{done_count.get()} of \{lane_data.length()} results"
+            } else if run_state.get() == "running" {
+              "Completed \{done_count.get()} of \{lane_data.length()} results"
+            } else if run_state.get() == "idle" {
+              "Waits for \{lane_data.length()} results"
+            } else {
+              "Merged \{done_count.get()} results"
+            }
+          }, size=12.5, weight=400, muted=true)
+        })
+        sum.show(fn() -> Bool { run_state.get() == "done" }, fn(done_sum : view::View) -> Unit {
+          let _ = done_sum.fills_across(view::Live::Is(true)).gap(view::Live::Is(5.0))
+          let _ = ai_body(done_sum, fn() -> String { "We charge more than Notewise and Quillstack for a smaller package, and our free plan is the tightest of the five. Three changes would close the gap:" }, size=13.5, secondary=false)
+          for bullet in [
+            "Cut Team to $10 per seat on yearly billing to match Notewise.",
+            "Raise the free plan from 3 to 5 members, as Paperlane does.",
+            "Show the yearly saving on the page and sell SSO as a paid add-on.",
+          ] {
+            let _ = done_sum.box(fn(br : view::View) -> Unit {
+              let _ = br.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+              let _ = br.box(fn(d : view::View) -> Unit { let _ = d.size(4.0, 4.0).radius(view::Live::Is(2.0)).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(d).palette.foreground })).points(view::Live::Is(false)) })
+              let _ = ai_label(br, fn() -> String { bullet }, size=13.0, weight=400, secondary=false, grow=true)
+            })
+          }
+        })
+        sum.show(fn() -> Bool { run_state.get() != "done" }, fn(part_sum : view::View) -> Unit {
+          let _ = ai_body(part_sum, fn() -> String {
+            if run_state.get() == "stopped" {
+              "Run stopped before every worker lane returned. Retry to dispatch the queue again."
+            } else {
+              "Waiting for active worker lanes to finish before merging the recommendation."
+            }
+          }, size=13.0, secondary=true)
+        })
+      })
+      ai_hairline(card)
+      // Totals row
+      let _ = card.box(fn(tot : view::View) -> Unit {
+        let _ = tot.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0))
+        for item in [
+          ("Tokens", fn() -> String { ai_fmt_tokens(total_tokens()) }),
+          ("Cost", fn() -> String { ai_fmt_usd(total_cost(), decimals=2) }),
+          ("Wall time", fn() -> String { ai_fmt_elapsed(wall_time()) }),
+          ("In sequence", fn() -> String { ai_fmt_elapsed(seq_time()) }),
+        ] {
+          let (k, vfn) = item
+          let _ = tot.box(fn(m : view::View) -> Unit {
+            let _ = m.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+            let _ = ai_label(m, fn() -> String { k }, size=12.0, weight=400, muted=true, max_lines=1)
+            let _ = ai_label(m, vfn, size=14.0, weight=600, tabular=true, max_lines=1)
+          })
+        }
+      })
+      card.switch_by(is_narrow, fn(foot : view::View, narrow : Bool) -> Unit {
+        let _ = foot.fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0))
+        if !narrow {
+          let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        }
+        let _ = foot.box(fn(spb : view::View) -> Unit {
+          let _ = spb.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+          let _ = ai_icon(spb, "zap", 13.5, fn() -> Int64 { arc_tokens::tokens(spb).palette.success })
+          let _ = ai_label(spb, fn() -> String { "\{speedup()} faster than running in sequence" }, size=13.0, weight=500, ink=fn() -> Int64 { arc_tokens::tokens(spb).palette.success })
+        })
+        if !narrow {
+          ai_spacer(foot)
+        }
+        let _ = arc_actions::copy_button_node(foot, fn() -> String { summary_text }, label=fn() -> String { "Copy summary" }, variant=arc_actions::ArcCopyVariant::Plain)
+      })
+    })
+  })
+  root
+}
+
+pub fn AgentOrchestrator(
+  parent : view::View,
+  goal~ : String = "Compare pricing across four competitors",
+  lead_name~ : String = "Claude Opus 5.5",
+  lead? : String,
+  lanes~ : Array[AiOrchLane] = [],
+  plan~ : Array[AiOrchLane] = [],
+  workers~ : Array[AiOrchLane] = [],
+  concurrency? : () -> Int,
+  default_concurrency~ : Int = 4,
+  initial_failed_ids~ : Array[String] = [],
+  auto_start~ : Bool = true,
+  run? : (Int, Array[AiOrchLane]) -> Unit,
+  on_concurrency_change~ : (Int) -> Unit = fn(_c : Int) -> Unit { () },
+  on_run~ : (Int) -> Unit = fn(_c : Int) -> Unit { () },
+  on_complete~ : (Int, Double, Int, Double) -> Unit = fn(_done : Int, _wall_s : Double, _tokens : Int, _cost : Double) -> Unit { () },
+  on_complete_result? : (AiOrchResult) -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  agent_orchestrator_node(
+    parent,
+    goal=goal,
+    lead_name=lead_name,
+    lead?=lead,
+    lanes=lanes,
+    plan=plan,
+    workers=workers,
+    concurrency?=concurrency,
+    default_concurrency=default_concurrency,
+    initial_failed_ids=initial_failed_ids,
+    auto_start=auto_start,
+    run?=run,
+    on_concurrency_change=on_concurrency_change,
+    on_run=on_run,
+    on_complete=on_complete,
+    on_complete_result?=on_complete_result,
+    loc=loc,
+  )
+}

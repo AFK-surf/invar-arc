@@ -1,0 +1,1075 @@
+// CheckoutLive: subscription checkout with live order summary recomputing plan, seats, billing period,
+// add-ons, coupons (LAUNCH20, TEAM10 or custom validate_coupon) and country tax. Validates required fields,
+// country postal codes, card number/expiry/CVC, declines normalized 4000000000000002, supports async on_pay
+// with failure retry, keyboard Enter submit & Escape coupon close, and narrow-screen stacking.
+
+import "arc_actions"
+import "arc_data"
+import "arc_inputs"
+import "arc_parts"
+import "arc_pickers"
+import "arc_tokens"
+import "paint"
+import "pixels"
+import "signals"
+import "ui"
+import "view"
+
+/// Plan option displayed in `CheckoutLive`.
+pub struct LivePlan {
+  pub id : String
+  pub name : String
+  pub monthly_cents : Int64
+  pub blurb : String
+}
+
+/// Optional add-on displayed in `CheckoutLive`.
+pub struct LiveAddon {
+  pub id : String
+  pub name : String
+  pub blurb : String
+  pub monthly_cents : Int64
+}
+
+/// Country tax and postal rule displayed in `CheckoutLive`.
+pub struct LiveCountry {
+  pub code : String
+  pub name : String
+  pub tax_label : String
+  pub rate : Double
+  pub postal_hint : String
+}
+
+/// Coupon check result returned by `validate_coupon`.
+pub struct CouponResult {
+  pub ok : Bool
+  pub code : String
+  pub percent : Double
+  pub message : String
+}
+
+/// Order payload handed to `on_pay`.
+pub struct CheckoutOrder {
+  pub plan_id : String
+  pub seats : Int
+  pub billing : String
+  pub addon_ids : Array[String]
+  pub coupon_code : String
+  pub country : String
+  pub subtotal_cents : Int64
+  pub discount_cents : Int64
+  pub tax_cents : Int64
+  pub total_cents : Int64
+  pub currency : String
+  pub email : String
+  pub card_last4 : String
+  pub express_method : String
+}
+
+/// Default sample plans.
+pub fn default_live_plans() -> Array[LivePlan] {
+  [
+    LivePlan::{ id: "starter", name: "Starter", monthly_cents: 1200L, blurb: "Core docs and boards" },
+    LivePlan::{ id: "team", name: "Team", monthly_cents: 2400L, blurb: "Automations and guests" },
+    LivePlan::{ id: "business", name: "Business", monthly_cents: 4200L, blurb: "Audit, SLAs, and admin" },
+  ]
+}
+
+/// Default sample add-ons.
+pub fn default_live_addons() -> Array[LiveAddon] {
+  [
+    LiveAddon::{ id: "support", name: "Priority support", blurb: "Four hour response", monthly_cents: 4900L },
+    LiveAddon::{ id: "sso", name: "SSO and SCIM", blurb: "Okta, Entra ID, Google", monthly_cents: 9900L },
+    LiveAddon::{ id: "audit", name: "Extended audit log", blurb: "Two year retention", monthly_cents: 2900L },
+  ]
+}
+
+/// Default sample countries with tax rates and postal hints.
+pub fn default_live_countries() -> Array[LiveCountry] {
+  [
+    LiveCountry::{ code: "DE", name: "Germany", tax_label: "VAT 19%", rate: 0.19, postal_hint: "5 digits (e.g. 10119)" },
+    LiveCountry::{ code: "US", name: "United States", tax_label: "Sales tax 8%", rate: 0.08, postal_hint: "5 digits or ZIP+4" },
+    LiveCountry::{ code: "GB", name: "United Kingdom", tax_label: "VAT 20%", rate: 0.20, postal_hint: "e.g. SW1A 1AA" },
+    LiveCountry::{ code: "FR", name: "France", tax_label: "VAT 20%", rate: 0.20, postal_hint: "5 digits (e.g. 75001)" },
+  ]
+}
+
+fn default_validate_coupon(raw : String) -> CouponResult {
+  let c = upper_ascii(arc_parts::trim_spaces(raw))
+  if c == "LAUNCH20" {
+    CouponResult::{ ok: true, code: "LAUNCH20", percent: 0.20, message: "" }
+  } else if c == "TEAM10" {
+    CouponResult::{ ok: true, code: "TEAM10", percent: 0.10, message: "" }
+  } else {
+    CouponResult::{ ok: false, code: "", percent: 0.0, message: "Unknown coupon. Try LAUNCH20 or TEAM10." }
+  }
+}
+
+fn find_live_plan(all : Array[LivePlan], id : String) -> LivePlan {
+  for p in all {
+    if p.id == id {
+      return p
+    }
+  }
+  if all.length() > 1 { all[1] } else { all[0] }
+}
+
+fn find_country(all : Array[LiveCountry], name : String) -> LiveCountry {
+  for c in all {
+    if c.name == name {
+      return c
+    }
+  }
+  all[0]
+}
+
+fn has_id(ids : Array[String], id : String) -> Bool {
+  for x in ids {
+    if x == id {
+      return true
+    }
+  }
+  false
+}
+
+fn toggle_id(ids : Array[String], id : String) -> Array[String] {
+  if has_id(ids, id) {
+    let out : Array[String] = []
+    for x in ids {
+      if x != id {
+        out.push(x)
+      }
+    }
+    out
+  } else {
+    let out = ids.copy()
+    out.push(id)
+    out
+  }
+}
+
+fn valid_postal_for(code : String, raw : String) -> Bool {
+  let t = upper_ascii(arc_parts::trim_spaces(raw))
+  if t == "" {
+    return false
+  }
+  match code {
+    "DE" | "FR" => t.length() == 5 && all_digits(t)
+    "US" => {
+      if t.length() == 5 && all_digits(t) {
+        true
+      } else if t.length() == 10 && t.code_unit_at(5) == 45 {
+        all_digits(t.view(0, 5).to_string()) && all_digits(t.view(6, 10).to_string())
+      } else {
+        false
+      }
+    }
+    "GB" => {
+      let clean = strip_spaces(t)
+      if clean.length() < 5 || clean.length() > 7 {
+        return false
+      }
+      for i in 0..<clean.length() {
+        let ch = clean.code_unit_at(i)
+        if !((ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90)) {
+          return false
+        }
+      }
+      true
+    }
+    _ => t.length() >= 3
+  }
+}
+
+fn valid_expiry_mmyy(raw : String) -> Bool {
+  let t = arc_parts::trim_spaces(raw)
+  if t.length() != 5 || t.code_unit_at(2) != 47 {
+    return false
+  }
+  let mm = t.view(0, 2).to_string()
+  let yy = t.view(3, 5).to_string()
+  if !all_digits(mm) || !all_digits(yy) {
+    return false
+  }
+  let m = (mm.code_unit_at(0) - 48) * 10 + (mm.code_unit_at(1) - 48)
+  m >= 1 && m <= 12
+}
+
+/// Crisp vector brand marks for express pay buttons (pure Pion paths, zero external SVGs).
+fn express_mark(parent : view::View, kind : String) -> Unit {
+  let k = 15.0 / 24.0
+  let scale_runs = fn(d : String) -> Array[(Array[Double], Bool)] {
+    let runs = pixels::svg_path(d, 1.5 * k)
+    for run in runs {
+      for i in 0..<run.0.length() {
+        run.0[i] = run.0[i] * k
+      }
+    }
+    runs
+  }
+  match kind {
+    "apple" => {
+      let body = scale_runs("M17.2 12.6c0-2.1 1.7-3.2 1.8-3.3-1-1.4-2.5-1.6-3-1.7-1.3-.1-2.5.8-3.1.8-.6 0-1.6-.7-2.7-.7-1.4 0-2.7.8-3.4 2.1-1.5 2.5-.4 6.2 1 8.2.7 1 1.5 2.1 2.6 2 1 0 1.4-.7 2.7-.7 1.2 0 1.6.7 2.7.7 1.1 0 1.8-1 2.5-2 .8-1.1 1.1-2.2 1.1-2.3 0 0-2.2-.8-2.2-3.1z")
+      let leaf = scale_runs("M15.1 6.2c.6-.7 1-1.7.9-2.7-.9 0-1.9.6-2.5 1.3-.5.6-1 1.6-.9 2.6 1 .1 1.9-.5 2.5-1.2z")
+      let _ = parent.box(fn(m : view::View) -> Unit {
+        let _ = m.size(15.0, 15.0).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+        .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+          let ink = arc_tokens::tokens(m).palette.foreground
+          [paint::shape_of(body, fill=ink), paint::shape_of(leaf, fill=ink)]
+        }))
+      })
+    }
+    "google" => {
+      let g_blue = scale_runs("M21.2 12.2c0-.7-.1-1.3-.2-1.9H12v3.7h5.2c-.2 1.2-.9 2.2-1.9 2.8v2.3h3.1c1.8-1.7 2.8-4.1 2.8-6.9z")
+      let g_green = scale_runs("M12 21.6c2.6 0 4.8-.9 6.4-2.4l-3.1-2.3c-.9.6-2 .9-3.3.9-2.5 0-4.7-1.7-5.4-4H3.4v2.4C5 19.4 8.2 21.6 12 21.6z")
+      let g_yellow = scale_runs("M6.6 13.8c-.2-.6-.3-1.2-.3-1.8s.1-1.2.3-1.8V7.8H3.4C2.8 9.1 2.4 10.5 2.4 12s.4 2.9 1 4.2l3.2-2.4z")
+      let g_red = scale_runs("M12 6.2c1.4 0 2.7.5 3.7 1.4l2.8-2.8C16.8 3.2 14.6 2.4 12 2.4 8.2 2.4 5 4.6 3.4 7.8l3.2 2.4c.7-2.3 2.9-4 5.4-4z")
+      let _ = parent.box(fn(m : view::View) -> Unit {
+        let _ = m.size(15.0, 15.0).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+        .shapes(view::Live::Is([
+          paint::shape_of(g_blue, fill=0x4285F4FFL),
+          paint::shape_of(g_green, fill=0x34A853FFL),
+          paint::shape_of(g_yellow, fill=0xFBBC05FFL),
+          paint::shape_of(g_red, fill=0xEA4335FFL),
+        ]))
+      })
+    }
+    _ => {
+      let p_back = scale_runs("M6.8 3.2h6.8c3.2 0 5.1 1.6 4.6 4.7-.5 3.2-2.8 4.8-6.2 4.8H9.5L8.4 19H4.8L6.8 3.2z")
+      let p_front = scale_runs("M10.2 7.5h5.8c2.8 0 4.5 1.4 4 4.2-.5 2.9-2.5 4.3-5.6 4.3h-2.1l-.9 5.2H8.1l2.1-13.7z")
+      let _ = parent.box(fn(m : view::View) -> Unit {
+        let _ = m.size(15.0, 15.0).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+        .shapes(view::Live::Is([
+          paint::shape_of(p_back, fill=0x003087FFL),
+          paint::shape_of(p_front, fill=0x0079C1FFL),
+        ]))
+      })
+    }
+  }
+}
+
+/// CheckoutLive builder.
+pub fn checkout_live_node(
+  parent : view::View,
+  plans~ : Array[LivePlan] = default_live_plans(),
+  addons~ : Array[LiveAddon] = default_live_addons(),
+  countries~ : Array[LiveCountry] = default_live_countries(),
+  default_plan~ : String = "team",
+  default_seats~ : Int = 8,
+  default_billing~ : String = "yearly",
+  default_addons~ : Array[String] = ["support"],
+  yearly_discount~ : Double = 0.20,
+  currency~ : String = "USD",
+  validate_coupon~ : (String) -> CouponResult = default_validate_coupon,
+  on_pay? : (CheckoutOrder, () -> Unit, (String) -> Unit) -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  let sym = currency_symbol(currency)
+  let init_plan = find_live_plan(plans, default_plan).id
+  let plan_id = signals::signal(init_plan)
+  let seats = signals::signal(if default_seats < 1 { 1 } else if default_seats > 500 { 500 } else { default_seats })
+  let billing = signals::signal(if default_billing == "monthly" { "monthly" } else { "yearly" })
+  let valid_init_addons : Array[String] = []
+  for id in default_addons {
+    for a in addons {
+      if a.id == id && !has_id(valid_init_addons, id) {
+        valid_init_addons.push(id)
+      }
+    }
+  }
+  let chosen_addons = signals::signal(valid_init_addons)
+  let coupon_open = signals::signal(false)
+  let coupon_draft = signals::signal("")
+  let coupon_code = signals::signal("")
+  let coupon_pct = signals::signal(0.0)
+  let coupon_err = signals::signal("")
+
+  let email_f = ui::Field::new()
+  let name_f = ui::Field::new()
+  let addr_f = ui::Field::new()
+  let city_f = ui::Field::new()
+  let postal_f = ui::Field::new()
+  let card_f = ui::Field::new()
+  let exp_f = ui::Field::new()
+  let cvc_f = ui::Field::new()
+
+  let email = signals::signal("billing@example.com")
+  let card_name = signals::signal("Emma Collins")
+  let country_name = signals::signal(countries[0].name)
+  let address = signals::signal("Torstrasse 109")
+  let city = signals::signal("Berlin")
+  let postal = signals::signal("10119")
+  let card_num = signals::signal("")
+  let expiry = signals::signal("")
+  let cvc = signals::signal("")
+  let pay_error = signals::signal("")
+  let submitting = signals::signal(false)
+  submitting.set_broadcast(true)
+  let paid = signals::signal(false)
+  let paid_order : signals::Ref[Option[CheckoutOrder]] = ui::ref_new(None)
+  let summary_expanded = signals::signal(false)
+  let pay_timer : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+  let alive = ui::ref_new(true)
+
+  let clamped_discount = arc_parts::clamp01(yearly_discount)
+  let discount_pct_label = (clamped_discount * 100.0).round().to_int()
+  let yearly_seg_label = if discount_pct_label > 0 { "Yearly -\{discount_pct_label}%" } else { "Yearly" }
+
+  let months_factor = fn() -> Double { if billing.get() == "yearly" { 12.0 * (1.0 - clamped_discount) } else { 1.0 } }
+  let plan_unit_cents = fn(p : LivePlan) -> Int64 {
+    let f = if billing.get() == "yearly" { 1.0 - clamped_discount } else { 1.0 }
+    to_cents(p.monthly_cents.to_double() / 100.0 * f)
+  }
+  let plan_total_cents = fn() -> Int64 {
+    let p = find_live_plan(plans, plan_id.get())
+    let mult = if billing.get() == "yearly" { 12L } else { 1L }
+    plan_unit_cents(p) * seats.get().to_int64() * mult
+  }
+  let addon_total_cents = fn(a : LiveAddon) -> Int64 {
+    to_cents(a.monthly_cents.to_double() / 100.0 * months_factor())
+  }
+  let raw_subtotal_cents = fn() -> Int64 {
+    let mut sum = plan_total_cents()
+    let ids = chosen_addons.get()
+    for a in addons {
+      if has_id(ids, a.id) {
+        sum = sum + addon_total_cents(a)
+      }
+    }
+    sum
+  }
+  let discount_cents = fn() -> Int64 {
+    let pct = coupon_pct.get()
+    if pct <= 0.0 { 0L } else { to_cents(raw_subtotal_cents().to_double() / 100.0 * pct) }
+  }
+  let subtotal_cents = fn() -> Int64 { raw_subtotal_cents() - discount_cents() }
+  let tax_cents = fn() -> Int64 {
+    let c = find_country(countries, country_name.get())
+    to_cents(subtotal_cents().to_double() / 100.0 * c.rate)
+  }
+  let due_cents = fn() -> Int64 { subtotal_cents() + tax_cents() }
+
+  let apply_coupon = fn() -> Unit {
+    if submitting.untracked() {
+      return
+    }
+    let res = validate_coupon(arc_parts::trim_spaces(coupon_draft.untracked()))
+    if res.ok {
+      coupon_code.set(res.code)
+      coupon_pct.set(arc_parts::clamp01(res.percent))
+      coupon_err.set("")
+      coupon_open.set(false)
+    } else {
+      coupon_err.set(if res.message != "" { res.message } else { "Unknown coupon code." })
+    }
+  }
+
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    root.owns(fn() -> Unit {
+      alive.v = false
+      (pay_timer.v)()
+    })
+    let narrow_cols = fn() -> Bool { is_narrow(root, 760.0) }
+    let narrow_plans = fn() -> Bool { is_narrow(root, 520.0) }
+
+    let build_order = fn(express : String, digits : String) -> CheckoutOrder {
+      let last4 = if digits.length() >= 4 { digits.view(digits.length() - 4, digits.length()).to_string() } else { "" }
+      CheckoutOrder::{
+        plan_id: plan_id.untracked(),
+        seats: seats.untracked(),
+        billing: billing.untracked(),
+        addon_ids: chosen_addons.untracked().copy(),
+        coupon_code: coupon_code.untracked(),
+        country: country_name.untracked(),
+        subtotal_cents: signals::untracked(raw_subtotal_cents),
+        discount_cents: signals::untracked(discount_cents),
+        tax_cents: signals::untracked(tax_cents),
+        total_cents: signals::untracked(due_cents),
+        currency,
+        email: arc_parts::trim_spaces(email.untracked()),
+        card_last4: last4,
+        express_method: express,
+      }
+    }
+
+    let dispatch_pay = fn(order : CheckoutOrder, digits : String, express : String) -> Unit {
+      if submitting.untracked() {
+        return
+      }
+      submitting.set(true)
+      pay_error.set("")
+      let on_ok = fn() -> Unit {
+        if !alive.v {
+          return
+        }
+        paid_order.v = Some(order)
+        submitting.set(false)
+        pay_error.set("")
+        paid.set(true)
+      }
+      let on_err = fn(msg : String) -> Unit {
+        if !alive.v {
+          return
+        }
+        submitting.set(false)
+        pay_error.set(if msg != "" { msg } else { "Payment failed. Try another card." })
+      }
+      match on_pay {
+        Some(f) => f(order, on_ok, on_err)
+        None => {
+          (pay_timer.v)()
+          pay_timer.v = after(root, 200.0, fn() -> Unit {
+            if express == "" && digits == "4000000000000002" {
+              on_err("Your card was declined. Try another card.")
+            } else {
+              on_ok()
+            }
+          })
+        }
+      }
+    }
+
+    let submit_pay = fn() -> Unit {
+      if submitting.untracked() {
+        return
+      }
+      let em = arc_parts::trim_spaces(email.untracked())
+      let nm = arc_parts::trim_spaces(card_name.untracked())
+      let ad = arc_parts::trim_spaces(address.untracked())
+      let ct = arc_parts::trim_spaces(city.untracked())
+      let po = arc_parts::trim_spaces(postal.untracked())
+      let c_obj = find_country(countries, country_name.untracked())
+      let digits = strip_card_sep(card_num.untracked())
+      let ex = arc_parts::trim_spaces(expiry.untracked())
+      let cv = arc_parts::trim_spaces(cvc.untracked())
+
+      if em == "" || !em.contains("@") || !em.contains(".") {
+        pay_error.set("Enter a valid billing email address.")
+        email_f.focus()
+        return
+      }
+      if nm == "" {
+        pay_error.set("Enter the name on the card.")
+        name_f.focus()
+        return
+      }
+      if ad == "" {
+        pay_error.set("Enter a billing street address.")
+        addr_f.focus()
+        return
+      }
+      if ct == "" {
+        pay_error.set("Enter a billing city.")
+        city_f.focus()
+        return
+      }
+      if !valid_postal_for(c_obj.code, po) {
+        pay_error.set("Enter a valid postal code for " + c_obj.name + " (" + c_obj.postal_hint + ").")
+        postal_f.focus()
+        return
+      }
+      if !all_digits(digits) || digits.length() < 13 || digits.length() > 19 {
+        pay_error.set("Enter a valid 13 to 19 digit card number.")
+        card_f.focus()
+        return
+      }
+      if !valid_expiry_mmyy(ex) {
+        pay_error.set("Enter a valid expiry date (MM/YY).")
+        exp_f.focus()
+        return
+      }
+      if !all_digits(cv) || (cv.length() != 3 && cv.length() != 4) {
+        pay_error.set("Enter a 3 or 4 digit CVC.")
+        cvc_f.focus()
+        return
+      }
+      if digits == "4000000000000002" {
+        pay_error.set("Your card was declined. Try another card.")
+        card_f.focus()
+        return
+      }
+      dispatch_pay(build_order("", digits), digits, "")
+    }
+
+    let submit_express = fn(kind : String) -> Unit {
+      dispatch_pay(build_order(kind, ""), "", kind)
+    }
+
+    let render_summary = fn(sum : view::View, is_mobile : Bool) -> Unit {
+      let _ = sum
+      .padding(view::Live::Is((24.0, 22.0, 24.0, 24.0)))
+      .gap(view::Live::Is(16.0))
+      .radius(view::Live::Is(18.0))
+      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(sum).palette.surface_muted }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(sum).palette.border_subtle) }))
+
+      if is_mobile {
+        let _ = sum.box(fn(hdr : view::View) -> Unit {
+          let _ = hdr
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .center()
+          .gap(view::Live::Is(8.0))
+          .fills_across(view::Live::Is(true))
+          .focusable(view::Live::Is(true))
+          .presses(view::Live::Is(true))
+          .cursor(view::Live::Is(Some(view::Cursor::Hand)))
+          .says(view::Live::By(fn() -> Option[view::Said] {
+            Some(view::said(view::Role::Button, label="Order summary", expanded=summary_expanded.get()))
+          }))
+          .on_press(fn() -> Unit { summary_expanded.set(!summary_expanded.untracked()) })
+          let _ = txt(hdr, fn() -> String { if summary_expanded.get() { "Hide summary" } else { "Show summary" } }, 14.0, fn() -> Int64 { arc_tokens::tokens(hdr).palette.accent }, weight=500)
+          let _ = comm_icon(hdr, if summary_expanded.get() { "chevron-up" } else { "chevron-down" }, 14.0, fn() -> Int64 { arc_tokens::tokens(hdr).palette.accent })
+          let _ = txt(hdr, fn() -> String { fmt_cents(due_cents(), symbol=sym) }, 15.0, fg_of(hdr), weight=600, tabular=true)
+        })
+      } else {
+        let _ = stxt(sum, "Order summary", 18.0, fg_of(sum), weight=600, tracking=-0.02)
+      }
+
+      let _ = sum.show(fn() -> Bool { !is_mobile || summary_expanded.get() }, fn(details : view::View) -> Unit {
+        let _ = details.gap(view::Live::Is(14.0)).fills_across(view::Live::Is(true))
+
+        // Plan line
+        let _ = details.box(fn(pl_row : view::View) -> Unit {
+          let _ = pl_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(12.0)).fills_across(view::Live::Is(true))
+          let _ = pl_row.box(fn(pl_l : view::View) -> Unit {
+            let _ = pl_l.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+            let _ = txt(pl_l, fn() -> String { find_live_plan(plans, plan_id.get()).name + " plan" }, 13.0, fg_of(pl_l), weight=500)
+            let _ = txt(pl_l, fn() -> String {
+              let p = find_live_plan(plans, plan_id.get())
+              let u = fmt_cents(plan_unit_cents(p), symbol=sym)
+              if billing.get() == "yearly" {
+                "\{seats.get()} seats \u{00D7} \{u} \u{00D7} 12 months"
+              } else {
+                "\{seats.get()} seats \u{00D7} \{u} / mo"
+              }
+            }, 12.0, muted_of(pl_l), tabular=true, wrap=true)
+          })
+          let _ = txt(pl_row, fn() -> String { fmt_cents(plan_total_cents(), symbol=sym) }, 13.0, fg_of(pl_row), weight=500, tabular=true)
+        })
+
+        // Selected add-on lines
+        for ad in addons {
+          let a = ad
+          let _ = details.show(fn() -> Bool { has_id(chosen_addons.get(), a.id) }, fn(ar : view::View) -> Unit {
+            let _ = ar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).fills_across(view::Live::Is(true))
+            let _ = ar.box(fn(al : view::View) -> Unit {
+              let _ = al.gap(view::Live::Is(2.0))
+              let _ = stxt(al, a.name, 13.0, fg_of(al), weight=500)
+              let _ = txt(al, fn() -> String { if billing.get() == "yearly" { "Billed yearly" } else { "Billed monthly" } }, 12.0, muted_of(al))
+            })
+            spacer(ar)
+            let _ = txt(ar, fn() -> String { fmt_cents(addon_total_cents(a), symbol=sym) }, 13.0, fg_of(ar), weight=500, tabular=true)
+          })
+        }
+
+        // Coupon toggle / field (supports Escape to close!)
+        let _ = details.show(fn() -> Bool { !coupon_open.get() && coupon_code.get() == "" }, fn(ct : view::View) -> Unit {
+          let _ = ct
+          .row(view::Live::Is(true))
+          .gap(view::Live::Is(6.0))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .min_height(view::Live::Is(Some(36.0)))
+          .focusable(view::Live::By(fn() -> Bool { !submitting.get() }))
+          .presses(view::Live::By(fn() -> Bool { !submitting.get() }))
+          .cursor(view::Live::By(fn() -> Option[view::Cursor] { if submitting.get() { None } else { Some(view::Cursor::Hand) } }))
+          .says(view::Live::Is(Some(view::said(view::Role::Button, label="Add coupon"))))
+          .on_press(fn() -> Unit {
+            if !submitting.untracked() {
+              coupon_open.set(true)
+            }
+          })
+          let _ = comm_icon(ct, "plus", 14.0, sec_of(ct))
+          let _ = stxt(ct, "Add coupon", 13.0, sec_of(ct), weight=500)
+        })
+        let _ = details.show(fn() -> Bool { coupon_open.get() }, fn(cf : view::View) -> Unit {
+          let _ = cf
+          .gap(view::Live::Is(6.0))
+          .fills_across(view::Live::Is(true))
+          .on_key(fn(k : view::Key) -> Bool {
+            if !arc_parts::focus_in(cf) {
+              return false
+            }
+            if k.code == ui::key_escape && k.mods == 0 {
+              coupon_open.set(false)
+              coupon_err.set("")
+              return true
+            }
+            false
+          })
+          let _ = cf.box(fn(crow : view::View) -> Unit {
+            let _ = crow.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).fills_across(view::Live::Is(true))
+            let _ = crow.box(fn(iw : view::View) -> Unit {
+              let _ = iw.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let _ = arc_inputs::Input(iw, label="Coupon code", hide_label=true, placeholder="LAUNCH20", disabled_by=fn() -> Bool { submitting.get() }, value_by=fn() -> String { coupon_draft.get() }, on_value_change=fn(s : String) -> Unit { if !submitting.untracked() { coupon_draft.set(s) } }, on_submit=fn(_s : String) -> Unit { apply_coupon() })
+            })
+            let _ = arc_actions::Button(crow, label="Apply", size=.Md, variant=.Secondary, disabled_by=fn() -> Bool { submitting.get() }, on_press=apply_coupon)
+          })
+          let _ = cf.show(fn() -> Bool { coupon_err.get() != "" }, fn(e : view::View) -> Unit {
+            let _ = txt(e, fn() -> String { coupon_err.get() }, 12.0, fn() -> Int64 { arc_tokens::tokens(e).palette.danger })
+          })
+        })
+        let _ = details.show(fn() -> Bool { coupon_code.get() != "" }, fn(chip : view::View) -> Unit {
+          let _ = chip.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+          let _ = arc_data::Badge(chip, label_by=fn() -> String { coupon_code.get() }, tone=.Success, pill=true)
+          let _ = icon_btn(chip, fn() -> String { "Remove coupon" }, "close", fn() -> Unit {
+            if !submitting.untracked() {
+              coupon_code.set("")
+              coupon_pct.set(0.0)
+            }
+          }, icon_size=13.0, side=36.0, disabled=fn() -> Bool { submitting.get() })
+        })
+
+        hline(details)
+        let _ = details.box(fn(sub : view::View) -> Unit {
+          let _ = sub.row(view::Live::Is(true)).fills_across(view::Live::Is(true))
+          let _ = stxt(sub, "Subtotal", 13.0, sec_of(sub))
+          spacer(sub)
+          let _ = txt(sub, fn() -> String { fmt_cents(raw_subtotal_cents(), symbol=sym) }, 13.0, fg_of(sub), tabular=true)
+        })
+        let _ = details.show(fn() -> Bool { discount_cents() > 0L }, fn(dl : view::View) -> Unit {
+          let _ = dl.row(view::Live::Is(true)).fills_across(view::Live::Is(true))
+          let _ = stxt(dl, "Discount", 13.0, sec_of(dl))
+          spacer(dl)
+          let _ = txt(dl, fn() -> String { fmt_cents(-discount_cents(), symbol=sym) }, 13.0, fn() -> Int64 { arc_tokens::tokens(dl).palette.success }, tabular=true)
+        })
+        let _ = details.box(fn(tx : view::View) -> Unit {
+          let _ = tx.row(view::Live::Is(true)).fills_across(view::Live::Is(true))
+          let _ = txt(tx, fn() -> String { find_country(countries, country_name.get()).tax_label }, 13.0, sec_of(tx))
+          spacer(tx)
+          let _ = txt(tx, fn() -> String { fmt_cents(tax_cents(), symbol=sym) }, 13.0, fg_of(tx), tabular=true)
+        })
+        hline(details)
+        let _ = details.box(fn(due : view::View) -> Unit {
+          let _ = due.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).fills_across(view::Live::Is(true))
+          let _ = stxt(due, "Due today", 14.0, fg_of(due), weight=500)
+          spacer(due)
+          let _ = arc_data::animated_counter_node(due, fn() -> Double { due_cents().to_double() / 100.0 }, prefix=sym, decimals=2, size=22.0, weight=600)
+        })
+      })
+    }
+
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .padding(view::Live::By(fn() -> (Double, Double, Double, Double) {
+      if narrow_plans() { (16.0, 20.0, 16.0, 28.0) } else { (32.0, 32.0, 32.0, 36.0) }
+    }))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(root).palette.background }))
+    .says(view::Live::Is(Some(view::said(view::Role::Region, label="Live checkout"))))
+
+    // Centered receipt view after successful payment
+    let _ = root.show(fn() -> Bool { paid.get() }, fn(rec_wrap : view::View) -> Unit {
+      let _ = rec_wrap.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).center()
+      let _ = rec_wrap.box(fn(rec : view::View) -> Unit {
+        let _ = rec
+        .grow(view::Live::Is(1.0))
+        .shrink(view::Live::Is(1.0))
+        .basis(view::Live::Is(Some(0.0)))
+        .max_width(view::Live::Is(Some(460.0)))
+        .padding(view::Live::Is((28.0, 28.0, 28.0, 28.0)))
+        .gap(view::Live::Is(14.0))
+        .radius(view::Live::Is(20.0))
+        .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(rec).palette.surface_muted }))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(rec).palette.border) }))
+        let _ = rec.box(fn(hdr : view::View) -> Unit {
+          let _ = hdr.row(view::Live::Is(true)).gap(view::Live::Is(10.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let _ = comm_icon(hdr, "check-circle", 22.0, fn() -> Int64 { arc_tokens::tokens(hdr).palette.success })
+          let _ = stxt(hdr, "Subscription confirmed", 20.0, fg_of(hdr), weight=600)
+        })
+        let _ = txt(rec, fn() -> String {
+          let sim_suffix = if on_pay is None { " (simulated)." } else { "." }
+          match paid_order.v {
+            Some(o) => "Receipt sent to " + o.email + sim_suffix
+            None => "Receipt sent" + sim_suffix
+          }
+        }, 13.0, sec_of(rec), wrap=true)
+        hline(rec)
+        let _ = rec.box(fn(rl : view::View) -> Unit {
+          let _ = rl.row(view::Live::Is(true)).fills_across(view::Live::Is(true))
+          let _ = txt(rl, fn() -> String {
+            match paid_order.v {
+              Some(o) => find_live_plan(plans, o.plan_id).name + " (" + o.seats.to_string() + " seats)"
+              None => ""
+            }
+          }, 13.0, fg_of(rl), weight=500)
+          spacer(rl)
+          let _ = txt(rl, fn() -> String {
+            match paid_order.v {
+              Some(o) => fmt_cents(o.total_cents, symbol=sym)
+              None => fmt_cents(0L, symbol=sym)
+            }
+          }, 14.0, fg_of(rl), weight=600, tabular=true)
+        })
+        let _ = arc_actions::Button(rec, label="Back to checkout", variant=.Secondary, on_press=fn() -> Unit {
+          paid.set(false)
+          paid_order.v = None
+        })
+      })
+    })
+
+    // Main checkout layout (2 columns >= 760pt; stacked summary on top below 760pt)
+    let _ = root.show(fn() -> Bool { !paid.get() }, fn(outer : view::View) -> Unit {
+      let _ = outer.fills_across(view::Live::Is(true)).gap(view::Live::Is(24.0))
+      outer.pick(narrow_cols, fn(cols : view::View, is_n : Bool) -> Unit {
+        let _ = cols
+        .row(view::Live::Is(!is_n))
+        .gap(view::Live::Is(if is_n { 24.0 } else { 36.0 }))
+        .fills_across(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Start)))
+
+        if is_n {
+          let _ = cols.box(fn(sum : view::View) -> Unit {
+            let _ = sum.fills_across(view::Live::Is(true))
+            render_summary(sum, true)
+          })
+        }
+
+        // Form column
+        let _ = cols.box(fn(form : view::View) -> Unit {
+          let _ = form
+          .grow(view::Live::Is(if is_n { 0.0 } else { 1.0 }))
+          .shrink(view::Live::Is(1.0))
+          .basis(view::Live::Is(if is_n { None } else { Some(0.0) }))
+          .fills_across(view::Live::Is(is_n))
+          .min_width(view::Live::Is(Some(0.0)))
+          .gap(view::Live::Is(20.0))
+
+          // Express pay row
+          let _ = form.box(fn(exp : view::View) -> Unit {
+            let _ = exp.row(view::Live::Is(true)).gap(view::Live::Is(10.0)).fills_across(view::Live::Is(true))
+            for item in [("apple", "Pay"), ("google", "Pay"), ("paypal", "PayPal")] {
+              let kind = item.0
+              let lbl = item.1
+              let aria = if kind == "apple" { "Apple Pay" } else if kind == "google" { "Google Pay" } else { "PayPal" }
+              let _ = exp.box(fn(eb : view::View) -> Unit {
+                let _ = eb
+                .grow(view::Live::Is(1.0))
+                .shrink(view::Live::Is(1.0))
+                .basis(view::Live::Is(Some(0.0)))
+                .height(view::Live::Is(Some(40.0)))
+                .row(view::Live::Is(true))
+                .gap(view::Live::Is(6.0))
+                .center()
+                .radius(view::Live::Is(12.0))
+                .focusable(view::Live::By(fn() -> Bool { !submitting.get() }))
+                .presses(view::Live::By(fn() -> Bool { !submitting.get() }))
+                .alpha(view::Live::By(fn() -> Double { if submitting.get() { 0.55 } else { 1.0 } }))
+                .cursor(view::Live::By(fn() -> Option[view::Cursor] { if submitting.get() { None } else { Some(view::Cursor::Hand) } }))
+                .ground(view::Live::By(fn() -> Int64 {
+                  let p = arc_tokens::tokens(eb).palette
+                  if eb.pointed() && !submitting.get() { p.surface_muted } else { p.surface }
+                }))
+                .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(eb).palette.border) }))
+                .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Button, label=aria, disabled=submitting.get())) }))
+                .on_press(fn() -> Unit {
+                  if !submitting.untracked() {
+                    submit_express(kind)
+                  }
+                })
+                arc_parts::focus_outline(eb, fn() -> Bool { eb.focus_shown() }, fn() -> Double { 12.0 })
+                express_mark(eb, kind)
+                let _ = stxt(eb, lbl, 14.0, fn() -> Int64 {
+                  let p = arc_tokens::tokens(eb).palette
+                  if kind == "paypal" { p.info } else { p.foreground }
+                }, weight=600)
+              })
+            }
+          })
+
+          // Divider
+          let _ = form.box(fn(sep : view::View) -> Unit {
+            let _ = sep.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0)).fills_across(view::Live::Is(true))
+            let _ = sep.box(fn(l : view::View) -> Unit { let _ = l.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(1.0))).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(l).palette.border })) })
+            let _ = stxt(sep, "Or pay with card", 12.0, muted_of(sep))
+            let _ = sep.box(fn(r : view::View) -> Unit { let _ = r.grow(view::Live::Is(1.0)).height(view::Live::Is(Some(1.0))).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(r).palette.border })) })
+          })
+
+          // Plan section
+          let _ = form.box(fn(sec : view::View) -> Unit {
+            let _ = sec.gap(view::Live::Is(12.0)).fills_across(view::Live::Is(true))
+            let _ = sec.box(fn(ph : view::View) -> Unit {
+              let _ = ph.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).fills_across(view::Live::Is(true))
+              let _ = stxt(ph, "Plan", 14.0, fg_of(ph), weight=600)
+              spacer(ph)
+              let _ = ph.box(fn(seg_wrap : view::View) -> Unit {
+                let _ = seg_wrap
+                .alpha(view::Live::By(fn() -> Double { if submitting.get() { 0.55 } else { 1.0 } }))
+                .points(view::Live::By(fn() -> Bool { !submitting.get() }))
+                let _ = arc_pickers::SegmentedControl(
+                  seg_wrap,
+                  label="Billing period",
+                  options=[
+                    arc_pickers::ArcSegment::new("monthly", "Monthly"),
+                    arc_pickers::ArcSegment::new("yearly", yearly_seg_label),
+                  ],
+                  value_by=fn() -> String { billing.get() },
+                  on_value_change=fn(v : String) -> Unit {
+                    if !submitting.untracked() {
+                      billing.set(v)
+                    }
+                  },
+                )
+              })
+            })
+
+            let _ = sec.box(fn(pr : view::View) -> Unit {
+              let _ = pr
+              .row(view::Live::By(fn() -> Bool { !narrow_plans() }))
+              .gap(view::Live::Is(10.0))
+              .fills_across(view::Live::Is(true))
+              .says(view::Live::Is(Some(view::said(view::Role::RadioGroup, label="Plan"))))
+              .on_key(fn(k : view::Key) -> Bool {
+                if !arc_parts::focus_in(pr) || submitting.untracked() || k.mods != 0 {
+                  return false
+                }
+                let cur = plan_id.untracked()
+                let mut idx = 0
+                for i in 0..<plans.length() {
+                  if plans[i].id == cur {
+                    idx = i
+                  }
+                }
+                if k.code == ui::key_code_right || k.code == ui::key_code_down {
+                  plan_id.set(plans[(idx + 1) % plans.length()].id)
+                  return true
+                } else if k.code == ui::key_code_left || k.code == ui::key_code_up {
+                  plan_id.set(plans[(idx + plans.length() - 1) % plans.length()].id)
+                  return true
+                }
+                false
+              })
+              for pl in plans {
+                let pid = pl.id
+                let _ = pr.box(fn(pc : view::View) -> Unit {
+                  let active = fn() -> Bool { plan_id.get() == pid }
+                  let _ = pc
+                  .grow(view::Live::By(fn() -> Double { if narrow_plans() { 0.0 } else { 1.0 } }))
+                  .shrink(view::Live::Is(1.0))
+                  .basis(view::Live::By(fn() -> Option[Double] { if narrow_plans() { None } else { Some(0.0) } }))
+                  .fills_across(view::Live::Is(true))
+                  .min_width(view::Live::Is(Some(0.0)))
+                  .padding(view::Live::Is((16.0, 14.0, 16.0, 14.0)))
+                  .gap(view::Live::Is(6.0))
+                  .radius(view::Live::Is(14.0))
+                  .focusable(view::Live::By(fn() -> Bool { !submitting.get() }))
+                  .presses(view::Live::By(fn() -> Bool { !submitting.get() }))
+                  .alpha(view::Live::By(fn() -> Double { if submitting.get() { 0.65 } else { 1.0 } }))
+                  .cursor(view::Live::By(fn() -> Option[view::Cursor] { if submitting.get() { None } else { Some(view::Cursor::Hand) } }))
+                  .says(view::Live::By(fn() -> Option[view::Said] {
+                    Some(view::said(view::Role::Radio, label=pl.name, check=if active() { view::Check::On } else { view::Check::Off }, disabled=submitting.get()))
+                  }))
+                  .ground(view::Live::By(fn() -> Int64 {
+                    let p = arc_tokens::tokens(pc).palette
+                    if active() { p.accent_subtle } else { p.surface }
+                  }))
+                  .edge(view::Live::By(fn() -> (Double, Int64) {
+                    let p = arc_tokens::tokens(pc).palette
+                    if active() { (1.5, p.accent) } else { (1.0, p.border) }
+                  }))
+                  .on_press(fn() -> Unit {
+                    if !submitting.untracked() {
+                      plan_id.set(pid)
+                    }
+                  })
+                  arc_parts::focus_outline(pc, fn() -> Bool { pc.focus_shown() }, fn() -> Double { 14.0 })
+                  let _ = stxt(pc, pl.name, 13.0, fg_of(pc), weight=600)
+                  let _ = pc.box(fn(pu : view::View) -> Unit {
+                    let _ = pu.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(4.0))
+                    let _ = txt(pu, fn() -> String { fmt_cents(plan_unit_cents(pl), symbol=sym) }, 18.0, fg_of(pu), weight=600, tabular=true)
+                    let _ = stxt(pu, "per seat / mo", 11.0, muted_of(pu))
+                  })
+                  let _ = stxt(pc, pl.blurb, 12.0, muted_of(pc))
+                })
+              }
+            })
+
+            // Seats stepper card
+            let _ = sec.box(fn(seat_row : view::View) -> Unit {
+              let _ = seat_row
+              .row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .fills_across(view::Live::Is(true))
+              .padding(view::Live::Is((16.0, 8.0, 10.0, 8.0)))
+              .radius(view::Live::Is(14.0))
+              .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(seat_row).palette.border) }))
+              let _ = stxt(seat_row, "Seats", 13.0, fg_of(seat_row), weight=500)
+              spacer(seat_row)
+              let _ = icon_btn(seat_row, fn() -> String { "Remove seat" }, "minus", fn() -> Unit {
+                if submitting.untracked() { return }
+                let s = seats.untracked()
+                if s > 1 { seats.set(s - 1) }
+              }, side=36.0, outlined=true, circle=true, disabled=fn() -> Bool { submitting.get() })
+              let _ = seat_row.box(fn(sv : view::View) -> Unit {
+                let _ = sv.min_width(view::Live::Is(Some(36.0))).center()
+                let _ = txt(sv, fn() -> String { seats.get().to_string() }, 14.0, fg_of(sv), weight=600, tabular=true)
+              })
+              let _ = icon_btn(seat_row, fn() -> String { "Add seat" }, "plus", fn() -> Unit {
+                if submitting.untracked() { return }
+                let s = seats.untracked()
+                if s < 500 { seats.set(s + 1) }
+              }, side=36.0, outlined=true, circle=true, disabled=fn() -> Bool { submitting.get() })
+            })
+          })
+
+          // Add-ons section
+          let _ = form.box(fn(asec : view::View) -> Unit {
+            let _ = asec.gap(view::Live::Is(10.0)).fills_across(view::Live::Is(true))
+            let _ = stxt(asec, "Add-ons", 14.0, fg_of(asec), weight=600)
+            let _ = asec.box(fn(abox : view::View) -> Unit {
+              let _ = abox.fills_across(view::Live::Is(true)).radius(view::Live::Is(14.0)).clips(view::Live::Is(true)).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(abox).palette.border) }))
+              for i in 0..<addons.length() {
+                let ad = addons[i]
+                if i > 0 { hline(abox) }
+                let _ = abox.box(fn(ar : view::View) -> Unit {
+                  let is_on = fn() -> Bool { has_id(chosen_addons.get(), ad.id) }
+                  let _ = ar.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).fills_across(view::Live::Is(true)).padding(view::Live::Is((10.0, 10.0, 16.0, 10.0))).gap(view::Live::Is(8.0))
+                  .ground(view::Live::By(fn() -> Int64 {
+                    if is_on() { arc_tokens::tokens(ar).palette.accent_subtle } else { 0L }
+                  }))
+                  let _ = arc_pickers::Checkbox(
+                    ar,
+                    label=ad.name,
+                    description=ad.blurb,
+                    disabled_by=fn() -> Bool { submitting.get() },
+                    checked_by=fn() -> arc_pickers::ArcCheck {
+                      if has_id(chosen_addons.get(), ad.id) { .On } else { .Off }
+                    },
+                    on_checked_change=fn(_c : arc_pickers::ArcCheck) -> Unit {
+                      if !submitting.untracked() {
+                        chosen_addons.set(toggle_id(chosen_addons.untracked(), ad.id))
+                      }
+                    },
+                  )
+                  spacer(ar)
+                  let _ = txt(ar, fn() -> String { fmt_cents(ad.monthly_cents, symbol=sym) + " / mo" }, 13.0, fn() -> Int64 {
+                    let p = arc_tokens::tokens(ar).palette
+                    if has_id(chosen_addons.get(), ad.id) { p.accent } else { p.foreground }
+                  }, weight=500, tabular=true)
+                })
+              }
+            })
+          })
+
+          // Billing details (Enter submits)
+          let _ = form.box(fn(bd : view::View) -> Unit {
+            let _ = bd.gap(view::Live::Is(12.0)).fills_across(view::Live::Is(true))
+            let _ = stxt(bd, "Billing details", 14.0, fg_of(bd), weight=600)
+            let _ = arc_inputs::Input(bd, label="Email", field=email_f, disabled_by=fn() -> Bool { submitting.get() }, value_by=fn() -> String { email.get() }, on_value_change=fn(s : String) -> Unit { if !submitting.untracked() { email.set(s) } }, on_submit=fn(_s : String) -> Unit { submit_pay() })
+            let _ = arc_inputs::Input(bd, label="Name on card", field=name_f, disabled_by=fn() -> Bool { submitting.get() }, value_by=fn() -> String { card_name.get() }, on_value_change=fn(s : String) -> Unit { if !submitting.untracked() { card_name.set(s) } }, on_submit=fn(_s : String) -> Unit { submit_pay() })
+            let country_opts : Array[arc_inputs::ArcOption] = []
+            for c in countries {
+              country_opts.push(arc_inputs::choice(c.name, c.name))
+            }
+            let _ = arc_inputs::Select(
+              bd,
+              label="Country",
+              options=country_opts,
+              disabled_by=fn() -> Bool { submitting.get() },
+              value_by=fn() -> String { country_name.get() },
+              on_value_change=fn(v : String) -> Unit { if !submitting.untracked() { country_name.set(v) } },
+            )
+            let _ = arc_inputs::Input(bd, label="Address", field=addr_f, disabled_by=fn() -> Bool { submitting.get() }, value_by=fn() -> String { address.get() }, on_value_change=fn(s : String) -> Unit { if !submitting.untracked() { address.set(s) } }, on_submit=fn(_s : String) -> Unit { submit_pay() })
+            let _ = bd.box(fn(cp : view::View) -> Unit {
+              let _ = cp.row(view::Live::Is(true)).gap(view::Live::Is(12.0)).fills_across(view::Live::Is(true))
+              let _ = cp.box(fn(c1 : view::View) -> Unit {
+                let _ = c1.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                let _ = arc_inputs::Input(c1, label="City", field=city_f, disabled_by=fn() -> Bool { submitting.get() }, value_by=fn() -> String { city.get() }, on_value_change=fn(s : String) -> Unit { if !submitting.untracked() { city.set(s) } }, on_submit=fn(_s : String) -> Unit { submit_pay() })
+              })
+              let _ = cp.box(fn(c2 : view::View) -> Unit {
+                let _ = c2.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                let _ = arc_inputs::Input(c2, label="Postal code", field=postal_f, disabled_by=fn() -> Bool { submitting.get() }, value_by=fn() -> String { postal.get() }, on_value_change=fn(s : String) -> Unit { if !submitting.untracked() { postal.set(s) } }, on_submit=fn(_s : String) -> Unit { submit_pay() })
+              })
+            })
+          })
+
+          // Card fields (Enter submits)
+          let _ = form.box(fn(cf : view::View) -> Unit {
+            let _ = cf.gap(view::Live::Is(12.0)).fills_across(view::Live::Is(true))
+            let _ = cf.box(fn(ch : view::View) -> Unit {
+              let _ = ch.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).fills_across(view::Live::Is(true))
+              let _ = stxt(ch, "Card", 14.0, fg_of(ch), weight=600)
+              spacer(ch)
+              let _ = arc_actions::Button(ch, label="Use test card", variant=.Ghost, size=.Sm, disabled_by=fn() -> Bool { submitting.get() }, on_press=fn() -> Unit {
+                if submitting.untracked() { return }
+                card_num.set("4242 4242 4242 4242")
+                expiry.set("08/29")
+                cvc.set("424")
+                pay_error.set("")
+              })
+            })
+            let _ = arc_inputs::Input(cf, label="Card number", field=card_f, placeholder="1234 1234 1234 1234", disabled_by=fn() -> Bool { submitting.get() }, value_by=fn() -> String { card_num.get() }, on_value_change=fn(s : String) -> Unit { if !submitting.untracked() { card_num.set(s) } }, on_submit=fn(_s : String) -> Unit { submit_pay() })
+            let _ = cf.box(fn(ec : view::View) -> Unit {
+              let _ = ec.row(view::Live::Is(true)).gap(view::Live::Is(12.0)).fills_across(view::Live::Is(true))
+              let _ = ec.box(fn(e1 : view::View) -> Unit {
+                let _ = e1.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                let _ = arc_inputs::Input(e1, label="Expiry", field=exp_f, placeholder="MM/YY", disabled_by=fn() -> Bool { submitting.get() }, value_by=fn() -> String { expiry.get() }, on_value_change=fn(s : String) -> Unit { if !submitting.untracked() { expiry.set(s) } }, on_submit=fn(_s : String) -> Unit { submit_pay() })
+              })
+              let _ = ec.box(fn(e2 : view::View) -> Unit {
+                let _ = e2.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                let _ = arc_inputs::Input(e2, label="CVC", field=cvc_f, placeholder="123", disabled_by=fn() -> Bool { submitting.get() }, value_by=fn() -> String { cvc.get() }, on_value_change=fn(s : String) -> Unit { if !submitting.untracked() { cvc.set(s) } }, on_submit=fn(_s : String) -> Unit { submit_pay() })
+              })
+            })
+          })
+
+          let _ = form.show(fn() -> Bool { pay_error.get() != "" }, fn(err : view::View) -> Unit {
+            let _ = err.says(view::Live::Is(Some(view::said(view::Role::Status, label="Payment error"))))
+            let _ = txt(err, fn() -> String { pay_error.get() }, 12.0, fn() -> Int64 { arc_tokens::tokens(err).palette.danger }, weight=500, wrap=true)
+          })
+          let _ = arc_actions::Button(
+            form,
+            label_by=fn() -> String { if submitting.get() { "Processing..." } else { "Pay " + fmt_cents(due_cents(), symbol=sym) } },
+            loading_by=fn() -> Bool { submitting.get() },
+            full_width=true,
+            on_press=submit_pay,
+          )
+          let _ = form.box(fn(note : view::View) -> Unit {
+            let _ = note.row(view::Live::Is(true)).center().gap(view::Live::Is(6.0)).fills_across(view::Live::Is(true))
+            let _ = comm_icon(note, "info", 13.0, muted_of(note))
+            let _ = stxt(note, "Simulated payment. No card is charged.", 12.0, muted_of(note))
+          })
+        })
+
+        // Desktop right column summary
+        if !is_n {
+          let _ = cols.box(fn(sum : view::View) -> Unit {
+            let _ = sum.width(view::Live::Is(Some(340.0))).shrink(view::Live::Is(0.0))
+            render_summary(sum, false)
+          })
+        }
+      })
+    })
+  })
+}
+
+/// `<CheckoutLive />`
+pub fn CheckoutLive(
+  parent : view::View,
+  plans~ : Array[LivePlan] = default_live_plans(),
+  addons~ : Array[LiveAddon] = default_live_addons(),
+  countries~ : Array[LiveCountry] = default_live_countries(),
+  default_plan~ : String = "team",
+  default_seats~ : Int = 8,
+  default_billing~ : String = "yearly",
+  default_addons~ : Array[String] = ["support"],
+  yearly_discount~ : Double = 0.20,
+  currency~ : String = "USD",
+  validate_coupon~ : (String) -> CouponResult = default_validate_coupon,
+  on_pay? : (CheckoutOrder, () -> Unit, (String) -> Unit) -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  checkout_live_node(
+    parent,
+    plans=plans,
+    addons=addons,
+    countries=countries,
+    default_plan=default_plan,
+    default_seats=default_seats,
+    default_billing=default_billing,
+    default_addons=default_addons,
+    yearly_discount=yearly_discount,
+    currency=currency,
+    validate_coupon=validate_coupon,
+    on_pay?=on_pay,
+    loc=loc,
+  )
+}

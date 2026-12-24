@@ -1,0 +1,459 @@
+// HorizonChart: 14 daily market series stacked as compact folded horizon bands (1..4 bands),
+// diverging token colors (above = series_1, below = series_3), sort by Name / Peak / Latest,
+// synced vertical crosshair driven by pointer hover or keyboard, and explanatory band legend.
+
+import "arc_charts"
+import "arc_parts"
+import "arc_pickers"
+import "arc_tokens"
+import "dmath"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// One horizon series row: signed deviations against baseline.
+#derive(Eq)
+pub struct HorizonSeries {
+  pub id : String
+  pub name : String
+  pub values : Array[Double]
+}
+
+fn pseudo_wave(seed : Double, days : Int, peak_pos : Double, peak_amp : Double, peak_w : Double, drift : Double) -> Array[Double] {
+  let out : Array[Double] = []
+  let mut state = ((seed * 1000.0).to_int().abs() * 1664525 + 1013904223) & 0x7fffffff
+  let mut noise = 0.0
+  for i in 0..<days {
+    let t = i.to_double() / arc_parts::dmax((days - 1).to_double(), 1.0)
+    let bell = (t - peak_pos) / peak_w
+    let bump = peak_amp * dmath::exp(-bell * bell)
+    state = (state * 1664525 + 1013904223) & 0x7fffffff
+    let r = (state % 1000).to_double() / 500.0 - 1.0
+    noise = noise * 0.55 + r * 4.8
+    let v = bump + noise + drift * t
+    out.push((v * 10.0).round() / 10.0)
+  }
+  out
+}
+
+/// Default 14 European city daily session series (120 days, Jun–Sep 2026).
+pub fn default_horizon_series() -> Array[HorizonSeries] {
+  let n = 120
+  [
+    HorizonSeries::{ id: "milan", name: "Milan", values: pseudo_wave(0.3, n, 0.62, -36.0, 0.14, 1.0) },
+    HorizonSeries::{ id: "warsaw", name: "Warsaw", values: pseudo_wave(1.1, n, 0.66, -29.0, 0.015, 9.0) },
+    HorizonSeries::{ id: "amsterdam", name: "Amsterdam", values: pseudo_wave(2.0, n, 0.85, 25.0, 0.04, 2.0) },
+    HorizonSeries::{ id: "paris", name: "Paris", values: pseudo_wave(2.9, n, 0.60, -34.0, 0.11, 3.0) },
+    HorizonSeries::{ id: "stockholm", name: "Stockholm", values: pseudo_wave(3.6, n, 0.16, -32.0, 0.018, -2.0) },
+    HorizonSeries::{ id: "madrid", name: "Madrid", values: pseudo_wave(4.4, n, 0.61, -33.0, 0.12, 0.0) },
+    HorizonSeries::{ id: "london", name: "London", values: pseudo_wave(5.1, n, 0.34, 27.0, 0.09, 6.0) },
+    HorizonSeries::{ id: "lisbon", name: "Lisbon", values: pseudo_wave(5.8, n, 0.61, -28.0, 0.11, 2.5) },
+    HorizonSeries::{ id: "copenhagen", name: "Copenhagen", values: pseudo_wave(6.4, n, 0.36, -26.0, 0.13, -1.0) },
+    HorizonSeries::{ id: "vienna", name: "Vienna", values: pseudo_wave(7.2, n, 0.59, -22.0, 0.09, 0.5) },
+    HorizonSeries::{ id: "prague", name: "Prague", values: pseudo_wave(8.0, n, 0.72, 16.0, 0.18, 12.0) },
+    HorizonSeries::{ id: "berlin", name: "Berlin", values: pseudo_wave(8.7, n, 0.88, 11.0, 0.22, 8.0) },
+    HorizonSeries::{ id: "zurich", name: "Zurich", values: pseudo_wave(9.3, n, 0.68, -11.0, 0.32, -6.0) },
+    HorizonSeries::{ id: "dublin", name: "Dublin", values: pseudo_wave(10.1, n, 0.74, 8.0, 0.20, 4.0) },
+  ]
+}
+
+fn horizon_peak(s : HorizonSeries) -> Double {
+  let mut m = 0.0
+  for v in s.values {
+    let a = v.abs()
+    if a > m { m = a }
+  }
+  m
+}
+
+fn horizon_latest(s : HorizonSeries) -> Double {
+  if s.values.length() == 0 { 0.0 } else { s.values[s.values.length() - 1] }
+}
+
+fn horizon_sort_indices(items : Array[HorizonSeries], mode : String) -> Array[Int] {
+  let idxs : Array[Int] = []
+  for i in 0..<items.length() { idxs.push(i) }
+  for i in 1..<idxs.length() {
+    let key = idxs[i]
+    let mut j = i - 1
+    while j >= 0 {
+      let a = items[idxs[j]]
+      let b = items[key]
+      let swap = match mode {
+        "name" => a.name > b.name
+        "latest" => horizon_latest(a) < horizon_latest(b)
+        _ => horizon_peak(a) < horizon_peak(b)
+      }
+      if swap {
+        idxs[j + 1] = idxs[j]
+        j = j - 1
+      } else {
+        break
+      }
+    }
+    idxs[j + 1] = key
+  }
+  idxs
+}
+
+fn horizon_day_label(idx : Int) -> String {
+  let i = arc_charts::clampi(idx, 120)
+  let month = if i < 30 { "June" } else if i < 61 { "July" } else if i < 92 { "August" } else { "September" }
+  let day = if i < 30 { i + 1 } else if i < 61 { i - 29 } else if i < 92 { i - 60 } else { i - 91 }
+  let wdays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+  wdays[i % 7] + ", " + month + " " + day.to_string()
+}
+
+fn band_tint(p : arc_tokens::ArcPalette, dark : Bool, positive : Bool, level : Int, bands : Int) -> Int64 {
+  let base = if positive { p.series_1 } else { p.series_3 }
+  let frac = (level + 1).to_double() / arc_parts::dmax(bands.to_double(), 1.0)
+  let a = if dark { 0.34 + 0.62 * frac } else { 0.30 + 0.68 * frac }
+  arc_charts::mix(if dark { arc_charts::mix(p.surface, p.foreground, 0.06) } else { p.surface }, base, a)
+}
+
+fn build_horizon_shapes(p : arc_tokens::ArcPalette, dark : Bool, vals : Array[Double], w : Double, h : Double, bands : Int, extent : Double) -> Array[paint::Shape] {
+  let n = vals.length()
+  if n < 2 || extent <= 0.0 {
+    return []
+  }
+  let step = extent / arc_parts::dmax(bands.to_double(), 1.0)
+  let out : Array[paint::Shape] = []
+  for b in 0..<bands {
+    let lo = b.to_double() * step
+    // Above baseline (positive)
+    let pos_pts : Array[Double] = [0.0, h]
+    let mut has_pos = false
+    for i in 0..<n {
+      let x = i.to_double() / (n - 1).to_double() * w
+      let mag = vals[i] - lo
+      if mag > 0.0 { has_pos = true }
+      let frac = arc_parts::clamp01(mag / step)
+      pos_pts.push(x)
+      pos_pts.push(h - frac * h)
+    }
+    pos_pts.push(w); pos_pts.push(h)
+    if has_pos {
+      out.push(paint::shape_of([(pos_pts, true)], fill=band_tint(p, dark, true, b, bands)))
+    }
+    // Below baseline (negative)
+    let neg_pts : Array[Double] = [0.0, h]
+    let mut has_neg = false
+    for i in 0..<n {
+      let x = i.to_double() / (n - 1).to_double() * w
+      let mag = -vals[i] - lo
+      if mag > 0.0 { has_neg = true }
+      let frac = arc_parts::clamp01(mag / step)
+      neg_pts.push(x)
+      neg_pts.push(h - frac * h)
+    }
+    neg_pts.push(w); neg_pts.push(h)
+    if has_neg {
+      out.push(paint::shape_of([(neg_pts, true)], fill=band_tint(p, dark, false, b, bands)))
+    }
+  }
+  out
+}
+
+/// HorizonChart builder.
+pub fn horizon_chart_node(
+  parent : view::View,
+  series~ : Array[HorizonSeries] = default_horizon_series(),
+  days? : Array[String],
+  ticks~ : Array[String] = ["Jun", "Jul", "Aug", "Sep"],
+  title~ : String = "Sessions against baseline",
+  description~ : String = "",
+  baseline_label~ : String = "spring average",
+  default_sort~ : String = "peak",
+  default_bands~ : Int = 3,
+  extent~ : Double = 36.0,
+  format_value? : (Double) -> String,
+  on_sort_change~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  on_bands_change~ : (Int) -> Unit = fn(_b : Int) -> Unit { () },
+  on_day_change~ : (Int) -> Unit = fn(_i : Int) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let desc_txt = if description != "" { description } else { "Daily sessions versus " + baseline_label + "s, June to September 2026." }
+  let day_lbl = fn(idx : Int) -> String {
+    match days {
+      Some(ds) => if idx >= 0 && idx < ds.length() { ds[idx] } else { horizon_day_label(idx) }
+      None => horizon_day_label(idx)
+    }
+  }
+  let fmt_v = match format_value {
+    Some(f) => f
+    None => fn(v : Double) -> String {
+      let rv = iround(v)
+      if rv == 0 { "0%" } else { fmt_pct_val(rv.to_double(), decimals=0, signed=true) }
+    }
+  }
+  let all : Array[HorizonSeries] = []
+  let mut max_days = 0
+  for s in series {
+    if s.values.length() > 0 {
+      all.push(s)
+      if s.values.length() > max_days { max_days = s.values.length() }
+    }
+  }
+  if all.length() == 0 || max_days == 0 {
+    return surface_card(parent, pad=24.0, gap=12.0, radius=20.0, loc=loc, fn(card : view::View) -> Unit {
+      let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(card).palette }
+      let _ = card.fills_across(view::Live::Is(true))
+      let _ = stxt(card, title, 16.0, fn() -> Int64 { p().foreground }, weight=600)
+      let _ = stxt(card, "No daily session series available relative to " + baseline_label + "s yet.", 13.0, fn() -> Int64 { p().text_muted }, wrap=true)
+    })
+  }
+  let day_count = max_days
+  let sort_mode = signals::signal(default_sort)
+  let bands = signals::signal(arc_charts::clampi(default_bands - 1, 4) + 1)
+  let day_idx = signals::signal(-1)
+  let live_msg = signals::signal("")
+
+  let active_day = fn() -> Int {
+    let d = day_idx.get()
+    if d >= 0 { arc_charts::clampi(d, day_count) } else { day_count - 1 }
+  }
+
+  surface_card(parent, pad=24.0, gap=16.0, radius=20.0, loc=loc, fn(card : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(card).palette }
+    let dark = fn() -> Bool { arc_tokens::tokens(card).dark() }
+    let _ = card.fills_across(view::Live::Is(true))
+
+    // Header: title/subtitle + Sort switch + Bands switch (wraps cleanly when narrow so subtitle never clips)
+    let _ = card.box(fn(hdr : view::View) -> Unit {
+      let _ = hdr.row(view::Live::Is(true)).wraps(view::Live::Is(Some(10.0))).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0))
+      let _ = hdr.box(fn(left : view::View) -> Unit {
+        let _ = left.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(320.0))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+        let _ = stxt(left, title, 16.0, fn() -> Int64 { p().foreground }, weight=600, tracking=-0.02)
+        let _ = stxt(left, desc_txt, 13.0, fn() -> Int64 { p().text_muted })
+      })
+      let _ = hdr.box(fn(ctrls : view::View) -> Unit {
+        let _ = ctrls.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0))
+        let _ = stxt(ctrls, "Sort", 12.5, fn() -> Int64 { p().text_muted })
+        let _ = arc_pickers::segmented_control_node(
+          ctrls,
+          [
+            arc_pickers::ArcSegment::new("name", "Name"),
+            arc_pickers::ArcSegment::new("peak", "Peak"),
+            arc_pickers::ArcSegment::new("latest", "Latest"),
+          ],
+          value=fn() -> String { sort_mode.get() },
+          on_value_change=fn(v : String) -> Unit { sort_mode.set(v); on_sort_change(v) },
+          label=fn() -> String { "Sort rows" },
+        )
+        let _ = stxt(ctrls, "Bands", 12.5, fn() -> Int64 { p().text_muted })
+        let _ = arc_pickers::segmented_control_node(
+          ctrls,
+          [
+            arc_pickers::ArcSegment::new("1", "1"),
+            arc_pickers::ArcSegment::new("2", "2"),
+            arc_pickers::ArcSegment::new("3", "3"),
+            arc_pickers::ArcSegment::new("4", "4"),
+          ],
+          value=fn() -> String { bands.get().to_string() },
+          on_value_change=fn(v : String) -> Unit {
+            let b = match v { "1" => 1, "2" => 2, "4" => 4, _ => 3 }
+            bands.set(b)
+            on_bands_change(b)
+            live_msg.set(b.to_string() + " bands")
+          },
+          label=fn() -> String { "Band count" },
+        )
+      })
+    })
+
+    // Date readout + diverging band legend
+    let _ = card.box(fn(sub : view::View) -> Unit {
+      let _ = sub.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(16.0))
+      let _ = sub.box(fn(dt : view::View) -> Unit {
+        let _ = dt.grow(view::Live::Is(1.0)).gap(view::Live::Is(2.0))
+        let _ = txt(dt, fn() -> String { day_lbl(active_day()) }, 15.0, fn() -> Int64 { p().foreground }, weight=600)
+        let _ = txt(dt, fn() -> String { if day_idx.get() < 0 { "Latest day" } else { "Day " + (active_day() + 1).to_string() + " of " + day_count.to_string() } }, 12.0, fn() -> Int64 { p().text_muted })
+      })
+      let _ = sub.box(fn(lg : view::View) -> Unit {
+        let _ = lg.width(view::Live::Is(Some(288.0))).shrink(view::Live::Is(0.0)).gap(view::Live::Is(4.0))
+        let _ = lg.box(fn(ramp : view::View) -> Unit {
+          let _ = ramp.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(2.0))
+          let seg_w = fn() -> Double { (134.0 / bands.get().to_double()).round() }
+          // Below ramp (strongest on left)
+          for k in 0..<4 {
+            let _ = ramp.box(fn(sw : view::View) -> Unit {
+              let _ = sw.show(fn() -> Bool { k < bands.get() }, fn(bx : view::View) -> Unit {
+                let _ = bx.size(seg_w(), 8.0).radius(view::Live::Is(1.5))
+                .ground(view::Live::By(fn() -> Int64 { band_tint(p(), dark(), false, bands.get() - 1 - k, bands.get()) }))
+              })
+            })
+          }
+          let _ = ramp.box(fn(mid : view::View) -> Unit { let _ = mid.size(1.5, 12.0).ground(view::Live::By(fn() -> Int64 { p().border_strong })) })
+          // Above ramp (strongest on right)
+          for k in 0..<4 {
+            let _ = ramp.box(fn(sw : view::View) -> Unit {
+              let _ = sw.show(fn() -> Bool { k < bands.get() }, fn(bx : view::View) -> Unit {
+                let _ = bx.size(seg_w(), 8.0).radius(view::Live::Is(1.5))
+                .ground(view::Live::By(fn() -> Int64 { band_tint(p(), dark(), true, k, bands.get()) }))
+              })
+            })
+          }
+        })
+        let _ = lg.box(fn(labs : view::View) -> Unit {
+          let _ = labs.row(view::Live::Is(true)).fills_across(view::Live::Is(true))
+          let _ = stxt(labs, minus_sign + iround(extent).to_string() + "%", 11.0, fn() -> Int64 { p().text_muted }, tabular=true)
+          let _ = labs.box(fn(s : view::View) -> Unit { let _ = s.grow(view::Live::Is(1.0)) })
+          let _ = stxt(labs, "Below", 11.0, fn() -> Int64 { p().text_muted })
+          let _ = labs.box(fn(s : view::View) -> Unit { let _ = s.grow(view::Live::Is(1.0)) })
+          let _ = stxt(labs, "0", 11.0, fn() -> Int64 { p().text_muted }, tabular=true)
+          let _ = labs.box(fn(s : view::View) -> Unit { let _ = s.grow(view::Live::Is(1.0)) })
+          let _ = stxt(labs, "Above", 11.0, fn() -> Int64 { p().text_muted })
+          let _ = labs.box(fn(s : view::View) -> Unit { let _ = s.grow(view::Live::Is(1.0)) })
+          let _ = stxt(labs, "+" + iround(extent).to_string() + "%", 11.0, fn() -> Int64 { p().text_muted }, tabular=true)
+        })
+        let _ = txt(lg, fn() -> String {
+          let b = bands.get()
+          let step = iround(extent / b.to_double())
+          b.to_string() + (if b == 1 { " band" } else { " bands" }) + " of " + step.to_string() + "%. Intensity shows distance from the " + baseline_label + "."
+        }, 11.5, fn() -> Int64 { p().text_muted }, wrap=true)
+      })
+    })
+
+    // Focusable rows matrix with synced crosshair
+    let _ = card.box(fn(chart : view::View) -> Unit {
+      let name_w = 112.0
+      let val_w = 60.0
+      let _ = chart.fills_across(view::Live::Is(true)).gap(view::Live::Is(0.0)).focusable(view::Live::Is(true), keys=0)
+      .presses(view::Live::Is(true))
+      .on_press(fn() -> Unit { let _ = chart.ask_focus(visible=true) })
+      .radius(view::Live::Is(8.0))
+      .says(view::Live::By(fn() -> Option[view::Said] {
+        Some(view::said(view::Role::Group, label=title + ", " + day_lbl(active_day())))
+      }))
+      .on_key(fn(k : view::Key) -> Bool {
+        if !chart.focused() { return false }
+        let step = if k.mods == ui::mod_shift_key { 7 } else { 1 }
+        let cur = if day_idx.untracked() < 0 { day_count - 1 } else { day_idx.untracked() }
+        if k.code == ui::key_code_left {
+          let nx = imax(0, cur - step)
+          day_idx.set(nx); on_day_change(nx); true
+        } else if k.code == ui::key_code_right {
+          let nx = imin(day_count - 1, cur + step)
+          day_idx.set(nx); on_day_change(nx); true
+        } else if k.code == ui::key_code_home {
+          day_idx.set(0); on_day_change(0); true
+        } else if k.code == ui::key_code_end {
+          day_idx.set(day_count - 1); on_day_change(day_count - 1); true
+        } else if k.code == ui::key_escape {
+          day_idx.set(-1); on_day_change(-1); true
+        } else {
+          false
+        }
+      })
+      arc_parts::focus_outline(chart, fn() -> Bool { chart.focus_shown() }, fn() -> Double { 8.0 })
+
+      for slot in 0..<all.length() {
+        let s_of = fn() -> HorizonSeries {
+          let order = horizon_sort_indices(all, sort_mode.get())
+          all[order[arc_charts::clampi(slot, order.length())]]
+        }
+        let _ = hairline(chart, subtle=true)
+        let _ = chart.box(fn(row : view::View) -> Unit {
+          let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(32.0))).gap(view::Live::Is(12.0))
+          let _ = row.box(fn(nm : view::View) -> Unit {
+            let _ = nm.width(view::Live::Is(Some(name_w))).shrink(view::Live::Is(0.0))
+            let _ = txt(nm, fn() -> String { s_of().name }, 12.5, fn() -> Int64 { p().text_secondary }, weight=500)
+          })
+          let _ = row.box(fn(strip : view::View) -> Unit {
+            let day_pick = fn(px : Double, py : Double) -> Int {
+              let w = match strip.laid_size_told() { Some((lw, _)) => arc_parts::dmax(lw, 1.0), None => 800.0 }
+              if px < 0.0 || px > w || py < 0.0 || py > 24.0 {
+                return -1
+              }
+              arc_charts::clampi(iround(px / w * (day_count - 1).to_double()), day_count)
+            }
+            let _ = strip.reacts(fn() -> Int { strip.pointer_piece(day_pick) }, fn(idx : Int) -> Unit {
+              if idx >= 0 {
+                day_idx.set(idx)
+                on_day_change(idx)
+              }
+            })
+            let _ = strip.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(24.0))).radius(view::Live::Is(3.0)).clips(view::Live::Is(true))
+            .ground(view::Live::By(fn() -> Int64 { p().surface_muted }))
+            .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+              let w = match strip.laid_size_told() { Some((lw, _)) => lw, None => 800.0 }
+              let s = s_of()
+              build_horizon_shapes(p(), dark(), s.values, w, 24.0, bands.get(), extent)
+            }))
+            .lines(view::Live::By(fn() -> Array[paint::Line] {
+              let d = day_idx.get()
+              if d < 0 { return [] }
+              let w = match strip.laid_size_told() { Some((lw, _)) => lw, None => 800.0 }
+              let x = d.to_double() / arc_parts::dmax((day_count - 1).to_double(), 1.0) * w
+              [paint::line([(x, 0.0), (x, 24.0)], width=1.0, color=p().foreground)]
+            }))
+          })
+          let _ = row.box(fn(vc : view::View) -> Unit {
+            let _ = vc.width(view::Live::Is(Some(val_w))).row(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+            let _ = vc.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+            let _ = txt(vc, fn() -> String {
+              let vals = s_of().values
+              let d = active_day()
+              if d >= vals.length() { return "—" }
+              fmt_v(vals[d])
+            }, 12.5, fn() -> Int64 { p().foreground }, tabular=true)
+          })
+        })
+      }
+
+      // Month ticks footer
+      let _ = chart.box(fn(axis : view::View) -> Unit {
+        let _ = axis.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).padding(view::Live::Is((name_w + 12.0, 6.0, val_w + 12.0, 0.0)))
+        for m in ticks {
+          let _ = axis.box(fn(mc : view::View) -> Unit {
+            let _ = mc.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0)))
+            let _ = mc.box(fn(tk : view::View) -> Unit {
+              let _ = tk.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(5.0))
+              let _ = tk.box(fn(l : view::View) -> Unit { let _ = l.size(1.0, 12.0).ground(view::Live::By(fn() -> Int64 { p().border })) })
+              let _ = stxt(tk, m, 12.0, fn() -> Int64 { p().text_muted })
+            })
+          })
+        }
+      })
+    })
+    arc_charts::live_region(card, fn() -> String { live_msg.get() })
+  })
+}
+
+/// HorizonChart JSX tag.
+pub fn HorizonChart(
+  parent : view::View,
+  series~ : Array[HorizonSeries] = default_horizon_series(),
+  days? : Array[String],
+  ticks~ : Array[String] = ["Jun", "Jul", "Aug", "Sep"],
+  title~ : String = "Sessions against baseline",
+  description~ : String = "",
+  baseline_label~ : String = "spring average",
+  default_sort~ : String = "peak",
+  default_bands~ : Int = 3,
+  extent~ : Double = 36.0,
+  format_value? : (Double) -> String,
+  on_sort_change~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  on_bands_change~ : (Int) -> Unit = fn(_b : Int) -> Unit { () },
+  on_day_change~ : (Int) -> Unit = fn(_i : Int) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  horizon_chart_node(
+    parent,
+    series=series,
+    days?=days,
+    ticks=ticks,
+    title=title,
+    description=description,
+    baseline_label=baseline_label,
+    default_sort=default_sort,
+    default_bands=default_bands,
+    extent=extent,
+    format_value?=format_value,
+    on_sort_change=on_sort_change,
+    on_bands_change=on_bands_change,
+    on_day_change=on_day_change,
+    loc=loc,
+  )
+}

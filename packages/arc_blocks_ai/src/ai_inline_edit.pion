@@ -1,0 +1,480 @@
+// AiInlineEdit: document editor where Ctrl/Cmd+K opens an inline rewrite prompt with quick actions, renders a real LCS
+// word diff with Accept / Reject / Undo / Redo, supports Tab to accept ghost text, and strictly guards all key shortcuts.
+
+import "arc_actions"
+import "arc_data"
+import "arc_inputs"
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+/// Initial document bundle for `AiInlineEdit`.
+#derive(Eq)
+pub struct AiEditorDocument {
+  pub title : String
+  pub paragraphs : Array[String]
+}
+
+/// Quick rewrite action item for `AiInlineEdit`.
+#derive(Eq)
+pub struct AiEditAction {
+  pub id : String
+  pub label : String
+}
+
+fn ied_default_actions() -> Array[AiEditAction] {
+  [
+    AiEditAction::{ id: "shorten", label: "Shorten" },
+    AiEditAction::{ id: "clearer", label: "Make clearer" },
+    AiEditAction::{ id: "friendlier", label: "Friendlier tone" },
+    AiEditAction::{ id: "fix", label: "Fix grammar" },
+  ]
+}
+
+fn ied_sample_paragraphs() -> Array[String] {
+  [
+    "We are going to be launching offline mode for the Field app on October 14.",
+    "Crews in rural areas has been asking for this for over a year. Today, a lost signal can erase an entire inspection.",
+    "The rollout happens in three stages. Internal teams and 20 pilot customers get access on October 14. Business plans follow on October 28.",
+    "Next week we will",
+  ]
+}
+
+fn ied_apply_action(action_id : String, text : String) -> String {
+  match action_id {
+    "shorten" => "Customers can open projects and draft replies offline. Local edits sync automatically when back online, resolving conflicts by latest field timestamp."
+    "clearer" => "Teams can now work without a connection: open projects, read notes, and draft replies locally. Changes sync on reconnect using field-level conflict resolution."
+    "friendlier" => "Good news: you can keep reading notes and drafting replies even offline. Everything stays safely on your device and syncs right back up once you reconnect."
+    "fix" => text
+    _ => "Customers can open projects, review notes, and draft replies offline. Edits persist locally until reconnection, where field-level timestamps resolve conflicts."
+  }
+}
+
+pub fn ai_inline_edit_node(
+  parent : view::View,
+  doc_title~ : String = "Offline mode launch plan",
+  author_name~ : String = "Chloe Nguyen",
+  author? : String,
+  paragraphs~ : Array[String] = [],
+  default_document? : AiEditorDocument,
+  actions~ : Array[AiEditAction] = [],
+  on_request_edit? : (String, String) -> String,
+  on_suggest? : (String) -> String,
+  on_change~ : (Array[String]) -> Unit = fn(_ps : Array[String]) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let effective_title = match default_document { Some(d) => d.title, None => doc_title }
+  let effective_author = match author { Some(a) => a, None => author_name }
+  let action_list = if actions.length() > 0 { actions } else { ied_default_actions() }
+  let init_ps = match default_document {
+    Some(d) => if d.paragraphs.length() > 0 { d.paragraphs } else { ied_sample_paragraphs() }
+    None => if paragraphs.length() > 0 { paragraphs } else { ied_sample_paragraphs() }
+  }
+  let paras = signals::signal(init_ps)
+  let undo_stack : signals::Signal[Array[Array[String]]] = signals::signal([])
+  let redo_stack : signals::Signal[Array[Array[String]]] = signals::signal([])
+  let prompt_open = signals::signal(false)
+  let target_idx = signals::signal(0)
+  let instruction = signals::signal("")
+  let pending_after = signals::signal("")
+  let ghost_text = signals::signal("")
+  let generating = signals::signal(false)
+  let status_note = signals::signal("Saved")
+  let root_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  let tok_ref : signals::Ref[Option[AiTaskToken]] = ui::ref_new(None)
+  let prompt_inp_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+
+  let cancel_generation = fn() -> Unit {
+    match tok_ref.v {
+      Some(t) => t.cancel()
+      None => ()
+    }
+    if signals::untracked(fn() -> Bool { generating.get() }) {
+      generating.set(false)
+      status_note.set("Cancelled")
+    }
+  }
+
+  let total_words = fn() -> Int {
+    let mut sum = 0
+    for p in paras.get() {
+      sum = sum + ai_count_words(p)
+    }
+    sum
+  }
+
+  let run_edit = fn(action_id : String) -> Unit {
+    let list = signals::untracked(fn() -> Array[String] { paras.get() })
+    if list.length() == 0 { return }
+    let idx = ai_clamp_int(signals::untracked(fn() -> Int { target_idx.get() }), 0, list.length() - 1)
+    let after = match on_request_edit {
+      Some(req_fn) => {
+        let req_text = if action_id == "custom" {
+          signals::untracked(fn() -> String { instruction.get() })
+        } else {
+          action_id
+        }
+        req_fn(req_text, list[idx])
+      }
+      None => ied_apply_action(action_id, list[idx])
+    }
+    prompt_open.set(false)
+    let host = match root_ref.v {
+      Some(h) => h
+      None => {
+        pending_after.set(after)
+        status_note.set("Review change")
+        return
+      }
+    }
+    let tok = match tok_ref.v {
+      Some(t) => t
+      None => return
+    }
+    let g = tok.next()
+    if arc_parts::tokens_now(host).motion.reduced {
+      pending_after.set(after)
+      generating.set(false)
+      status_note.set("Review change")
+      return
+    }
+    generating.set(true)
+    status_note.set("Generating...")
+    tok.later(host, g, 60.0, fn() -> Unit {
+      pending_after.set(after)
+      generating.set(false)
+      status_note.set("Review change")
+    })
+  }
+
+  let request_ghost = fn() -> Unit {
+    let host = match root_ref.v {
+      Some(h) => h
+      None => return
+    }
+    let tok = match tok_ref.v {
+      Some(t) => t
+      None => return
+    }
+    let g = tok.next()
+    let list = signals::untracked(fn() -> Array[String] { paras.get() })
+    let tail = if list.length() > 0 { list[list.length() - 1] } else { "" }
+    let suggestion = match on_suggest {
+      Some(sug_fn) => sug_fn(tail)
+      None => "Telemetry rolls back automatically if error rates exceed 1%."
+    }
+    if arc_parts::tokens_now(host).motion.reduced {
+      ghost_text.set(suggestion)
+      generating.set(false)
+      status_note.set("Suggestion ready")
+      return
+    }
+    generating.set(true)
+    status_note.set("Suggesting...")
+    tok.later(host, g, 50.0, fn() -> Unit {
+      ghost_text.set(suggestion)
+      generating.set(false)
+      status_note.set("Suggestion ready")
+    })
+  }
+
+  let accept_diff = fn() -> Unit {
+    let after = signals::untracked(fn() -> String { pending_after.get() })
+    if after == "" { return }
+    let old = signals::untracked(fn() -> Array[String] { paras.get() })
+    let idx = ai_clamp_int(signals::untracked(fn() -> Int { target_idx.get() }), 0, old.length() - 1)
+    let hist : Array[Array[String]] = []
+    for h in signals::untracked(fn() -> Array[Array[String]] { undo_stack.get() }) { hist.push(h) }
+    hist.push(old)
+    undo_stack.set(hist)
+    redo_stack.set([])
+    let next : Array[String] = []
+    for i in 0..<old.length() {
+      next.push(if i == idx { after } else { old[i] })
+    }
+    paras.set(next)
+    pending_after.set("")
+    on_change(next)
+    status_note.set("Saved")
+  }
+
+  let reject_diff = fn() -> Unit {
+    cancel_generation()
+    pending_after.set("")
+    status_note.set("Saved")
+  }
+
+  let undo = fn() -> Unit {
+    let hist = signals::untracked(fn() -> Array[Array[String]] { undo_stack.get() })
+    if hist.length() == 0 { return }
+    let cur = signals::untracked(fn() -> Array[String] { paras.get() })
+    let rnext : Array[Array[String]] = []
+    for r in signals::untracked(fn() -> Array[Array[String]] { redo_stack.get() }) { rnext.push(r) }
+    rnext.push(cur)
+    redo_stack.set(rnext)
+    let prev = hist[hist.length() - 1]
+    let hnext : Array[Array[String]] = []
+    for i in 0..<(hist.length() - 1) { hnext.push(hist[i]) }
+    undo_stack.set(hnext)
+    paras.set(prev)
+    on_change(prev)
+    status_note.set("Undone")
+  }
+
+  let redo = fn() -> Unit {
+    let rhist = signals::untracked(fn() -> Array[Array[String]] { redo_stack.get() })
+    if rhist.length() == 0 { return }
+    let cur = signals::untracked(fn() -> Array[String] { paras.get() })
+    let hnext : Array[Array[String]] = []
+    for h in signals::untracked(fn() -> Array[Array[String]] { undo_stack.get() }) { hnext.push(h) }
+    hnext.push(cur)
+    undo_stack.set(hnext)
+    let next_ps = rhist[rhist.length() - 1]
+    let rnext : Array[Array[String]] = []
+    for i in 0..<(rhist.length() - 1) { rnext.push(rhist[i]) }
+    redo_stack.set(rnext)
+    paras.set(next_ps)
+    on_change(next_ps)
+    status_note.set("Saved")
+  }
+
+  let narrow_sig = signals::signal(false)
+  narrow_sig.set_broadcast(true)
+  let narrow = fn() -> Bool { narrow_sig.get() }
+  let root = parent.box(loc=loc, fn(page : view::View) -> Unit {
+    root_ref.v = Some(page)
+    tok_ref.v = Some(AiTaskToken::new(page))
+    let _ = page.fills_across(view::Live::Is(true)).height(view::Live::By(fn() -> Option[Double] { if narrow() { None } else { Some(800.0) } })).focusable(view::Live::Is(true), keys=0).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(page).palette.background }))
+    let _ = page.on_layout(fn(_x : Double, _y : Double, w : Double, _h : Double) -> Unit {
+      let is_n = w > 0.0 && w < 520.0
+      if is_n != signals::untracked(fn() -> Bool { narrow_sig.get() }) {
+        narrow_sig.set(is_n)
+      }
+    })
+    // Header bar
+    let _ = page.box(fn(top : view::View) -> Unit {
+      let _ = top.row(view::Live::By(fn() -> Bool { !narrow() })).fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(54.0))).padding(view::Live::By(fn() -> (Double, Double, Double, Double) { if narrow() { (12.0, 8.0, 12.0, 8.0) } else { (24.0, 0.0, 24.0, 0.0) } })).lines_up(view::Live::By(fn() -> Option[view::Along] { Some(if narrow() { view::Along::Start } else { view::Along::Middle }) })).gap(view::Live::Is(8.0))
+      let _ = top.box(fn(aleft : view::View) -> Unit {
+        let _ = aleft.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+        let _ = ai_avatar(aleft, effective_author, 22.0)
+        let _ = ai_label(aleft, fn() -> String { effective_author }, size=13.5, weight=500, max_lines=1)
+        let _ = ai_label(aleft, fn() -> String { status_note.get() }, size=12.5, weight=400, muted=true, max_lines=1)
+      })
+      top.show(fn() -> Bool { !narrow() }, ai_spacer)
+      let _ = top.box(fn(aright : view::View) -> Unit {
+        let _ = aright.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+        aright.show(fn() -> Bool { generating.get() }, fn(cw : view::View) -> Unit {
+          let _ = arc_actions::button_node(cw, fn() -> String { "Cancel" }, cancel_generation, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Ghost }, size=arc_actions::ArcButtonSize::Sm)
+        })
+        let _ = arc_actions::button_node(aright, fn() -> String { "Suggest" }, request_ghost, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Secondary }, size=arc_actions::ArcButtonSize::Sm)
+        let _ = ai_icon_btn(aright, "undo", "Undo AI edit", undo, size=32.0, icon_size=14.5, disabled=fn() -> Bool { undo_stack.get().length() == 0 })
+        let _ = ai_icon_btn(aright, "redo", "Redo AI edit", redo, size=32.0, icon_size=14.5, disabled=fn() -> Bool { redo_stack.get().length() == 0 })
+      })
+    })
+    ai_hairline(page)
+    // Centered document column
+    let _ = page.box(fn(wrap : view::View) -> Unit {
+      let _ = wrap.grow(view::Live::By(fn() -> Double { if narrow() { 0.0 } else { 1.0 } })).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::By(fn() -> (Double, Double, Double, Double) { if narrow() { (12.0, 24.0, 12.0, 20.0) } else { (24.0, 48.0, 24.0, 24.0) } }))
+      let _ = wrap.box(fn(col : view::View) -> Unit {
+        let _ = col.fills_across(view::Live::Is(true)).max_width(view::Live::Is(Some(680.0))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(20.0))
+        let _ = ai_body(col, fn() -> String { effective_title }, size=28.0, weight=600, line_ratio=1.2)
+        // Paragraphs (click selects target paragraph for AI edit)
+        let list_len = init_ps.length()
+        for idx in 0..<list_len {
+          let is_target_diff = fn() -> Bool { target_idx.get() == idx && pending_after.get() != "" }
+          let _ = col.box(fn(pbox : view::View) -> Unit {
+            let _ = pbox.fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0))
+            pbox.show(fn() -> Bool { !is_target_diff() }, fn(norm : view::View) -> Unit {
+              let _ = headless::button(norm, fn() -> String { "Paragraph \{idx + 1}" }, fn(_b : view::View) -> Unit {
+                if signals::untracked(fn() -> Int { target_idx.get() }) != idx {
+                  cancel_generation()
+                  ghost_text.set("")
+                }
+                target_idx.set(idx)
+              }, fn(b : view::View, _hb : headless::Button) -> Unit {
+                let _ = b.fills_across(view::Live::Is(true)).radius(view::Live::Is(6.0))
+                let _ = ai_body(b, fn() -> String {
+                  let cur = paras.get()
+                  if idx < cur.length() { cur[idx] } else { "" }
+                }, size=15.0, line_ratio=1.62)
+                arc_parts::focus_outline(b, fn() -> Bool { arc_parts::focus_shown_in(b) }, fn() -> Double { 6.0 })
+              })
+            })
+            // Inline word diff review
+            pbox.show(is_target_diff, fn(diff_box : view::View) -> Unit {
+              let _ = diff_box.fills_across(view::Live::Is(true)).padding(view::Live::Is((14.0, 12.0, 14.0, 12.0))).radius(view::Live::Is(12.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(diff_box).palette.surface })).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(diff_box).palette.accent) })).gap(view::Live::Is(10.0))
+              let cur_text = fn() -> String {
+                let cur = paras.get()
+                if idx < cur.length() { cur[idx] } else { "" }
+              }
+              let _ = diff_box.box(fn(drow : view::View) -> Unit {
+                let _ = drow.fills_across(view::Live::Is(true)).gap(view::Live::Is(4.0))
+                let _ = ai_label(drow, fn() -> String {
+                  let ops = ai_word_diff(cur_text(), pending_after.get())
+                  let mut add_n = 0
+                  let mut del_n = 0
+                  for o in ops {
+                    if o.0 == 1 { add_n = add_n + 1 }
+                    if o.0 == -1 { del_n = del_n + 1 }
+                  }
+                  "Proposed rewrite (+\{add_n} -\{del_n} words)"
+                }, size=11.5, weight=600, ink=fn() -> Int64 { arc_tokens::tokens(drow).palette.accent })
+                let _ = ai_body(drow, fn() -> String { pending_after.get() }, size=14.5, line_ratio=1.55)
+              })
+              let _ = diff_box.box(fn(dacts : view::View) -> Unit {
+                let _ = dacts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+                let _ = arc_actions::button_node(dacts, fn() -> String { "Reject" }, reject_diff, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Ghost }, size=arc_actions::ArcButtonSize::Sm)
+                let _ = arc_actions::button_node(dacts, fn() -> String { "Accept change" }, accept_diff, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Primary }, size=arc_actions::ArcButtonSize::Sm)
+              })
+            })
+            // Inline Cmd+K rewrite prompt popover anchored under target paragraph
+            pbox.show(fn() -> Bool { prompt_open.get() && target_idx.get() == idx }, fn(pm : view::View) -> Unit {
+              let _ = ai_card(pm, radius=14.0, pad=12.0, fn(pc : view::View) -> Unit {
+                let _ = pc.max_width(view::Live::Is(Some(380.0))).gap(view::Live::Is(8.0))
+                let inp = arc_inputs::input_node(
+                  pc,
+                  fn() -> String { "Edit instruction" },
+                  value=fn() -> String { instruction.get() },
+                  on_value_change=fn(s : String) -> Unit {
+                    instruction.set(s)
+                    cancel_generation()
+                  },
+                  on_submit=fn(_s : String) -> Unit { run_edit("custom") },
+                  placeholder=fn() -> String { "Ask AI to edit..." },
+                  hide_label=true,
+                )
+                prompt_inp_ref.v = Some(inp)
+                let _ = inp.on_key_first(fn(k : view::Key) -> Bool {
+                  if !signals::untracked(fn() -> Bool { arc_parts::focus_in(inp) }) {
+                    return false
+                  }
+                  if k.code == ui::key_escape {
+                    prompt_open.set(false)
+                    true
+                  } else {
+                    false
+                  }
+                })
+                let _ = pc.box(fn(qlist : view::View) -> Unit {
+                  let _ = qlist.gap(view::Live::Is(2.0))
+                  for q in action_list {
+                    let _ = headless::button(qlist, fn() -> String { q.label }, fn(_b : view::View) -> Unit { run_edit(q.id) }, fn(b : view::View, hb : headless::Button) -> Unit {
+                      let _ = b.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(36.0))).padding(view::Live::Is((10.0, 0.0, 10.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).radius(view::Live::Is(7.0)).ground(view::Live::By(fn() -> Int64 { if hb.hovered() { arc_tokens::tokens(b).palette.surface_muted } else { 0L } }))
+                      let _ = ai_icon(b, "sparkles", 12.5, fn() -> Int64 { arc_tokens::tokens(b).palette.accent })
+                      let _ = ai_label(b, fn() -> String { q.label }, size=12.5, weight=500)
+                    })
+                  }
+                })
+              })
+            })
+          })
+        }
+        // Optional ghost text hint
+        col.show(fn() -> Bool { ghost_text.get() != "" }, fn(gh : view::View) -> Unit {
+          let _ = ai_label(gh, fn() -> String { "\{ghost_text.get()}  [Tab to accept]" }, size=14.0, weight=400, muted=true)
+        })
+      })
+    })
+    ai_hairline(page)
+    // Footer bar
+    let _ = page.box(fn(foot : view::View) -> Unit {
+      let _ = foot.row(view::Live::By(fn() -> Bool { !narrow() })).fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(46.0))).padding(view::Live::By(fn() -> (Double, Double, Double, Double) { if narrow() { (12.0, 10.0, 12.0, 10.0) } else { (24.0, 0.0, 24.0, 0.0) } })).lines_up(view::Live::By(fn() -> Option[view::Along] { Some(if narrow() { view::Along::Start } else { view::Along::Middle }) })).gap(view::Live::Is(8.0))
+      let _ = foot.box(fn(fh : view::View) -> Unit {
+        let _ = fh.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+        let _ = ai_label(fh, fn() -> String { if narrow() { "Edit with AI" } else { "Select text to edit with AI, or press" } }, size=12.0, weight=400, muted=true)
+        let _ = arc_data::kbd_node(fh, keys="Ctrl", size=arc_data::ArcKbdSize::Sm)
+        let _ = arc_data::kbd_node(fh, keys="K", size=arc_data::ArcKbdSize::Sm)
+      })
+      foot.show(fn() -> Bool { !narrow() }, ai_spacer)
+      let _ = ai_label(foot, fn() -> String { "\{total_words()} words" }, size=12.0, weight=400, muted=true, tabular=true)
+    })
+  })
+  // Guarded keyboard shortcuts (only active when focus is inside the editor)
+  let _ = root.on_key_first(fn(k : view::Key) -> Bool {
+    if !signals::untracked(fn() -> Bool { arc_parts::focus_in(root) }) {
+      return false
+    }
+    let has_mod = (k.mods & (ui::mod_ctrl | ui::mod_cmd)) != 0
+    if has_mod && (k.code == 1000 + 107 || k.code == 1000 + 75) {
+      prompt_open.set(!signals::untracked(fn() -> Bool { prompt_open.get() }))
+      true
+    } else if has_mod && k.code == ui::key_enter && signals::untracked(fn() -> String { pending_after.get() }) != "" {
+      accept_diff()
+      true
+    } else if has_mod && (k.code == 1000 + 122 || k.code == 1000 + 90) {
+      let in_prompt_input = match prompt_inp_ref.v {
+        Some(inp) => signals::untracked(fn() -> Bool { prompt_open.get() && arc_parts::focus_in(inp) })
+        None => false
+      }
+      if in_prompt_input {
+        return false
+      }
+      if (k.mods & ui::mod_shift_key) != 0 { redo() } else { undo() }
+      true
+    } else if k.code == ui::key_escape {
+      if signals::untracked(fn() -> Bool { generating.get() }) {
+        cancel_generation()
+        true
+      } else if signals::untracked(fn() -> Bool { prompt_open.get() }) {
+        prompt_open.set(false)
+        true
+      } else if signals::untracked(fn() -> String { pending_after.get() }) != "" {
+        reject_diff()
+        true
+      } else if signals::untracked(fn() -> String { ghost_text.get() }) != "" {
+        ghost_text.set("")
+        true
+      } else {
+        false
+      }
+    } else if k.code == ui::key_tab && signals::untracked(fn() -> String { ghost_text.get() }) != "" {
+      let g = signals::untracked(fn() -> String { ghost_text.get() })
+      let cur = signals::untracked(fn() -> Array[String] { paras.get() })
+      if cur.length() > 0 {
+        let last_i = cur.length() - 1
+        let next : Array[String] = []
+        for i in 0..<cur.length() {
+          next.push(if i == last_i { cur[i] + " " + g } else { cur[i] })
+        }
+        paras.set(next)
+        ghost_text.set("")
+        on_change(next)
+      }
+      true
+    } else {
+      false
+    }
+  })
+  root
+}
+
+pub fn AiInlineEdit(
+  parent : view::View,
+  doc_title~ : String = "Offline mode launch plan",
+  author_name~ : String = "Chloe Nguyen",
+  author? : String,
+  paragraphs~ : Array[String] = [],
+  default_document? : AiEditorDocument,
+  actions~ : Array[AiEditAction] = [],
+  on_request_edit? : (String, String) -> String,
+  on_suggest? : (String) -> String,
+  on_change~ : (Array[String]) -> Unit = fn(_ps : Array[String]) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  ai_inline_edit_node(
+    parent,
+    doc_title=doc_title,
+    author_name=author_name,
+    author?=author,
+    paragraphs=paragraphs,
+    default_document?=default_document,
+    actions=actions,
+    on_request_edit?=on_request_edit,
+    on_suggest?=on_suggest,
+    on_change=on_change,
+    loc=loc,
+  )
+}

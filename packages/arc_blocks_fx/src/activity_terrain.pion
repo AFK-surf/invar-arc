@@ -1,0 +1,693 @@
+// Activity terrain: an interactive 3D isometric/perspective terrain of hourly activity across a
+// 7x24 week that orbits, zooms, flies to peak cells, and flattens into a top-down heatmap.
+
+import "arc_fx"
+import "arc_parts"
+import "arc_pickers"
+import "arc_tokens"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+struct TerrainMetric {
+  id : String
+  label : String
+  total : Int
+  delta : String
+  busiest_day : String
+  busiest_note : String
+  peaks : Array[(Int, Int, Int)] // (day 0=Mon..6=Sun, hour 0..23, value)
+}
+
+let terrain_days : Array[String] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+fn terrain_metrics() -> Array[TerrainMetric] {
+  [
+    TerrainMetric::{
+      id: "sessions",
+      label: "Sessions",
+      total: 231253,
+      delta: "+8.6% vs last week",
+      busiest_day: "Wednesday",
+      busiest_note: "44,019 sessions, 70.8% in working hours",
+      peaks: [(2, 15, 4745), (2, 14, 4694), (3, 14, 4679)],
+    },
+    TerrainMetric::{
+      id: "deploys",
+      label: "Deploys",
+      total: 1284,
+      delta: "+14.2% vs last week",
+      busiest_day: "Tuesday",
+      busiest_note: "294 deploys, 84.1% during release windows",
+      peaks: [(1, 14, 42), (3, 11, 39), (2, 16, 36)],
+    },
+    TerrainMetric::{
+      id: "errors",
+      label: "Errors",
+      total: 418,
+      delta: "-21.4% vs last week",
+      busiest_day: "Monday",
+      busiest_note: "92 errors, mostly resolved within 20 min",
+      peaks: [(0, 10, 19), (2, 15, 16), (4, 17, 14)],
+    },
+  ]
+}
+
+fn terrain_cell_val(metric_idx : Int, day : Int, hour : Int) -> Double {
+  let day_w = match day {
+    0 => 0.88
+    1 => 0.96
+    2 => 1.05
+    3 => 0.98
+    4 => 0.84
+    5 => 0.34
+    _ => 0.28
+  }
+  let dh1 = (hour.to_double() - 10.5) / 2.6
+  let dh2 = (hour.to_double() - 15.0) / 3.0
+  let work = 0.72 * (-dh1 * dh1).exp() + 0.92 * (-dh2 * dh2).exp()
+  let noise = 0.82 + 0.36 * fx_hash01(day * 31 + hour * 17 + metric_idx * 101, 41)
+  let base = if metric_idx == 1 {
+    let shift = 0.55 + 0.45 * fx_hash01(day * 13 + hour * 7, 73)
+    work * day_w * shift * 0.95
+  } else if metric_idx == 2 {
+    let spike = if (day == 0 && hour == 10) || (day == 2 && hour == 15) { 0.85 } else { 0.0 }
+    (0.08 + work * day_w * 0.55 + spike) * noise * 0.72
+  } else {
+    (0.05 + work * day_w * 0.98) * noise
+  }
+  fx_clamp(base, 0.04, 1.0)
+}
+
+fn terrain_hour_label(hour : Int) -> String {
+  fx_pad2(hour) + ":00"
+}
+
+fn terrain_project(
+  gx : Double, // hour centered (-11.5..11.5)
+  gy : Double, // day centered (-3..3)
+  gz : Double, // height (0..1)
+  yaw : Double,
+  pitch : Double,
+  scale : Double,
+  cx : Double,
+  cy : Double,
+  flat_k : Double,
+) -> (Double, Double) {
+  let y_eff = fx_lerp(yaw, 0.0, flat_k)
+  let p_eff = fx_lerp(pitch, fx_rad(89.0), flat_k)
+  let cyaw = y_eff.cos()
+  let syaw = y_eff.sin()
+  let cp = p_eff.cos()
+  let sp = p_eff.sin()
+  let rx = gx * cyaw - gy * syaw
+  let ry = gx * syaw + gy * cyaw
+  let sx = cx + rx * scale
+  let sy = cy + ry * scale * sp - gz * scale * 5.2 * cp * (1.0 - flat_k)
+  (sx, sy)
+}
+
+fn terrain_bar_color(dark : Bool, v : Double, face : Int, selected : Bool, accent : Int64) -> Int64 {
+  if selected {
+    let boost = if face == 0 { 1.0 } else if face == 1 { 0.82 } else { 0.68 }
+    return fx_mix(if dark { 0x1E2025FFL } else { 0xE6E8EDFFL }, boost, accent)
+  }
+  let t = fx_smoothstep(0.04, 0.92, v)
+  if dark {
+    let lo = 0x262932FFL
+    let hi = fx_mix(accent, 0.18, 0xDCE8FFFFL)
+    let top = fx_mix(lo, t, hi)
+    if face == 0 {
+      top
+    } else if face == 1 {
+      fx_mix(0x13161EFFL, 0.78, top)
+    } else {
+      fx_mix(0x0E1017FFL, 0.60, top)
+    }
+  } else {
+    let lo = 0xE2E6EDFFL
+    let hi = fx_mix(accent, 0.08, 0x1D4ED8FFL)
+    let top = fx_mix(lo, t, hi)
+    if face == 0 {
+      top
+    } else if face == 1 {
+      fx_mix(0x0F172AFFL, 0.80, top)
+    } else {
+      fx_mix(0x0F172AFFL, 0.66, top)
+    }
+  }
+}
+
+/// Hit-test projected 3D bars in exact painter's order so the frontmost bar wins.
+fn terrain_pick_cell(
+  px : Double,
+  py : Double,
+  w : Double,
+  h : Double,
+  mi : Int,
+  yw : Double,
+  pt : Double,
+  zm : Double,
+  fk : Double,
+) -> Option[(Int, Int)] {
+  if w < 10.0 || h < 10.0 {
+    return None
+  }
+  let scale = fx_clamp(w / 32.0 * zm, 12.0, 34.0)
+  let cx = w * 0.50
+  let cy = h * fx_lerp(0.60, 0.50, fk)
+  let hw = 0.42
+  let row_step = if yw >= 0.0 { -1 } else { 1 }
+  let mut di = if row_step > 0 { 0 } else { 6 }
+  let mut hit : Option[(Int, Int)] = None
+  while di >= 0 && di <= 6 {
+    let mut hi = 0
+    while hi < 24 {
+      let v = terrain_cell_val(mi, di, hi)
+      let hh = if fk > 0.99 { 0.02 } else { v * (1.0 - fk * 0.85) }
+      let gx = hi.to_double() - 11.5
+      let gy = di.to_double() - 3.0
+      let b0 = terrain_project(gx - hw, gy - hw, 0.0, yw, pt, scale, cx, cy, fk)
+      let b1 = terrain_project(gx + hw, gy - hw, 0.0, yw, pt, scale, cx, cy, fk)
+      let b2 = terrain_project(gx + hw, gy + hw, 0.0, yw, pt, scale, cx, cy, fk)
+      let b3 = terrain_project(gx - hw, gy + hw, 0.0, yw, pt, scale, cx, cy, fk)
+      let t0 = terrain_project(gx - hw, gy - hw, hh, yw, pt, scale, cx, cy, fk)
+      let t1 = terrain_project(gx + hw, gy - hw, hh, yw, pt, scale, cx, cy, fk)
+      let t2 = terrain_project(gx + hw, gy + hw, hh, yw, pt, scale, cx, cy, fk)
+      let t3 = terrain_project(gx - hw, gy + hw, hh, yw, pt, scale, cx, cy, fk)
+      let hit_top = fx_in_quad(px, py, t0, t1, t2, t3)
+      let hit_side = fk < 0.96 && (
+        fx_in_quad(px, py, t3, t2, b2, b3) ||
+        fx_in_quad(px, py, t2, t1, b1, b2) ||
+        fx_in_quad(px, py, t0, t3, b3, b0)
+      )
+      if hit_top || hit_side {
+        hit = Some((di, hi))
+      }
+      hi = hi + 1
+    }
+    di = di + row_step
+  }
+  hit
+}
+
+/// Interactive 3D terrain block of hourly weekly activity.
+pub fn activity_terrain_node(
+  parent : view::View,
+  title~ : () -> String = fn() -> String { "Weekly activity" },
+  subtitle~ : () -> String = fn() -> String { "Sep 14 to 20, 2026  Workspace time" },
+  default_metric~ : String = "sessions",
+  loc~ : String = "",
+) -> view::View {
+  let metrics = terrain_metrics()
+  let metric_id = signals::signal(default_metric)
+  let top_view = signals::signal(false)
+  let sel_day = signals::signal(-1)
+  let sel_hour = signals::signal(-1)
+  let drag_last = ui::ref_new((0.0, 0.0))
+  let drag_dist = ui::ref_new(0.0)
+  let yaw = signals::signal(fx_rad(-21.0))
+  let pitch = signals::signal(fx_rad(32.0))
+  let zoom = signals::signal(1.0)
+  let wave_start = ui::ref_new(0.0)
+  let metric_idx = fn() -> Int {
+    let id = metric_id.get()
+    for i in 0..<metrics.length() {
+      if metrics[i].id == id {
+        return i
+      }
+    }
+    0
+  }
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let stage_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+    let is_narrow = fn() -> Bool {
+      match root.laid_size_told() {
+        Some((w, _)) => w < 880.0
+        None => false
+      }
+    }
+    let flat_k = arc_parts::follows(root, fn() -> Bool { top_view.get() }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.smooth })
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(root).palette.background }))
+    .padding(view::Live::By(fn() -> (Double, Double, Double, Double) {
+      let px = if is_narrow() { 20.0 } else { 84.0 }
+      let pt = if is_narrow() { 24.0 } else { 68.0 }
+      let pb = if is_narrow() { 24.0 } else { 48.0 }
+      (px, pt, px, pb)
+    }))
+    .says(view::Live::By(fn() -> Option[view::Said] {
+      Some(view::said(view::Role::Region, label=title()))
+    }))
+    // Header
+    let _ = root.box(fn(hdr : view::View) -> Unit {
+      let _ = hdr.fills_across(view::Live::Is(true)).gap(view::Live::Is(4.0)).margin(view::Live::Is((0.0, 0.0, 0.0, 22.0)))
+      let _ = fx_heading(hdr, title, 20.0, weight=600, tracking=-0.02)
+      let _ = fx_copy(hdr, subtitle, size=13.5, muted=false)
+    })
+    // Top controls row
+    let _ = root.box(fn(ctrl : view::View) -> Unit {
+      let _ = ctrl
+      .fills_across(view::Live::Is(true))
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .lies_along(view::Live::Is(view::Lies::Between))
+      .gap(view::Live::Is(12.0))
+      .margin(view::Live::Is((0.0, 0.0, 0.0, 12.0)))
+      let _ = arc_pickers::segmented_control_node(
+        ctrl,
+        [
+          arc_pickers::ArcSegment::new("sessions", "Sessions"),
+          arc_pickers::ArcSegment::new("deploys", "Deploys"),
+          arc_pickers::ArcSegment::new("errors", "Errors"),
+        ],
+        value=fn() -> String { metric_id.get() },
+        on_value_change=fn(v : String) -> Unit {
+          metric_id.set(v)
+          wave_start.v = root.cause_at()
+        },
+        label=fn() -> String { "Activity metric" },
+      )
+      let _ = arc_pickers::segmented_control_node(
+        ctrl,
+        [
+          arc_pickers::ArcSegment::new("perspective", "Perspective"),
+          arc_pickers::ArcSegment::new("top", "Top view"),
+        ],
+        value=fn() -> String { if top_view.get() { "top" } else { "perspective" } },
+        on_value_change=fn(v : String) -> Unit { top_view.set(v == "top") },
+        label=fn() -> String { "Camera angle" },
+      )
+    })
+    // Main split: 3D terrain canvas + right stats column
+    let _ = root.box(fn(body : view::View) -> Unit {
+      let _ = body
+      .fills_across(view::Live::Is(true))
+      .row(view::Live::By(fn() -> Bool { !is_narrow() }))
+      .gap(view::Live::Is(0.0))
+      .lines_up(view::Live::Is(Some(view::Along::Start)))
+      // Stage column
+      let _ = body.box(fn(left : view::View) -> Unit {
+        let _ = left
+        .fills_across(view::Live::By(is_narrow))
+        .grow(view::Live::By(fn() -> Double { if is_narrow() { 0.0 } else { 1.0 } }))
+        .basis(view::Live::By(fn() -> Option[Double] { if is_narrow() { None } else { Some(0.0) } }))
+        .min_width(view::Live::Is(Some(0.0)))
+        .padding(view::Live::Is((0.0, 0.0, 28.0, 0.0)))
+        // Interactive 3D canvas
+        let _ = left.box(fn(stage : view::View) -> Unit {
+          stage_ref.v = Some(stage)
+          let _ = stage
+          .fills_across(view::Live::Is(true))
+          .height(view::Live::By(fn() -> Option[Double] { Some(if is_narrow() { 320.0 } else { 496.0 }) }))
+          .clips(view::Live::Is(true))
+          .focusable(view::Live::Is(true), keys=1)
+          .says(view::Live::By(fn() -> Option[view::Said] {
+            let m = metrics[metric_idx()]
+            Some(view::said(view::Role::Group, label="3D hourly activity terrain for " + m.label + ", total " + fx_comma_int(m.total)))
+          }))
+          .on_drag(fn(d : view::Drag) -> Unit {
+            match d.kind {
+              .Down => {
+                drag_last.v = (d.wx, d.wy)
+                drag_dist.v = 0.0
+              }
+              .Moved => {
+                let dx = d.wx - drag_last.v.0
+                let dy = d.wy - drag_last.v.1
+                drag_last.v = (d.wx, d.wy)
+                drag_dist.v = drag_dist.v + dx.abs() + dy.abs()
+                if !top_view.untracked() && drag_dist.v > 4.0 {
+                  yaw.set(fx_clamp(yaw.untracked() + dx * 0.008, fx_rad(-65.0), fx_rad(45.0)))
+                  pitch.set(fx_clamp(pitch.untracked() - dy * 0.006, fx_rad(14.0), fx_rad(72.0)))
+                }
+              }
+              .Off => drag_dist.v = 999.0
+              _ => {
+                if drag_dist.v <= 4.0 {
+                  let (w, h) = stage.laid_size()
+                  let fk = signals::untracked(flat_k)
+                  match terrain_pick_cell(d.x, d.y, w, h, signals::untracked(metric_idx), yaw.untracked(), pitch.untracked(), zoom.untracked(), fk) {
+                    Some((di, hi)) => {
+                      if sel_day.untracked() == di && sel_hour.untracked() == hi {
+                        sel_day.set(-1)
+                        sel_hour.set(-1)
+                        zoom.set(1.0)
+                      } else {
+                        sel_day.set(di)
+                        sel_hour.set(hi)
+                        zoom.set(1.24)
+                      }
+                    }
+                    None => ()
+                  }
+                }
+              }
+            }
+          }, captures=true)
+          .on_wheel_moves(fn(w : view::Wheel) -> Bool {
+            if w.dy.abs() < 4.0 {
+              return false
+            }
+            let z = fx_clamp(zoom.untracked() * (1.0 - w.dy * 0.002), 0.72, 1.8)
+            zoom.set(z)
+            true
+          })
+          .on_key(fn(k : view::Key) -> Bool {
+            if !fx_focus_in(stage) {
+              return false
+            }
+            let shift = (k.mods & ui::mod_shift_key) != 0
+            if k.code == ui::key_code_left {
+              if shift {
+                yaw.set(fx_clamp(yaw.untracked() - fx_rad(6.0), fx_rad(-65.0), fx_rad(45.0)))
+              } else {
+                let d = if sel_day.untracked() < 0 { 2 } else { sel_day.untracked() }
+                let h = if sel_hour.untracked() < 0 { 15 } else { sel_hour.untracked() }
+                sel_day.set(d)
+                sel_hour.set(if h > 0 { h - 1 } else { 0 })
+              }
+              true
+            } else if k.code == ui::key_code_right {
+              if shift {
+                yaw.set(fx_clamp(yaw.untracked() + fx_rad(6.0), fx_rad(-65.0), fx_rad(45.0)))
+              } else {
+                let d = if sel_day.untracked() < 0 { 2 } else { sel_day.untracked() }
+                let h = if sel_hour.untracked() < 0 { 15 } else { sel_hour.untracked() }
+                sel_day.set(d)
+                sel_hour.set(if h < 23 { h + 1 } else { 23 })
+              }
+              true
+            } else if k.code == ui::key_code_up {
+              if shift {
+                pitch.set(fx_clamp(pitch.untracked() + fx_rad(4.0), fx_rad(14.0), fx_rad(72.0)))
+              } else {
+                let d = if sel_day.untracked() < 0 { 2 } else { sel_day.untracked() }
+                let h = if sel_hour.untracked() < 0 { 15 } else { sel_hour.untracked() }
+                sel_day.set(if d > 0 { d - 1 } else { 0 })
+                sel_hour.set(h)
+              }
+              true
+            } else if k.code == ui::key_code_down {
+              if shift {
+                pitch.set(fx_clamp(pitch.untracked() - fx_rad(4.0), fx_rad(14.0), fx_rad(72.0)))
+              } else {
+                let d = if sel_day.untracked() < 0 { 2 } else { sel_day.untracked() }
+                let h = if sel_hour.untracked() < 0 { 15 } else { sel_hour.untracked() }
+                sel_day.set(if d < 6 { d + 1 } else { 6 })
+                sel_hour.set(h)
+              }
+              true
+            } else if k.code == ui::key_code_home {
+              if sel_day.untracked() < 0 { sel_day.set(2) }
+              sel_hour.set(0)
+              true
+            } else if k.code == ui::key_code_end {
+              if sel_day.untracked() < 0 { sel_day.set(2) }
+              sel_hour.set(23)
+              true
+            } else if fx_key_plus(k) {
+              zoom.set(fx_clamp(zoom.untracked() + 0.14, 0.72, 1.8))
+              true
+            } else if fx_key_minus(k) {
+              zoom.set(fx_clamp(zoom.untracked() - 0.14, 0.72, 1.8))
+              true
+            } else if arc_fx::key_activates(k) {
+              if sel_day.untracked() < 0 {
+                sel_day.set(2)
+                sel_hour.set(15)
+              }
+              zoom.set(1.28)
+              true
+            } else if k.code == ui::key_escape {
+              if zoom.untracked() > 1.05 {
+                zoom.set(1.0)
+                yaw.set(fx_rad(-21.0))
+                pitch.set(fx_rad(32.0))
+              } else {
+                sel_day.set(-1)
+                sel_hour.set(-1)
+              }
+              true
+            } else {
+              false
+            }
+          })
+          // Vector isometric extruded bars
+          let _ = stage.box(fn(canvas : view::View) -> Unit {
+            let _ = canvas.over(view::Live::Is(true)).points(view::Live::Is(false)).shapes(
+              view::Live::By(fn() -> Array[paint::Shape] {
+                let (w, h) = fx_size(canvas)
+                if w < 10.0 || h < 10.0 {
+                  return []
+                }
+                let t = arc_tokens::tokens(canvas)
+                let dark = t.dark()
+                let accent = t.palette.accent
+                let mi = metric_idx()
+                let yw = yaw.get()
+                let pt = pitch.get()
+                let zm = zoom.get()
+                let fk = flat_k()
+                let sd = sel_day.get()
+                let sh = sel_hour.get()
+                let scale = fx_clamp(w / 32.0 * zm, 12.0, 34.0)
+                let cx = w * 0.50
+                let cy = h * fx_lerp(0.60, 0.50, fk)
+                let out : Array[paint::Shape] = []
+                let hw = 0.42
+                // Back-to-front painter's order (day 0..6, hour 0..23).
+                let row_step = if yw >= 0.0 { -1 } else { 1 }
+                let mut di = if row_step > 0 { 0 } else { 6 }
+                while di >= 0 && di <= 6 {
+                  let mut hi = 0
+                  while hi < 24 {
+                    let v = terrain_cell_val(mi, di, hi)
+                    let hh = if fk > 0.99 { 0.02 } else { v * (1.0 - fk * 0.85) }
+                    let gx = hi.to_double() - 11.5
+                    let gy = di.to_double() - 3.0
+                    let is_sel = di == sd && hi == sh
+                    let c_top = terrain_bar_color(dark, v, 0, is_sel, accent)
+                    let c_left = terrain_bar_color(dark, v, 1, is_sel, accent)
+                    let c_right = terrain_bar_color(dark, v, 2, is_sel, accent)
+                    let b0 = terrain_project(gx - hw, gy - hw, 0.0, yw, pt, scale, cx, cy, fk)
+                    let b1 = terrain_project(gx + hw, gy - hw, 0.0, yw, pt, scale, cx, cy, fk)
+                    let b2 = terrain_project(gx + hw, gy + hw, 0.0, yw, pt, scale, cx, cy, fk)
+                    let b3 = terrain_project(gx - hw, gy + hw, 0.0, yw, pt, scale, cx, cy, fk)
+                    let t0 = terrain_project(gx - hw, gy - hw, hh, yw, pt, scale, cx, cy, fk)
+                    let t1 = terrain_project(gx + hw, gy - hw, hh, yw, pt, scale, cx, cy, fk)
+                    let t2 = terrain_project(gx + hw, gy + hw, hh, yw, pt, scale, cx, cy, fk)
+                    let t3 = terrain_project(gx - hw, gy + hw, hh, yw, pt, scale, cx, cy, fk)
+                    if fk < 0.96 {
+                      // Front-facing side quads
+                      out.push(arc_fx::fill_of([t3.0, t3.1, t2.0, t2.1, b2.0, b2.1, b3.0, b3.1], c_left))
+                      out.push(arc_fx::fill_of([t2.0, t2.1, t1.0, t1.1, b1.0, b1.1, b2.0, b2.1], c_right))
+                      out.push(arc_fx::fill_of([t0.0, t0.1, t3.0, t3.1, b3.0, b3.1, b0.0, b0.1], c_right))
+                    }
+                    out.push(arc_fx::fill_of([t0.0, t0.1, t1.0, t1.1, t2.0, t2.1, t3.0, t3.1], c_top))
+                    hi = hi + 1
+                  }
+                  di = di + row_step
+                }
+                out
+              }),
+            )
+          })
+          // Day & hour labels projected on the ground edges
+          let _ = stage.box(fn(labels : view::View) -> Unit {
+            let _ = labels.over(view::Live::Is(true)).points(view::Live::Is(false))
+            for idx in [0, 2, 4, 6] {
+              let d_idx = idx
+              let name = terrain_days[d_idx]
+              let _ = labels.box(fn(lbl : view::View) -> Unit {
+                let _ = lbl
+                .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+                .shrink(view::Live::Is(0.0))
+                .offset(view::Live::By(fn() -> (Double, Double) {
+                  let (w, h) = fx_size(labels)
+                  let scale = fx_clamp(w / 32.0 * zoom.get(), 12.0, 34.0)
+                  let fk = flat_k()
+                  let (px, py) = terrain_project(-13.3, d_idx.to_double() - 3.0, 0.0, yaw.get(), pitch.get(), scale, w * 0.50, h * fx_lerp(0.60, 0.50, fk), fk)
+                  (px - 14.0, py - 7.0)
+                }))
+                let _ = fx_label(lbl, fn() -> String { name }, 11.5, fn() -> Int64 { arc_tokens::tokens(lbl).palette.text_muted }, weight=400)
+              })
+            }
+            for h_idx in [0, 3, 6, 9, 12, 15, 18, 21] {
+              let hh = h_idx
+              let hname = terrain_hour_label(hh)
+              let _ = labels.box(fn(lbl : view::View) -> Unit {
+                let _ = lbl
+                .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+                .shrink(view::Live::Is(0.0))
+                .offset(view::Live::By(fn() -> (Double, Double) {
+                  let (w, h) = fx_size(labels)
+                  let scale = fx_clamp(w / 32.0 * zoom.get(), 12.0, 34.0)
+                  let fk = flat_k()
+                  let (px, py) = terrain_project(hh.to_double() - 11.5, 4.7, 0.0, yaw.get(), pitch.get(), scale, w * 0.50, h * fx_lerp(0.60, 0.50, fk), fk)
+                  (px - 16.0, py - 6.0)
+                }))
+                let _ = fx_label(lbl, fn() -> String { hname }, 11.5, fn() -> Int64 { arc_tokens::tokens(lbl).palette.text_muted }, weight=400, tabular=true)
+              })
+            }
+          })
+          arc_parts::focus_outline(stage, fn() -> Bool { stage.focus_shown() }, fn() -> Double { 12.0 }, inset=true)
+        })
+        // Bottom legend & interaction hint
+        let _ = left.box(fn(foot : view::View) -> Unit {
+          let _ = foot
+          .fills_across(view::Live::Is(true))
+          .row(view::Live::Is(true))
+          .lies_along(view::Live::Is(view::Lies::Between))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(12.0))
+          .padding(view::Live::Is((0.0, 12.0, 0.0, 0.0)))
+          let _ = foot.box(fn(leg : view::View) -> Unit {
+            let _ = leg.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0))
+            let _ = fx_label(leg, fn() -> String { "Fewer" }, 12.0, fn() -> Int64 { arc_tokens::tokens(leg).palette.text_muted }, weight=400)
+            let _ = leg.box(fn(sw : view::View) -> Unit {
+              let _ = sw.row(view::Live::Is(true)).gap(view::Live::Is(3.0)).shrink(view::Live::Is(0.0))
+              for step in 0..<5 {
+                let s = step.to_double() / 4.0
+                let _ = sw.box(fn(sq : view::View) -> Unit {
+                  let _ = sq.size(15.0, 8.0).radius(view::Live::Is(2.0)).points(view::Live::Is(false))
+                  .ground(view::Live::By(fn() -> Int64 {
+                    terrain_bar_color(arc_tokens::tokens(sq).dark(), fx_lerp(0.06, 0.96, s), 0, false, arc_tokens::tokens(sq).palette.accent)
+                  }))
+                })
+              }
+            })
+            let _ = fx_label(leg, fn() -> String { "More" }, 12.0, fn() -> Int64 { arc_tokens::tokens(leg).palette.text_muted }, weight=400)
+          })
+          let _ = fx_label(
+            foot,
+            fn() -> String { "Swipe sideways to orbit, tap a bar to fly in." },
+            12.0,
+            fn() -> Int64 { arc_tokens::tokens(foot).palette.text_muted },
+            weight=400,
+          )
+        })
+      })
+      // Right stats sidebar (becomes a compact 3-column row on narrow canvases)
+      let _ = body.box(fn(side : view::View) -> Unit {
+        let _ = side
+        .row(view::Live::By(is_narrow))
+        .lines_up(view::Live::By(fn() -> Option[view::Along] { if is_narrow() { Some(view::Along::Start) } else { None } }))
+        .width(view::Live::By(fn() -> Option[Double] { if is_narrow() { None } else { Some(236.0) } }))
+        .fills_across(view::Live::By(is_narrow))
+        .shrink(view::Live::Is(0.0))
+        .padding(view::Live::By(fn() -> (Double, Double, Double, Double) {
+          if is_narrow() { (0.0, 14.0, 0.0, 0.0) } else { (24.0, 8.0, 0.0, 8.0) }
+        }))
+        .gap(view::Live::Is(18.0))
+        let _ = side.box(fn(div : view::View) -> Unit {
+          let _ = div.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(1.0)))
+          .alpha(view::Live::By(fn() -> Double { if is_narrow() { 0.0 } else { 1.0 } }))
+          .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(div).palette.border_subtle })).points(view::Live::Is(false))
+        })
+        // Total KPI
+        let _ = side.box(fn(kpi : view::View) -> Unit {
+          let _ = kpi.grow(view::Live::By(fn() -> Double { if is_narrow() { 1.0 } else { 0.0 } })).basis(view::Live::By(fn() -> Option[Double] { if is_narrow() { Some(0.0) } else { None } })).fills_across(view::Live::By(fn() -> Bool { !is_narrow() })).gap(view::Live::Is(4.0))
+          let _ = fx_label(kpi, fn() -> String { metrics[metric_idx()].label + " this week" }, 12.5, fn() -> Int64 { arc_tokens::tokens(kpi).palette.text_muted }, weight=400)
+          let _ = fx_heading(kpi, fn() -> String { fx_comma_int(metrics[metric_idx()].total) }, 26.0, weight=600, tracking=-0.03, tabular=true)
+          let _ = kpi.box(fn(dl : view::View) -> Unit {
+            let _ = dl.row(view::Live::Is(true)).gap(view::Live::Is(4.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            let _ = fx_icon(dl, "arrow-up-right", 12.0, fn() -> Int64 { arc_tokens::tokens(dl).palette.text_muted })
+            let _ = fx_label(dl, fn() -> String { metrics[metric_idx()].delta }, 12.5, fn() -> Int64 { arc_tokens::tokens(dl).palette.text_muted }, weight=400)
+          })
+        })
+        let _ = side.show(fn() -> Bool { !is_narrow() }, fn(v : view::View) -> Unit { fx_rule_h(v) })
+        // Peak hours list
+        let _ = side.box(fn(pk : view::View) -> Unit {
+          let _ = pk.grow(view::Live::By(fn() -> Double { if is_narrow() { 1.0 } else { 0.0 } })).basis(view::Live::By(fn() -> Option[Double] { if is_narrow() { Some(0.0) } else { None } })).fills_across(view::Live::By(fn() -> Bool { !is_narrow() })).gap(view::Live::Is(6.0))
+          let _ = fx_label(pk, fn() -> String { "Peak hours" }, 12.5, fn() -> Int64 { arc_tokens::tokens(pk).palette.text_muted }, weight=400)
+          for row_i in 0..<3 {
+            let ri = row_i
+            let _ = pk.box(fn(btn : view::View) -> Unit {
+              let peak = fn() -> (Int, Int, Int) { metrics[metric_idx()].peaks[ri] }
+              let on = fn() -> Bool {
+                let p = peak()
+                sel_day.get() == p.0 && sel_hour.get() == p.1
+              }
+              let _ = btn
+              .fills_across(view::Live::Is(true))
+              .row(view::Live::Is(true))
+              .lies_along(view::Live::Is(view::Lies::Between))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .height(view::Live::Is(Some(36.0)))
+              .padding(view::Live::Is((8.0, 0.0, 8.0, 0.0)))
+              .margin(view::Live::Is((-8.0, 0.0, -8.0, 0.0)))
+              .radius(view::Live::Is(8.0))
+              .ground(view::Live::By(fn() -> Int64 {
+                let p = arc_tokens::tokens(btn).palette
+                if on() || btn.pointed() { p.surface_muted } else { 0L }
+              }))
+              .focusable(view::Live::Is(true), keys=1)
+              .says(view::Live::By(fn() -> Option[view::Said] {
+                let pk_v = peak()
+                Some(view::said(view::Role::Button, label=terrain_days[pk_v.0] + " " + terrain_hour_label(pk_v.1) + ", " + fx_comma_int(pk_v.2), selected=on()))
+              }))
+              .on_press(fn() -> Unit {
+                let pk_v = peak()
+                if sel_day.untracked() == pk_v.0 && sel_hour.untracked() == pk_v.1 {
+                  sel_day.set(-1)
+                  sel_hour.set(-1)
+                  zoom.set(1.0)
+                } else {
+                  sel_day.set(pk_v.0)
+                  sel_hour.set(pk_v.1)
+                  zoom.set(1.24)
+                }
+              })
+              let _ = fx_label(btn, fn() -> String {
+                let pk_v = peak()
+                terrain_days[pk_v.0] + " " + terrain_hour_label(pk_v.1)
+              }, 13.0, fn() -> Int64 { arc_tokens::tokens(btn).palette.foreground }, weight=500, tabular=true)
+              let _ = fx_label(btn, fn() -> String { fx_comma_int(peak().2) }, 13.0, fn() -> Int64 { arc_tokens::tokens(btn).palette.text_secondary }, weight=400, tabular=true)
+              arc_parts::focus_outline(btn, fn() -> Bool { btn.focus_shown() }, fn() -> Double { 8.0 }, inset=true)
+            })
+          }
+        })
+        let _ = side.show(fn() -> Bool { !is_narrow() }, fn(v : view::View) -> Unit { fx_rule_h(v) })
+        // Busiest day summary
+        let _ = side.box(fn(bd : view::View) -> Unit {
+          let _ = bd.grow(view::Live::By(fn() -> Double { if is_narrow() { 1.0 } else { 0.0 } })).basis(view::Live::By(fn() -> Option[Double] { if is_narrow() { Some(0.0) } else { None } })).fills_across(view::Live::By(fn() -> Bool { !is_narrow() })).gap(view::Live::Is(4.0))
+          let _ = fx_label(bd, fn() -> String { "Busiest day" }, 12.5, fn() -> Int64 { arc_tokens::tokens(bd).palette.text_muted }, weight=400)
+          let _ = fx_heading(bd, fn() -> String { metrics[metric_idx()].busiest_day }, 16.0, weight=600)
+          let _ = fx_copy(bd, fn() -> String { metrics[metric_idx()].busiest_note }, size=12.5, muted=true)
+        })
+      })
+    })
+    fx_status(root, fn() -> String {
+      let d = sel_day.get()
+      let h = sel_hour.get()
+      if d >= 0 && h >= 0 {
+        terrain_days[d] + " " + terrain_hour_label(h) + " highlighted"
+      } else {
+        metrics[metric_idx()].label + " view"
+      }
+    })
+  })
+}
+
+/// JSX tag for `activity_terrain_node`.
+pub fn ActivityTerrain(
+  parent : view::View,
+  title~ : view::Live[String] = view::Live::Is("Weekly activity"),
+  title_by? : () -> String,
+  subtitle~ : view::Live[String] = view::Live::Is("Sep 14 to 20, 2026  Workspace time"),
+  subtitle_by? : () -> String,
+  default_metric~ : String = "sessions",
+  loc~ : String = "",
+) -> view::View {
+  activity_terrain_node(
+    parent,
+    title=arc_parts::live_getter(title, title_by),
+    subtitle=arc_parts::live_getter(subtitle, subtitle_by),
+    default_metric=default_metric,
+    loc=loc,
+  )
+}

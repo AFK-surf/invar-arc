@@ -1,0 +1,715 @@
+// GoalTracker: a quarterly OKR card with a quarter stepper, expandable objectives showing owner avatars, confidence
+// icons/labels, true formula-derived progress bars (supporting reverse targets and zero spans), real quarter
+// aggregation, inline numeric validation, and save callbacks with failure retry.
+
+import "arc_inputs"
+import "arc_parts"
+import "arc_pickers"
+import "arc_tokens"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+#derive(Eq)
+pub struct GoalKeyResult {
+  title : String
+  target_label : String
+  start : Double
+  target : Double
+  current : Double
+  unit : String
+  value : String
+  note : String
+}
+
+#derive(Eq)
+pub struct GoalObjective {
+  id : String
+  title : String
+  owner : String
+  confidence : String
+  kr_title : String
+  kr_target : String
+  kr_start : Double
+  kr_target_num : Double
+  kr_current : Double
+  kr_unit : String
+  kr_value : String
+  kr_note : String
+}
+
+#derive(Eq)
+pub struct GoalQuarter {
+  id : String
+  label : String
+  prefix : String
+  footnote : String
+  items : Array[GoalObjective]
+}
+
+#derive(Eq)
+pub struct GoalCheckIn {
+  objective_id : String
+  value : Double
+  confidence : String
+  note : String
+}
+
+fn confidence_style(conf : String, p : arc_tokens::ArcPalette) -> (String, String, Int64) {
+  match conf {
+    "at-risk" => ("alert-circle", "At risk", p.warning)
+    "off-track" => ("x-circle", "Off track", p.danger)
+    _ => ("check", "On track", p.success)
+  }
+}
+
+fn confidence_bar_color(conf : String, p : arc_tokens::ArcPalette) -> Int64 {
+  match conf {
+    "at-risk" => p.warning
+    "off-track" => p.danger
+    _ => p.accent
+  }
+}
+
+/// Real clamped progress percentage from start -> target (supports reverse targets and zero spans).
+pub fn goal_progress_percent(start : Double, target : Double, current : Double) -> Int {
+  let span = target - start
+  if span == 0.0 {
+    return if current == target { 100 } else { 0 }
+  }
+  let raw = (current - start) / span
+  (arc_parts::clamp01(raw) * 100.0).round().to_int()
+}
+
+fn quarter_overall_percent(items : Array[GoalObjective], extra_krs : Array[(String, Array[GoalKeyResult])]) -> Int {
+  if items.length() == 0 {
+    return 0
+  }
+  let mut sum = 0
+  for g in items {
+    sum = sum + objective_percent(g, extra_krs)
+  }
+  (sum.to_double() / items.length().to_double()).round().to_int()
+}
+
+fn find_extra_krs(oid : String, extra_krs : Array[(String, Array[GoalKeyResult])]) -> Array[GoalKeyResult] {
+  for entry in extra_krs {
+    if entry.0 == oid {
+      return entry.1
+    }
+  }
+  []
+}
+
+fn objective_percent(g : GoalObjective, extra_krs : Array[(String, Array[GoalKeyResult])]) -> Int {
+  let krs = find_extra_krs(g.id, extra_krs)
+  if krs.length() == 0 {
+    return goal_progress_percent(g.kr_start, g.kr_target_num, g.kr_current)
+  }
+  let mut sum = 0
+  for kr in krs {
+    sum = sum + goal_progress_percent(kr.start, kr.target, kr.current)
+  }
+  (sum.to_double() / krs.length().to_double()).round().to_int()
+}
+
+fn default_extra_krs() -> Array[(String, Array[GoalKeyResult])] {
+  [
+    (
+      "o1",
+      [
+        GoalKeyResult::{ title: "Checkout p95 latency under 400 ms", target_label: "520 ms / 400 ms", start: 775.0, target: 400.0, current: 520.0, unit: " ms", value: "520", note: "" },
+        GoalKeyResult::{ title: "Payment success rate at 98.5%", target_label: "98.1% / 98.5%", start: 96.1, target: 98.5, current: 98.1, unit: "%", value: "98.1", note: "+31" },
+        GoalKeyResult::{ title: "One click upgrade live for all workspaces", target_label: "40% / 100%", start: 0.0, target: 100.0, current: 40.0, unit: "%", value: "40", note: "" },
+      ],
+    ),
+    (
+      "o-q3-1",
+      [
+        GoalKeyResult::{ title: "Metered billing live on every plan", target_label: "100% / 100%", start: 0.0, target: 100.0, current: 100.0, unit: "%", value: "100", note: "" },
+        GoalKeyResult::{ title: "Billing tickets under 40 a week", target_label: "52 / 40", start: 95.0, target: 40.0, current: 52.0, unit: "", value: "52", note: "At risk" },
+        GoalKeyResult::{ title: "Invoice accuracy at 99.9%", target_label: "99.8% / 99.9%", start: 99.2, target: 99.9, current: 99.8, unit: "%", value: "99.8", note: "" },
+      ],
+    ),
+  ]
+}
+
+pub fn goal_tracker_node(
+  parent : view::View,
+  title~ : String = "Company goals",
+  quarters? : Array[GoalQuarter],
+  quarter_id? : String,
+  default_quarter_id~ : String = "",
+  on_check_in~ : (GoalCheckIn) -> Unit = fn(_ci : GoalCheckIn) -> Unit { () },
+  auto_play~ : Bool = false,
+  on_quarter_change~ : (String) -> Unit = fn(_q : String) -> Unit { () },
+  on_save~ : Option[(String, Double, String, String) -> Bool] = None,
+  loc~ : String = "",
+) -> view::View {
+  let using_defaults = match quarters {
+    Some(list) => list.length() == 0
+    None => true
+  }
+  let seed_quarters : Array[GoalQuarter] = match quarters {
+    Some(list) => if list.length() > 0 { list } else {
+      [
+        GoalQuarter::{
+          id: "q4-2026",
+          label: "Q4 2026",
+          prefix: "Week 4 of 13",
+          footnote: "Check-in saved · simulated",
+          items: [],
+        },
+      ]
+    }
+    None => [
+      GoalQuarter::{
+        id: "q3-2026",
+        label: "Q3 2026",
+        prefix: "Closed Sep 30",
+        footnote: "Final scores locked Oct 2",
+        items: [
+          GoalObjective::{ id: "o-q3-1", title: "Launch usage based billing", owner: "Olivia Bennett", confidence: "on-track", kr_title: "Metered billing live on every plan", kr_target: "100% / 100%", kr_start: 0.0, kr_target_num: 100.0, kr_current: 100.0, kr_unit: "%", kr_value: "100", kr_note: "" },
+          GoalObjective::{ id: "o-q3-2", title: "Cut infrastructure cost per workspace", owner: "Olivia Bennett", confidence: "on-track", kr_title: "Cost per active workspace under $60", kr_target: "$66 / $60", kr_start: 100.0, kr_target_num: 60.0, kr_current: 66.0, kr_unit: "", kr_value: "66", kr_note: "" },
+          GoalObjective::{ id: "o-q3-3", title: "Make onboarding fully self serve", owner: "Emma Collins", confidence: "at-risk", kr_title: "Self-serve activation rate", kr_target: "55% / 100%", kr_start: 0.0, kr_target_num: 100.0, kr_current: 55.0, kr_unit: "%", kr_value: "55", kr_note: "" },
+        ],
+      },
+      GoalQuarter::{
+        id: "q4-2026",
+        label: "Q4 2026",
+        prefix: "Week 4 of 13",
+        footnote: "Check-in saved · simulated",
+        items: [
+          GoalObjective::{ id: "o1", title: "Make checkout the fastest in the category", owner: "Olivia Bennett", confidence: "on-track", kr_title: "Checkout p95 latency under 400 ms", kr_target: "520 ms / 400 ms", kr_start: 775.0, kr_target_num: 400.0, kr_current: 520.0, kr_unit: " ms", kr_value: "520", kr_note: "" },
+          GoalObjective::{ id: "o2", title: "Grow self serve revenue", owner: "Ava Mitchell", confidence: "at-risk", kr_title: "Trial-to-paid conversion at 14%", kr_target: "Target 14%", kr_start: 9.0, kr_target_num: 14.0, kr_current: 11.05, kr_unit: "%", kr_value: "11.05", kr_note: "Testing simplified annual toggle" },
+          GoalObjective::{ id: "o3", title: "Answer every customer within two hours", owner: "Hannah Walsh", confidence: "on-track", kr_title: "Median first reply under 2h", kr_target: "Target 2.0h", kr_start: 2.84, kr_target_num: 2.0, kr_current: 2.3, kr_unit: "h", kr_value: "2.3", kr_note: "Auto-routing live in US and EU" },
+        ],
+      },
+      GoalQuarter::{
+        id: "q1-2027",
+        label: "Q1 2027",
+        prefix: "Planning",
+        footnote: "Planning closes Dec 18",
+        items: [
+          GoalObjective::{ id: "o-q1-1", title: "Expand regional data residency", owner: "Daniel Kim", confidence: "on-track", kr_title: "EU & APAC clusters active", kr_target: "Target 2 regions", kr_start: 0.0, kr_target_num: 2.0, kr_current: 0.0, kr_unit: "regions", kr_value: "0", kr_note: "Drafting rollout milestones." },
+        ],
+      },
+    ]
+  }
+  let extra_krs_sig : signals::Signal[Array[(String, Array[GoalKeyResult])]] = signals::signal(
+    if using_defaults { default_extra_krs() } else { [] },
+  )
+  let want_qid = match quarter_id {
+    Some(qid) => qid
+    None => default_quarter_id
+  }
+  let mut init_q = if seed_quarters.length() > 1 { 1 } else { 0 }
+  if want_qid != "" {
+    for i in 0..<seed_quarters.length() {
+      if seed_quarters[i].id == want_qid {
+        init_q = i
+      }
+    }
+  }
+  let init_exp = if seed_quarters[init_q].items.length() > 0 { seed_quarters[init_q].items[0].id } else { "" }
+  let quarters_sig = signals::signal(seed_quarters)
+  let q_idx = signals::signal(init_q)
+  let expanded_id = signals::signal(init_exp)
+  let editing_id = signals::signal("")
+  let draft_value = signals::signal("")
+  let draft_conf = signals::signal("on-track")
+  let draft_note = signals::signal("")
+  let save_error = signals::signal("")
+  let alive : signals::Ref[Bool] = signals::ref_new(true)
+  let user_acted : signals::Ref[Bool] = signals::ref_new(false)
+  let auto_cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() -> Unit { () })
+  let stop_auto = fn() -> Unit {
+    user_acted.v = true
+    let c = auto_cancel.v
+    auto_cancel.v = fn() -> Unit { () }
+    c()
+  }
+  let cur_q = fn() -> GoalQuarter {
+    quarters_sig.get()[q_idx.get()]
+  }
+  let step_quarter = fn(delta : Int) -> Unit {
+    stop_auto()
+    let cur = signals::untracked(fn() -> Int { q_idx.get() })
+    let len = signals::untracked(fn() -> Int { quarters_sig.get().length() })
+    let next = cur + delta
+    if next < 0 || next >= len {
+      return ()
+    }
+    q_idx.set(next)
+    let qd = signals::untracked(fn() -> GoalQuarter { quarters_sig.get()[next] })
+    expanded_id.set(if qd.items.length() > 0 && find_extra_krs(qd.items[0].id, signals::untracked(fn() -> Array[(String, Array[GoalKeyResult])] { extra_krs_sig.get() })).length() > 0 { qd.items[0].id } else { "" })
+    editing_id.set("")
+    save_error.set("")
+    on_quarter_change(qd.id)
+  }
+  let open_goal = fn(g : GoalObjective) -> Unit {
+    stop_auto()
+    let cur = signals::untracked(fn() -> String { expanded_id.get() })
+    let cur_ed = signals::untracked(fn() -> String { editing_id.get() })
+    let has_krs = find_extra_krs(g.id, signals::untracked(fn() -> Array[(String, Array[GoalKeyResult])] { extra_krs_sig.get() })).length() > 0
+    save_error.set("")
+    if has_krs {
+      if cur == g.id {
+        expanded_id.set("")
+        editing_id.set("")
+      } else {
+        expanded_id.set(g.id)
+      }
+      return ()
+    }
+    if cur_ed == g.id {
+      editing_id.set("")
+      expanded_id.set("")
+    } else {
+      expanded_id.set(g.id)
+      editing_id.set(g.id)
+      draft_value.set(g.kr_value)
+      draft_conf.set(g.confidence)
+      draft_note.set(g.kr_note)
+    }
+  }
+  let open_checkin = fn(g : GoalObjective) -> Unit {
+    stop_auto()
+    save_error.set("")
+    expanded_id.set(g.id)
+    editing_id.set(g.id)
+    draft_value.set(g.kr_value)
+    draft_conf.set(g.confidence)
+    draft_note.set(g.kr_note)
+  }
+  let parsed_draft = fn() -> Option[Double] {
+    arc_inputs::parse_number(arc_parts::trim_spaces(draft_value.get()))
+  }
+  let save_checkin = fn(oid : String) -> Unit {
+    stop_auto()
+    let num_opt = signals::untracked(parsed_draft)
+    let num = match num_opt {
+      Some(v) => v
+      None => {
+        save_error.set("Enter a valid number.")
+        return ()
+      }
+    }
+    let qi = signals::untracked(fn() -> Int { q_idx.get() })
+    let nv = arc_parts::trim_spaces(signals::untracked(fn() -> String { draft_value.get() }))
+    let nc = signals::untracked(fn() -> String { draft_conf.get() })
+    let nn = signals::untracked(fn() -> String { draft_note.get() })
+    let ok = match on_save {
+      Some(cb) => cb(oid, num, nc, nn)
+      None => true
+    }
+    if !ok {
+      save_error.set("Could not save check-in. Try again.")
+      return ()
+    }
+    let all = signals::untracked(fn() -> Array[GoalQuarter] { quarters_sig.get() })
+    let next_all : Array[GoalQuarter] = []
+    for i in 0..<all.length() {
+      let q = all[i]
+      if i != qi {
+        next_all.push(q)
+      } else {
+        let ni : Array[GoalObjective] = []
+        for g in q.items {
+          if g.id == oid {
+            ni.push({ ..g, confidence: nc, kr_current: num, kr_value: nv, kr_note: nn })
+          } else {
+            ni.push(g)
+          }
+        }
+        next_all.push({ ..q, items: ni })
+      }
+    }
+    quarters_sig.set(next_all)
+    let ex_all = signals::untracked(fn() -> Array[(String, Array[GoalKeyResult])] { extra_krs_sig.get() })
+    let next_ex : Array[(String, Array[GoalKeyResult])] = []
+    for entry in ex_all {
+      if entry.0 == oid && entry.1.length() > 0 {
+        let nkr : Array[GoalKeyResult] = []
+        for ki in 0..<entry.1.length() {
+          let kr = entry.1[ki]
+          if ki == 0 {
+            nkr.push({ ..kr, current: num, value: nv, target_label: "\{nv}\{kr.unit} / \{kr.target.round().to_int()}\{kr.unit}" })
+          } else {
+            nkr.push(kr)
+          }
+        }
+        next_ex.push((entry.0, nkr))
+      } else {
+        next_ex.push(entry)
+      }
+    }
+    extra_krs_sig.set(next_ex)
+    on_check_in(GoalCheckIn::{ objective_id: oid, value: num, confidence: nc, note: nn })
+    save_error.set("")
+    editing_id.set("")
+  }
+  parent.box(loc=loc, fn(outer : view::View) -> Unit {
+    let _ = outer.on_leaving(fn() -> Unit {
+      alive.v = false
+      let c = auto_cancel.v
+      auto_cancel.v = fn() -> Unit { () }
+      c()
+    })
+    if auto_play && seed_quarters.length() > 1 {
+      let c = outer.at_moment(outer.cause_at() + 900.0, fn() -> Unit {
+        if !alive.v || user_acted.v || arc_parts::tokens_now(outer).motion.reduced {
+          return ()
+        }
+        let cur = signals::untracked(fn() -> Int { q_idx.get() })
+        let next = if cur > 0 { cur - 1 } else { 0 }
+        if next != cur {
+          q_idx.set(next)
+          let qd = signals::untracked(fn() -> GoalQuarter { quarters_sig.get()[next] })
+          let ex = signals::untracked(fn() -> Array[(String, Array[GoalKeyResult])] { extra_krs_sig.get() })
+          expanded_id.set(if qd.items.length() > 0 && find_extra_krs(qd.items[0].id, ex).length() > 0 { qd.items[0].id } else { "" })
+          editing_id.set("")
+          on_quarter_change(qd.id)
+        }
+      })
+      auto_cancel.v = c
+    }
+    let _ = ws_card(outer, radius=20.0, pad=24.0, fn(card : view::View) -> Unit {
+      let _ = card.fills_across(view::Live::Is(true)).max_width(view::Live::Is(Some(640.0))).gap(view::Live::Is(14.0))
+      // Header + quarter stepper.
+      let _ = card.box(fn(head : view::View) -> Unit {
+        let _ = head.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0))
+        let _ = head.box(fn(tl : view::View) -> Unit {
+          let _ = tl.grow(view::Live::Is(1.0)).gap(view::Live::Is(2.0))
+          let _ = ws_label(tl, fn() -> String { title }, size=16.0, weight=600)
+          let _ = ws_label(tl, fn() -> String {
+            let q = cur_q()
+            "\{q.prefix} · \{quarter_overall_percent(q.items, extra_krs_sig.get())}% overall"
+          }, size=12.5, weight=400, muted=true)
+        })
+        let _ = head.box(fn(st : view::View) -> Unit {
+          let _ = st.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0))
+          let prev_lbl = fn() -> String {
+            let i = q_idx.get()
+            let all = quarters_sig.get()
+            if i > 0 { "Previous quarter, \{all[i - 1].label}" } else { "Previous quarter" }
+          }
+          let next_lbl = fn() -> String {
+            let i = q_idx.get()
+            let all = quarters_sig.get()
+            if i + 1 < all.length() { "Next quarter, \{all[i + 1].label}" } else { "Next quarter" }
+          }
+          let _ = ws_icon_btn_live(st, "chevron-left", prev_lbl, fn() -> Unit { step_quarter(-1) }, size=36.0, icon_size=14.0)
+          let _ = ws_label(st, fn() -> String { cur_q().label }, size=13.5, weight=500)
+          let _ = ws_icon_btn_live(st, "chevron-right", next_lbl, fn() -> Unit { step_quarter(1) }, size=36.0, icon_size=14.0)
+        })
+      })
+      ws_hairline(card)
+      // Objective list.
+      let _ = card.box(fn(list : view::View) -> Unit {
+        let _ = list.fills_across(view::Live::Is(true)).gap(view::Live::Is(6.0))
+        list.each(
+          fn() -> Array[String] {
+            let out : Array[String] = []
+            for g in cur_q().items {
+              out.push(g.id)
+            }
+            out
+          },
+          fn(id : String) -> String { id },
+          fn(rh : view::View, oid_sig : signals::Signal[String]) -> Unit {
+            let oid = oid_sig.untracked()
+            let get_g = fn() -> Option[GoalObjective] {
+              for g in cur_q().items {
+                if g.id == oid { return Some(g) }
+              }
+              None
+            }
+            let pct_of_g = fn() -> Int {
+              match get_g() {
+                Some(g) => objective_percent(g, extra_krs_sig.get())
+                None => 0
+              }
+            }
+            let _ = rh.box(fn(obj : view::View) -> Unit {
+              let _ = obj.fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0)).padding(view::Live::Is((0.0, 6.0, 0.0, 6.0)))
+              let _ = headless::button(obj, fn() -> String { match get_g() { Some(g) => g.title; None => "" } }, fn(_b : view::View) -> Unit {
+                match signals::untracked(get_g) {
+                  Some(g) => open_goal(g)
+                  None => ()
+                }
+              }, fn(hdr : view::View, hb : headless::Button) -> Unit {
+                let _ = hdr
+                .row(view::Live::Is(true))
+                .fills_across(view::Live::Is(true))
+                .lines_up(view::Live::Is(Some(view::Along::Start)))
+                .gap(view::Live::Is(10.0))
+                .padding(view::Live::Is((4.0, 6.0, 4.0, 6.0)))
+                .radius(view::Live::Is(10.0))
+                .ground(view::Live::By(fn() -> Int64 {
+                  let p = arc_tokens::tokens(hdr).palette
+                  if hb.hovered() { arc_tokens::faded(p.surface_muted, 0.55) } else { 0L }
+                }))
+                .says(view::Live::By(fn() -> Option[view::Said] {
+                  match get_g() {
+                    Some(g) => Some(view::said(view::Role::Button, label=g.title, expanded=expanded_id.get() == oid))
+                    None => None
+                  }
+                }))
+                let _ = hdr.box(fn(ch : view::View) -> Unit {
+                  let _ = ch.padding(view::Live::Is((0.0, 3.0, 0.0, 0.0)))
+                  let _ = ws_icon_live(ch, fn() -> Bool { expanded_id.get() == oid }, "chevron-down", "chevron-right", 14.0, fn() -> Int64 { arc_tokens::tokens(ch).palette.text_muted })
+                })
+                let _ = hdr.box(fn(info : view::View) -> Unit {
+                  let _ = info.grow(view::Live::Is(1.0)).gap(view::Live::Is(6.0))
+                  let _ = ws_label(info, fn() -> String { match get_g() { Some(g) => g.title; None => "" } }, size=13.5, weight=600)
+                  let _ = info.box(fn(meta : view::View) -> Unit {
+                    let _ = meta.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+                    let _ = ws_avatar(meta, match signals::untracked(get_g) { Some(g) => g.owner; None => "" }, 20.0)
+                    let _ = ws_label(meta, fn() -> String { match get_g() { Some(g) => g.owner + " ·"; None => "" } }, size=12.5, weight=400, muted=true)
+                    let _ = ws_status_chip(
+                      meta,
+                      confidence_style(match signals::untracked(get_g) { Some(g) => g.confidence; None => "on-track" }, arc_parts::tokens_now(meta).palette).0,
+                      fn() -> String {
+                        let c = match get_g() { Some(g) => g.confidence; None => "on-track" }
+                        confidence_style(c, arc_parts::tokens_now(meta).palette).1
+                      },
+                      fn() -> Int64 {
+                        let c = match get_g() { Some(g) => g.confidence; None => "on-track" }
+                        confidence_style(c, arc_tokens::tokens(meta).palette).2
+                      },
+                      pill=true,
+                    )
+                  })
+                })
+                // Right percent + bar.
+                let _ = hdr.box(fn(prg : view::View) -> Unit {
+                  let _ = prg.width(view::Live::Is(Some(112.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(8.0))
+                  let _ = ws_label(prg, fn() -> String { "\{pct_of_g()}%" }, size=13.0, weight=600)
+                  let _ = prg.box(fn(track : view::View) -> Unit {
+                    let _ = track.width(view::Live::Is(Some(112.0))).height(view::Live::Is(Some(5.0))).radius(view::Live::Is(2.5)).clips(view::Live::Is(true)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(track).palette.control_track }))
+                    let _ = track.box(fn(fill : view::View) -> Unit {
+                      let _ = fill.height(view::Live::Is(Some(5.0))).width(view::Live::By(fn() -> Option[Double] {
+                        Some(arc_parts::clamp01(pct_of_g().to_double() / 100.0) * 112.0)
+                      })).radius(view::Live::Is(2.5)).ground(view::Live::By(fn() -> Int64 {
+                        let c = match get_g() { Some(g) => g.confidence; None => "on-track" }
+                        confidence_bar_color(c, arc_tokens::tokens(fill).palette)
+                      }))
+                    })
+                  })
+                })
+                arc_parts::focus_outline(hdr, fn() -> Bool { arc_parts::focus_shown_in(hdr) }, fn() -> Double { 10.0 }, inset=true)
+              })
+              // Expanded key-result rows (read-only at rest, click opens inline check-in editor).
+              obj.show(fn() -> Bool {
+                expanded_id.get() == oid && editing_id.get() != oid && find_extra_krs(oid, extra_krs_sig.get()).length() > 0
+              }, fn(kr_list : view::View) -> Unit {
+                let _ = kr_list.fills_across(view::Live::Is(true)).padding(view::Live::Is((24.0, 2.0, 0.0, 8.0))).gap(view::Live::Is(14.0))
+                let krs_now = signals::untracked(fn() -> Array[GoalKeyResult] { find_extra_krs(oid, extra_krs_sig.get()) })
+                for ki in 0..<krs_now.length() {
+                  let kr_idx = ki
+                  let kr_pct = fn() -> Int {
+                    let ks = find_extra_krs(oid, extra_krs_sig.get())
+                    if kr_idx < ks.length() {
+                      let k = ks[kr_idx]
+                      goal_progress_percent(k.start, k.target, k.current)
+                    } else {
+                      0
+                    }
+                  }
+                  let kr_item = fn() -> GoalKeyResult {
+                    let ks = find_extra_krs(oid, extra_krs_sig.get())
+                    if kr_idx < ks.length() { ks[kr_idx] } else { krs_now[kr_idx] }
+                  }
+                  let _ = headless::button(kr_list, fn() -> String { kr_item().title }, fn(_b : view::View) -> Unit {
+                    match signals::untracked(get_g) {
+                      Some(g) => open_checkin(g)
+                      None => ()
+                    }
+                  }, fn(kr_row : view::View, hb : headless::Button) -> Unit {
+                    let _ = kr_row
+                    .row(view::Live::Is(true))
+                    .fills_across(view::Live::Is(true))
+                    .lines_up(view::Live::Is(Some(view::Along::Start)))
+                    .gap(view::Live::Is(12.0))
+                    .padding(view::Live::Is((4.0, 4.0, 4.0, 4.0)))
+                    .radius(view::Live::Is(8.0))
+                    .ground(view::Live::By(fn() -> Int64 {
+                      let p = arc_tokens::tokens(kr_row).palette
+                      if hb.hovered() { arc_tokens::faded(p.surface_muted, 0.5) } else { 0L }
+                    }))
+                    let _ = kr_row.box(fn(info : view::View) -> Unit {
+                      let _ = info.grow(view::Live::Is(1.0)).gap(view::Live::Is(5.0))
+                      let _ = ws_label(info, fn() -> String { kr_item().title }, size=13.0, weight=500)
+                      let _ = info.box(fn(meta : view::View) -> Unit {
+                        let _ = meta.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+                        let is_risk = fn() -> Bool { kr_item().note == "At risk" }
+                        meta.show(is_risk, fn(sc : view::View) -> Unit {
+                          let _ = ws_status_chip(sc, "alert-circle", fn() -> String { "At risk" }, fn() -> Int64 { arc_tokens::tokens(sc).palette.warning }, pill=true)
+                        })
+                        meta.show(fn() -> Bool { !is_risk() }, fn(sc : view::View) -> Unit {
+                          let _ = ws_status_chip(sc, "check", fn() -> String { "On track" }, fn() -> Int64 { arc_tokens::tokens(sc).palette.success }, pill=true)
+                        })
+                        let _ = ws_label(meta, fn() -> String { "· " + kr_item().target_label }, size=12.0, weight=400, muted=true)
+                      })
+                    })
+                    let _ = kr_row.box(fn(prg : view::View) -> Unit {
+                      let _ = prg.width(view::Live::Is(Some(112.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(7.0))
+                      let _ = prg.box(fn(top : view::View) -> Unit {
+                        let _ = top.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+                        top.show(fn() -> Bool {
+                          let n = kr_item().note
+                          n != "" && n != "At risk"
+                        }, fn(dl : view::View) -> Unit {
+                          let _ = dl.shrink(view::Live::Is(0.0)).words(view::Live::By(fn() -> String { kr_item().note }), look=arc_parts::label_look(12.0, weight=500)).ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(dl).palette.success }))
+                        })
+                        let _ = ws_label(top, fn() -> String { "\{kr_pct()}%" }, size=12.5, weight=500)
+                      })
+                      let _ = prg.box(fn(track : view::View) -> Unit {
+                        let _ = track.width(view::Live::Is(Some(112.0))).height(view::Live::Is(Some(5.0))).radius(view::Live::Is(2.5)).clips(view::Live::Is(true)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(track).palette.control_track }))
+                        let _ = track.box(fn(fill : view::View) -> Unit {
+                          let _ = fill.height(view::Live::Is(Some(5.0))).width(view::Live::By(fn() -> Option[Double] {
+                            Some(arc_parts::clamp01(kr_pct().to_double() / 100.0) * 112.0)
+                          })).radius(view::Live::Is(2.5)).ground(view::Live::By(fn() -> Int64 {
+                            let p = arc_tokens::tokens(fill).palette
+                            if kr_item().note == "At risk" { p.warning } else { p.accent }
+                          }))
+                        })
+                      })
+                    })
+                    arc_parts::focus_outline(kr_row, fn() -> Bool { arc_parts::focus_shown_in(kr_row) }, fn() -> Double { 8.0 }, inset=true)
+                  })
+                }
+              })
+              // Inline weekly check-in editor when explicitly opened.
+              obj.show(fn() -> Bool { editing_id.get() == oid }, fn(edit : view::View) -> Unit {
+                let _ = edit.fills_across(view::Live::Is(true)).padding(view::Live::Is((28.0, 2.0, 0.0, 8.0))).gap(view::Live::Is(12.0))
+                let _ = edit.box(fn(krh : view::View) -> Unit {
+                  let _ = krh.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  let _ = krh.box(fn(l : view::View) -> Unit {
+                    let _ = l.grow(view::Live::Is(1.0))
+                    let _ = ws_label(l, fn() -> String { match get_g() { Some(g) => g.kr_title; None => "" } }, size=13.0, weight=600)
+                  })
+                  let _ = ws_label(krh, fn() -> String { match get_g() { Some(g) => g.kr_target; None => "" } }, size=12.5, weight=400, muted=true)
+                })
+                let _ = edit.box(fn(ctrl_row : view::View) -> Unit {
+                  let _ = ctrl_row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0))
+                  let _ = ctrl_row.box(fn(vw : view::View) -> Unit {
+                    let _ = vw.row(view::Live::Is(true)).width(view::Live::Is(Some(148.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+                    let _ = vw.box(fn(inp : view::View) -> Unit {
+                      let _ = inp.grow(view::Live::Is(1.0))
+                      let _ = arc_inputs::input_node(
+                        inp,
+                        fn() -> String { "Current value" },
+                        value=fn() -> String { draft_value.get() },
+                        on_value_change=fn(s : String) -> Unit {
+                          draft_value.set(s)
+                          save_error.set("")
+                        },
+                        on_submit=fn(_s : String) -> Unit { save_checkin(oid) },
+                        placeholder=fn() -> String { "Value" },
+                        hide_label=true,
+                      )
+                    })
+                    let _ = ws_label(vw, fn() -> String { match get_g() { Some(g) => g.kr_unit; None => "" } }, size=12.5, weight=500, muted=true)
+                  })
+                  let _ = arc_pickers::segmented_control_node(
+                    ctrl_row,
+                    [
+                      arc_pickers::ArcSegment::new("on-track", "On track"),
+                      arc_pickers::ArcSegment::new("at-risk", "At risk"),
+                      arc_pickers::ArcSegment::new("off-track", "Off track"),
+                    ],
+                    value=fn() -> String { draft_conf.get() },
+                    on_value_change=fn(v : String) -> Unit { draft_conf.set(v) },
+                    label=fn() -> String { "Confidence" },
+                  )
+                })
+                let _ = arc_inputs::input_node(
+                  edit,
+                  fn() -> String { "Check-in note" },
+                  value=fn() -> String { draft_note.get() },
+                  on_value_change=fn(s : String) -> Unit { draft_note.set(s) },
+                  on_submit=fn(_s : String) -> Unit { save_checkin(oid) },
+                  placeholder=fn() -> String { "What changed this week?" },
+                  hide_label=true,
+                )
+                edit.show(fn() -> Bool { save_error.get() != "" }, fn(er : view::View) -> Unit {
+                  let _ = er.box(fn(tx : view::View) -> Unit {
+                    let _ = tx.words(view::Live::By(fn() -> String { save_error.get() }), look=arc_parts::label_look(12.0, weight=500)).ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(tx).palette.danger }))
+                  })
+                })
+                let _ = edit.box(fn(foot : view::View) -> Unit {
+                  let _ = foot.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0))
+                  let _ = foot.box(fn(delta : view::View) -> Unit {
+                    let _ = delta.grow(view::Live::Is(1.0))
+                    let _ = ws_label(delta, fn() -> String {
+                      let cur_p = pct_of_g()
+                      match (get_g(), parsed_draft()) {
+                        (Some(g), Some(v)) => {
+                          let next_p = goal_progress_percent(g.kr_start, g.kr_target_num, v)
+                          "\{cur_p}% → \{next_p}%"
+                        }
+                        _ => "\{cur_p}% → —"
+                      }
+                    }, size=12.5, weight=500, secondary=true)
+                  })
+                  let _ = ws_small_btn(foot, fn() -> String { "Cancel" }, fn() -> Unit {
+                    save_error.set("")
+                    editing_id.set("")
+                  }, h=36.0)
+                  let _ = ws_small_btn(foot, fn() -> String { "Save check-in" }, fn() -> Unit { save_checkin(oid) }, primary=true, disabled=fn() -> Bool { match parsed_draft() { Some(_) => false; None => true } }, h=36.0)
+                })
+              })
+            })
+            ws_hairline(rh)
+          },
+        )
+      })
+      // Footer.
+      let _ = card.box(fn(foot : view::View) -> Unit {
+        let _ = foot.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        let _ = foot.box(fn(l : view::View) -> Unit {
+          let _ = l.row(view::Live::Is(true)).grow(view::Live::Is(1.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+          l.show(fn() -> Bool { cur_q().footnote.starts_with("Check-in saved") }, fn(ck : view::View) -> Unit {
+            let _ = ws_icon(ck, "check", 13.0, fn() -> Int64 { arc_tokens::tokens(ck).palette.success }, stroke=2.0)
+          })
+          let _ = ws_label(l, fn() -> String { cur_q().footnote }, size=12.5, weight=400, muted=true)
+        })
+        let _ = ws_small_btn(foot, fn() -> String { "Check in" }, fn() -> Unit {
+          let q = signals::untracked(cur_q)
+          if q.items.length() > 0 {
+            open_checkin(q.items[0])
+          }
+        }, h=36.0)
+      })
+    })
+  })
+}
+
+pub fn GoalTracker(
+  parent : view::View,
+  title~ : String = "Company goals",
+  quarters? : Array[GoalQuarter],
+  quarter_id? : String,
+  default_quarter_id~ : String = "",
+  on_check_in~ : (GoalCheckIn) -> Unit = fn(_ci : GoalCheckIn) -> Unit { () },
+  auto_play~ : Bool = false,
+  on_quarter_change~ : (String) -> Unit = fn(_q : String) -> Unit { () },
+  on_save~ : Option[(String, Double, String, String) -> Bool] = None,
+  loc~ : String = "",
+) -> view::View {
+  goal_tracker_node(
+    parent,
+    title=title,
+    quarters?=quarters,
+    quarter_id?=quarter_id,
+    default_quarter_id=default_quarter_id,
+    on_check_in=on_check_in,
+    auto_play=auto_play,
+    on_quarter_change=on_quarter_change,
+    on_save=on_save,
+    loc=loc,
+  )
+}

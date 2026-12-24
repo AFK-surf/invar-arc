@@ -1,0 +1,370 @@
+// AiComposer: centered prompt box on a calm AI stage with attachments menu, Web search and Extended thinking toggles,
+// model & reasoning effort menu, dictation mic toggle, slash commands (/), @ mentions, suggestion chips, and circular
+// Send / Stop control that lifts sent prompts into a live bubble exchange.
+
+import "arc_actions"
+import "arc_inputs"
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+/// One starter suggestion chip rendered below `AiComposer`.
+#derive(Eq)
+pub struct AiComposerSuggestion {
+  pub id : String
+  pub label : String
+  pub prompt : String
+  pub icon : String
+}
+
+/// One uploaded/attached context chip in `AiComposer`.
+#derive(Eq)
+pub struct AiComposerAttachment {
+  pub id : String
+  pub name : String
+  pub kind : String // "file" | "doc" | "drive" | "github"
+}
+
+fn comp_sample_suggestions() -> Array[AiComposerSuggestion] {
+  [
+    AiComposerSuggestion::{ id: "sum", label: "Summarize Q4 plan", prompt: "/summarize @q4-launch-plan.md", icon: "file-text" },
+    AiComposerSuggestion::{ id: "draft", label: "Draft release notes", prompt: "/translate Draft concise release notes for v3.2", icon: "edit" },
+    AiComposerSuggestion::{ id: "bug", label: "Explain failing test", prompt: "/fix Why does checkout.spec.ts time out in CI?", icon: "bug" },
+  ]
+}
+
+fn comp_provider(model : String) -> String {
+  let l = arc_parts::lower_ascii(model)
+  if l.contains("gpt") || l.contains("openai") { "openai" }
+  else if l.contains("gemini") || l.contains("google") { "google" }
+  else { "anthropic" }
+}
+
+pub fn ai_composer_node(
+  parent : view::View,
+  greeting~ : String = "How can I help?",
+  placeholder~ : String = "Ask anything, / commands, @ context",
+  models~ : Array[String] = [],
+  default_model~ : String = "Opus 5.5",
+  default_effort~ : String = "Medium",
+  max_length~ : Int = 4000,
+  suggestions~ : Array[AiComposerSuggestion] = [],
+  on_send~ : (String, String, String, Bool, Bool) -> Unit = fn(_text : String, _model : String, _effort : String, _web : Bool, _think : Bool) -> Unit { () },
+  on_send_attachments~ : (String, String, String, Bool, Bool, Array[AiComposerAttachment]) -> Unit = fn(_text : String, _model : String, _effort : String, _web : Bool, _think : Bool, _atts : Array[AiComposerAttachment]) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let model_list = if models.length() > 0 { models } else { ["Opus 5.5", "Sonnet 5.5", "GPT-6.1 Sol", "Gemini 4 Argon"] }
+  let sugg_list = if suggestions.length() > 0 { suggestions } else { comp_sample_suggestions() }
+  let draft = signals::signal("")
+  let model = signals::signal(default_model)
+  let effort = signals::signal(default_effort)
+  let web_search = signals::signal(false)
+  let ext_thinking = signals::signal(false)
+  let dictating = signals::signal(false)
+  let streaming = signals::signal(false)
+  let attachments : signals::Signal[Array[AiComposerAttachment]] = signals::signal([])
+  let sent_history : signals::Signal[Array[(Int, String, String)]] = signals::signal([])
+  let att_seq = ui::ref_new(1)
+  let msg_seq = ui::ref_new(1)
+  let menu_mode = signals::signal("") // "" | "slash" | "mention"
+  let root_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  let tok_ref : signals::Ref[Option[AiTaskToken]] = ui::ref_new(None)
+
+  let add_att = fn(name : String, kind : String) -> Unit {
+    let next : Array[AiComposerAttachment] = []
+    for a in signals::untracked(fn() -> Array[AiComposerAttachment] { attachments.get() }) {
+      next.push(a)
+    }
+    next.push(AiComposerAttachment::{ id: "att-\{att_seq.v}", name, kind })
+    att_seq.v = att_seq.v + 1
+    attachments.set(next)
+  }
+
+  let remove_att = fn(id : String) -> Unit {
+    let next : Array[AiComposerAttachment] = []
+    for a in signals::untracked(fn() -> Array[AiComposerAttachment] { attachments.get() }) {
+      if a.id != id { next.push(a) }
+    }
+    attachments.set(next)
+  }
+
+  let sync_menu = fn(s : String) -> Unit {
+    draft.set(s)
+    let t = arc_parts::trim_spaces(s)
+    if t.starts_with("/") && !t.contains(" ") {
+      menu_mode.set("slash")
+    } else if t.ends_with("@") {
+      menu_mode.set("mention")
+    } else {
+      menu_mode.set("")
+    }
+  }
+
+  let update_reply = fn(mid : Int, reply : String) -> Unit {
+    let next : Array[(Int, String, String)] = []
+    for h in signals::untracked(fn() -> Array[(Int, String, String)] { sent_history.get() }) {
+      next.push(if h.0 == mid { (h.0, h.1, reply) } else { h })
+    }
+    sent_history.set(next)
+  }
+
+  let stop_stream = fn() -> Unit {
+    match tok_ref.v {
+      Some(t) => t.cancel()
+      None => ()
+    }
+    if signals::untracked(fn() -> Bool { streaming.get() }) {
+      streaming.set(false)
+      let cur = signals::untracked(fn() -> Array[(Int, String, String)] { sent_history.get() })
+      if cur.length() > 0 {
+        let last = cur[cur.length() - 1]
+        update_reply(last.0, "\{last.2} (stopped)")
+      }
+    }
+  }
+
+  let send = fn() -> Unit {
+    let text = arc_parts::trim_spaces(signals::untracked(fn() -> String { draft.get() }))
+    let atts = signals::untracked(fn() -> Array[AiComposerAttachment] { attachments.get() })
+    if text == "" || text.length() > max_length { return }
+    let m = signals::untracked(fn() -> String { model.get() })
+    let e = signals::untracked(fn() -> String { effort.get() })
+    let w = signals::untracked(fn() -> Bool { web_search.get() })
+    let th = signals::untracked(fn() -> Bool { ext_thinking.get() })
+    on_send(text, m, e, w, th)
+    on_send_attachments(text, m, e, w, th, atts)
+    let mid = msg_seq.v
+    msg_seq.v = mid + 1
+    let hist : Array[(Int, String, String)] = []
+    for h in signals::untracked(fn() -> Array[(Int, String, String)] { sent_history.get() }) {
+      hist.push(h)
+    }
+    let att_note = if atts.length() > 0 { " with \{atts.length()} attachment(s)" } else { "" }
+    let final_reply = "Simulated reply (\{m}, \{e})\{att_note}: received \"\{text}\"."
+    hist.push((mid, text, "Streaming response..."))
+    sent_history.set(hist)
+    draft.set("")
+    attachments.set([])
+    menu_mode.set("")
+    let host = match root_ref.v {
+      Some(h) => h
+      None => {
+        update_reply(mid, final_reply)
+        streaming.set(false)
+        return
+      }
+    }
+    let tok = match tok_ref.v {
+      Some(t) => t
+      None => return
+    }
+    let g = tok.next()
+    if arc_parts::tokens_now(host).motion.reduced {
+      update_reply(mid, final_reply)
+      streaming.set(false)
+      return
+    }
+    streaming.set(true)
+    tok.later(host, g, 50.0, fn() -> Unit {
+      update_reply(mid, "Drafting reply (\{m}, \{e})...")
+    })
+    tok.later(host, g, 120.0, fn() -> Unit {
+      update_reply(mid, final_reply)
+      streaming.set(false)
+    })
+  }
+
+  let root = parent.box(loc=loc, fn(stage : view::View) -> Unit {
+    root_ref.v = Some(stage)
+    tok_ref.v = Some(AiTaskToken::new(stage))
+    let _ = stage
+    .fills_across(view::Live::Is(true))
+    .height(view::Live::Is(Some(800.0)))
+    .center()
+    .padding(view::Live::Is((24.0, 24.0, 24.0, 24.0)))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(stage).palette.background }))
+    let _ = stage.box(fn(col : view::View) -> Unit {
+      let _ = col.fills_across(view::Live::Is(true)).max_width(view::Live::Is(Some(700.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(20.0))
+      // Greeting when empty, otherwise compact transcript
+      col.show(fn() -> Bool { sent_history.get().length() == 0 }, fn(g : view::View) -> Unit {
+        let _ = ai_label(g, fn() -> String { greeting }, size=26.0, weight=600)
+      })
+      col.show(fn() -> Bool { sent_history.get().length() > 0 }, fn(tr : view::View) -> Unit {
+        let _ = tr.fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0))
+        tr.each(
+          fn() -> Array[(Int, String, String)] { sent_history.get() },
+          fn(pair : (Int, String, String)) -> String { "h-\{pair.0}" },
+          fn(th : view::View, psig : signals::Signal[(Int, String, String)]) -> Unit {
+            let (_id, u, _a) = psig.untracked()
+            let _ = th.fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0))
+            let _ = th.box(fn(ur : view::View) -> Unit {
+              let _ = ur.row(view::Live::Is(true)).fills_across(view::Live::Is(true))
+              ai_spacer(ur)
+              let _ = ur.box(fn(ub : view::View) -> Unit {
+                let _ = ub.padding(view::Live::Is((14.0, 9.0, 14.0, 9.0))).radius(view::Live::Is(16.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(ub).palette.surface_muted }))
+                let _ = ai_label(ub, fn() -> String { u }, size=13.5, weight=500, max_lines=3)
+              })
+            })
+            let _ = ai_body(th, fn() -> String { psig.get().2 }, size=13.5, secondary=true)
+          },
+        )
+      })
+      // Contextual slash command or mention popup above composer
+      col.show(fn() -> Bool { menu_mode.get() != "" }, fn(pop : view::View) -> Unit {
+        let _ = pop.fills_across(view::Live::Is(true)).padding(view::Live::Is((8.0, 8.0, 8.0, 8.0))).radius(view::Live::Is(14.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(pop).palette.surface })).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(pop).palette.border) })).gap(view::Live::Is(2.0))
+        let is_slash = fn() -> Bool { menu_mode.get() == "slash" }
+        pop.show(is_slash, fn(sl : view::View) -> Unit {
+          let cmds = [("/summarize ", "Summarize the current context"), ("/translate ", "Translate into another language"), ("/explain ", "Explain clearly with examples"), ("/fix ", "Find and fix the root cause")]
+          for c in cmds {
+            let _ = headless::button(sl, fn() -> String { c.0 }, fn(_b : view::View) -> Unit {
+              draft.set(c.0)
+              menu_mode.set("")
+            }, fn(b : view::View, hb : headless::Button) -> Unit {
+              let _ = b.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(34.0))).padding(view::Live::Is((10.0, 0.0, 10.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0)).radius(view::Live::Is(8.0)).ground(view::Live::By(fn() -> Int64 { if hb.hovered() { arc_tokens::tokens(b).palette.surface_muted } else { 0L } }))
+              let _ = ai_label(b, fn() -> String { c.0 }, size=12.5, weight=600, mono=true)
+              let _ = ai_label(b, fn() -> String { c.1 }, size=12.5, weight=400, muted=true)
+            })
+          }
+        })
+        pop.show(fn() -> Bool { !is_slash() }, fn(ml : view::View) -> Unit {
+          let docs = [("q4-launch-plan.md", "file"), ("billing-spec.md", "doc"), ("api-routes.ts", "file")]
+          for d in docs {
+            let _ = headless::button(ml, fn() -> String { d.0 }, fn(_b : view::View) -> Unit {
+              let cur = signals::untracked(fn() -> String { draft.get() })
+              draft.set("\{cur}\{d.0} ")
+              menu_mode.set("")
+            }, fn(b : view::View, hb : headless::Button) -> Unit {
+              let _ = b.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(34.0))).padding(view::Live::Is((10.0, 0.0, 10.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).radius(view::Live::Is(8.0)).ground(view::Live::By(fn() -> Int64 { if hb.hovered() { arc_tokens::tokens(b).palette.surface_muted } else { 0L } }))
+              let _ = ai_icon(b, "file-text", 13.5, fn() -> Int64 { arc_tokens::tokens(b).palette.text_muted })
+              let _ = ai_label(b, fn() -> String { d.0 }, size=12.5, weight=500, mono=true)
+            })
+          }
+        })
+      })
+      // Rounded composer card
+      let _ = ai_card(col, radius=22.0, fn(box : view::View) -> Unit {
+        let _ = box.padding(view::Live::Is((14.0, 12.0, 12.0, 10.0))).gap(view::Live::Is(10.0))
+        // Attachment chips row
+        box.show(fn() -> Bool { attachments.get().length() > 0 }, fn(arow : view::View) -> Unit {
+          let _ = arow.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+          arow.each(fn() -> Array[AiComposerAttachment] { attachments.get() }, fn(a : AiComposerAttachment) -> String { a.id }, fn(ah : view::View, asig : signals::Signal[AiComposerAttachment]) -> Unit {
+            let a = asig.untracked()
+            let _ = ah.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(28.0))).padding(view::Live::Is((9.0, 0.0, 5.0, 0.0))).gap(view::Live::Is(6.0)).radius(view::Live::Is(8.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(ah).palette.surface_muted }))
+            let _ = ai_icon(ah, "file-text", 12.5, fn() -> Int64 { arc_tokens::tokens(ah).palette.text_secondary })
+            let _ = ai_label(ah, fn() -> String { a.name }, size=12.0, weight=500)
+            let _ = ai_icon_btn(ah, "x", "Remove \{a.name}", fn() -> Unit { remove_att(a.id) }, size=22.0, icon_size=11.0, radius=999.0)
+          })
+        })
+        // Prompt textarea
+        let ta = arc_inputs::textarea_node(
+          box,
+          fn() -> String { "Message" },
+          value=fn() -> String { draft.get() },
+          on_value_change=sync_menu,
+          placeholder=fn() -> String { placeholder },
+          rows=2,
+          hide_label=true,
+        )
+        let _ = ta.on_key_first(fn(k : view::Key) -> Bool {
+          if !signals::untracked(fn() -> Bool { arc_parts::focus_in(ta) }) {
+            return false
+          }
+          if k.code == ui::key_escape {
+            if signals::untracked(fn() -> String { menu_mode.get() }) != "" {
+              menu_mode.set("")
+              true
+            } else if signals::untracked(fn() -> Bool { dictating.get() }) {
+              dictating.set(false)
+              true
+            } else if signals::untracked(fn() -> Bool { streaming.get() }) {
+              stop_stream()
+              true
+            } else {
+              false
+            }
+          } else if k.code == ui::key_enter && (k.mods & ui::mod_shift_key) == 0 {
+            send()
+            true
+          } else {
+            false
+          }
+        })
+        // Bottom toolbar
+        let _ = box.box(fn(tb : view::View) -> Unit {
+          let _ = tb.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+          let _ = arc_actions::dropdown_menu_node(tb, fn() -> String { "+" }, fn() -> Array[arc_actions::ArcMenuEntry] {
+            [
+              arc_actions::menu_item("Upload file", on_select=fn() -> Unit { add_att("notes.pdf", "file") }),
+              arc_actions::menu_item("Add from Google Drive", on_select=fn() -> Unit { add_att("Q4 brief", "drive") }),
+              arc_actions::menu_item("Add from GitHub", on_select=fn() -> Unit { add_att("routes.ts", "github") }),
+            ]
+          }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Ghost })
+          let _ = ai_chip_btn(tb, fn() -> String { "Web search" }, fn() -> Unit {
+            web_search.set(!signals::untracked(fn() -> Bool { web_search.get() }))
+          }, icon="globe", active=fn() -> Bool { web_search.get() }, height=32.0)
+          let _ = ai_chip_btn(tb, fn() -> String { "Extended thinking" }, fn() -> Unit {
+            ext_thinking.set(!signals::untracked(fn() -> Bool { ext_thinking.get() }))
+          }, icon="brain", active=fn() -> Bool { ext_thinking.get() }, height=32.0)
+          ai_spacer(tb)
+          let _ = arc_actions::dropdown_menu_node(tb, fn() -> String { "\{model.get()} \{effort.get()}" }, fn() -> Array[arc_actions::ArcMenuEntry] {
+            let entries : Array[arc_actions::ArcMenuEntry] = []
+            for mname in model_list {
+              entries.push(arc_actions::menu_item(mname, on_select=fn() -> Unit { model.set(mname) }))
+            }
+            entries.push(arc_actions::menu_item("Effort: Low", on_select=fn() -> Unit { effort.set("Low") }))
+            entries.push(arc_actions::menu_item("Effort: Medium", on_select=fn() -> Unit { effort.set("Medium") }))
+            entries.push(arc_actions::menu_item("Effort: High", on_select=fn() -> Unit { effort.set("High") }))
+            entries
+          }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Ghost })
+          let _ = comp_provider(default_model)
+          tb.show(fn() -> Bool { draft.get().length() > (max_length * 8) / 10 }, fn(cnt : view::View) -> Unit {
+            let _ = ai_label(cnt, fn() -> String { "\{draft.get().length()}/\{max_length}" }, size=11.0, weight=500, tabular=true, ink=fn() -> Int64 {
+              let p = arc_tokens::tokens(cnt).palette
+              if draft.get().length() > max_length { p.danger } else { p.warning }
+            })
+          })
+          let _ = ai_icon_btn(tb, "mic", "Dictate message", fn() -> Unit {
+            dictating.set(!signals::untracked(fn() -> Bool { dictating.get() }))
+          }, size=32.0, icon_size=15.0, radius=999.0, active=fn() -> Bool { dictating.get() })
+          let _ = ai_send_stop_btn(
+            tb,
+            fn() -> Bool { streaming.get() },
+            fn() -> Bool {
+              let n = arc_parts::trim_spaces(draft.get()).length()
+              n > 0 && n <= max_length
+            },
+            send,
+            stop_stream,
+          )
+        })
+      })
+      // Starter suggestions
+      col.show(fn() -> Bool { sent_history.get().length() == 0 }, fn(sr : view::View) -> Unit {
+        let _ = sr.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+        for sg in sugg_list {
+          let _ = ai_chip_btn(sr, fn() -> String { sg.label }, fn() -> Unit { sync_menu(sg.prompt) }, icon=sg.icon, height=34.0, icon_accent=true)
+        }
+      })
+    })
+  })
+  root
+}
+
+pub fn AiComposer(
+  parent : view::View,
+  greeting~ : String = "How can I help?",
+  placeholder~ : String = "Ask anything, / commands, @ context",
+  models~ : Array[String] = [],
+  default_model~ : String = "Opus 5.5",
+  default_effort~ : String = "Medium",
+  max_length~ : Int = 4000,
+  suggestions~ : Array[AiComposerSuggestion] = [],
+  on_send~ : (String, String, String, Bool, Bool) -> Unit = fn(_text : String, _model : String, _effort : String, _web : Bool, _think : Bool) -> Unit { () },
+  on_send_attachments~ : (String, String, String, Bool, Bool, Array[AiComposerAttachment]) -> Unit = fn(_text : String, _model : String, _effort : String, _web : Bool, _think : Bool, _atts : Array[AiComposerAttachment]) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  ai_composer_node(parent, greeting=greeting, placeholder=placeholder, models=models, default_model=default_model, default_effort=default_effort, max_length=max_length, suggestions=suggestions, on_send=on_send, on_send_attachments=on_send_attachments, loc=loc)
+}

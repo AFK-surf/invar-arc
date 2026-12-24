@@ -1,8 +1,8 @@
 # Working on `invar-arc` (for agents)
 
 Invar Arc rebuilds the Arc v2 component catalogue (synced to `2026-12-23T14:03:37Z`; target 222 components + 125
-blocks/screens = 347 items, currently 222 / 222 components migrated to v2) in pure Pion on Invar. Read this before
-adding or changing a component.
+blocks/screens = 347 items, currently 222 / 222 components and 125 / 125 blocks/screens migrated to v2) in pure Pion
+on Invar. Read this before adding or changing a component.
 
 ## 1. What a component is
 
@@ -47,8 +47,9 @@ adding or changing a component.
   `t.assert_ui_craft(label=...)` in each state that settles (rest, focused, each face), light and dark.
 - `pionc fmt --check`, `pionc check`, `pionc test` on the workspace; iterate on one package
   (`pionc test --package <pkg>`) and run the whole workspace before pushing.
-- `python3 scripts/gen_catalog.py --check`: mark a component `done` in `catalog/components.json` only when its
-  package exports the tag and a test renders it (the script verifies both).
+- `python3 scripts/gen_catalog.py --check`: mark an entry `done` in `catalog/components.json` or `catalog/blocks.json`
+  only when its package (and `arc_blocks` for blocks/screens) exports the tag and a test renders it (the script verifies
+  both).
 - Offscreen evidence: extend `packages/arc_shots` with the new components, run
   `ARC_SHOTS_OUT=shots $PIONC run packages/arc_shots`, and look at `shots/w0-light.png` and `shots/w0-dark.png`
   yourself before asking for review: sharp text, labels on one baseline, readable contrast, nothing clipped or

@@ -15,12 +15,12 @@ categories with a search over every component, a theme console (light / dark, 8 
 density, reduced motion) that drives the whole page, live components of each category and an interactive index of all 222
 (click any entry to open its live preview stage). Run it with `$PIONC run packages/arc_showcase_app`.
 
-**Status: 222 / 222 Arc v2 components implemented (50 v1 components removed; all 3 new v2 components added).** By category:
+**Status: 222 / 222 Arc v2 components (50 v1 components removed; all 3 new v2 components added) and 125 / 125 Arc v2 blocks and screens (110 blocks + 15 screens; 31 removed v1 entries pruned).** By category:
 Actions 19, Inputs 45 (inputs, pickers and the rich text editor), Disclosure 17, Feedback 12, Data 45 (data display and
 charts), Text 5, and Special 79 (`SlotText`, 23 AI components, 16 AI, growth and diagram components, 8 effects, 26
 navigation and motion surfaces, 2 components in real 3D perspective, 1 GPU shader component and 2 microphone components).
-Every component is tracked in [`catalog/components.json`](catalog/components.json) (summary in
-[`catalog.json`](catalog.json) and [`llms.txt`](llms.txt)). The workspace is twenty micro-packages with `ui::Tester`
+Every component is tracked in [`catalog/components.json`](catalog/components.json) and every block/screen in [`catalog/blocks.json`](catalog/blocks.json) (summary in
+[`catalog.json`](catalog.json) and [`llms.txt`](llms.txt)). The workspace is thirty micro-packages with `ui::Tester`
 unit tests (keyboard, pointer, state, disabled paths and Invar's craft audit, light and dark), plus two packages outside
 it that link the native host: the showcase app `arc_showcase_app` and the offscreen evidence package `arc_shots`.
 
@@ -80,7 +80,17 @@ Each wave's overview, drawn by `arc_shots`:
 | [`arc_showcase_fx`](packages/arc_showcase_fx) | Components in real 3D perspective (`ui::perspective_3d`, `ui::perspective_strips`): `HoloCard`, `CoverFlow` (+ `cover_item`), `PageCurl`, `CardMirrorForm` |
 | [`arc_shaders`](packages/arc_shaders) | Components on custom GPU fragment shaders (`ui::CustomShader`, `ui::ShaderTarget`): `InkFluid`, `GradientMesh`, `BlackHole`, `SpoilerDust` (+ `Spoiler`, `SpoilerText`), `SandText`, `ShatterButton` (+ `Shatter`) |
 | [`arc_audio`](packages/arc_audio) | The microphone components on `ui::MicStream`: `VoiceOrb` (+ `VoiceTranscript`, `VoiceControls`, `VoiceMode`), `VoiceRecorder` (+ `voice_message`, `voice_peaks`) |
-| [`arc`](packages/arc) | The facade: every tag behind one import |
+| [`arc`](packages/arc) | The facade: every component tag behind one import |
+| [`arc_blocks`](packages/arc_blocks) | The blocks and screens facade: all 125 Arc v2 blocks and screens (110 blocks + 15 screens) behind one import |
+| [`arc_blocks_auth`](packages/arc_blocks_auth) | 13 auth and account blocks |
+| [`arc_blocks_forms`](packages/arc_blocks_forms) | 17 forms, onboarding (`OnboardingTour`), settings, and command blocks |
+| [`arc_blocks_workspace`](packages/arc_blocks_workspace) | 16 workspace and collaboration blocks |
+| [`arc_blocks_marketing`](packages/arc_blocks_marketing) | 8 marketing and landing blocks |
+| [`arc_blocks_commerce`](packages/arc_blocks_commerce) | 9 commerce and billing blocks |
+| [`arc_blocks_ai`](packages/arc_blocks_ai) | 19 AI and agent blocks |
+| [`arc_blocks_data`](packages/arc_blocks_data) | 18 data and analytics blocks |
+| [`arc_blocks_fx`](packages/arc_blocks_fx) | 10 interactive FX blocks |
+| [`arc_screens`](packages/arc_screens) | 15 full application screens (including `DocsSite`) |
 | [`arc_showcase`](packages/arc_showcase) | The showcase page (`showcase_page`, `<ShowcasePage>`): navigation and search over the generated catalogue index, the theme console, click-to-preview stage, and 222 / 222 live interactive component previews |
 | [`arc_showcase_app`](packages/arc_showcase_app) | The showcase in a window (outside the workspace: it links the native host) |
 | [`arc_shots`](packages/arc_shots) | Offscreen evidence pictures drawn by Invar's native renderer (outside the workspace: it links the native host) |

@@ -1,0 +1,608 @@
+// Domain verify: custom domain setup card with normalized input, DNS record table header
+// (Type / Name / Value / Status), injectable resolver check callback, failure/fix states,
+// propagation progress, TLS certificate status, and verified callback only after full pass.
+
+import "arc_actions"
+import "arc_data"
+import "arc_feedback"
+import "arc_inputs"
+import "arc_parts"
+import "arc_tokens"
+import "signals"
+import "ui"
+import "view"
+
+/// One DNS record row returned or displayed by `<DomainVerify>`.
+#derive(Eq)
+pub struct ArcDnsRecord {
+  pub id : String
+  pub rtype : String
+  pub name : String
+  pub value : String
+  pub purpose : String
+  pub status : String // "pending" | "valid" | "invalid"
+  pub found : String
+  pub fix : String
+}
+
+/// Result returned by an injected DNS check callback.
+#derive(Eq)
+pub struct ArcDnsCheckResult {
+  pub records : Array[ArcDnsRecord]
+  pub regions_ok : Int
+  pub regions_total : Int
+  pub tls_status : String
+  pub tls_detail : String
+  pub all_valid : Bool
+}
+
+fn default_dns_records(domain : String, phase : String) -> Array[ArcDnsRecord] {
+  let host = if find_substr(domain, ".") > 0 { split_byte(domain, 46)[0] } else { "@" }
+  let cname_st = if phase == "verified" { "valid" } else if phase == "invalid" { "invalid" } else { "pending" }
+  let other_st = if phase == "verified" || phase == "invalid" { "valid" } else { "pending" }
+  [
+    ArcDnsRecord::{
+      id: "cname",
+      rtype: "CNAME",
+      name: host,
+      value: "edge.example.net",
+      purpose: "Routes traffic",
+      status: cname_st,
+      found: "Proxied orange-cloud record",
+      fix: "Set proxy status to DNS only so TLS issuance can reach the origin.",
+    },
+    ArcDnsRecord::{
+      id: "txt",
+      rtype: "TXT",
+      name: "_verify." + host,
+      value: "arc-verify=8f3k2m9p4x",
+      purpose: "Proves ownership",
+      status: other_st,
+      found: "",
+      fix: "",
+    },
+    ArcDnsRecord::{
+      id: "caa",
+      rtype: "CAA",
+      name: "@",
+      value: "0 issue \"letsencrypt.org\"",
+      purpose: "Allows TLS issuer",
+      status: other_st,
+      found: "",
+      fix: "",
+    },
+  ]
+}
+
+fn all_records_valid(recs : Array[ArcDnsRecord]) -> Bool {
+  if recs.length() == 0 {
+    return false
+  }
+  for r in recs {
+    if r.status != "valid" {
+      return false
+    }
+  }
+  true
+}
+
+fn has_missing_record(recs : Array[ArcDnsRecord]) -> Bool {
+  for r in recs {
+    if r.status == "missing" {
+      return true
+    }
+  }
+  false
+}
+
+/// Build a `<DomainVerify>` card inside `parent`.
+pub fn domain_verify_node(
+  parent : view::View,
+  default_domain~ : String = "app.example.com",
+  title~ : String = "Custom domain",
+  description~ : String = "Connect a domain to your workspace.",
+  provider~ : String = "Cloudflare",
+  initial_phase~ : String = "enter",
+  get_records? : (String) -> Array[ArcDnsRecord],
+  verify? : (String, Array[ArcDnsRecord]) -> ArcDnsCheckResult,
+  issue_certificate? : (String) -> (String, String),
+  poll_interval~ : Int = 800,
+  auto_play~ : Bool = false,
+  on_phase_change~ : (String) -> Unit = fn(_p : String) -> Unit { () },
+  on_check? : (String) -> ArcDnsCheckResult,
+  on_verified~ : (String) -> Unit = fn(_d : String) -> Unit { () },
+  on_remove~ : (String) -> Unit = fn(_d : String) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let poll_ms = if poll_interval < 50 { 50.0 } else { poll_interval.to_double() }
+  let poll_gen = ui::ref_new(0)
+  let auto_gen = ui::ref_new(0)
+  let interacted = ui::ref_new(false)
+  let stop_auto = fn() -> Unit {
+    interacted.v = true
+    auto_gen.v = auto_gen.v + 1
+  }
+  let cancel_poll = fn() -> Unit {
+    poll_gen.v = poll_gen.v + 1
+  }
+  let has_checker = (verify is Some(_)) || (on_check is Some(_))
+  let seed_records = fn(d : String, ph : String) -> Array[ArcDnsRecord] {
+    match get_records {
+      Some(gr) => {
+        let got = gr(d)
+        if got.length() > 0 { got } else { default_dns_records(d, ph) }
+      }
+      None => default_dns_records(d, ph)
+    }
+  }
+  let input_val = signals::signal(default_domain)
+  let domain = signals::signal(normalize_domain(default_domain))
+  let phase = signals::signal(initial_phase) // "enter" | "records" | "invalid" | "verified"
+  let set_phase = fn(next : String) -> Unit {
+    if phase.untracked() != next {
+      phase.set(next)
+      on_phase_change(next)
+    }
+  }
+  let records = signals::signal(seed_records(normalize_domain(default_domain), initial_phase))
+  let error = signals::signal("")
+  let regions = signals::signal(if initial_phase == "verified" { 12 } else if initial_phase == "invalid" { 9 } else { 0 })
+  let regions_total = signals::signal(12)
+  let tls_status = signals::signal(if initial_phase == "verified" { "Issued" } else if initial_phase == "invalid" { "Blocked" } else { "Pending" })
+  let tls_detail = signals::signal(
+    if initial_phase == "verified" {
+      "SSL issued by Let's Encrypt, renews in 89 days"
+    } else if initial_phase == "invalid" {
+      "TLS issuance blocked until DNS records pass verification"
+    } else {
+      "Add the records below at your DNS host"
+    },
+  )
+
+  let add_domain = fn() -> Unit {
+    let norm = normalize_domain(input_val.untracked())
+    if !is_valid_domain(norm) {
+      error.set("Enter a valid domain such as app.example.com.")
+      return
+    }
+    error.set("")
+    domain.set(norm)
+    input_val.set(norm)
+    set_phase("records")
+    records.set(seed_records(norm, "records"))
+    regions.set(0)
+    regions_total.set(12)
+    tls_status.set("Pending")
+    tls_detail.set("Add the records below at your DNS host")
+  }
+
+  let schedule_poll_ref : signals::Ref[(view::View) -> Unit] = ui::ref_new(fn(_r : view::View) -> Unit { () })
+  let apply_check_result = fn(root : view::View, d : String, res : ArcDnsCheckResult) -> Unit {
+    records.set(res.records)
+    regions.set(res.regions_ok)
+    regions_total.set(if res.regions_total > 0 { res.regions_total } else { 12 })
+    let mut final_tls = res.tls_status
+    let mut final_detail = res.tls_detail
+    let dns_ok = res.all_valid && all_records_valid(res.records)
+    if dns_ok {
+      match issue_certificate {
+        Some(iss) => {
+          let (issuer, renews) = iss(d)
+          final_tls = "Issued"
+          final_detail = "SSL issued by \{issuer}, renews \{renews}"
+        }
+        None => ()
+      }
+    }
+    tls_status.set(final_tls)
+    tls_detail.set(final_detail)
+    let tls_ok = final_tls == "Issued" || final_tls == "Active"
+    if dns_ok && tls_ok {
+      cancel_poll()
+      set_phase("verified")
+      on_verified(d)
+    } else {
+      set_phase("invalid")
+      if has_checker && has_missing_record(res.records) {
+        (schedule_poll_ref.v)(root)
+      } else {
+        cancel_poll()
+      }
+    }
+  }
+
+  let run_verify = fn(root : view::View) -> Unit {
+    let d = domain.untracked()
+    match verify {
+      Some(vf) => {
+        apply_check_result(root, d, vf(d, records.untracked()))
+        return
+      }
+      None => ()
+    }
+    match on_check {
+      Some(checker) => apply_check_result(root, d, checker(d))
+      None => {
+        let cur = phase.untracked()
+        if cur == "records" {
+          let next_recs = default_dns_records(d, "invalid")
+          records.set(next_recs)
+          set_phase("invalid")
+          regions.set(9)
+          regions_total.set(12)
+          tls_status.set("Blocked")
+          tls_detail.set("1 record needs attention before issuing SSL")
+        } else {
+          let next_recs = default_dns_records(d, "verified")
+          records.set(next_recs)
+          set_phase("verified")
+          regions.set(12)
+          regions_total.set(12)
+          match issue_certificate {
+            Some(iss) => {
+              let (issuer, renews) = iss(d)
+              tls_status.set("Issued")
+              tls_detail.set("SSL issued by \{issuer}, renews \{renews}")
+            }
+            None => {
+              tls_status.set("Issued")
+              tls_detail.set("SSL issued by Let's Encrypt, renews in 89 days")
+            }
+          }
+          cancel_poll()
+          if all_records_valid(next_recs) {
+            on_verified(d)
+          }
+        }
+      }
+    }
+  }
+
+  schedule_poll_ref.v = fn(root : view::View) -> Unit {
+    cancel_poll()
+    let gen = poll_gen.v
+    let _ = root.at_moment(root.cause_at() + poll_ms, fn() -> Unit {
+      if poll_gen.v != gen {
+        return
+      }
+      let ph = phase.untracked()
+      if ph == "enter" || ph == "verified" {
+        return
+      }
+      if has_missing_record(records.untracked()) {
+        run_verify(root)
+      }
+    })
+  }
+
+  parent.box(loc=loc, fn(host : view::View) -> Unit {
+    let _ = host.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+    let _ = centered_card(host, 720.0, fn(root : view::View) -> Unit {
+      let _ = root.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+      let _ = root.on_key_first(fn(_k : view::Key) -> Bool {
+        stop_auto()
+        false
+      })
+      if has_checker && phase.untracked() != "enter" && phase.untracked() != "verified" && has_missing_record(records.untracked()) {
+        (schedule_poll_ref.v)(root)
+      }
+      if auto_play && !arc_parts::tokens_now(root).motion.reduced {
+        let gen = auto_gen.v
+        let auto_tick : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+        auto_tick.v = fn() -> Unit {
+          let _ = root.at_moment(root.cause_at() + 900.0, fn() -> Unit {
+            if interacted.v || auto_gen.v != gen || arc_parts::tokens_now(root).motion.reduced {
+              return ()
+            }
+            let ph = phase.untracked()
+            if ph == "enter" {
+              add_domain()
+              (auto_tick.v)()
+            } else if ph == "records" || ph == "invalid" {
+              run_verify(root)
+              if phase.untracked() != "verified" {
+                (auto_tick.v)()
+              }
+            }
+          })
+        }
+        (auto_tick.v)()
+      }
+      let _ = block_card(root, pad=0.0, fn(card : view::View) -> Unit {
+        let _ = card.box(fn(top : view::View) -> Unit {
+          let _ = top.fills_across(view::Live::Is(true)).pad_all(20.0).gap(view::Live::Is(14.0))
+          let _ = block_header(
+            top,
+            fn() -> String { title },
+            description=fn() -> String { description },
+            trailing=fn(end : view::View) -> Unit {
+              let _ = end.show(fn() -> Bool { provider != "" && phase.get() != "enter" }, fn(ch : view::View) -> Unit {
+                let _ = meta_chip(ch, fn() -> String { "DNS at " + provider }, icon="globe")
+              })
+            },
+            title_size=17.0,
+          )
+          // Domain add form when entering
+          let _ = top.show(fn() -> Bool { phase.get() == "enter" }, fn(frm_wrap : view::View) -> Unit {
+            let _ = frm_wrap.fills_across(view::Live::Is(true)).gap(view::Live::Is(6.0))
+            let _ = frm_wrap.box(fn(frm : view::View) -> Unit {
+              let domain_field = ui::Field::new()
+              domain_field.set(input_val.untracked())
+              frm.reacts(fn() -> String { input_val.get() }, fn(v : String) -> Unit {
+                if domain_field.text() != v {
+                  domain_field.set(v)
+                }
+              }, at_start=false)
+              let _ = frm
+              .row(view::Live::Is(true))
+              .fills_across(view::Live::Is(true))
+              .min_height(view::Live::Is(Some(44.0)))
+              .padding(view::Live::Is((14.0, 2.0, 14.0, 2.0)))
+              .gap(view::Live::Is(10.0))
+              .radius(view::Live::Is(12.0))
+              .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(frm).palette.surface }))
+              .edge(view::Live::By(fn() -> (Double, Int64) {
+                let p = arc_tokens::tokens(frm).palette
+                (1.0, if error.get() != "" { p.danger } else { p.border })
+              }))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              let _ = block_icon(frm, "globe", 16.0, fn() -> Int64 { arc_tokens::tokens(frm).palette.text_muted })
+              let _ = frm.box(fn(iw : view::View) -> Unit {
+                let _ = iw.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                let ed = ui::field(
+                  iw,
+                  domain_field,
+                  placeholder_by=fn() -> String { "app.example.com" },
+                  font_size=14.0,
+                  line=20.0,
+                  min_lines=1,
+                  max_lines=1,
+                  enter_sends=false,
+                  label="Domain",
+                  edited=fn(s : String) -> Unit { stop_auto(); input_val.set(s) },
+                  submitted=fn(_s : String) -> Unit { stop_auto(); add_domain() },
+                  colors_by=fn() -> (Int64, Int64, Int64) {
+                    let p = arc_tokens::tokens(iw).palette
+                    (p.foreground, p.text_muted, p.foreground)
+                  },
+                )
+                let _ = ed.fills_across(view::Live::Is(true))
+              })
+            })
+            let _ = frm_wrap.show(fn() -> Bool { error.get() != "" }, fn(eb : view::View) -> Unit {
+              let _ = line_text(eb, fn() -> String { error.get() }, size=12.0, ink=fn() -> Int64 { arc_tokens::tokens(eb).palette.danger })
+            })
+          })
+          // Active domain summary row + TLS status
+          let _ = top.show(fn() -> Bool { phase.get() != "enter" }, fn(drow : view::View) -> Unit {
+            let _ = drow
+            .row(view::Live::Is(true))
+            .fills_across(view::Live::Is(true))
+            .padding(view::Live::Is((14.0, 10.0, 10.0, 10.0)))
+            .radius(view::Live::Is(12.0))
+            .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(drow).palette.surface_muted }))
+            .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(drow).palette.border_subtle) }))
+            .lines_up(view::Live::Is(Some(view::Along::Start)))
+            .gap(view::Live::Is(10.0))
+            let _ = drow.box(fn(ic : view::View) -> Unit {
+              let _ = ic.size(18.0, 20.0).center().shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+              let _ = ic.pick(fn() -> String { if phase.get() == "verified" { "check-circle" } else { "link" } }, fn(slot : view::View, ico : String) -> Unit {
+                let _ = block_icon(slot, ico, 16.0, fn() -> Int64 {
+                  let p = arc_tokens::tokens(slot).palette
+                  if phase.get() == "verified" { p.success } else { p.text_secondary }
+                })
+              })
+            })
+            let _ = drow.box(fn(dm : view::View) -> Unit {
+              let _ = dm.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+              let _ = line_text(dm, fn() -> String { domain.get() }, size=14.0, weight=600, mono=true, cut=true)
+              let _ = line_text(dm, fn() -> String { tls_detail.get() }, size=12.0, cut=true, ink=fn() -> Int64 {
+                let p = arc_tokens::tokens(dm).palette
+                if phase.get() == "verified" { p.success } else if phase.get() == "invalid" { p.warning } else { p.text_secondary }
+              })
+            })
+            let _ = arc_data::badge_node(
+              drow,
+              fn() -> String { "TLS: " + tls_status.get() },
+              tone=fn() -> arc_data::ArcTone {
+                if tls_status.get() == "Issued" || tls_status.get() == "Active" {
+                  arc_data::ArcTone::Success
+                } else if tls_status.get() == "Blocked" || tls_status.get() == "Error" {
+                  arc_data::ArcTone::Danger
+                } else {
+                  arc_data::ArcTone::Neutral
+                }
+              },
+              size=arc_data::ArcBadgeSize::Sm,
+            )
+            let _ = arc_actions::button_node(drow, fn() -> String { "Remove" }, fn() -> Unit {
+              stop_auto()
+              cancel_poll()
+              on_remove(domain.untracked())
+              set_phase("enter")
+              regions.set(0)
+            }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Ghost }, size=arc_actions::ArcButtonSize::Sm)
+          })
+        })
+        // Empty DNS records table matching v2 Blue rest state
+        let _ = card.show(fn() -> Bool { phase.get() == "enter" }, fn(empty_sec : view::View) -> Unit {
+          let _ = empty_sec.box(fn(hdr_row : view::View) -> Unit {
+            let _ = hdr_row
+            .row(view::Live::Is(true))
+            .fills_across(view::Live::Is(true))
+            .padding(view::Live::Is((20.0, 9.0, 20.0, 9.0)))
+            .gap(view::Live::Is(12.0))
+            let _ = hdr_row.box(fn(c1 : view::View) -> Unit { let _ = c1.width(view::Live::Is(Some(64.0))).shrink(view::Live::Is(0.0)); let _ = line_text(c1, fn() -> String { "Type" }, size=12.0, weight=500, ink=fn() -> Int64 { arc_tokens::tokens(c1).palette.text_muted }) })
+            let _ = hdr_row.box(fn(c2 : view::View) -> Unit { let _ = c2.width(view::Live::Is(Some(96.0))).shrink(view::Live::Is(0.0)); let _ = line_text(c2, fn() -> String { "Name" }, size=12.0, weight=500, ink=fn() -> Int64 { arc_tokens::tokens(c2).palette.text_muted }) })
+            let _ = hdr_row.box(fn(c3 : view::View) -> Unit { let _ = c3.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))); let _ = line_text(c3, fn() -> String { "Value" }, size=12.0, weight=500, ink=fn() -> Int64 { arc_tokens::tokens(c3).palette.text_muted }) })
+            let _ = hdr_row.box(fn(c4 : view::View) -> Unit { let _ = c4.width(view::Live::Is(Some(72.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::End))); let _ = line_text(c4, fn() -> String { "Status" }, size=12.0, weight=500, ink=fn() -> Int64 { arc_tokens::tokens(c4).palette.text_muted }) })
+          })
+          block_hairline(empty_sec)
+          let _ = empty_sec.box(fn(ph : view::View) -> Unit {
+            let _ = ph.fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(148.0))).center().pad_all(20.0)
+            let _ = line_text(ph, fn() -> String { "DNS records appear here after you add a domain" }, size=13.0, ink=fn() -> Int64 { arc_tokens::tokens(ph).palette.text_muted })
+          })
+          block_hairline(empty_sec)
+          let _ = empty_sec.box(fn(ftr : view::View) -> Unit {
+            let _ = ftr.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).padding(view::Live::Is((20.0, 14.0, 20.0, 14.0))).gap(view::Live::Is(12.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            let _ = line_text(ftr, fn() -> String { "Add a domain" }, size=13.0, weight=500)
+            spacer(ftr)
+            let _ = arc_actions::button_node(
+              ftr,
+              fn() -> String { "Add domain" },
+              fn() -> Unit { stop_auto(); add_domain() },
+              variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Primary },
+            )
+          })
+        })
+        let _ = card.show(fn() -> Bool { phase.get() != "enter" }, fn(sec : view::View) -> Unit {
+          block_hairline(sec)
+          // Column header row: Type / Name / Value / Status
+          let _ = sec.box(fn(hdr_row : view::View) -> Unit {
+            let _ = hdr_row
+            .row(view::Live::Is(true))
+            .fills_across(view::Live::Is(true))
+            .padding(view::Live::Is((20.0, 9.0, 16.0, 9.0)))
+            .gap(view::Live::Is(12.0))
+            .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(hdr_row).palette.surface_muted }))
+            let _ = hdr_row.box(fn(c1 : view::View) -> Unit { let _ = c1.width(view::Live::Is(Some(64.0))).shrink(view::Live::Is(0.0)); let _ = line_text(c1, fn() -> String { "Type" }, size=11.5, weight=600, ink=fn() -> Int64 { arc_tokens::tokens(c1).palette.text_muted }) })
+            let _ = hdr_row.box(fn(c2 : view::View) -> Unit { let _ = c2.width(view::Live::Is(Some(96.0))).shrink(view::Live::Is(0.0)); let _ = line_text(c2, fn() -> String { "Name" }, size=11.5, weight=600, ink=fn() -> Int64 { arc_tokens::tokens(c2).palette.text_muted }) })
+            let _ = hdr_row.box(fn(c3 : view::View) -> Unit { let _ = c3.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))); let _ = line_text(c3, fn() -> String { "Value" }, size=11.5, weight=600, ink=fn() -> Int64 { arc_tokens::tokens(c3).palette.text_muted }) })
+            let _ = hdr_row.box(fn(c4 : view::View) -> Unit { let _ = c4.width(view::Live::Is(Some(140.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Start))); let _ = line_text(c4, fn() -> String { "Status" }, size=11.5, weight=600, ink=fn() -> Int64 { arc_tokens::tokens(c4).palette.text_muted }) })
+          })
+          block_hairline(sec)
+          let _ = sec.pick(fn() -> String {
+            let sb = StringBuilder::new()
+            sb.write_string(domain.get())
+            sb.write_string("|")
+            sb.write_string(phase.get())
+            sb.write_string("|")
+            for r in records.get() {
+              sb.write_string(r.id)
+              sb.write_string(":")
+              sb.write_string(r.status)
+              sb.write_string(",")
+            }
+            sb.to_string()
+          }, fn(tbl : view::View, _k : String) -> Unit {
+            let recs = signals::untracked(fn() -> Array[ArcDnsRecord] { records.get() })
+            let _ = tbl.fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(248.0))).says(view::Live::Is(Some(view::said(view::Role::List, label="DNS records"))))
+            for i in 0..<recs.length() {
+              if i > 0 {
+                block_hairline(tbl)
+              }
+              let r = recs[i]
+              let _ = tbl.box(fn(item : view::View) -> Unit {
+                let _ = item.fills_across(view::Live::Is(true)).padding(view::Live::Is((20.0, 12.0, 16.0, 12.0))).gap(view::Live::Is(8.0))
+                let _ = item.box(fn(row : view::View) -> Unit {
+                  let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  let _ = row.box(fn(tc : view::View) -> Unit {
+                    let _ = tc.width(view::Live::Is(Some(64.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Start)))
+                    let _ = arc_data::badge_node(tc, fn() -> String { r.rtype }, size=arc_data::ArcBadgeSize::Sm)
+                  })
+                  let _ = row.box(fn(nm : view::View) -> Unit {
+                    let _ = nm.width(view::Live::Is(Some(96.0))).shrink(view::Live::Is(0.0))
+                    let _ = line_text(nm, fn() -> String { r.name }, size=12.5, weight=500, mono=true, cut=true)
+                  })
+                  let _ = row.box(fn(vc : view::View) -> Unit {
+                    let _ = vc.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(1.0))
+                    let _ = line_text(vc, fn() -> String { r.value }, size=12.0, mono=true, cut=true, ink=fn() -> Int64 { arc_tokens::tokens(vc).palette.text_secondary })
+                    if r.purpose != "" {
+                      let _ = line_text(vc, fn() -> String { r.purpose }, size=10.5, ink=fn() -> Int64 { arc_tokens::tokens(vc).palette.text_muted })
+                    }
+                  })
+                  let _ = row.box(fn(sc : view::View) -> Unit {
+                    let _ = sc.row(view::Live::Is(true)).width(view::Live::Is(Some(140.0))).shrink(view::Live::Is(0.0)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).justify(view::Lies::End)
+                    let _ = arc_data::badge_node(
+                      sc,
+                      fn() -> String { if r.status == "valid" { "Valid" } else if r.status == "invalid" { "Misconfigured" } else { "Not checked" } },
+                      tone=fn() -> arc_data::ArcTone { if r.status == "valid" { arc_data::ArcTone::Success } else if r.status == "invalid" { arc_data::ArcTone::Danger } else { arc_data::ArcTone::Neutral } },
+                      size=arc_data::ArcBadgeSize::Sm,
+                    )
+                    let _ = arc_actions::copy_button_node(sc, fn() -> String { r.value }, label=fn() -> String { "Copy " + r.rtype }, icon_only=true, variant=arc_actions::ArcCopyVariant::Plain)
+                  })
+                })
+                if r.status == "invalid" {
+                  block_tray(item, radius=10.0, pad=10.0, gap=3.0, fn(hint : view::View) -> Unit {
+                    let _ = line_text(hint, fn() -> String { "Found: " + r.found }, size=12.0, weight=500, ink=fn() -> Int64 { arc_tokens::tokens(hint).palette.danger })
+                    let _ = wrap_text(hint, fn() -> String { "Fix: " + r.fix }, size=12.0)
+                  })
+                }
+              })
+            }
+          })
+          block_hairline(sec)
+          let _ = sec.box(fn(ftr : view::View) -> Unit {
+            let _ = ftr.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).padding(view::Live::Is((20.0, 12.0, 20.0, 12.0))).gap(view::Live::Is(12.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            let _ = ftr.box(fn(prog : view::View) -> Unit {
+              let _ = prog.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(4.0))
+              let _ = line_text(prog, fn() -> String {
+                "\{regions.get()} / \{regions_total.get()} regions verified"
+              }, size=12.0, weight=500, ink=fn() -> Int64 { arc_tokens::tokens(prog).palette.text_secondary })
+              let _ = arc_feedback::progress_node(prog, fn() -> Double { (regions.get().to_double() / arc_parts::dmax(regions_total.get().to_double(), 1.0)) * 100.0 }, label=fn() -> String { "DNS propagation" })
+            })
+            let _ = arc_actions::button_node(
+              ftr,
+              fn() -> String {
+                match phase.get() {
+                  "verified" => "Re-check"
+                  "invalid" => "Verify fix"
+                  _ => "Check DNS"
+                }
+              },
+              fn() -> Unit {
+                stop_auto()
+                cancel_poll()
+                run_verify(root)
+              },
+              variant=fn() -> arc_actions::ArcButtonVariant {
+                if phase.get() == "verified" { arc_actions::ArcButtonVariant::Secondary } else { arc_actions::ArcButtonVariant::Primary }
+              },
+              size=arc_actions::ArcButtonSize::Sm,
+            )
+          })
+        })
+      })
+      live_status(root, fn() -> String { "Domain phase: " + phase.get() + ", TLS: " + tls_status.get() })
+    })
+  })
+}
+
+/// `<DomainVerify default_domain="app.example.com" />`
+pub fn DomainVerify(
+  parent : view::View,
+  default_domain~ : String = "app.example.com",
+  title~ : String = "Custom domain",
+  description~ : String = "Connect a domain to your workspace.",
+  provider~ : String = "Cloudflare",
+  initial_phase~ : String = "enter",
+  get_records? : (String) -> Array[ArcDnsRecord],
+  verify? : (String, Array[ArcDnsRecord]) -> ArcDnsCheckResult,
+  issue_certificate? : (String) -> (String, String),
+  poll_interval~ : Int = 800,
+  auto_play~ : Bool = false,
+  on_phase_change~ : (String) -> Unit = fn(_p : String) -> Unit { () },
+  on_check? : (String) -> ArcDnsCheckResult,
+  on_verified~ : (String) -> Unit = fn(_d : String) -> Unit { () },
+  on_remove~ : (String) -> Unit = fn(_d : String) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  domain_verify_node(
+    parent,
+    default_domain=default_domain,
+    title=title,
+    description=description,
+    provider=provider,
+    initial_phase=initial_phase,
+    get_records?=get_records,
+    verify?=verify,
+    issue_certificate?=issue_certificate,
+    poll_interval=poll_interval,
+    auto_play=auto_play,
+    on_phase_change=on_phase_change,
+    on_check?=on_check,
+    on_verified=on_verified,
+    on_remove=on_remove,
+    loc=loc,
+  )
+}
