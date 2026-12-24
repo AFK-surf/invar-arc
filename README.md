@@ -1,10 +1,10 @@
 # Invar Arc
 
 A multi-style component library for [Invar](https://github.com/AFK-surf/invar), written in pure
-[Pion](https://github.com/AFK-surf/pion). It reimplements the interactions of the 269 components of the
-[Arc](https://uiarc.dev) catalogue natively, on Invar's fine-grained signals, headless behaviours, motion and GPU
-renderer. Nothing is ported from web sources: each component is rebuilt from its published interaction, keyboard,
-accessibility and motion specification.
+[Pion](https://github.com/AFK-surf/pion). It reimplements the interactions of the Arc v2 catalogue (synced to
+`2026-12-23T14:03:37Z`; target 222 components + 125 blocks/screens = 347 items) natively, on Invar's fine-grained
+signals, headless behaviours, motion and GPU renderer. Nothing is ported from web sources: each component is rebuilt
+from its published interaction, keyboard, accessibility and motion specification.
 
 ![The showcase, light](shots/showcase-light.png)
 
@@ -12,29 +12,28 @@ accessibility and motion specification.
 
 The pictures above are the showcase (`packages/arc_showcase`), drawn at 2x by Invar's native renderer: the seven
 categories with a search over every component, a theme console (light / dark, 8 accents, compact / comfortable
-density, reduced motion) that drives the whole page, live components of each category and an interactive index of all 269
+density, reduced motion) that drives the whole page, live components of each category and an interactive index of all 219
 (click any entry to open its live preview stage). Run it with `$PIONC run packages/arc_showcase_app`.
 
-**Status: 269 / 269 components (100 %).** Every category is complete: Actions 21 / 21, Inputs 45 / 45 (inputs,
-pickers and the rich text editor), Disclosure 17 / 17, Feedback 12 / 12, Data 46 / 46 (data display and charts),
-Text 5 / 5, and Special 123 / 123 (`SlotText`, 30 AI components, 31 AI, growth and diagram components, 16 effects, 33
-navigation, glass, gallery and motion surfaces, 4 components in real 3D perspective, 6 GPU shader components and 2
-microphone components). Every component is tracked in [`catalog/components.json`](catalog/components.json) (summary
-in [`catalog.json`](catalog.json) and [`llms.txt`](llms.txt)). The workspace is twenty micro-packages with 1499
-`ui::Tester` unit tests (keyboard, pointer, state, disabled paths and Invar's craft audit, light and dark), plus two
-packages outside it that link the native host: the showcase app `arc_showcase_app` and the offscreen evidence package
-`arc_shots`.
+**Status: 219 / 222 Arc v2 components migrated (50 v1 components removed; 3 new v2 components pending).** By category:
+Actions 19, Inputs 45 (inputs, pickers and the rich text editor), Disclosure 17, Feedback 12, Data 44 (data display and
+charts), Text 5, and Special 77 (`SlotText`, 22 AI components, 16 AI, growth and diagram components, 8 effects, 25
+navigation and motion surfaces, 2 components in real 3D perspective, 1 GPU shader component and 2 microphone components).
+Every component is tracked in [`catalog/components.json`](catalog/components.json) (summary in
+[`catalog.json`](catalog.json) and [`llms.txt`](llms.txt)). The workspace is twenty micro-packages with `ui::Tester`
+unit tests (keyboard, pointer, state, disabled paths and Invar's craft audit, light and dark), plus two packages outside
+it that link the native host: the showcase app `arc_showcase_app` and the offscreen evidence package `arc_shots`.
 
-| Category | Done | Packages |
+| Category | Count | Packages |
 | --- | --- | --- |
-| Actions | 21 / 21 | `arc_actions` |
-| Inputs | 45 / 45 | `arc_inputs` (23), `arc_pickers` (21), `arc_richtext` (1) |
-| Disclosure | 17 / 17 | `arc_disclosure` |
-| Feedback | 12 / 12 | `arc_feedback` |
-| Data | 46 / 46 | `arc_data` (25), `arc_charts` (21) |
-| Text | 5 / 5 | `arc_text` |
-| Special | 123 / 123 | `arc_text` (`SlotText`), `arc_ai` (30), `arc_ai_extras` (31), `arc_fx` (16), `arc_surfaces` (33), `arc_showcase_fx` (4), `arc_shaders` (6), `arc_audio` (2) |
-| **All** | **269 / 269 (100 %)** | |
+| Actions | 19 | `arc_actions` |
+| Inputs | 45 | `arc_inputs` (23), `arc_pickers` (21), `arc_richtext` (1) |
+| Disclosure | 17 | `arc_disclosure` |
+| Feedback | 12 | `arc_feedback` |
+| Data | 44 | `arc_data` (23), `arc_charts` (21) |
+| Text | 5 | `arc_text` |
+| Special | 77 | `arc_text` (`SlotText`), `arc_ai` (22), `arc_ai_extras` (16), `arc_fx` (8), `arc_surfaces` (25), `arc_showcase_fx` (2), `arc_shaders` (1), `arc_audio` (2) |
+| **All** | **219 / 222** | |
 
 Each wave's overview, drawn by `arc_shots`:
 
@@ -82,7 +81,7 @@ Each wave's overview, drawn by `arc_shots`:
 | [`arc_shaders`](packages/arc_shaders) | Components on custom GPU fragment shaders (`ui::CustomShader`, `ui::ShaderTarget`): `InkFluid`, `GradientMesh`, `BlackHole`, `SpoilerDust` (+ `Spoiler`, `SpoilerText`), `SandText`, `ShatterButton` (+ `Shatter`) |
 | [`arc_audio`](packages/arc_audio) | The microphone components on `ui::MicStream`: `VoiceOrb` (+ `VoiceTranscript`, `VoiceControls`, `VoiceMode`), `VoiceRecorder` (+ `voice_message`, `voice_peaks`) |
 | [`arc`](packages/arc) | The facade: every tag behind one import |
-| [`arc_showcase`](packages/arc_showcase) | The showcase page (`showcase_page`, `<ShowcasePage>`): navigation and search over the generated catalogue index, the theme console, click-to-preview stage, and 269 / 269 live interactive component previews |
+| [`arc_showcase`](packages/arc_showcase) | The showcase page (`showcase_page`, `<ShowcasePage>`): navigation and search over the generated catalogue index, the theme console, click-to-preview stage, and 219 / 219 live interactive component previews |
 | [`arc_showcase_app`](packages/arc_showcase_app) | The showcase in a window (outside the workspace: it links the native host) |
 | [`arc_shots`](packages/arc_shots) | Offscreen evidence pictures drawn by Invar's native renderer (outside the workspace: it links the native host) |
 

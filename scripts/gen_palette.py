@@ -75,15 +75,35 @@ def _dec(v):
     return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
 
 
-def to_oklch(rgba):
+def _cbrt(x):
+    return -((-x) ** (1 / 3)) if x < 0.0 else x ** (1 / 3)
+
+
+def _to_oklab(rgba):
     r, g, b = _dec((rgba >> 24) & 0xFF), _dec((rgba >> 16) & 0xFF), _dec((rgba >> 8) & 0xFF)
-    l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b
-    m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b
-    s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b
-    l_, m_, s_ = l ** (1 / 3), m ** (1 / 3), s ** (1 / 3)
-    L = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_
-    A = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_
-    B = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+    l = _cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    m = _cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    s = _cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    return (
+        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+    )
+
+
+def color_mix_oklab(a, t, b):
+    """`color-mix(in oklab, a t, b)` matching packages/arc_tokens/src/mix.pion."""
+    t = clamp(0.0, t, 1.0)
+    u = 1.0 - t
+    l1, a1, b1 = _to_oklab(a)
+    l2, a2, b2 = _to_oklab(b)
+    r, g, bb = _oklab_to_linear(l1 * t + l2 * u, a1 * t + a2 * u, b1 * t + b2 * u)
+    alpha = ((a & 0xFF) / 255.0) * t + ((b & 0xFF) / 255.0) * u
+    return (_enc(r) << 24) | (_enc(g) << 16) | (_enc(bb) << 8) | int(round(clamp(0.0, alpha, 1.0) * 255.0))
+
+
+def to_oklch(rgba):
+    L, A, B = _to_oklab(rgba)
     C = math.hypot(A, B)
     H = math.degrees(math.atan2(B, A)) % 360.0
     return L, C, H
@@ -96,14 +116,27 @@ def clamp(lo, v, hi):
 
 ACCENTS = ["Neutral", "Violet", "Blue", "Green", "Amber", "Orange", "Coral", "Rose"]
 
+_LIGHT_SURFACE = grey(1.0)
+_LIGHT_TEXT_SECONDARY = grey(0.44)
+_LIGHT_LINK_ACCENT = oklch(0.54, 0.20, 259)
+_LIGHT_V2_GREEN = oklch(0.52, 0.165, 150)
+_LIGHT_V2_AMBER = oklch(0.57, 0.15, 68)
+_LIGHT_V2_RED = oklch(0.54, 0.21, 25)
+
 LIGHT = dict(
-    background=grey(1.0), surface=grey(1.0), surface_raised=grey(1.0), surface_muted=grey(0.978),
-    foreground=grey(0.15), text_secondary=grey(0.46), text_muted=grey(0.59),
-    border=grey(0.935), border_subtle=grey(0.965), border_strong=grey(0.82),
-    control_track=grey(0.895), control_track_hover=grey(0.86), control_thumb=grey(1.0),
+    background=grey(0.992), surface=_LIGHT_SURFACE, surface_raised=grey(1.0), surface_muted=grey(0.972),
+    foreground=grey(0.205), text_secondary=_LIGHT_TEXT_SECONDARY, text_muted=grey(0.52),
+    border=grey(0.944), border_subtle=grey(0.968), border_strong=grey(0.885),
+    control_track=grey(0.91), control_track_hover=grey(0.88), control_thumb=grey(1.0),
+    scrim=grey(0.12, 0.22),
+    link_accent=_LIGHT_LINK_ACCENT,
+    accent_soft=color_mix_oklab(_LIGHT_LINK_ACCENT, 0.08, _LIGHT_SURFACE),
+    accent_soft_hover=color_mix_oklab(_LIGHT_LINK_ACCENT, 0.13, _LIGHT_SURFACE),
+    v2_green=_LIGHT_V2_GREEN, v2_amber=_LIGHT_V2_AMBER, v2_red=_LIGHT_V2_RED,
+    v2_blue=_LIGHT_LINK_ACCENT, v2_neutral=_LIGHT_TEXT_SECONDARY,
     tone_teal=oklch(0.50, 0.095, 182), tone_sky=oklch(0.51, 0.11, 240), tone_orchid=oklch(0.52, 0.17, 322),
     tone_violet=oklch(0.51, 0.16, 290), tone_rose=oklch(0.53, 0.18, 10), tone_amber=oklch(0.55, 0.12, 68),
-    tone_green=oklch(0.50, 0.12, 162),
+    tone_green=_LIGHT_V2_GREEN,
     arc_gradient_from=oklch(0.90, 0.045, 300),
     arc_gradient_to=oklch(0.92, 0.045, 65),
     arc_gradient_foreground=oklch(0.22, 0.01, 300),
@@ -114,14 +147,29 @@ LIGHT = dict(
     arc_gradient_ink_from=oklch(0.47, 0.1, 300),
     arc_gradient_ink_to=oklch(0.50, 0.09, 55),
 )
+
+_DARK_SURFACE = oklch(0.195, 0.002, 286)
+_DARK_TEXT_SECONDARY = grey(0.77)
+_DARK_LINK_ACCENT = oklch(0.72, 0.17, 257)
+_DARK_V2_GREEN = oklch(0.78, 0.175, 150)
+_DARK_V2_AMBER = oklch(0.84, 0.16, 78)
+_DARK_V2_RED = oklch(0.72, 0.18, 23)
+_DARK_BLUE_ACCENT = oklch(0.60, 0.19, 258)
+
 DARK = dict(
-    background=grey(0.19), surface=grey(0.215), surface_raised=grey(0.24), surface_muted=grey(0.26),
-    foreground=grey(0.96), text_secondary=grey(0.77), text_muted=grey(0.64),
-    border=grey(0.29), border_subtle=grey(0.25), border_strong=grey(0.40),
-    control_track=grey(0.33), control_track_hover=grey(0.37), control_thumb=grey(0.97),
+    background=oklch(0.165, 0.002, 286), surface=_DARK_SURFACE, surface_raised=oklch(0.215, 0.002, 286), surface_muted=oklch(0.235, 0.002, 286),
+    foreground=grey(0.94), text_secondary=_DARK_TEXT_SECONDARY, text_muted=grey(0.67),
+    border=oklch(0.265, 0.002, 286), border_subtle=oklch(0.23, 0.002, 286), border_strong=oklch(0.33, 0.002, 286),
+    control_track=grey(0.31), control_track_hover=grey(0.35), control_thumb=grey(0.97),
+    scrim=grey(0.0, 0.5),
+    link_accent=_DARK_LINK_ACCENT,
+    accent_soft=color_mix_oklab(_DARK_LINK_ACCENT, 0.14, _DARK_SURFACE),
+    accent_soft_hover=color_mix_oklab(_DARK_LINK_ACCENT, 0.20, _DARK_SURFACE),
+    v2_green=_DARK_V2_GREEN, v2_amber=_DARK_V2_AMBER, v2_red=_DARK_V2_RED,
+    v2_blue=_DARK_LINK_ACCENT, v2_neutral=_DARK_TEXT_SECONDARY,
     tone_teal=oklch(0.79, 0.13, 182), tone_sky=oklch(0.79, 0.095, 236), tone_orchid=oklch(0.76, 0.15, 322),
     tone_violet=oklch(0.74, 0.125, 290), tone_rose=oklch(0.71, 0.155, 8), tone_amber=oklch(0.83, 0.12, 78),
-    tone_green=oklch(0.79, 0.14, 162),
+    tone_green=_DARK_V2_GREEN,
     arc_gradient_from=oklch(0.38, 0.05, 300),
     arc_gradient_to=oklch(0.40, 0.045, 60),
     arc_gradient_foreground=oklch(0.96, 0.005, 300),
@@ -137,7 +185,7 @@ DARK = dict(
 ACCENT_LIGHT = {
     "Neutral": (grey(0.33), grey(0.24), grey(0.33, 0.10), None),
     "Violet": (hexc("7747ff"), hexc("5528ce"), hexc("7747ff", 0.13), None),
-    "Blue": (hexc("0562ef"), hexc("074db7"), hexc("0562ef", 0.12), None),
+    "Blue": (_LIGHT_LINK_ACCENT, color_mix_oklab(_LIGHT_LINK_ACCENT, 0.86, grey(0.0)), (_LIGHT_LINK_ACCENT & ~0xFF) | int(round(255 * 0.12)), grey(1.0)),
     "Green": (hexc("0db879"), hexc("087c54"), hexc("0db879", 0.13), hexc("102016")),
     "Amber": (hexc("f3ad20"), hexc("9c6300"), hexc("f3ad20", 0.16), hexc("20190d")),
     "Orange": (hexc("f48120"), hexc("aa4700"), hexc("f48120", 0.13), hexc("17130f")),
@@ -147,7 +195,7 @@ ACCENT_LIGHT = {
 ACCENT_DARK = {
     "Neutral": (grey(0.80), grey(0.91), grey(0.80, 0.13), None),
     "Violet": (hexc("a78bff"), hexc("c7b7ff"), hexc("7747ff", 0.22), None),
-    "Blue": (hexc("6ba3ff"), hexc("a4c7ff"), hexc("0562ef", 0.22), None),
+    "Blue": (_DARK_BLUE_ACCENT, oklch(0.66, 0.18, 258), (_DARK_BLUE_ACCENT & ~0xFF) | int(round(255 * 0.22)), grey(1.0)),
     "Green": (hexc("53dca6"), hexc("93efd0"), hexc("0db879", 0.20), hexc("102016")),
     "Amber": (hexc("ffcb62"), hexc("ffe0a1"), hexc("f3ad20", 0.20), hexc("20190d")),
     "Orange": (hexc("ffad5e"), hexc("ffd0a0"), hexc("f48120", 0.20), hexc("17130f")),
@@ -158,7 +206,7 @@ ACCENT_DARK = {
 CONTROL_LIGHT = {
     "Neutral": (grey(0.23), grey(1.0), grey(1.0), None),
     "Violet": (hexc("7747ff"), hexc("fff"), hexc("fff"), None),
-    "Blue": (hexc("0562ef"), hexc("fff"), hexc("fff"), None),
+    "Blue": (_LIGHT_LINK_ACCENT, grey(1.0), grey(1.0), None),
     "Green": (hexc("10a870"), hexc("fff"), hexc("fff"), None),
     "Amber": (hexc("eda11a"), hexc("fff"), hexc("2a1c03"), None),
     "Orange": (hexc("f07818"), hexc("fff"), hexc("fff"), None),
@@ -168,7 +216,7 @@ CONTROL_LIGHT = {
 CONTROL_DARK = {
     "Neutral": (grey(0.93), grey(0.19), grey(0.19), grey(0.62)),
     "Violet": (hexc("8a66ff"), hexc("fff"), hexc("fff"), hexc("8a66ff")),
-    "Blue": (hexc("3b82f6"), hexc("fff"), hexc("fff"), hexc("3b82f6")),
+    "Blue": (_DARK_BLUE_ACCENT, grey(1.0), grey(1.0), _DARK_BLUE_ACCENT),
     "Green": (hexc("1fae78"), hexc("fff"), hexc("fff"), hexc("1fae78")),
     "Amber": (hexc("e8a52a"), hexc("fff"), hexc("241803"), hexc("e8a52a")),
     "Orange": (hexc("ef873a"), hexc("fff"), hexc("fff"), hexc("ef873a")),
@@ -210,6 +258,8 @@ FIELDS = [
     "arc_gradient_soft_from", "arc_gradient_soft_to",
     "arc_gradient_line_from", "arc_gradient_line_to",
     "arc_gradient_ink_from", "arc_gradient_ink_to",
+    "link_accent", "accent_soft", "accent_soft_hover", "scrim",
+    "v2_green", "v2_amber", "v2_red", "v2_blue", "v2_neutral",
 ]
 
 
@@ -227,7 +277,7 @@ def palette(dark, accent):
         accent_foreground=fg if fg is not None else base["background"],
         control_on=on, control_on_subtle=mix_alpha(on, 0.10), control_thumb_on=thumb_on, control_glyph=glyph,
         control_fill=fill if fill is not None else on,
-        success=base["tone_green"], warning=base["tone_amber"], danger=base["tone_rose"], info=base["tone_sky"],
+        success=base["v2_green"], warning=base["v2_amber"], danger=base["v2_red"], info=base["v2_blue"],
         # Keyboard focus outline: the strong accent at 72%.
         focus_outline=mix_alpha(strong, 0.72),
     )
