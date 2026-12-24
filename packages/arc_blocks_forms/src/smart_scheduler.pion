@@ -348,6 +348,7 @@ pub fn smart_scheduler_node(
   meet_link~ : String = "meet.example.com/kfq-rvwp-zte",
   on_pick~ : (ArcScheduleSlot) -> Unit = fn(_s : ArcScheduleSlot) -> Unit { () },
   on_send~ : (String, ArcScheduleSlot) -> Unit = fn(_t : String, _s : ArcScheduleSlot) -> Unit { () },
+  on_send_task? : (String, ArcScheduleSlot, arc_parts::ArcTask) -> Unit,
   loc~ : String = "",
 ) -> view::View {
   let interacted = ui::ref_new(false)
@@ -358,10 +359,16 @@ pub fn smart_scheduler_node(
   }
   let query = signals::signal(default_query)
   let applied_query = signals::signal(default_query)
+  let search_rev = signals::signal(0)
+  let search_feedback = signals::signal("")
   let preview_idx = signals::signal(0)
   let picked_idx = signals::signal(-1)
   let invite_title = signals::signal("Product sync")
   let sent = signals::signal(false)
+  let sending = signals::signal(false)
+  let send_err = signals::signal("")
+  let send_epoch = ui::ref_new(0)
+  let alive = ui::ref_new(true)
   let slot_refs : signals::Ref[Array[view::View]] = ui::ref_new([])
   let dir_cal_for = fn(first : String, fallback_idx : Int) -> String {
     for p in directory {
@@ -371,8 +378,7 @@ pub fn smart_scheduler_node(
     }
     if first == "Leo" || fallback_idx % 2 == 1 { "Outlook" } else { "Google Cal" }
   }
-  let parsed = fn() -> ParsedSchedule {
-    let q = applied_query.get()
+  let parse_request = fn(q : String) -> ParsedSchedule {
     match parse {
       Some(fn_parse) => {
         let (dur, atts, day_l, win_l, aft) = fn_parse(q)
@@ -381,31 +387,42 @@ pub fn smart_scheduler_node(
       None => parse_schedule_query(q, directory)
     }
   }
-  let slots = fn() -> Array[ArcScheduleSlot] {
-    let q = applied_query.get()
+  let lookup = fn(q : String, p : ParsedSchedule) -> Array[ArcScheduleSlot] {
     match find_slots {
-      Some(fn_find) => {
-        let got = fn_find(q)
-        if got.length() > 0 { got } else { build_schedule_slots(parsed()) }
-      }
-      None => build_schedule_slots(parsed())
+      Some(find) => find(q).copy()
+      None => build_schedule_slots(p)
     }
   }
+  let initial = parse_request(default_query)
+  let request = signals::signal(initial)
+  let results = ui::ref_new(lookup(default_query, initial))
+  let parsed = fn() -> ParsedSchedule { request.get() }
+  let slots = fn() -> Array[ArcScheduleSlot] { results.v }
   let apply_search = fn() -> Unit {
-    applied_query.set(query.untracked())
-    let p = match parse {
-      Some(fn_parse) => {
-        let (dur, atts, day_l, win_l, aft) = fn_parse(query.untracked())
-        ParsedSchedule::{ duration_min: dur, attendees: atts, day_label: day_l, window_label: win_l, afternoon: aft }
-      }
-      None => parse_schedule_query(query.untracked(), directory)
-    }
-    invite_title.set("Sync with " + attendees_csv(p.attendees))
-    picked_idx.set(-1)
-    sent.set(false)
+    let next_q = query.untracked()
+    let same_q = next_q == applied_query.untracked()
+    let next_rev = search_rev.untracked() + 1
+    let p = parse_request(next_q)
+    let ranked = lookup(next_q, p)
     preview_idx.set(0)
+    picked_idx.set(-1)
+    request.set(p)
+    results.v = ranked
+    applied_query.set(next_q)
+    search_rev.set(next_rev)
+    send_epoch.v = send_epoch.v + 1
+    sending.set(false)
+    send_err.set("")
+    invite_title.set("Sync with " + attendees_csv(p.attendees))
+    sent.set(false)
+    let n = ranked.length()
+    search_feedback.set(if same_q { "Refreshed \{n} suggested times (search \{next_rev + 1})" } else { "Updated to \{n} suggested times" })
   }
   parent.box(loc=loc, fn(host : view::View) -> Unit {
+    let _ = host.owns(fn() -> Unit {
+      alive.v = false
+      send_epoch.v = send_epoch.v + 1
+    })
     let _ = host.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
     let _ = centered_card(host, 600.0, fn(root : view::View) -> Unit {
       let _ = root
@@ -418,12 +435,16 @@ pub fn smart_scheduler_node(
           return false
         }
         if picked_idx.untracked() >= 0 && k.code == ui::key_escape {
+          send_epoch.v = send_epoch.v + 1
+          sending.set(false)
+          send_err.set("")
           picked_idx.set(-1)
           sent.set(false)
           return true
         }
         if picked_idx.untracked() < 0 {
           let cur_slots = signals::untracked(slots)
+          if cur_slots.length() == 0 { return false }
           if k.code == ui::key_code_down {
             let next = (preview_idx.untracked() + 1) % cur_slots.length()
             preview_idx.set(next)
@@ -498,7 +519,7 @@ pub fn smart_scheduler_node(
         })
         block_hairline(card)
         // Suggestions OR Draft invite
-        let _ = card.pick(fn() -> String { "\{picked_idx.get()}:\{applied_query.get()}" }, fn(stage : view::View, _key : String) -> Unit {
+        let _ = card.pick(fn() -> String { "\{picked_idx.get()}:\{applied_query.get()}:\{search_rev.get()}" }, fn(stage : view::View, _key : String) -> Unit {
           let pi = picked_idx.untracked()
           let cur_p = signals::untracked(parsed)
           let cur_slots = signals::untracked(slots)
@@ -508,6 +529,10 @@ pub fn smart_scheduler_node(
           let _ = stage.fills_across(view::Live::Is(true)).gap(view::Live::Is(14.0))
           if pi < 0 {
             slot_refs.v = []
+            if cur_slots.length() == 0 {
+              let _ = line_text(stage, fn() -> String { "No available times" }, size=13.0)
+              return
+            }
             // Availability strips generated strictly from parsed attendees
             block_tray(stage, radius=14.0, pad=14.0, gap=8.0, fn(strips : view::View) -> Unit {
               let _ = strips.box(fn(head : view::View) -> Unit {
@@ -549,6 +574,9 @@ pub fn smart_scheduler_node(
             // Ranked slots list
             let _ = stage.box(fn(list : view::View) -> Unit {
               let _ = list.fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0))
+              if search_rev.untracked() > 0 && !arc_parts::tokens_now(list).motion.reduced {
+                let _ = list.alpha(view::Live::By(arc_parts::fades_in(list)))
+              }
               for i in 0..<cur_slots.length() {
                 let idx = i
                 let sl = cur_slots[i]
@@ -631,21 +659,60 @@ pub fn smart_scheduler_node(
                 spacer(link_row)
                 let _ = arc_actions::copy_button_node(link_row, fn() -> String { meet_link }, label=fn() -> String { "Copy" }, icon_only=true, variant=arc_actions::ArcCopyVariant::Plain)
               })
+              let _ = draft.show(fn() -> Bool { send_err.get() != "" }, fn(eb : view::View) -> Unit {
+                let _ = arc_feedback::alert_node(eb, fn() -> String { send_err.get() }, tone=fn() -> arc_feedback::ArcFeedbackTone { arc_feedback::ArcFeedbackTone::Danger })
+              })
               let _ = draft.box(fn(ftr : view::View) -> Unit {
                 let _ = ftr.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0))
-                let _ = arc_actions::button_node(ftr, fn() -> String { "Back" }, fn() -> Unit { stop_auto(); picked_idx.set(-1); sent.set(false) }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Secondary })
+                let _ = arc_actions::button_node(ftr, fn() -> String { "Back" }, fn() -> Unit {
+                  stop_auto()
+                  send_epoch.v = send_epoch.v + 1
+                  sending.set(false)
+                  send_err.set("")
+                  picked_idx.set(-1)
+                  sent.set(false)
+                }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Secondary })
                 spacer(ftr)
-                let _ = arc_actions::button_node(
-                  ftr,
-                  fn() -> String { if sent.get() { "Sent" } else { "Send invite" } },
-                  fn() -> Unit {
-                    stop_auto()
-                    sent.set(true)
-                    on_send(invite_title.untracked(), chosen)
-                  },
-                  disabled=fn() -> Bool { sent.get() },
-                  leading=if signals::untracked(fn() -> Bool { sent.get() }) { "check" } else { "arrow-right" },
-                )
+                ftr.pick(fn() -> Bool { sent.get() }, fn(slot : view::View, is_sent : Bool) -> Unit {
+                  let _ = arc_actions::button_node(
+                    slot,
+                    fn() -> String { if is_sent { "Sent" } else if sending.get() { "Sending..." } else { "Send invite" } },
+                    fn() -> Unit {
+                      stop_auto()
+                      if is_sent || sending.untracked() {
+                        return
+                      }
+                      let title_val = invite_title.untracked()
+                      send_err.set("")
+                      send_epoch.v = send_epoch.v + 1
+                      match on_send_task {
+                        Some(cb) => {
+                          sending.set(true)
+                          let task = arc_parts::task_for(send_epoch, fn(ok : Bool) -> Unit {
+                            if !alive.v {
+                              return
+                            }
+                            sending.set(false)
+                            if ok {
+                              sent.set(true)
+                              on_send(title_val, chosen)
+                            } else {
+                              send_err.set("Couldn't send")
+                            }
+                          })
+                          cb(title_val, chosen, task)
+                        }
+                        None => {
+                          on_send(title_val, chosen)
+                          sent.set(true)
+                        }
+                      }
+                    },
+                    loading=fn() -> Bool { sending.get() },
+                    disabled=fn() -> Bool { is_sent || sending.get() },
+                    leading=if is_sent { "check" } else { "arrow-right" },
+                  )
+                })
               })
             })
           }
@@ -669,7 +736,17 @@ pub fn smart_scheduler_node(
         (auto_tick.v)()
       }
       live_status(root, fn() -> String {
-        if sent.get() { "Invite sent" } else if picked_idx.get() >= 0 { "Editing invite draft" } else { "Showing \{slots().length()} suggested times" }
+        if send_err.get() != "" {
+          send_err.get()
+        } else if sent.get() {
+          "Invite sent"
+        } else if picked_idx.get() >= 0 {
+          "Editing invite draft"
+        } else if search_feedback.get() != "" {
+          search_feedback.get()
+        } else {
+          "Showing \{slots().length()} suggested times"
+        }
       })
     })
   })
@@ -689,6 +766,7 @@ pub fn SmartScheduler(
   meet_link~ : String = "meet.example.com/kfq-rvwp-zte",
   on_pick~ : (ArcScheduleSlot) -> Unit = fn(_s : ArcScheduleSlot) -> Unit { () },
   on_send~ : (String, ArcScheduleSlot) -> Unit = fn(_t : String, _s : ArcScheduleSlot) -> Unit { () },
+  on_send_task? : (String, ArcScheduleSlot, arc_parts::ArcTask) -> Unit,
   loc~ : String = "",
 ) -> view::View {
   smart_scheduler_node(
@@ -704,6 +782,7 @@ pub fn SmartScheduler(
     meet_link=meet_link,
     on_pick=on_pick,
     on_send=on_send,
+    on_send_task?=on_send_task,
     loc=loc,
   )
 }
