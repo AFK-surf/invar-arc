@@ -89,6 +89,11 @@ WAVES = {
         "morph-loader", "skeleton-morph",
     ]),
     "v2-new3": ("content", ["status-dot", "glass-magnifier", "agent-console"]),
+    "v2-components": ("content", [
+        "button", "segmented-control", "tabs", "badge", "switch", "checkbox", "radio-group", "select", "slider",
+        "toggle-group", "billing-toggle", "accordion", "breadcrumb", "tree-view", "dialog", "toast", "model-card",
+        "upgrade-prompt", "dot-matrix-loader", "kbd", "shortcut-recorder", "orbit-menu", "theme-switch",
+    ]),
 }
 
 # Slugs compared in several states: each state's reference is the capture_uiarc_ref.mjs cell of the whole preview
