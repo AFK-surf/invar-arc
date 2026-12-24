@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check icon arguments and forbid bypassing arc_parts. Dynamic values are checked at draw time."""
+"""Check icon arguments and forbid bypassing arc_parts. Validate catalogue names against the tested inventory."""
 from __future__ import annotations
 
 import pathlib
@@ -494,6 +494,7 @@ def scan_source(rel_str: str, pkg_valid: set[str], arc_valid: set[str], raw_text
 def main() -> int:
     glyph_keys, aliases = parse_arc_glyphs()
     arc_valid = INVAR_ICONS | glyph_keys | set(aliases.keys())
+    arc_valid |= {src + "-filled" for src, dst in aliases.items() if dst + "-filled" in INVAR_ICONS}
     errors: list[str] = []
 
     for alias_src, alias_dst in sorted(aliases.items()):
