@@ -20,7 +20,8 @@ LLMS = os.path.join(ROOT, "llms.txt")
 SHOWCASE = os.path.join(ROOT, "packages", "arc_showcase", "src", "catalog_gen.pion")
 # The showcase's navigation order.
 CATEGORIES = ["Actions", "Inputs", "Disclosure", "Feedback", "Data", "Text", "Special"]
-EXPECTED_TOTAL = 269
+# Arc v2 baseline: 219 migrated components (PR #38 adds 3 new v2 components to reach 222).
+EXPECTED_TOTAL = 219
 
 
 def package_sources(pkg):
