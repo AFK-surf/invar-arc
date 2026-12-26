@@ -56,6 +56,7 @@ Overview: `shots/w7c3-light.png`, `shots/w7c3-dark.png` (the voice mode live and
 | Review waveform | a few wide-spaced bars | the take stretched to as many 1.5–3 pt bars as the capsule holds |
 | Bubble play disks | 8 pt from the bubble's left, 6 from its top | 6 and 6: a 32 pt disk lies at its own size, its press target reaching to 36 pt past it |
 | Stop mark | a box node not concentric with the 48 pt disk | a drawn mark |
+| Live v2 accent parity | neutral grey orb, outlined Start pill, grey recorder play/mic buttons, static bubble duration while playing | vibrant accent 3D lit orb with tight upper-left specular glow, solid accent `Start voice chat` pill, accent play disks / outgoing bubble / mic button, `"Record a voice note"` prompt, live elapsed clock while playing |
 
 ## Kept on purpose
 

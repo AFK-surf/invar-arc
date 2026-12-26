@@ -1,0 +1,1243 @@
+// InvitePeople: inviting several people to a workspace at once. Names are picked from a directory, or a messy list of
+// addresses is typed or pasted; each one becomes a chip with a role of its own, or one that says what is wrong with it. A
+// meter counts the seats taken, waiting and asked for against the plan's. What is sent waits in a list underneath, until
+// it is accepted and its portrait joins the team's.
+//
+// Under 440 points of room a waiting invite's state stands under its name. Nothing here is really sent.
+
+import "arc_actions"
+import "arc_data"
+import "arc_inputs"
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+#derive(Eq)
+struct InvitePerson {
+  name : String
+  email : String
+  title : String
+}
+
+/// One in the field. `why`: what is wrong with it, "" where it can be invited.
+#derive(Eq)
+struct InviteChip {
+  id : Int
+  name : String
+  email : String
+  role : String
+  why : String
+}
+
+/// One that was sent. `state`: "ago" (some days since), "sending", "sent" or "joined".
+#derive(Eq)
+struct InviteWait {
+  id : Int
+  name : String
+  email : String
+  role : String
+  state : String
+}
+
+/// A row of the suggestions. `note`: why it cannot be chosen, "" where it can; `mail`: an address nobody is known by.
+#derive(Eq)
+struct InviteHint {
+  who : InvitePerson
+  note : String
+  mail : Bool
+}
+
+fn invite_person(name : String, title : String) -> InvitePerson {
+  let sb = StringBuilder::new()
+  for i in 0..<name.length() {
+    let c = name.code_unit_at(i)
+    sb.write_byte((if c == 32 { 46 } else { c }).to_byte())
+  }
+  InvitePerson::{ name: name, email: lower(sb.to_string()) + "@fieldwork.example", title: title }
+}
+
+let invite_directory : Array[InvitePerson] = [
+  invite_person("Emma Collins", "Product designer"),
+  invite_person("Marcus Johnson", "Frontend engineer"),
+  invite_person("Olivia Bennett", "Platform engineer"),
+  invite_person("Sofia Ramirez", "Operations lead"),
+  invite_person("Ryan Sullivan", "Account executive"),
+  invite_person("Hannah Walsh", "Customer success"),
+  invite_person("Jordan Reyes", "Support specialist"),
+  invite_person("Ava Mitchell", "Marketing manager"),
+]
+
+let invite_team : Array[InvitePerson] = [
+  invite_person("Diane Foster", ""),
+  invite_person("Nathan Cole", ""),
+  invite_person("Jasmine Brooks", ""),
+  invite_person("Daniel Kim", ""),
+  invite_person("Chloe Nguyen", ""),
+]
+
+fn invite_waiting() -> Array[InviteWait] {
+  let tyler = invite_person("Tyler Hayes", "")
+  [InviteWait::{ id: 0, name: tyler.name, email: tyler.email, role: "Member", state: "ago" }]
+}
+
+let invite_sample : String = "Emma Collins <emma.collins@fieldwork.example>, Marcus Johnson <marcus.johnson@fieldwork.example>, Sofia Ramirez <sofia.ramirez@fieldwork.example>, olivia@northwind, jordan.reyes@, Nathan Cole <nathan.cole@fieldwork.example>, Ava Mitchell <ava.mitchell@fieldwork.example>, Hannah Walsh <hannah.walsh@fieldwork.example>, alex turner, emma.collins@fieldwork.example"
+
+/// The roles, each with its icon and what it may do.
+let invite_roles : Array[(String, String, String)] = [
+  ("Admin", "shield", "Manages members and billing"),
+  ("Member", "users", "Creates and edits projects"),
+  ("Guest", "user", "Views shared projects only"),
+]
+
+let invite_starter : Int = 10
+
+let invite_upgraded : Int = 25
+
+/// Each block's own, so that what flies in one never pairs with another's.
+let invite_serial : signals::Ref[Int] = ui::ref_new(0)
+
+fn invite_many(n : Int, one : String, more : String) -> String { n.to_string() + " " + (if n == 1 { one } else { more }) }
+
+/// What is wrong with an address as it was typed, "" where it can be written to.
+fn invite_fault(raw : String, email : String) -> String {
+  let quoted = "\u{201C}" + raw + "\u{201D}"
+  if !email.contains("@") { return quoted + " isn\u{2019}t an email address" }
+  if email.ends_with("@") { return quoted + " is missing a domain" }
+  if valid_email(email) { return "" }
+  let mut at = 0
+  for i in 0..<email.length() { if email.code_unit_at(i) == 64 { at = i } }
+  if email.view(at, email.length()).to_string().contains(".") { quoted + " isn\u{2019}t an email address" } else { quoted + " needs a full domain, like fieldwork.example" }
+}
+
+/// What the card holds.
+struct InviteDesk {
+  card : view::View
+  serial : Int
+  chips : signals::Signal[Array[InviteChip]]
+  waits : signals::Signal[Array[InviteWait]]
+  team : signals::Signal[Array[InvitePerson]]
+  seats : signals::Signal[Int]
+  query : signals::Signal[String]
+  /// Whether the suggestions are open, what they hold and which of them Enter would take.
+  open : signals::Signal[Bool]
+  hints : signals::Signal[Array[InviteHint]]
+  at : signals::Signal[Int]
+  /// Whether the last chip goes by the next Backspace.
+  armed : signals::Signal[Bool]
+  /// What the last list came to; the invite sent again just now; what is read out.
+  summary : signals::Signal[String]
+  again : signals::Signal[Int]
+  told : signals::Signal[String]
+  /// How often it was sent while something was in the way.
+  shakes : signals::Signal[Int]
+  next : signals::Ref[Int]
+  turn : signals::Ref[Int]
+  field : ui::Field
+}
+
+fn InviteDesk::fine(self : InviteDesk) -> Int {
+  let mut n = 0
+  for c in self.chips.get() { if c.why == "" { n = n + 1 } }
+  n
+}
+
+fn InviteDesk::taken(self : InviteDesk) -> Int { self.team.get().length() + self.waits.get().length() + self.fine() }
+
+fn InviteDesk::over(self : InviteDesk) -> Int { arc_parts::imax(self.taken() - self.seats.get(), 0) }
+
+fn InviteDesk::plan(self : InviteDesk) -> String { if self.seats.get() > invite_starter { "Team plan" } else { "Starter plan" } }
+
+/// What one's portrait goes by on its way from the suggestions to the field, the waiting and the team.
+fn InviteDesk::flies(self : InviteDesk, v : view::View, email : String) -> Unit {
+  let _ = motion::shared(v, "invite-\{self.serial}-\{email}", spec=arc_parts::tokens_now(v).motion.smooth)
+}
+
+/// `then` in `ms`, unless the block was reset by then.
+fn InviteDesk::later(self : InviteDesk, ms : Double, then : () -> Unit) -> Unit {
+  let mine = self.turn.v
+  let _ = self.card.at_moment(self.card.cause_at() + ms, fn() -> Unit { if self.turn.v == mine { then() } })
+}
+
+/// Why one cannot be asked again: on the team already, waiting, or in the field.
+fn InviteDesk::note(self : InviteDesk, email : String) -> String {
+  for p in self.team.untracked() { if p.email == email { return "On the team" } }
+  for w in self.waits.untracked() { if w.email == email { return "Invited" } }
+  for c in self.chips.untracked() { if c.email == email && c.why == "" { return "Added" } }
+  ""
+}
+
+/// Everyone the block knows, once each.
+fn InviteDesk::known(self : InviteDesk) -> Array[InvitePerson] {
+  let out = invite_directory.copy()
+  let add = fn(p : InvitePerson) -> Unit {
+    for q in out { if q.email == p.email { return } }
+    out.push(p)
+  }
+  for p in self.team.untracked() { add(p) }
+  for w in self.waits.untracked() { add(InvitePerson::{ name: w.name, email: w.email, title: "" }) }
+  out
+}
+
+/// Look up what is typed: a few people while nothing is, else those it matches, else the address itself.
+fn InviteDesk::look(self : InviteDesk) -> Unit {
+  let q = trim_ws(self.query.untracked())
+  let out : Array[InviteHint] = []
+  let known = self.known()
+  for p in known {
+    let note = self.note(p.email)
+    if q == "" {
+      if note == "" && out.length() < 4 { out.push(InviteHint::{ who: p, note: note, mail: false }) }
+    } else if out.length() < 5 && (contains_ci(p.name, q) || contains_ci(p.email, q)) {
+      out.push(InviteHint::{ who: p, note: note, mail: false })
+    }
+  }
+  if out.length() == 0 && valid_email(q) {
+    out.push(InviteHint::{ who: InvitePerson::{ name: q, email: lower(q), title: "" }, note: self.note(lower(q)), mail: true })
+  }
+  self.hints.set(out)
+  let mut first = -1
+  for i in 0..<out.length() { if first < 0 && out[i].note == "" { first = i } }
+  self.at.set(first)
+  self.open.set(q != "" || out.length() > 0)
+}
+
+/// The next of the suggestions that can be chosen, `by` one way or the other and round the end.
+fn InviteDesk::step(self : InviteDesk, by : Int) -> Unit {
+  let all = self.hints.untracked()
+  let n = all.length()
+  if n == 0 { return }
+  let mut i = self.at.untracked()
+  if i < 0 { i = if by > 0 { -1 } else { 0 } }
+  for _k in 0..<n {
+    i = (i + by + n) % n
+    if all[i].note == "" {
+      self.at.set(i)
+      return
+    }
+  }
+}
+
+/// What was typed as one to invite. `at`: the id it gets.
+fn InviteDesk::reads(self : InviteDesk, raw : String, id : Int) -> InviteChip {
+  let chip = fn(name : String, email : String, why : String) -> InviteChip { InviteChip::{ id: id, name: name, email: email, role: "Member", why: why } }
+  let named = raw.contains("<")
+  let (said, email) = if named { parse_invite_entry(raw) } else { ("", lower(raw)) }
+  let mut name = if named { said } else { email }
+  let mut to = email
+  for p in self.known() {
+    if p.email == email || (!raw.contains("@") && lower(p.name) == lower(raw)) {
+      name = p.name
+      to = p.email
+    }
+  }
+  let why = invite_fault(raw, to)
+  if why != "" { return chip(raw, to, why) }
+  match self.note(to) {
+    "On the team" => chip(name, to, name + " is already on the team")
+    "Invited" => chip(name, to, name + " already has an invite")
+    _ => chip(name, to, "")
+  }
+}
+
+/// Take what was typed or pasted, one to a comma.
+fn InviteDesk::add(self : InviteDesk, raw : String) -> Unit {
+  let parts = split_invite_list(raw)
+  self.query.set("")
+  self.open.set(false)
+  self.armed.set(false)
+  if parts.length() == 0 { return }
+  let all = self.chips.untracked().copy()
+  let mut added = 0
+  let mut wrong = 0
+  let mut twice = 0
+  let mut last = ""
+  for part in parts {
+    self.next.v = self.next.v + 1
+    let chip = self.reads(part, self.next.v)
+    let mut there = false
+    for c in all { if c.email == chip.email { there = true } }
+    last = chip.name
+    if there {
+      twice = twice + 1
+    } else {
+      all.push(chip)
+      if chip.why == "" { added = added + 1 } else { wrong = wrong + 1; last = chip.why }
+    }
+  }
+  self.chips.set(all)
+  if parts.length() == 1 {
+    self.summary.set("")
+    self.told.set(if twice > 0 { last + " is already added" } else if wrong > 0 { last } else { "Added " + last })
+    return
+  }
+  let mut words = "Added " + invite_many(added, "person", "people")
+  if wrong > 0 { words = words + ", " + invite_many(wrong, "entry needs a fix", "entries need a fix") }
+  if twice > 0 { words = words + ", skipped " + invite_many(twice, "duplicate", "duplicates") }
+  self.summary.set(words)
+  self.told.set(words)
+}
+
+/// Take suggestion `i`.
+fn InviteDesk::choose(self : InviteDesk, i : Int) -> Unit {
+  let all = self.hints.untracked()
+  if i < 0 || i >= all.length() || all[i].note != "" { return }
+  self.add(all[i].who.email)
+}
+
+fn InviteDesk::keep(self : InviteDesk, stays : (InviteChip) -> Bool) -> Int {
+  let out : Array[InviteChip] = []
+  let all = self.chips.untracked()
+  for c in all { if stays(c) { out.push(c) } }
+  self.chips.set(out)
+  self.armed.set(false)
+  self.summary.set("")
+  all.length() - out.length()
+}
+
+fn InviteDesk::drop(self : InviteDesk, chip : InviteChip) -> Unit {
+  let _ = self.keep(fn(c : InviteChip) -> Bool { c.id != chip.id })
+  self.told.set("Removed " + chip.name)
+}
+
+/// Put one that was wrong back in the field, to be set right.
+fn InviteDesk::mend(self : InviteDesk, chip : InviteChip) -> Unit {
+  let _ = self.keep(fn(c : InviteChip) -> Bool { c.id != chip.id })
+  self.query.set(chip.name)
+  self.told.set("Editing " + chip.name)
+  self.field.focus()
+}
+
+fn InviteDesk::give(self : InviteDesk, id : Int, role : String) -> Unit {
+  let out : Array[InviteChip] = []
+  for c in self.chips.untracked() {
+    if c.id == id { self.told.set(c.name + " will be " + (if role == "Admin" { "an admin" } else { "a " + lower(role) })) }
+    out.push(if c.id == id { InviteChip::{ ..c, role: role } } else { c })
+  }
+  self.chips.set(out)
+}
+
+fn InviteDesk::turns_to(self : InviteDesk, from : Int, to : Int, state : String) -> Unit {
+  let out : Array[InviteWait] = []
+  for w in self.waits.untracked() { out.push(if w.id > from && w.id <= to { InviteWait::{ ..w, state: state } } else { w }) }
+  self.waits.set(out)
+}
+
+fn InviteDesk::waiting(self : InviteDesk, id : Int) -> Option[InviteWait] {
+  for w in self.waits.untracked() { if w.id == id { return Some(w) } }
+  None
+}
+
+fn InviteDesk::lets_go(self : InviteDesk, id : Int) -> Unit {
+  let out : Array[InviteWait] = []
+  for w in self.waits.untracked() { if w.id != id { out.push(w) } }
+  self.waits.set(out)
+}
+
+/// Send to everyone in the field; the first of them accepts a little later.
+fn InviteDesk::send(self : InviteDesk) -> Unit {
+  let all = self.chips.untracked()
+  let (many, over) = signals::untracked(fn() -> (Int, Int) { (self.fine(), self.over()) })
+  let wrong = all.length() - many
+  if many == 0 { return }
+  if wrong > 0 || over > 0 {
+    self.shakes.set(self.shakes.untracked() + 1)
+    self.told.set(if wrong > 0 { "Fix or remove " + invite_many(wrong, "entry", "entries") + " before sending" } else { invite_many(over, "seat", "seats") + " over the plan. Upgrade or remove someone to send" })
+    return
+  }
+  let from = self.next.v
+  let rows : Array[InviteWait] = []
+  for c in all {
+    self.next.v = self.next.v + 1
+    rows.push(InviteWait::{ id: self.next.v, name: c.name, email: c.email, role: c.role, state: "sending" })
+  }
+  let to = self.next.v
+  for w in self.waits.untracked() { rows.push(w) }
+  self.chips.set([])
+  self.query.set("")
+  self.open.set(false)
+  self.summary.set("")
+  self.waits.set(rows)
+  self.told.set("Sending " + invite_many(many, "invite", "invites"))
+  self.later(1200.0, fn() -> Unit {
+    self.turns_to(from, to, "sent")
+    self.told.set(invite_many(many, "invite", "invites") + " sent")
+    self.later(2200.0, fn() -> Unit { self.joins(from + 1) })
+  })
+}
+
+fn InviteDesk::joins(self : InviteDesk, id : Int) -> Unit {
+  guard self.waiting(id) is Some(w) else { return }
+  self.turns_to(id - 1, id, "joined")
+  self.told.set(w.name + " accepted and joined Fieldwork")
+  self.later(1600.0, fn() -> Unit {
+    guard self.waiting(id) is Some(_) else { return }
+    self.lets_go(id)
+    let team = [InvitePerson::{ name: w.name, email: w.email, title: "" }]
+    for p in self.team.untracked() { team.push(p) }
+    self.team.set(team)
+  })
+}
+
+fn InviteDesk::resend(self : InviteDesk, w : InviteWait) -> Unit {
+  if self.again.untracked() == w.id { return }
+  self.again.set(w.id)
+  self.told.set("Invite sent again to " + w.name)
+  self.later(2000.0, fn() -> Unit { if self.again.untracked() == w.id { self.again.set(-1) } })
+}
+
+fn InviteDesk::revoke(self : InviteDesk, w : InviteWait) -> Unit {
+  self.lets_go(w.id)
+  self.told.set("Revoked the invite for " + w.name + ". One seat freed.")
+}
+
+fn InviteDesk::upgrade(self : InviteDesk) -> Unit {
+  self.seats.set(invite_upgraded)
+  self.told.set("Upgraded to the Team plan with \{invite_upgraded} seats")
+}
+
+fn InviteDesk::reset(self : InviteDesk) -> Unit {
+  self.turn.v = self.turn.v + 1
+  self.chips.set([])
+  self.waits.set(invite_waiting())
+  self.team.set(invite_team)
+  self.seats.set(invite_starter)
+  self.query.set("")
+  self.open.set(false)
+  self.armed.set(false)
+  self.summary.set("")
+  self.again.set(-1)
+  self.told.set("Preview reset")
+}
+
+// ---------------------------------------------------------------- parts
+
+fn invite_smooth(m : arc_tokens::ArcMotion) -> motion::Spec { m.smooth }
+
+/// Words of the card, 12 on lines of 17.4.
+fn invite_words(parent : view::View, words : () -> String, ink : (arc_tokens::ArcPalette) -> Int64, weight~ : Int = 400, wraps~ : Bool = false, tabular~ : Bool = false) -> view::View {
+  split_words(parent, words, ink, size=12.0, line=17.4, weight=weight, tracking=-0.06, wraps=wraps, tabular=tabular)
+}
+
+/// A line that ends in "…" where it finds no room.
+fn invite_long(parent : view::View, words : () -> String, ink : (arc_tokens::ArcPalette) -> Int64, weight~ : Int = 400) -> view::View {
+  invite_words(parent, words, ink, weight=weight).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+}
+
+/// A number whose figures turn, as wide as it is.
+fn invite_count(parent : view::View, n : () -> Int, ink : () -> Int64, size~ : Double = 12.0, weight~ : Int = 500, tracking~ : Double = -0.06) -> view::View {
+  arc_data::animated_counter_node(parent, fn() -> Double { n().to_double() }, size=size, weight=weight, ink=ink, tracking=tracking, slides=0.3, held=true).says(view::Live::Is(None))
+}
+
+/// A quiet round-cornered button that holds only an icon, 42 by 32.
+fn invite_icon(parent : view::View, name : () -> String, icon : String, press : () -> Unit) -> Unit {
+  let _ = headless::button(parent, name, fn(_v : view::View) -> Unit { press() }, fn(b : view::View, hb : headless::Button) -> Unit {
+    let _ = b.size(42.0, 36.0).margin(view::Live::Is((0.0, -2.0, 0.0, -2.0))).center().shrink(view::Live::Is(0.0))
+    let lit = fn() -> Bool { hb.hovered() || hb.pressed() }
+    arc_parts::press_scale(b, fn() -> Bool { true })
+    let ground = arc_parts::quiet_ground(b, lit)
+    let ink = arc_parts::eased_ink(b, fn() -> Int64 { let p = arc_tokens::tokens(b).palette; if lit() { p.foreground } else { p.text_secondary } })
+    let _ = b.box(fn(face : view::View) -> Unit {
+      let _ = face.size(42.0, 32.0).center().radius(view::Live::Is(13.0)).ground(view::Live::By(ground)).points(view::Live::Is(false))
+      let _ = arc_parts::glyph_node(face, icon, 16.0, ink, stroke=1.6)
+      arc_parts::focus_outline(face, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 13.0 })
+    })
+  })
+}
+
+/// A button of the card's, 32 tall in a row as tall.
+fn invite_cell(parent : view::View, make : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(cell : view::View) -> Unit {
+    let _ = cell.height(view::Live::Is(Some(32.0))).center().shrink(view::Live::Is(0.0))
+    make(cell)
+  })
+}
+
+/// How far `v` is off to a side as it is shaken, each time `count` goes up.
+fn invite_shaken(v : view::View, count : () -> Int) -> () -> (Double, Double) {
+  let way = motion::NodeWay::new(1.0)
+  v.reacts(count, fn(_n : Int) -> Unit {
+    if arc_parts::tokens_now(v).motion.reduced { return }
+    way.put(0.0)
+    way.go(v, 1.0, motion::tween(360.0, ease=ui::Ease::Linear))
+  }, at_start=false)
+  fn() -> (Double, Double) {
+    let k = arc_parts::clamp01(way.shown(v))
+    (if k >= 1.0 { 0.0 } else { 4.0 * (1.0 - k) * (k * 3.0 * arc_parts::tau).sin() }, 0.0)
+  }
+}
+
+/// A room as tall as what it holds while `on`, springing there from none and as that grows, its foot uncovering it.
+fn invite_room(parent : view::View, on : () -> Bool, make : (view::View) -> Unit) -> Unit {
+  let _ = parent.box(fn(room : view::View) -> Unit {
+    let held = room.box(fn(h : view::View) -> Unit {
+      let _ = h.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+      make(h)
+    })
+    let want = fn() -> Double { let h = match held.laid_size_told() { Some((_, h)) => h; None => 0.0 }; if on() { h } else { 0.0 } }
+    let tall = arc_parts::springs(room, want, invite_smooth)
+    let seen = arc_parts::follows(room, on, fn(_m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween_to(duration=180.0, ease=motion::cubic_bezier(0.0, 0.0, 0.58, 1.0)) })
+    let _ = room
+    .fills_across(view::Live::Is(true))
+    .shrink(view::Live::Is(0.0))
+    .height(view::Live::By(fn() -> Option[Double] { Some(arc_parts::dmax(tall(), 0.0)) }))
+    .clips(view::Live::By(fn() -> Bool { (tall() - want()).abs() > 0.05 }))
+    .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(seen()) }))
+    .laid_nowhere(view::Live::By(fn() -> Bool { !on() && tall() <= 0.1 }))
+  })
+}
+
+// ---------------------------------------------------------------- the head
+
+/// The team's portraits, the newest first, at most five of them and how many more.
+fn invite_stack(parent : view::View, d : InviteDesk) -> Unit {
+  let still = view::Live::Is(0.0)
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).height(view::Live::Is(Some(28.0))).shrink(still).says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Image, label="Team, " + invite_many(d.team.get().length(), "member", "members"))) }))
+    let first = ui::ref_new(true)
+    row.each(fn() -> Array[InvitePerson] {
+      let all = d.team.get()
+      let out : Array[InvitePerson] = []
+      for p in all { if out.length() < 5 { out.push(p) } }
+      out
+    }, fn(p : InvitePerson) -> String { p.email }, fn(cell : view::View, sig : signals::Signal[InvitePerson]) -> Unit {
+      let p = sig.untracked()
+      let open = motion::NodeWay::new(if first.v { 1.0 } else { 0.0 })
+      open.go(cell, 1.0, arc_parts::tokens_now(cell).motion.smooth)
+      let last = fn() -> Bool { let all = d.team.get(); all[arc_parts::imax(imin_of(all.length(), 5) - 1, 0)].email == p.email && all.length() <= 5 }
+      let _ = cell
+      .size(28.0, 28.0)
+      .shrink(still)
+      .margin(view::Live::By(fn() -> (Double, Double, Double, Double) { (0.0, 0.0, (if last() { 0.0 } else { -8.0 }) - 28.0 * (1.0 - arc_parts::clamp01(open.shown(cell))), 0.0) }))
+      invite_ring(cell, 14.0)
+      let _ = cell.box(fn(face : view::View) -> Unit {
+        let _ = face.size(28.0, 28.0)
+        let _ = arc_parts::portrait_avatar(face, 28.0, arc_parts::portrait_for_key(p.name))
+        d.flies(face, p.email)
+      })
+    }, at_once=true)
+    first.v = false
+    let more = fn() -> Int { d.team.get().length() - 5 }
+    let _ = row.show(fn() -> Bool { more() > 0 }, at_once=true, fn(cell : view::View) -> Unit {
+      let _ = cell.height(view::Live::Is(Some(28.0))).shrink(still)
+      invite_ring(cell, 14.0)
+      let _ = cell.box(fn(pill : view::View) -> Unit {
+        let _ = pill.height(view::Live::Is(Some(28.0))).min_width(view::Live::Is(Some(28.0))).center().padding(view::Live::Is((8.0, 0.0, 8.0, 0.0))).radius(view::Live::Is(14.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(pill).palette.surface_muted }))
+        let _ = invite_words(pill, fn() -> String { "+" + arc_parts::imax(more(), 1).to_string() }, split_2nd, weight=500, tabular=true).says(view::Live::Is(None))
+      })
+    })
+  })
+}
+
+fn imin_of(a : Int, b : Int) -> Int { if a < b { a } else { b } }
+
+/// The card's ground round what overlaps its neighbour.
+fn invite_ring(cell : view::View, radius : Double) -> Unit {
+  let _ = cell.box(fn(ring : view::View) -> Unit {
+    let _ = ring
+    .over(view::Live::Is(true), edges=(Some(-2.0), Some(-2.0), Some(-2.0), Some(-2.0)))
+    .points(view::Live::Is(false))
+    .radius(view::Live::Is(radius + 2.0))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(ring).palette.surface }))
+  })
+}
+
+// ---------------------------------------------------------------- the field
+
+/// The role a chip gives, and the menu that changes it.
+fn invite_role(parent : view::View, d : InviteDesk, sig : signals::Signal[InviteChip]) -> Unit {
+  let chip = sig.untracked()
+  let open = signals::signal(false)
+  let host = arc_parts::top_host(parent)
+  let pop = headless::Popover::new(fn() -> Bool { open.get() }, fn(on : Bool) -> Unit { view::transition(fn() -> Unit { open.set(on) }, within=host) })
+  let role = fn() -> String { sig.get().role }
+  let opens = pop.trigger(parent, fn() -> String { "Role for " + chip.name + ": " + role() }, fn(b : view::View, hb : headless::Disclosure) -> Unit {
+    let _ = b.height(view::Live::Is(Some(36.0))).center().shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, -2.0, 0.0, -2.0)))
+    .on_key(fn(k : view::Key) -> Bool {
+      if !arc_parts::focus_in(b) || k.mods != 0 || k.code != ui::key_code_down || open.untracked() { return false }
+      view::transition(fn() -> Unit { open.set(true) }, within=host)
+      true
+    })
+    let lit = fn() -> Bool { hb.hovered() || hb.pressed() || hb.open() }
+    let _ = b.box(fn(face : view::View) -> Unit {
+      let ground = arc_parts::eased_ink(face, fn() -> Int64 { arc_tokens::faded(arc_tokens::tokens(face).palette.foreground, if lit() { 0.07 } else { 0.0 }) })
+      let ink = arc_parts::eased_ink(face, fn() -> Int64 { let p = arc_tokens::tokens(face).palette; if lit() { p.foreground } else { p.text_secondary } })
+      let _ = face
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .height(view::Live::Is(Some(24.0)))
+      .padding(view::Live::Is((8.0, 0.0, 6.0, 0.0)))
+      .gap(view::Live::Is(2.0))
+      .radius(view::Live::Is(12.0))
+      .ground(view::Live::By(ground))
+      .points(view::Live::Is(false))
+      let _ = face.box(fn(slot : view::View) -> Unit {
+        let wide = arc_parts::springs_to(slot, fn() -> Double { arc_parts::text_w(role(), 12.0, weight=400, tracking=-0.06) + 0.5 })
+        let _ = slot.height(view::Live::Is(Some(17.4))).width(view::Live::By(fn() -> Option[Double] { Some(wide()) })).shrink(view::Live::Is(0.0))
+        cancel_turns(slot, role, fn(cell : view::View, now : String) -> Unit { let _ = invite_words(cell, fn() -> String { now }, fn(_p : arc_tokens::ArcPalette) -> Int64 { ink() }) })
+      })
+      let _ = arc_parts::glyph_node(face, "chevron-down", 14.0, ink, stroke=1.6)
+      arc_parts::focus_outline(face, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 12.0 }, inset=true)
+    })
+  })
+  pop.layer(host, fn() -> String { "Role for " + chip.name }, fn(panel : view::View, opener : Option[view::View]) -> Unit {
+    arc_parts::carry_tokens(panel, parent)
+    let _ = panel.float_beside(opener, side=view::Side::Bottom, along=view::Along::Start, offset=2.0, padding=8.0)
+    let k = arc_parts::presence(panel, enter=fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy }, exit_ms=140.0)
+    arc_parts::floating_surface(panel, fn() -> Double { 20.0 })
+    let _ = panel
+    .width(view::Live::Is(Some(232.0)))
+    .padding(view::Live::Is((7.0, 7.0, 7.0, 7.0)))
+    .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(k()) }))
+    .scale(view::Live::By(fn() -> Double { if arc_tokens::tokens(panel).motion.reduced { 1.0 } else { 0.97 + 0.03 * k() } }))
+    let _ = headless::menu(panel, fn(list : view::View, menu : headless::Menu) -> Unit {
+      let _ = list.fills_across(view::Live::Is(true)).gap(view::Live::Is(2.0))
+      let mut now : Option[view::View] = None
+      for r in invite_roles {
+        let row = invite_role_item(list, menu, r, role, fn(to : String) -> Unit { d.give(chip.id, to); pop.close(); let _ = opens.ask_focus() })
+        if r.0 == signals::untracked(role) { now = Some(row) }
+      }
+      // (it opens on the one it has, the arrows going on from there)
+      match now {
+        Some(row) => { let _ = list.at_moment(list.cause_at(), fn() -> Unit { let _ = row.ask_focus(visible=false) }) }
+        None => ()
+      }
+    }, label=fn() -> String { "Role for " + chip.name }, on_close=fn() -> Unit { pop.close() }, takes_focus=true)
+  }, leave=140.0)
+}
+
+fn invite_role_item(list : view::View, menu : headless::Menu, r : (String, String, String), role : () -> String, take : (String) -> Unit) -> view::View {
+  let (name, icon, detail) = r
+  let on = fn() -> Bool { role() == name }
+  menu.radio_item(list, fn() -> String { name }, on, fn(_v : view::View) -> Unit { take(name) }, fn(row : view::View, it : headless::MenuItem) -> Unit {
+    let _ = row
+    .row(view::Live::Is(true))
+    .fills_across(view::Live::Is(true))
+    .shrink(view::Live::Is(0.0))
+    .padding(view::Live::Is((10.0, 8.0, 10.0, 8.0)))
+    .radius(view::Live::Is(14.0))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(arc_tokens::tokens(row).palette.foreground, if it.hovered() || it.focused() { 0.06 } else { 0.0 }) }))
+    let _ = arc_parts::glyph_node(row, icon, 16.0, fn() -> Int64 { arc_tokens::tokens(row).palette.text_secondary }, stroke=1.6).margin(view::Live::Is((0.0, 1.0, 10.0, 0.0)))
+    let _ = row.box(fn(col : view::View) -> Unit {
+      let _ = col.width(view::Live::Is(Some(148.0))).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+      let _ = invite_words(col, fn() -> String { name }, split_fg, weight=500)
+      let _ = invite_words(col, fn() -> String { detail }, split_2nd, wraps=true)
+    })
+    let _ = row.box(fn(at : view::View) -> Unit {
+      let _ = at.over(view::Live::Is(true), edges=(None, Some(0.0), Some(10.0), Some(0.0))).justify(view::Lies::Middle).points(view::Live::Is(false))
+      let _ = at.show(on, fn(m : view::View) -> Unit { let _ = arc_parts::glyph_node(m, "check", 16.0, fn() -> Int64 { arc_tokens::tokens(m).palette.link_accent }, stroke=1.6) })
+    })
+  })
+}
+
+/// One of the field's: who is invited and as what, or what was typed and cannot be.
+fn invite_chip(pill : view::View, d : InviteDesk, sig : signals::Signal[InviteChip]) -> Unit {
+  let chip = sig.untracked()
+  let bad = chip.why != ""
+  let still = view::Live::Is(0.0)
+  let way = motion::NodeWay::new(0.0)
+  way.go(pill, 1.0, if bad { motion::tween_to(duration=120.0, ease=arc_tokens::ease_standard) } else { motion::tween_to(duration=150.0, ease=arc_tokens::ease_in_out) })
+  let armed = fn() -> Bool { let all = d.chips.get(); d.armed.get() && all.length() > 0 && all[all.length() - 1].id == chip.id }
+  let lit = arc_parts::follows(pill, armed, fn(m : arc_tokens::ArcMotion) -> motion::Spec { arc_parts::eased(m, m.fast_ms) })
+  let shaken = invite_shaken(pill, fn() -> Int { if bad { d.shakes.get() } else { 0 } })
+  let _ = pill
+  .row(view::Live::Is(true))
+  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+  .height(view::Live::Is(Some(32.0)))
+  .shrink(still)
+  .padding(view::Live::Is((if bad { 9.0 } else { 5.0 }, 0.0, 3.0, 0.0)))
+  .radius(view::Live::Is(16.0))
+  .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(way.shown(pill)) }))
+  .offset(view::Live::By(shaken))
+  .ground(view::Live::By(fn() -> Int64 {
+    let p = arc_tokens::tokens(pill).palette
+    if bad { arc_tokens::mix(p.danger, 0.08 + 0.10 * lit(), p.surface) } else { arc_tokens::mix(p.foreground, 0.09 * lit(), p.surface_muted) }
+  }))
+  .edge(view::Live::By(fn() -> (Double, Int64) { let p = arc_tokens::tokens(pill).palette; (1.0, if bad { arc_tokens::mix(p.danger, 0.32 + 0.4 * lit(), p.surface) } else { ui::blend(p.border_subtle, p.border_strong, lit()) }) }))
+  let named = if bad { "Fix " + chip.name } else { chip.name }
+  if bad {
+    let _ = arc_parts::glyph_node(pill, "alert-circle", 14.0, fn() -> Int64 { arc_tokens::tokens(pill).palette.danger }, stroke=1.6)
+    let _ = invite_words(pill, fn() -> String { chip.name }, fn(p : arc_tokens::ArcPalette) -> Int64 { p.danger }).margin(view::Live::Is((6.0, 0.0, 0.0, 0.0))).says(view::Live::Is(None))
+    // (all of it but the cross puts it back in the field)
+    let _ = headless::button(pill, fn() -> String { named }, fn(_v : view::View) -> Unit { d.mend(chip) }, fn(b : view::View, hb : headless::Button) -> Unit {
+      let _ = b.over(view::Live::Is(true), edges=(Some(2.0), Some(-2.0), Some(29.0), Some(-2.0))).radius(view::Live::Is(14.0))
+      arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 14.0 }, inset=true)
+    })
+  } else {
+    let _ = pill.box(fn(face : view::View) -> Unit {
+      let _ = face.size(22.0, 22.0).shrink(still).margin(view::Live::Is((0.0, 0.0, 6.0, 0.0)))
+      let _ = arc_parts::portrait_avatar(face, 22.0, arc_parts::portrait_for_key(chip.name))
+      d.flies(face, chip.email)
+    })
+    let _ = invite_words(pill, fn() -> String { chip.name }, split_fg, weight=500)
+    let _ = pill.box(fn(g : view::View) -> Unit { let _ = g.size(6.0, 1.0).shrink(still) })
+    invite_role(pill, d, sig)
+  }
+  let _ = headless::button(pill, fn() -> String { "Remove " + chip.name }, fn(_v : view::View) -> Unit { d.drop(chip); d.field.focus() }, fn(b : view::View, hb : headless::Button) -> Unit {
+    // (wider than it looks, to the side where nothing else is pressed)
+    let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).size(36.0, 36.0).shrink(still).margin(view::Live::Is((0.0, -2.0, -10.0, -2.0))).padding(view::Live::Is((2.0, 0.0, 0.0, 0.0)))
+    let lit = fn() -> Bool { hb.hovered() || hb.pressed() }
+    let ink = arc_parts::eased_ink(b, fn() -> Int64 { let p = arc_tokens::tokens(b).palette; if bad { p.danger } else if lit() { p.foreground } else { p.text_secondary } })
+    let ground = arc_parts::eased_ink(b, fn() -> Int64 { let p = arc_tokens::tokens(b).palette; arc_tokens::faded(if bad { p.danger } else { p.foreground }, if lit() { if bad { 0.10 } else { 0.07 } } else { 0.0 }) })
+    arc_parts::press_scale(b, fn() -> Bool { true })
+    let _ = b.box(fn(face : view::View) -> Unit {
+      let _ = face.size(24.0, 24.0).center().shrink(still).radius(view::Live::Is(12.0)).ground(view::Live::By(ground)).points(view::Live::Is(false))
+      let _ = arc_parts::glyph_node(face, "close", 14.0, ink, stroke=1.6)
+      arc_parts::focus_outline(face, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 12.0 }, inset=true)
+    })
+  })
+}
+
+/// Everyone to be invited, and where the next is typed. Its box.
+fn invite_field(parent : view::View, d : InviteDesk) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  let f = d.field
+  let frame = parent.box(fn(frame : view::View) -> Unit {
+    let edge = arc_parts::eased_ink(frame, fn() -> Int64 { let p = arc_tokens::tokens(frame).palette; if arc_parts::focus_in(frame) || frame.pointed_in() { p.border_strong } else { p.border } })
+    let held = frame.box(fn(row : view::View) -> Unit {
+      let _ = row
+      .row(across)
+      .wraps(view::Live::Is(Some(6.0)))
+      .gap(view::Live::Is(6.0))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .fills_across(across)
+      .shrink(still)
+      .padding(view::Live::Is((4.0, 4.0, 4.0, 4.0)))
+      row.each(fn() -> Array[InviteChip] { d.chips.get() }, fn(c : InviteChip) -> Int { c.id }, fn(pill : view::View, sig : signals::Signal[InviteChip]) -> Unit { invite_chip(pill, d, sig) }, at_once=true)
+      let _ = row.box(fn(slot : view::View) -> Unit {
+        let _ = slot.row(across).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(32.0))).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(115.0))).min_width(view::Live::Is(Some(115.0))).padding(view::Live::Is((8.0, 0.0, 8.0, 0.0)))
+        let (_, edited) = arc_inputs::text_value(slot, f, Some(fn() -> String { d.query.get() }), "", fn(s : String) -> Unit {
+          d.armed.set(false)
+          if s.contains(",") || s.contains(";") {
+            d.add(s)
+          } else {
+            d.query.set(s)
+            d.look()
+          }
+        })
+        let _ = arc_inputs::text_slot(slot, f, label="Emails or names", placeholder=fn() -> String { if d.chips.get().length() > 0 { "Add more" } else { "Name or email" } }, size=12.0, line=17.4, edited=edited, submitted=fn(s : String) -> Unit {
+          if d.open.untracked() && d.at.untracked() >= 0 && trim_ws(s) == trim_ws(d.query.untracked()) { d.choose(d.at.untracked()) } else { d.add(s) }
+        })
+        .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Combobox, label="Emails or names", value=d.query.get(), expanded=d.open.get())) }))
+      })
+    })
+    let tall = arc_parts::springs(frame, fn() -> Double { match held.laid_size_told() { Some((_, h)) => arc_parts::dmax(h, 40.0); None => 40.0 } }, invite_smooth)
+    let _ = frame
+    .fills_across(across)
+    .shrink(still)
+    .height(view::Live::By(fn() -> Option[Double] { Some(tall()) }))
+    .clips(across)
+    .radius(view::Live::Is(14.0))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(frame).palette.surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, edge()) }))
+    .presses(across)
+    .on_press(fn() -> Unit { f.focus() })
+    .says(view::Live::Is(Some(view::said(view::Role::Group, label="People to invite"))))
+    frame.reacts(fn() -> Bool { f.focused() }, fn(now : Bool) -> Unit {
+      if now {
+        if d.query.untracked() == "" && d.chips.untracked().length() == 0 { d.look() }
+      } else {
+        d.armed.set(false)
+        d.open.set(false)
+      }
+    }, at_start=false)
+    let _ = frame.on_key_first(fn(k : view::Key) -> Bool {
+      if k.mods != 0 || !signals::untracked(fn() -> Bool { arc_parts::focus_in(frame) && f.focused() }) { return false }
+      let open = d.open.untracked()
+      let empty = d.query.untracked() == ""
+      let all = d.chips.untracked()
+      if k.code == ui::key_code_down || k.code == ui::key_code_up {
+        if open { d.step(if k.code == ui::key_code_down { 1 } else { -1 }) } else { d.look() }
+      } else if k.code == ui::key_escape && open {
+        d.open.set(false)
+      } else if k.code == ui::key_escape && !empty {
+        d.query.set("")
+      } else if k.code == ui::key_code_backspace && empty && all.length() > 0 {
+        if d.armed.untracked() { d.drop(all[all.length() - 1]) } else {
+          d.armed.set(true)
+          d.told.set("Press Backspace again to remove " + all[all.length() - 1].name)
+        }
+      } else {
+        return false
+      }
+      true
+    })
+  })
+  invite_hints(frame, d)
+}
+
+/// Who might be meant, under the field.
+fn invite_hints(frame : view::View, d : InviteDesk) -> Unit {
+  let across = view::Live::Is(true)
+  let phone = fn() -> Bool { match frame.laid_size_told() { Some((w, _)) => w < 400.0; None => false } }
+  arc_inputs::float_panel(frame, fn() -> Bool { d.open.get() }, fn() -> Option[view::View] { Some(frame) }, fn() -> Unit { d.open.set(false) }, fn(panel : view::View, shown : () -> Double) -> Unit {
+    arc_parts::floating_surface(panel, fn() -> Double { 20.0 })
+    let _ = panel
+    .padding(view::Live::Is((7.0, 7.0, 7.0, 7.0)))
+    .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(shown()) }))
+    .offset(view::Live::By(fn() -> (Double, Double) { (0.0, if arc_tokens::tokens(panel).motion.reduced { 0.0 } else { -4.0 * (1.0 - arc_parts::clamp01(shown())) }) }))
+    .points(across)
+    .says(view::Live::Is(Some(view::said(view::Role::Listbox, label="Suggestions"))))
+    // (as it goes it still holds what it held)
+    let rows = signals::signal(d.hints.untracked())
+    rows.set_broadcast(true)
+    let asked = signals::signal(trim_ws(d.query.untracked()))
+    panel.reacts(fn() -> (Bool, Array[InviteHint], String) { (d.open.get(), d.hints.get(), d.query.get()) }, fn(now : (Bool, Array[InviteHint], String)) -> Unit {
+      let (open, all, q) = now
+      if open {
+        rows.set(all)
+        asked.set(trim_ws(q))
+      }
+    }, at_start=false)
+    let _ = panel.show(fn() -> Bool { asked.get() == "" && rows.get().length() > 0 }, at_once=true, fn(top : view::View) -> Unit {
+      let _ = top.fills_across(across).height(view::Live::Is(Some(27.4))).padding(view::Live::Is((10.0, 7.0, 10.0, 0.0)))
+      let _ = invite_words(top, fn() -> String { "Suggested" }, split_muted)
+    })
+    let _ = panel.show(fn() -> Bool { rows.get().length() == 0 }, at_once=true, fn(none : view::View) -> Unit {
+      let _ = none.fills_across(across).padding(view::Live::Is((10.0, 10.0, 10.0, 10.0)))
+      let _ = invite_words(none, fn() -> String { "No one matches \u{201C}" + asked.get() + "\u{201D}. Type a full email to invite them." }, split_2nd, wraps=true)
+    })
+    let _ = panel.box(fn(list : view::View) -> Unit {
+      let _ = list.fills_across(across).gap(view::Live::Is(2.0))
+      list.each(fn() -> Array[InviteHint] { rows.get() }, fn(h : InviteHint) -> String { h.who.email + "|" + h.note }, fn(row : view::View, sig : signals::Signal[InviteHint]) -> Unit {
+        let h = sig.untracked()
+        let mine = fn() -> Int {
+          let all = rows.get()
+          for i in 0..<all.length() { if all[i].who.email == h.who.email { return i } }
+          -1
+        }
+        invite_hint(row, d, h, mine, phone)
+      }, at_once=true)
+    })
+  }, offset=6.0, width=fn() -> Option[Double] { match frame.laid_size_told() { Some((w, _)) => Some(w); None => None } }, leave=140.0)
+}
+
+fn invite_hint(row : view::View, d : InviteDesk, h : InviteHint, mine : () -> Int, phone : () -> Bool) -> Unit {
+  let still = view::Live::Is(0.0)
+  let free = h.note == ""
+  let on = fn() -> Bool { free && d.at.get() == mine() }
+  let _ = row
+  .row(view::Live::Is(true))
+  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+  .fills_across(view::Live::Is(true))
+  .height(view::Live::Is(Some(48.8)))
+  .shrink(still)
+  .padding(view::Live::Is((8.0, 0.0, 10.0, 0.0)))
+  .radius(view::Live::Is(14.0))
+  .ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(arc_tokens::tokens(row).palette.foreground, if on() { 0.06 } else { 0.0 }) }))
+  .presses(view::Live::Is(true))
+  .on_press(fn() -> Unit {
+    d.choose(signals::untracked(mine))
+    d.field.focus()
+  })
+  .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Option, label=h.who.name, description=if free { h.who.email } else { h.note }, selected=on(), disabled=!free)) }))
+  row.reacts(fn() -> Bool { row.pointed_in() }, fn(over : Bool) -> Unit { if over && free { d.at.set(signals::untracked(mine)) } }, at_start=false)
+  let _ = row.box(fn(face : view::View) -> Unit {
+    let _ = face.size(30.0, 30.0).center().shrink(still).points(view::Live::Is(false)).alpha(view::Live::Is(if free { 1.0 } else { 0.55 }))
+    if h.mail {
+      let _ = face.radius(view::Live::Is(15.0)).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(face).palette.border) }))
+      let _ = arc_parts::glyph_node(face, "mail", 16.0, fn() -> Int64 { arc_tokens::tokens(face).palette.text_secondary }, stroke=1.6)
+    } else {
+      let _ = arc_parts::portrait_avatar(face, 30.0, arc_parts::portrait_for_key(h.who.name))
+      if free { d.flies(face, h.who.email) }
+    }
+  })
+  let _ = row.box(fn(col : view::View) -> Unit {
+    let _ = col.margin(view::Live::Is((10.0, 0.0, 10.0, 0.0))).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).points(view::Live::Is(false))
+    let _ = invite_long(col, fn() -> String { h.who.name }, if free { split_fg } else { split_2nd }, weight=500)
+    let _ = invite_long(col, fn() -> String { if h.mail { "Invite by email" } else { h.who.email } }, split_2nd)
+  })
+  let end = if free { h.who.title } else { h.note }
+  let _ = row.show(fn() -> Bool { end != "" && (!free || !phone()) }, at_once=true, fn(at : view::View) -> Unit {
+    let _ = at.shrink(still).points(view::Live::Is(false))
+    let _ = invite_words(at, fn() -> String { end }, split_muted)
+  })
+}
+
+// ---------------------------------------------------------------- what the field comes to
+
+/// What the last list came to, and a list to try.
+fn invite_helper(parent : view::View, d : InviteDesk) -> Unit {
+  let across = view::Live::Is(true)
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(across).lines_up(view::Live::Is(Some(view::Along::Middle))).min_height(view::Live::Is(Some(32.0))).margin(view::Live::Is((0.0, 6.0, 0.0, 0.0))).padding(view::Live::Is((6.0, 0.0, 0.0, 0.0))).gap(view::Live::Is(12.0)).fills_across(across).shrink(view::Live::Is(0.0))
+    let _ = row.box(fn(slot : view::View) -> Unit {
+      let _ = slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+      arc_parts::words_in_turn(slot, fn() -> String { if d.summary.get() == "" { "Separate with commas" } else { d.summary.get() } }, fn(cell : view::View, now : String, way : arc_parts::WordsWay) -> Unit {
+        let _ = cell.fills_across(across).over(view::Live::By(fn() -> Bool { way.passed() }), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+        let _ = invite_words(cell, fn() -> String { now }, split_muted, wraps=true)
+      }, out_ms=80.0, ms=140.0)
+    })
+    invite_cell(row, fn(cell : view::View) -> Unit {
+      let _ = arc_actions::button_node(cell, fn() -> String { "Sample list" }, fn() -> Unit { d.add(invite_sample) }, variant=fn() -> arc_actions::ArcButtonVariant { .Ghost }, size=.Sm, side_pad=12.0, label_content=fn(slot : view::View, _s : Double, ink : () -> Int64) -> Unit {
+        let _ = slot.gap(view::Live::Is(6.0))
+        let _ = arc_parts::glyph_node(slot, "clipboard-right", 14.0, ink, stroke=1.6)
+        let _ = split_words(slot, fn() -> String { "Sample list" }, fn(_p : arc_tokens::ArcPalette) -> Int64 { ink() }, weight=500, tracking=0.0)
+      })
+    })
+  })
+}
+
+/// What is wrong with those that cannot be invited.
+fn invite_faults(parent : view::View, d : InviteDesk) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  let wrong = signals::computed(fn(_was : Option[Array[InviteChip]]) -> Array[InviteChip] {
+    let out : Array[InviteChip] = []
+    for c in d.chips.get() { if c.why != "" { out.push(c) } }
+    out
+  })
+  // (as it shuts it still says what it said)
+  let kept = signals::signal(wrong.untracked())
+  parent.reacts(fn() -> Array[InviteChip] { wrong.get() }, fn(all : Array[InviteChip]) -> Unit { if all.length() > 0 { kept.set(all) } }, at_start=false)
+  invite_room(parent, fn() -> Bool { wrong.get().length() > 0 }, fn(room : view::View) -> Unit {
+    let _ = room.padding(view::Live::Is((0.0, 8.0, 0.0, 0.0)))
+    let _ = room.box(fn(panel : view::View) -> Unit {
+      let _ = panel
+      .fills_across(across)
+      .shrink(still)
+      .padding(view::Live::Is((14.0, 12.0, 6.0, 12.0)))
+      .radius(view::Live::Is(14.0))
+      .ground(view::Live::By(fn() -> Int64 { let p = arc_tokens::tokens(panel).palette; arc_tokens::mix(p.danger, 0.06, p.surface) }))
+      .says(view::Live::Is(Some(view::said(view::Role::Group, label="Entries to fix"))))
+      let _ = panel.box(fn(top : view::View) -> Unit {
+        let _ = top.row(across).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).height(view::Live::Is(Some(32.0))).fills_across(across).shrink(still)
+        let _ = arc_parts::glyph_node(top, "alert-circle", 16.0, fn() -> Int64 { arc_tokens::tokens(top).palette.danger }, stroke=1.6)
+        let _ = invite_long(top, fn() -> String { invite_many(kept.get().length(), "entry", "entries") + " can\u{2019}t be invited" }, fn(p : arc_tokens::ArcPalette) -> Int64 { p.danger }, weight=500)
+        cancel_spacer(top)
+        invite_cell(top, fn(cell : view::View) -> Unit {
+          let _ = arc_actions::button_node(cell, fn() -> String { "Remove invalid" }, fn() -> Unit {
+            let gone = d.keep(fn(c : InviteChip) -> Bool { c.why == "" })
+            d.told.set("Removed " + invite_many(gone, "entry", "entries"))
+          }, variant=fn() -> arc_actions::ArcButtonVariant { .Ghost }, size=.Sm, side_pad=12.0)
+        })
+      })
+      let _ = panel.box(fn(list : view::View) -> Unit {
+        let _ = list.margin(view::Live::Is((24.0, 6.0, 8.0, 0.0))).gap(view::Live::Is(2.0)).shrink(still)
+        list.each(fn() -> Array[InviteChip] { kept.get() }, fn(c : InviteChip) -> Int { c.id }, fn(line : view::View, sig : signals::Signal[InviteChip]) -> Unit {
+          let _ = line.fills_across(across).shrink(still)
+          let _ = invite_words(line, fn() -> String { sig.get().why }, split_2nd, wraps=true)
+        }, at_once=true)
+      })
+      let _ = invite_words(panel, fn() -> String { "Select an entry to fix it" }, split_muted).margin(view::Live::Is((24.0, 6.0, 0.0, 0.0)))
+    })
+  })
+}
+
+/// The seats: how many are taken of the plan's, by whom, and what to do where they do not go round.
+fn invite_seats(parent : view::View, d : InviteDesk) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  let middle = view::Live::Is(Some(view::Along::Middle))
+  let team = fn() -> Int { d.team.get().length() }
+  let waits = fn() -> Int { d.waits.get().length() }
+  let over = fn() -> Bool { d.over() > 0 }
+  split_gap(parent, 16.0)
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(across).lines_up(middle).height(view::Live::Is(Some(17.4))).fills_across(across).shrink(still)
+    let _ = row.box(fn(n : view::View) -> Unit {
+      let _ = n.row(across).lines_up(middle).gap(view::Live::Is(3.6)).height(view::Live::Is(Some(17.4))).shrink(still)
+      .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Group, label="\{d.taken()} of \{d.seats.get()} seats")) }))
+      let ink = arc_parts::eased_ink(n, fn() -> Int64 { let p = arc_tokens::tokens(n).palette; if over() { p.danger } else { p.foreground } })
+      let _ = invite_count(n, fn() -> Int { d.taken() }, ink)
+      let _ = invite_words(n, fn() -> String { "of" }, split_2nd).says(view::Live::Is(None))
+      let _ = invite_count(n, fn() -> Int { d.seats.get() }, fn() -> Int64 { arc_tokens::tokens(n).palette.foreground })
+      let _ = invite_words(n, fn() -> String { "seats" }, split_2nd).says(view::Live::Is(None))
+    })
+    cancel_spacer(row)
+    let _ = cancel_turning(row, fn() -> String { d.plan() }, split_2nd, size=12.0, line=17.4, right=true)
+  })
+  split_gap(parent, 8.0)
+  let new_ink = arc_parts::eased_ink(parent, fn() -> Int64 { let p = arc_tokens::tokens(parent).palette; if over() { p.danger } else { p.v2_green } })
+  let _ = headless::meter(parent, fn() -> String { "Seats" }, fn() -> Double { imin_of(d.taken(), d.seats.get()).to_double() }, fn(track : view::View, _m : headless::Meter) -> Unit {
+    let _ = track.fills_across(across).height(view::Live::Is(Some(6.0))).shrink(still).radius(view::Live::Is(3.0)).clips(across).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(track).palette.surface_muted }))
+    let share = fn(n : () -> Int) -> (() -> Double) {
+      let way = arc_parts::springs(track, fn() -> Double { arc_parts::clamp01(n().to_double() / d.seats.get().to_double()) }, invite_smooth)
+      fn() -> Double { arc_parts::clamp01(way()) }
+    }
+    let sat = share(team)
+    let held = share(fn() -> Int { team() + waits() })
+    let asked = share(fn() -> Int { d.taken() })
+    // Each runs from the left under the one before it, which stands clear of it by a line of the card's ground.
+    let run = fn(to : () -> Double, next : () -> Double, ink : () -> Int64) -> Unit {
+      let _ = track.show(fn() -> Bool { next() > to() + 0.001 }, at_once=true, fn(line : view::View) -> Unit {
+        let _ = line.over(across, edges=(Some(2.0), Some(0.0), None, Some(0.0))).width_share(view::Live::By(to)).radius(view::Live::Is(3.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(line).palette.surface }))
+      })
+      let _ = track.box(fn(fill : view::View) -> Unit {
+        let _ = fill.over(across, edges=(Some(0.0), Some(0.0), None, Some(0.0))).width_share(view::Live::By(to)).radius(view::Live::Is(3.0)).ground(view::Live::By(ink))
+      })
+    }
+    run(asked, asked, new_ink)
+    run(held, asked, fn() -> Int64 { arc_tokens::tokens(track).palette.border_strong })
+    run(sat, held, fn() -> Int64 { arc_tokens::tokens(track).palette.accent })
+  }, max=invite_upgraded.to_double(), value_text=fn(_v : Double, _r : Double) -> String {
+    "\{d.taken()} of \{d.seats.get()} seats" + (if over() { ", \{d.over()} over the limit" } else { "" })
+  })
+  split_gap(parent, 8.0)
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(across).gap(view::Live::Is(16.0)).height(view::Live::Is(Some(17.4))).fills_across(across).shrink(still)
+    let part = fn(n : () -> Int, word : () -> String, ink : () -> Int64) -> Unit {
+      let _ = row.box(fn(cell : view::View) -> Unit {
+        let _ = cell.row(across).lines_up(middle).height(view::Live::Is(Some(17.4))).shrink(still).says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Text, label=n().to_string() + " " + word())) }))
+        let _ = cell.box(fn(dot : view::View) -> Unit { let _ = dot.size(8.0, 8.0).shrink(still).radius(view::Live::Is(4.0)).ground(view::Live::By(ink)).margin(view::Live::Is((0.0, 0.0, 6.0, 0.0))) })
+        let _ = invite_words(cell, fn() -> String { n().to_string() + " " + word() }, split_2nd, tabular=true).says(view::Live::Is(None))
+      })
+    }
+    part(team, fn() -> String { if team() == 1 { "member" } else { "members" } }, fn() -> Int64 { arc_tokens::tokens(row).palette.accent })
+    part(waits, fn() -> String { "pending" }, fn() -> Int64 { arc_tokens::tokens(row).palette.border_strong })
+    part(fn() -> Int { d.fine() }, fn() -> String { "new" }, new_ink)
+  })
+  let kept = signals::computed(fn(was : Option[Int]) -> Int { if over() { d.over() } else { match was { Some(n) => n; None => 1 } } })
+  invite_room(parent, over, fn(room : view::View) -> Unit {
+    let _ = room.box(fn(row : view::View) -> Unit {
+      let shaken = invite_shaken(row, fn() -> Int { d.shakes.get() })
+      let _ = row.row(across).lines_up(middle).height(view::Live::Is(Some(32.0))).margin(view::Live::Is((0.0, 12.0, 0.0, 0.0))).fills_across(across).shrink(still).offset(view::Live::By(shaken))
+      let _ = arc_parts::glyph_node(row, "alert-circle", 16.0, fn() -> Int64 { arc_tokens::tokens(row).palette.danger }, stroke=1.6).margin(view::Live::Is((0.0, 0.0, 10.0, 0.0)))
+      let _ = invite_long(row, fn() -> String { invite_many(kept.get(), "seat", "seats") + " over the " + d.plan() }, fn(p : arc_tokens::ArcPalette) -> Int64 { p.danger }, weight=500)
+      cancel_spacer(row)
+      let _ = row.show(fn() -> Bool { d.seats.get() < invite_upgraded }, fn(at : view::View) -> Unit {
+        invite_cell(at, fn(cell : view::View) -> Unit { let _ = arc_actions::button_node(cell, fn() -> String { "Upgrade to Team" }, fn() -> Unit { d.upgrade() }, variant=fn() -> arc_actions::ArcButtonVariant { .Secondary }, size=.Sm, side_pad=12.0) })
+      })
+    })
+  })
+}
+
+/// Start over, and send.
+fn invite_foot(parent : view::View, d : InviteDesk) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  split_gap(parent, 16.0)
+  cancel_line(parent)
+  split_gap(parent, 16.0)
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(across).height(view::Live::Is(Some(32.0))).justify(view::Lies::End).gap(view::Live::Is(6.0)).fills_across(across).shrink(still)
+    invite_icon(row, fn() -> String { "Reset preview" }, "rotate-ccw", fn() -> Unit { d.reset() })
+    let count = fn() -> Int { d.fine() }
+    invite_cell(row, fn(cell : view::View) -> Unit {
+      let _ = arc_actions::button_node(cell, fn() -> String { if count() == 0 { "Send invites" } else { "Send " + invite_many(count(), "invite", "invites") } }, fn() -> Unit { d.send() }, size=.Sm, side_pad=12.0, leading="send", disabled=fn() -> Bool { count() == 0 }, label_content=fn(slot : view::View, size : Double, ink : () -> Int64) -> Unit {
+        let look = arc_parts::label_look(size, tracking=0.0)
+        let part = fn(at : view::View, words : String) -> Unit {
+          let _ = at.box(fn(t : view::View) -> Unit { let _ = t.words(view::Live::Is(words), look=look).ink(view::Live::By(ink)).shrink(still) })
+        }
+        // What is there only for some counts opens to its width and shuts again.
+        let some = fn(on : () -> Bool, wide : () -> Double, make : (view::View) -> Unit) -> Unit {
+          let k = arc_parts::follows(slot, on, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.morph })
+          let _ = slot.box(fn(at : view::View) -> Unit {
+            let _ = at.row(across).clips(across).shrink(still).alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(k()) })).width(view::Live::By(fn() -> Option[Double] { Some(arc_parts::dmax(k(), 0.0) * wide()) }))
+            make(at)
+          })
+        }
+        let digits = signals::computed(fn(was : Option[String]) -> String { if count() > 0 { count().to_string() } else { match was { Some(s) => s; None => "1" } } })
+        let space = ui::measure_text_width(" ", size, weight=500, tracking=0.0)
+        part(slot, "Send")
+        some(fn() -> Bool { count() > 0 }, fn() -> Double { space + digits.get().length().to_double() * ui::measure_text_width("0", size, weight=500, tracking=0.0) }, fn(at : view::View) -> Unit {
+          let _ = at.box(fn(g : view::View) -> Unit { let _ = g.size(space, 1.0).shrink(still) })
+          let _ = arc_inputs::rolling_words(at, fn() -> String { digits.get() }, size, ink, weight=500, tracking=0.0, odometer=true, overlay=true, line=size * 1.21, odometer_spec=motion::motion_spring(0.3, threshold=0.00001), snap_progress=0.99983)
+        })
+        part(slot, " invite")
+        some(fn() -> Bool { count() != 1 }, fn() -> Double { arc_parts::control_w("s", size) }, fn(at : view::View) -> Unit { part(at, "s") })
+      })
+    })
+  })
+  split_gap(parent, 16.0)
+}
+
+// ---------------------------------------------------------------- those that wait
+
+let invite_row : Double = 52.0
+
+let invite_row_phone : Double = 90.0
+
+/// Those that were sent and are not accepted yet, the newest first.
+fn invite_pending(card : view::View, d : InviteDesk, phone : () -> Bool) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  let _ = card.box(fn(part : view::View) -> Unit {
+    let side = fn() -> Double { if phone() { 17.0 } else { 21.0 } }
+    let _ = part.fills_across(across).shrink(still).padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (side(), 12.0, side(), 9.0) }))
+    .says(view::Live::Is(Some(view::said(view::Role::Region, label="Pending invites"))))
+    let _ = part.box(fn(top : view::View) -> Unit {
+      let _ = top.row(across).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).height(view::Live::Is(Some(13.2))).margin(view::Live::Is((0.0, 0.0, 0.0, 2.0))).shrink(still)
+      let _ = split_words(top, fn() -> String { "Pending" }, split_fg, size=12.0, line=13.2, weight=500, tracking=-0.36, display=true).height(view::Live::Is(Some(13.2))).says(view::Live::Is(Some(view::said(view::Role::Heading, label="Pending"))))
+      let _ = top.box(fn(n : view::View) -> Unit {
+        let _ = arc_parts::display(n).height(view::Live::Is(Some(13.2))).shrink(still).center().says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Text, label=d.waits.get().length().to_string() + " pending")) }))
+        let _ = invite_count(n, fn() -> Int { d.waits.get().length() }, fn() -> Int64 { arc_tokens::tokens(n).palette.text_muted }, weight=400, tracking=-0.36)
+      })
+    })
+    let none = InviteWait::{ id: -1, name: "", email: "", role: "", state: "" }
+    let rows = arc_parts::moves_by(part, fn() -> Array[InviteWait] { let l = d.waits.get(); if l.length() == 0 { [none] } else { l } })
+    let made = ui::ref_new(false)
+    part.each(rows, fn(w : InviteWait) -> Int { w.id }, fn(cell : view::View, sig : signals::Signal[InviteWait]) -> Unit {
+      let it = sig.untracked()
+      let smooth = fn() -> motion::Spec { arc_parts::tokens_now(cell).motion.smooth }
+      let open = motion::NodeWay::new(if made.v { 0.0 } else { 1.0 })
+      if made.v { open.go(cell, 1.0, smooth()) }
+      cell.reacts(fn() -> Bool { cell.leaving() }, fn(gone : Bool) -> Unit { open.go(cell, if gone { 0.0 } else { 1.0 }, smooth()) }, at_start=false)
+      let k = fn() -> Double { arc_parts::clamp01(open.shown(cell)) }
+      let under = fn() -> Bool { let l = rows(); l.length() > 0 && l[0].id != it.id }
+      let tall = fn() -> Double { if it.id < 0 { 28.4 } else { (if phone() { invite_row_phone } else { invite_row }) + (if under() { 1.0 } else { 0.0 }) } }
+      let _ = cell
+      .fills_across(across)
+      .shrink(still)
+      .height(view::Live::By(fn() -> Option[Double] { Some(tall() * k()) }))
+      .clips(view::Live::By(fn() -> Bool { k() < 0.999 }))
+      .alpha(view::Live::By(k))
+      let _ = cell.show(under, at_once=true, fn(line : view::View) -> Unit {
+        let _ = line.over(across, edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(1.0))).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(line).palette.border_subtle }))
+      })
+      let _ = cell.box(fn(row : view::View) -> Unit {
+        let _ = row.fills_across(across).shrink(still).height(view::Live::By(fn() -> Option[Double] { Some(tall()) }))
+        if it.id < 0 {
+          let _ = row.padding(view::Live::Is((0.0, 4.0, 0.0, 0.0)))
+          let _ = invite_words(row, fn() -> String { "No pending invites" }, split_muted)
+        } else {
+          let _ = row.padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (0.0, if under() { 9.0 } else { 8.0 }, 0.0, 8.0) }))
+          invite_wait(row, d, sig, phone)
+        }
+      })
+    }, leave=500.0)
+    made.v = true
+  })
+}
+
+/// One that waits: who, how far it is, and what can be done about it.
+fn invite_wait(row : view::View, d : InviteDesk, sig : signals::Signal[InviteWait], phone : () -> Bool) -> Unit {
+  let it = sig.untracked()
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  let middle = view::Live::Is(Some(view::Along::Middle))
+  let _ = row
+  .row(view::Live::By(fn() -> Bool { !phone() }))
+  .gap(view::Live::By(fn() -> Double { if phone() { 6.0 } else { 12.0 } }))
+  .lines_up(view::Live::By(fn() -> Option[view::Along] { if phone() { None } else { Some(view::Along::Middle) } }))
+  let _ = row.box(fn(who : view::View) -> Unit {
+    let _ = who.row(across).lines_up(middle).gap(view::Live::Is(12.0)).height(view::Live::Is(Some(36.0)))
+    .grow(view::Live::By(fn() -> Double { if phone() { 0.0 } else { 1.0 } }))
+    .shrink(view::Live::By(fn() -> Double { if phone() { 0.0 } else { 1.0 } }))
+    .min_width(view::Live::Is(Some(0.0)))
+    let _ = who.box(fn(face : view::View) -> Unit {
+      let _ = face.size(36.0, 36.0).shrink(still)
+      let _ = arc_parts::portrait_avatar(face, 36.0, arc_parts::portrait_for_key(it.name))
+      d.flies(face, it.email)
+    })
+    let _ = who.box(fn(col : view::View) -> Unit {
+      let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+      let _ = invite_long(col, fn() -> String { it.name }, split_fg, weight=500)
+      let _ = invite_long(col, fn() -> String { it.role + " \u{00B7} " + it.email }, split_muted)
+    })
+  })
+  let _ = row.box(fn(acts : view::View) -> Unit {
+    let _ = acts.row(across).lines_up(middle).height(view::Live::Is(Some(32.0))).shrink(still)
+    let _ = acts.box(fn(at : view::View) -> Unit {
+      let _ = at.height(view::Live::Is(Some(22.0))).shrink(still)
+      .grow(view::Live::By(fn() -> Double { if phone() { 1.0 } else { 0.0 } }))
+      .lines_up(view::Live::By(fn() -> Option[view::Along] { Some(if phone() { view::Along::Start } else { view::Along::End }) }))
+      arc_parts::words_in_turn(at, fn() -> String { sig.get().state }, fn(cell : view::View, state : String, way : arc_parts::WordsWay) -> Unit {
+        let _ = cell.shrink(still).over(view::Live::By(fn() -> Bool { way.passed() }), edges=if phone() { (Some(0.0), Some(0.0), None, None) } else { (None, Some(0.0), Some(0.0), None) })
+        .offset(view::Live::By(fn() -> (Double, Double) { let k = way.off(); (0.0, if k > 0.0 { 4.2 * k } else { 3.0 * k }) }))
+        let said = match state { "ago" => "Sent 2 days ago"; "sending" => "Sending"; "sent" => "Sent just now"; _ => "Joined" }
+        let words = fn() -> String { said }
+        let tone = fn() -> arc_data::ArcTone { match state { "sending" => .Info; "joined" => .Success; _ => .Warning } }
+        if state == "sending" {
+          let _ = arc_data::badge_node(cell, words, tone=tone, avatar=fn(slot : view::View) -> Unit { let _ = arc_parts::spinner(slot, 12.0, fn() -> Int64 { arc_tokens::tokens(slot).palette.v2_blue }) })
+        } else {
+          let _ = arc_data::badge_node(cell, words, tone=tone)
+        }
+      }, out_ms=110.0, ms=190.0)
+    })
+    let _ = acts.box(fn(g : view::View) -> Unit { let _ = g.size(12.0, 1.0).shrink(still) })
+    let again = fn() -> Bool { d.again.get() == it.id }
+    invite_cell(acts, fn(cell : view::View) -> Unit {
+      let _ = arc_actions::button_node(cell, fn() -> String { "Resend invite to " + it.name }, fn() -> Unit { d.resend(it) }, variant=fn() -> arc_actions::ArcButtonVariant { .Ghost }, size=.Sm, side_pad=12.0, label_content=fn(slot : view::View, size : Double, ink : () -> Int64) -> Unit {
+        // (as wide as the longer of the two, so that nothing beside it moves)
+        let _ = slot.box(fn(at : view::View) -> Unit {
+          let _ = at.size(20.0 + arc_parts::control_w("Sent again", size), 18.85).shrink(still).center()
+          let turn = arc_parts::hands_over(at, again)
+          let _ = at.box(fn(line : view::View) -> Unit {
+            let _ = line.row(across).lines_up(middle).gap(view::Live::Is(6.0)).shrink(still).alpha(view::Live::By(turn.seen))
+            let _ = line.show(turn.shown, at_once=true, fn(m : view::View) -> Unit { let _ = arc_parts::glyph_node(m, "check", 14.0, ink, stroke=1.6) })
+            let _ = split_words(line, fn() -> String { if (turn.shown)() { "Sent again" } else { "Resend" } }, fn(_p : arc_tokens::ArcPalette) -> Int64 { ink() }, weight=500, tracking=0.0)
+          })
+        })
+      })
+    })
+    let _ = acts.box(fn(g : view::View) -> Unit { let _ = g.size(2.0, 1.0).shrink(still) })
+    invite_icon(acts, fn() -> String { "Revoke invite for " + it.name }, "close", fn() -> Unit { d.revoke(it) })
+  })
+}
+
+// ---------------------------------------------------------------- the card
+
+/// The block in `parent`.
+pub fn invite_people_node(parent : view::View, loc~ : String = "") -> view::View {
+  parent.box(loc=loc, fn(host : view::View) -> Unit {
+    let _ = host.fills_across(view::Live::Is(true)).justify(view::Lies::Middle)
+    let _ = centered_slot(host, 640.0, fn(slot : view::View) -> Unit {
+      let _ = slot.box(fn(card : view::View) -> Unit {
+        invite_serial.v = invite_serial.v + 1
+        let d = InviteDesk::{
+          card: card,
+          serial: invite_serial.v,
+          chips: signals::signal([]),
+          waits: signals::signal(invite_waiting()),
+          team: signals::signal(invite_team),
+          seats: signals::signal(invite_starter),
+          query: signals::signal(""),
+          open: signals::signal(false),
+          hints: signals::signal([]),
+          at: signals::signal(-1),
+          armed: signals::signal(false),
+          summary: signals::signal(""),
+          again: signals::signal(-1),
+          told: signals::signal(""),
+          shakes: signals::signal(0),
+          next: ui::ref_new(0),
+          turn: ui::ref_new(0),
+          field: ui::Field::new(),
+        }
+        d.chips.set_broadcast(true)
+        d.waits.set_broadcast(true)
+        d.team.set_broadcast(true)
+        let small = signals::computed(fn(_was : Option[Bool]) -> Bool { match card.laid_size_told() { Some((w, _)) => w > 0.0 && w < 440.0; None => false } })
+        let phone = fn() -> Bool { small.get() }
+        let side = fn() -> Double { if phone() { 17.0 } else { 21.0 } }
+        let _ = card
+        .fills_across(view::Live::Is(true))
+        .radius(view::Live::By(fn() -> Double { if phone() { 20.0 } else { arc_tokens::tokens(card).scale.radius_surface } }))
+        .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(card).palette.surface }))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(card).palette.border) }))
+        .says(view::Live::Is(Some(view::said(view::Role::Region, label="Invite teammates"))))
+        status_region(card, fn() -> String { d.told.get() })
+        let _ = card.box(fn(main : view::View) -> Unit {
+          let _ = main.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (side(), side(), side(), 0.0) }))
+          let _ = main.box(fn(top : view::View) -> Unit {
+            let _ = top.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0)).height(view::Live::Is(Some(34.8))).fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+            let _ = top.box(fn(col : view::View) -> Unit {
+              let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+              let _ = split_words(col, fn() -> String { "Invite teammates" }, split_fg, size=14.0, line=15.4, weight=500, tracking=-0.42, display=true).height(view::Live::Is(Some(15.4))).says(view::Live::Is(Some(view::said(view::Role::Heading, label="Invite teammates"))))
+              let _ = invite_words(col, fn() -> String { "Invite by name or email" }, split_2nd)
+            })
+            invite_stack(top, d)
+          })
+          split_gap(main, 16.0)
+          invite_field(main, d)
+          invite_helper(main, d)
+          invite_faults(main, d)
+          invite_seats(main, d)
+          invite_foot(main, d)
+        })
+        cancel_line(card)
+        invite_pending(card, d, phone)
+      })
+    })
+  })
+}
+
+/// `<InvitePeople />`
+pub fn InvitePeople(parent : view::View, loc~ : String = "") -> view::View {
+  invite_people_node(parent, loc=loc)
+}

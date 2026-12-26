@@ -1,0 +1,768 @@
+// UsageForecast: billing period usage chart with actual line, dashed forecast, shaded confidence
+// cone turning danger past the budget, vertical Today line, draggable horizontal Budget handle
+// (pointer drag + focus-guarded keyboard arrows/PageUp/PageDown/Home/End), and 3 alert rule chips
+// showing computed crossing dates.
+
+import "arc_charts"
+import "arc_parts"
+import "arc_pickers"
+import "arc_tokens"
+import "dmath"
+import "motion"
+import "paint"
+import "signals"
+import "view"
+
+/// One forecast metric tab.
+#derive(Eq)
+pub struct ForecastMetric {
+  pub id : String
+  pub label : String
+  pub unit_suffix : String
+  pub rate_note : String
+  pub unit_price : Double
+  pub y_max : Double
+  pub min_budget : Double
+  pub max_budget : Double
+  pub default_budget : Double
+  pub daily_actual : Array[Double]
+}
+
+fn gen_cumulative(start : Double, rate : Double, bump : Double) -> Array[Double] {
+  let out : Array[Double] = []
+  let mut acc = 0.0
+  for i in 0..<22 {
+    let inc = rate + dmath::sin(i.to_double() * 0.7) * bump
+    acc = acc + arc_parts::dmax(start * 0.2, inc)
+    out.push((acc * 100.0).round() / 100.0)
+  }
+  out
+}
+
+/// Default 3 metered dimensions (`API calls`, `Storage`, `Seats`).
+pub fn default_forecast_metrics() -> Array[ForecastMetric] {
+  [
+    ForecastMetric::{
+      id: "calls",
+      label: "API calls",
+      unit_suffix: "M",
+      rate_note: "At $0.20 per 1k calls",
+      unit_price: 200.0,
+      y_max: 50.0,
+      min_budget: 20.0,
+      max_budget: 48.0,
+      default_budget: 38.0,
+      daily_actual: [
+        1.38, 3.02, 4.55, 5.92, 7.15, 8.33, 9.56, 10.93, 12.47, 14.11, 15.75, 17.28, 18.65, 19.87, 21.05, 22.59, 24.33, 25.94, 27.42, 28.93, 30.58, 32.3,
+      ],
+    },
+    ForecastMetric::{
+      id: "storage",
+      label: "Storage",
+      unit_suffix: " TB",
+      rate_note: "Within budget",
+      unit_price: 18.0,
+      y_max: 4.5,
+      min_budget: 2.5,
+      max_budget: 4.4,
+      default_budget: 4.0,
+      daily_actual: [
+        3.12, 3.16, 3.19, 3.21, 3.23, 3.26, 3.29, 3.31, 3.33, 3.20, 3.25, 3.29, 3.33, 3.36, 3.40, 3.43, 3.46, 3.48, 3.50, 3.52, 3.55, 3.57,
+      ],
+    },
+    ForecastMetric::{
+      id: "seats",
+      label: "Seats",
+      unit_suffix: "",
+      rate_note: "At $24 per seat",
+      unit_price: 24.0,
+      y_max: 300.0,
+      min_budget: 140.0,
+      max_budget: 280.0,
+      default_budget: 220.0,
+      daily_actual: gen_cumulative(4.0, 8.2, 1.4),
+    },
+  ]
+}
+
+/// Linearly project `days` cumulative values from actual tail slope.
+pub fn project_forecast(actual : Array[Double], total_days : Int) -> (Array[Double], Array[Double], Array[Double]) {
+  let n = actual.length()
+  let used = if n > 0 { actual[n - 1] } else { 0.0 }
+  let slope = if n >= 7 { (used - actual[n - 7]) / 6.0 } else { arc_charts::safe_div(used, n.to_double()) }
+  let mid : Array[Double] = []
+  let lo : Array[Double] = []
+  let hi : Array[Double] = []
+  for d in 0..<(total_days + 1) {
+    if d < n {
+      let v = actual[d]
+      mid.push(v)
+      lo.push(v)
+      hi.push(v)
+    } else {
+      let dt = (d - n + 1).to_double()
+      let mv = used + slope * dt
+      let lo_spread = dt * slope * 0.150
+      let hi_spread = dt * slope * 0.205
+      mid.push(mv)
+      lo.push(mv - lo_spread)
+      hi.push(mv + hi_spread)
+    }
+  }
+  (mid, lo, hi)
+}
+
+/// First day (1-indexed) where `series[i] >= target`, or -1.
+pub fn crossing_day(series : Array[Double], target : Double) -> Int {
+  for i in 0..<series.length() {
+    if series[i] >= target { return i + 1 }
+  }
+  -1
+}
+
+fn metric_y_min(m : ForecastMetric) -> Double {
+  if m.id == "storage" { 2.0 } else { 0.0 }
+}
+
+fn metric_decimals(m : ForecastMetric) -> Int {
+  if m.id == "storage" { 2 } else if m.id == "seats" { 0 } else { 1 }
+}
+
+fn metric_budget_decimals(m : ForecastMetric) -> Int {
+  if m.id == "storage" { 1 } else { 0 }
+}
+
+fn norm_val(m : ForecastMetric, v : Double) -> Double {
+  let lo = metric_y_min(m)
+  arc_parts::clamp01((v - lo) / arc_parts::dmax(0.001, m.y_max - lo))
+}
+
+fn fmt_metric_val(m : ForecastMetric, v : Double) -> String {
+  arc_charts::fmt_fixed(v, metric_decimals(m)) + m.unit_suffix
+}
+
+fn lerp_f(a : Double, b : Double, t : Double) -> Double {
+  a + (b - a) * t
+}
+
+/// Format a September day index, rolling days past Sep 30 into October.
+pub fn fmt_sep_day(day : Int) -> String {
+  if day <= 30 {
+    "Sep " + day.to_string()
+  } else {
+    "Oct " + (day - 30).to_string()
+  }
+}
+
+/// Mount the UsageForecast block in `parent`.
+pub fn usage_forecast_node(
+  parent : view::View,
+  metrics? : Array[ForecastMetric],
+  loc~ : String = "",
+) -> view::View {
+  let items = match metrics {
+    Some(m) => m
+    None => default_forecast_metrics()
+  }
+  if items.length() == 0 {
+    return surface_card(parent, pad=24.0, gap=12.0, radius=20.0, loc=loc, fn(card : view::View) -> Unit {
+      let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(card).palette }
+      let _ = card.fills_across(view::Live::Is(true))
+      let _ = stxt(card, "Usage forecast", 16.0, fn() -> Int64 { p().foreground }, weight=600)
+      let _ = stxt(card, "No metered dimensions configured for forecasting yet.", 13.0, fn() -> Int64 { p().text_muted }, wrap=true)
+    })
+  }
+  let metric_id : signals::Signal[String] = signals::signal(items[0].id)
+  let budget_val : signals::Signal[Double] = signals::signal(items[0].default_budget)
+  let rule_50 : signals::Signal[Bool] = signals::signal(false)
+  let rule_80 : signals::Signal[Bool] = signals::signal(true)
+  let rule_100 : signals::Signal[Bool] = signals::signal(true)
+  let total_days = 29
+
+  let metric_by_id = fn(id : String) -> ForecastMetric {
+    for m in items { if m.id == id { return m } }
+    items[0]
+  }
+  let current_m = fn() -> ForecastMetric { metric_by_id(metric_id.get()) }
+  let used_of = fn(m : ForecastMetric) -> Double {
+    if m.daily_actual.length() == 0 { 0.0 } else { m.daily_actual[m.daily_actual.length() - 1] }
+  }
+  let proj_of = fn(m : ForecastMetric) -> Double {
+    let (mid, _, _) = project_forecast(m.daily_actual, total_days)
+    if mid.length() == 0 { 0.0 } else { mid[mid.length() - 1] }
+  }
+  let over_cost_of = fn(m : ForecastMetric, bval : Double) -> Double {
+    arc_parts::dmax(0.0, proj_of(m) - bval) * m.unit_price
+  }
+
+  let prev_metric_id : signals::Signal[String] = signals::signal(items[0].id)
+  let prev_budget_norm : signals::Signal[Double] = signals::signal(norm_val(items[0], items[0].default_budget))
+  let prev_used : signals::Signal[Double] = signals::signal(used_of(items[0]))
+  let prev_proj : signals::Signal[Double] = signals::signal(proj_of(items[0]))
+  let prev_over : signals::Signal[Double] = signals::signal(over_cost_of(items[0], items[0].default_budget))
+  let trans_way = motion::NodeWay::new(1.0)
+
+  parent.box(loc=loc, fn(outer : view::View) -> Unit {
+    let _ = outer.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Middle))
+    let _ = outer.box(fn(root : view::View) -> Unit {
+      let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(root).palette }
+      let trans_t = fn(v : view::View) -> Double { arc_parts::clamp01(trans_way.shown(v)) }
+      let _ = root
+      .grow(view::Live::Is(1.0))
+      .max_width(view::Live::Is(Some(640.0)))
+      .gap(view::Live::Is(16.0))
+      .pad_all(24.0)
+      .radius(view::Live::Is(20.0))
+      .ground(view::Live::By(fn() -> Int64 { p().surface }))
+
+      let opts : Array[arc_pickers::ArcSegment] = []
+      for m in items { opts.push(arc_pickers::ArcSegment::new(m.id, m.label)) }
+
+      let _ = block_header(
+        root,
+        "Usage forecast",
+        fn() -> String { "Northwind Labs \u{00B7} Scale plan \u{00B7} Renews Oct 1" },
+        fn(right : view::View) -> Unit {
+          let _ = arc_pickers::segmented_control_node(
+            right,
+            opts,
+            value=fn() -> String { metric_id.get() },
+            on_value_change=fn(v : String) -> Unit {
+              let cur_id = metric_id.untracked()
+              if cur_id == v { return }
+              let cm = metric_by_id(cur_id)
+              let cb = budget_val.untracked()
+              let t_now = arc_parts::clamp01(trans_way.shown(root))
+              prev_metric_id.set(cur_id)
+              prev_budget_norm.set(lerp_f(prev_budget_norm.untracked(), norm_val(cm, cb), t_now))
+              prev_used.set(lerp_f(prev_used.untracked(), used_of(cm), t_now))
+              prev_proj.set(lerp_f(prev_proj.untracked(), proj_of(cm), t_now))
+              prev_over.set(lerp_f(prev_over.untracked(), over_cost_of(cm, cb), t_now))
+              metric_id.set(v)
+              let nm = metric_by_id(v)
+              budget_val.set(nm.default_budget)
+              let sp = arc_parts::tokens_now(root).motion
+              if sp.reduced {
+                trans_way.put(1.0)
+              } else {
+                trans_way.put(0.0)
+                trans_way.go(root, 1.0, motion::tween(360.0, ease=ui::Ease::Out), marks_turn=true)
+              }
+            },
+            label=fn() -> String { "Metric" },
+          )
+        },
+      )
+
+      // Headline + 3 KPIs
+      let _ = root.box(fn(hl : view::View) -> Unit {
+        let _ = hl.gap(view::Live::Is(4.0))
+        let _ = txt(hl, fn() -> String {
+          let m = current_m()
+          let (mid, _, _) = project_forecast(m.daily_actual, total_days)
+          let cd = crossing_day(mid, budget_val.get())
+          if cd > 0 { "Projected to reach budget on " + fmt_sep_day(cd) } else { "On track to stay under budget" }
+        }, 22.0, fn() -> Int64 { p().foreground }, weight=600, tracking=-0.02)
+        let _ = txt(hl, fn() -> String {
+          let m = current_m()
+          let bval = budget_val.get()
+          let (mid, lo, hi) = project_forecast(m.daily_actual, total_days)
+          let cd = crossing_day(mid, bval)
+          let d_lo = crossing_day(hi, bval)
+          let d_hi = crossing_day(lo, bval)
+          if cd > 0 && d_lo > 0 && d_hi > 0 {
+            let left = imax(0, 30 - cd)
+            let lead = if left == 0 {
+              "On renewal eve"
+            } else if left == 1 {
+              "1 day before renewal"
+            } else {
+              left.to_string() + " days before renewal"
+            }
+            lead + ", likely " + fmt_sep_day(d_lo) + " to " + fmt_sep_day(d_hi) + "."
+          } else if cd > 0 {
+            let left = imax(0, 30 - cd)
+            if left == 1 { "1 day before renewal." } else { left.to_string() + " days before renewal." }
+          } else {
+            let proj = if mid.length() == 0 { 0.0 } else { mid[mid.length() - 1] }
+            "Heading for " + fmt_metric_val(m, proj) + " by Sep 30, " + iround(arc_charts::safe_div(proj, bval) * 100.0).to_string() + "% of budget."
+          }
+        }, 13.0, fn() -> Int64 { p().text_muted })
+      })
+
+      let _ = root.box(fn(krow : view::View) -> Unit {
+        let _ = krow.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(40.0))
+        let _ = krow.box(fn(k1 : view::View) -> Unit {
+          let _ = k1.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+          let _ = stxt(k1, "Used so far", 12.0, fn() -> Int64 { p().text_muted })
+          let _ = txt(k1, fn() -> String {
+            let m = current_m()
+            if m.daily_actual.length() == 0 { return fmt_metric_val(m, 0.0) }
+            let u = lerp_f(prev_used.get(), used_of(m), trans_t(root))
+            fmt_metric_val(m, u)
+          }, 24.0, fn() -> Int64 { p().foreground }, weight=600, tabular=true)
+          let _ = txt(k1, fn() -> String {
+            let m = current_m()
+            if m.daily_actual.length() == 0 { return "No actuals yet" }
+            let u = used_of(m)
+            iround(arc_charts::safe_div(u, budget_val.get()) * 100.0).to_string() + "% of budget"
+          }, 12.0, fn() -> Int64 { p().text_muted })
+        })
+        let _ = krow.box(fn(k2 : view::View) -> Unit {
+          let _ = k2.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+          let _ = stxt(k2, "Projected by Sep 30", 12.0, fn() -> Int64 { p().text_muted })
+          let _ = txt(k2, fn() -> String {
+            let m = current_m()
+            if m.daily_actual.length() == 0 { "—" } else {
+              let pv = lerp_f(prev_proj.get(), proj_of(m), trans_t(root))
+              fmt_metric_val(m, pv)
+            }
+          }, 24.0, fn() -> Int64 { p().foreground }, weight=600, tabular=true)
+          let _ = txt(k2, fn() -> String {
+            let m = current_m()
+            let (_, lo, hi) = project_forecast(m.daily_actual, total_days)
+            if lo.length() == 0 || hi.length() == 0 { "—" } else {
+              let dec = metric_decimals(m)
+              "Likely " + arc_charts::fmt_fixed(lo[lo.length() - 1], dec) + en_dash + fmt_metric_val(m, hi[hi.length() - 1])
+            }
+          }, 12.0, fn() -> Int64 { p().text_muted })
+        })
+        let _ = krow.box(fn(k3 : view::View) -> Unit {
+          let _ = k3.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+          let _ = stxt(k3, "Cost above budget", 12.0, fn() -> Int64 { p().text_muted })
+          let _ = txt(k3, fn() -> String {
+            let m = current_m()
+            let ov = lerp_f(prev_over.get(), over_cost_of(m, budget_val.get()), trans_t(root))
+            fmt_money(ov)
+          }, 24.0, fn() -> Int64 {
+            let ov = over_cost_of(current_m(), budget_val.get())
+            if ov > 0.0 { p().danger } else { p().foreground }
+          }, weight=600, tabular=true)
+          let _ = txt(k3, fn() -> String { current_m().rate_note }, 12.0, fn() -> Int64 { p().text_muted })
+        })
+      })
+
+      // Forecast chart with draggable Budget handle (responsive width strictly inside card)
+      let ch = 244.0
+      let pad_l = 52.0
+      let pad_r = 16.0
+      let pad_t = 22.0
+      let pad_b = 34.0
+      let ph = ch - pad_t - pad_b
+
+      let _ = root.box(fn(plot : view::View) -> Unit {
+        let cw_now = fn() -> Double {
+          match plot.laid_size_told() {
+            Some((lw, _)) => arc_parts::dmax(lw, 220.0)
+            None => 640.0
+          }
+        }
+        let pw_now = fn() -> Double { arc_parts::dmax(cw_now() - pad_l - pad_r, 80.0) }
+        let x_of = fn(d : Int) -> Double { pad_l + d.to_double() / total_days.to_double() * pw_now() }
+        let y_of_norm = fn(ny : Double) -> Double { pad_t + (1.0 - arc_parts::clamp01(ny)) * ph }
+        let b_norm_shown = fn() -> Double {
+          let t = trans_t(plot)
+          lerp_f(prev_budget_norm.get(), norm_val(current_m(), budget_val.get()), t)
+        }
+        let set_budget_now = fn(m : ForecastMetric, v : Double) -> Unit {
+          let clamped = arc_parts::clampd(v, m.min_budget, m.max_budget)
+          budget_val.set(clamped)
+          prev_budget_norm.set(norm_val(m, clamped))
+          trans_way.put(1.0)
+        }
+        let _ = plot
+        .height(view::Live::Is(Some(ch)))
+        .fills_across(view::Live::Is(true))
+        .clips(view::Live::Is(true))
+        .focusable(view::Live::Is(true))
+        .presses(view::Live::Is(true))
+        .on_press(fn() -> Unit { let _ = plot.ask_focus(visible=true) })
+        .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Slider, label={
+          let m = current_m()
+          "Budget line at " + arc_charts::fmt_fixed(budget_val.get(), metric_budget_decimals(m)) + m.unit_suffix
+        })) }))
+        .on_key(fn(k : view::Key) -> Bool {
+          if !arc_parts::focus_in(plot) { return false }
+          let m = current_m()
+          let step = (m.max_budget - m.min_budget) / 28.0
+          let cur = budget_val.get()
+          if k.code == ui::key_code_up {
+            set_budget_now(m, cur + step); true
+          } else if k.code == ui::key_code_down {
+            set_budget_now(m, cur - step); true
+          } else if k.code == ui::key_code_page_up {
+            set_budget_now(m, cur + step * 5.0); true
+          } else if k.code == ui::key_code_page_down {
+            set_budget_now(m, cur - step * 5.0); true
+          } else if k.code == ui::key_code_home {
+            set_budget_now(m, m.min_budget); true
+          } else if k.code == ui::key_code_end {
+            set_budget_now(m, m.max_budget); true
+          } else {
+            false
+          }
+        })
+        .on_drag(
+          fn(d : view::Drag) -> Unit {
+            let m = current_m()
+            let lo = metric_y_min(m)
+            let frac = 1.0 - arc_parts::clamp01((d.y - pad_t) / ph)
+            set_budget_now(m, lo + frac * (m.y_max - lo))
+          },
+          captures=true,
+        )
+        .lines(view::Live::By(fn() -> Array[paint::Line] {
+          let m = current_m()
+          let pw = pw_now()
+          let ls : Array[paint::Line] = []
+          for g in 0..<(5 + 1) {
+            let y = y_of_norm(g.to_double() / 5.0)
+            ls.push(seg_line(pad_l, y, pad_l + pw, y, color=p().border_subtle, width=1.0))
+          }
+          // Vertical Today line when actuals exist
+          if m.daily_actual.length() > 0 {
+            let today_x = x_of(imin(total_days, m.daily_actual.length() - 1))
+            ls.push(seg_line(today_x, pad_t - 6.0, today_x, pad_t + ph, color=p().border, width=1.2))
+          }
+          // Budget horizontal line (interpolated in normalized Y so switching units never jumps)
+          let by = y_of_norm(b_norm_shown())
+          ls.push(seg_line(pad_l, by, pad_l + pw, by, color=p().series_1, width=1.4))
+          ls
+        }))
+        .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+          let m = current_m()
+          let pm = metric_by_id(prev_metric_id.get())
+          let t = trans_t(plot)
+          let n_act = m.daily_actual.length()
+          let (mid, lo, hi) = project_forecast(m.daily_actual, total_days)
+          let (pmid, plo, phi) = project_forecast(pm.daily_actual, total_days)
+          let bval = budget_val.get()
+          let cd = crossing_day(mid, bval)
+          let is_over = cd > 0 && cd <= total_days + 1
+          let y_blend = fn(d : Int, cur_v : Double, prev_arr : Array[Double]) -> Double {
+            let cny = norm_val(m, cur_v)
+            let pny = if d < prev_arr.length() { norm_val(pm, prev_arr[d]) } else { cny }
+            y_of_norm(lerp_f(pny, cny, t))
+          }
+          let shapes : Array[paint::Shape] = []
+          // Actual solid line
+          if n_act >= 2 {
+            let apts : Array[(Double, Double)] = []
+            for i in 0..<imin(n_act, total_days + 1) {
+              apts.push((x_of(i), y_blend(i, m.daily_actual[i], pmid)))
+            }
+            shapes.push(open_shape(apts, stroke=p().series_1, width=1.9))
+          }
+          // Forecast cone polygon & center line (blue up to budget crossing, danger past budget)
+          let start_d = imax(0, n_act - 1)
+          if start_d < total_days && mid.length() > total_days {
+            let mut cross_idx = -1
+            let mut cross_f = 0.0
+            for d in start_d..<total_days {
+              let v0 = mid[d]
+              let v1 = mid[d + 1]
+              if v0 < bval && v1 >= bval {
+                cross_idx = d
+                cross_f = arc_parts::clamp01(arc_charts::safe_div(bval - v0, v1 - v0))
+                break
+              }
+            }
+            if cross_idx >= 0 {
+              let cx_f = x_of(cross_idx) + (x_of(cross_idx + 1) - x_of(cross_idx)) * cross_f
+              let hi_c = hi[cross_idx] + (hi[cross_idx + 1] - hi[cross_idx]) * cross_f
+              let lo_c = lo[cross_idx] + (lo[cross_idx + 1] - lo[cross_idx]) * cross_f
+              let phi_c = phi[cross_idx] + (phi[cross_idx + 1] - phi[cross_idx]) * cross_f
+              let plo_c = plo[cross_idx] + (plo[cross_idx + 1] - plo[cross_idx]) * cross_f
+              let pmid_c = pmid[cross_idx] + (pmid[cross_idx + 1] - pmid[cross_idx]) * cross_f
+              let y_blend_c = fn(cur_v : Double, prev_v : Double) -> Double {
+                let cny = norm_val(m, cur_v)
+                let pny = norm_val(pm, prev_v)
+                y_of_norm(lerp_f(pny, cny, t))
+              }
+              // Blue segment: today -> crossing
+              let b_cone : Array[(Double, Double)] = []
+              for d in start_d..<(cross_idx + 1) { b_cone.push((x_of(d), y_blend(d, hi[d], phi))) }
+              b_cone.push((cx_f, y_blend_c(hi_c, phi_c)))
+              b_cone.push((cx_f, y_blend_c(lo_c, plo_c)))
+              let b_cnt = cross_idx - start_d + 1
+              for k in 0..<b_cnt {
+                let d = cross_idx - k
+                b_cone.push((x_of(d), y_blend(d, lo[d], plo)))
+              }
+              shapes.push(ring_shape(b_cone, fill=arc_charts::with_alpha(p().series_1, 0.14)))
+              let b_pts : Array[(Double, Double)] = []
+              for d in start_d..<(cross_idx + 1) { b_pts.push((x_of(d), y_blend(d, mid[d], pmid))) }
+              b_pts.push((cx_f, y_blend_c(bval, pmid_c)))
+              shapes.push(dash_shape(b_pts, 3.5, 3.0, stroke=p().series_1, width=1.7))
+              // Danger segment: crossing -> end
+              let r_cone : Array[(Double, Double)] = [(cx_f, y_blend_c(hi_c, phi_c))]
+              for d in (cross_idx + 1)..<(total_days + 1) { r_cone.push((x_of(d), y_blend(d, hi[d], phi))) }
+              let r_cnt = total_days - cross_idx
+              for k in 0..<r_cnt {
+                let d = total_days - k
+                r_cone.push((x_of(d), y_blend(d, lo[d], plo)))
+              }
+              r_cone.push((cx_f, y_blend_c(lo_c, plo_c)))
+              shapes.push(ring_shape(r_cone, fill=arc_charts::with_alpha(p().danger, 0.14)))
+              let r_pts : Array[(Double, Double)] = [(cx_f, y_blend_c(bval, pmid_c))]
+              for d in (cross_idx + 1)..<(total_days + 1) { r_pts.push((x_of(d), y_blend(d, mid[d], pmid))) }
+              shapes.push(dash_shape(r_pts, 3.5, 3.0, stroke=p().danger, width=1.7))
+            } else {
+              let fc_col = if is_over { p().danger } else { p().series_1 }
+              let cone : Array[(Double, Double)] = []
+              for d in start_d..<(total_days + 1) { cone.push((x_of(d), y_blend(d, hi[d], phi))) }
+              let count = total_days - start_d + 1
+              for k in 0..<count {
+                let d = total_days - k
+                cone.push((x_of(d), y_blend(d, lo[d], plo)))
+              }
+              shapes.push(ring_shape(cone, fill=arc_charts::with_alpha(fc_col, 0.14)))
+              let fpts : Array[(Double, Double)] = []
+              for d in start_d..<(total_days + 1) { fpts.push((x_of(d), y_blend(d, mid[d], pmid))) }
+              shapes.push(dash_shape(fpts, 3.5, 3.0, stroke=fc_col, width=1.7))
+            }
+          }
+          // 80% threshold crisp vertical tick on actual/forecast curve
+          let cd80 = crossing_day(mid, bval * 0.8)
+          if cd80 > 0 && cd80 <= total_days + 1 {
+            let tx80 = x_of(cd80 - 1)
+            let ty80 = y_of_norm(lerp_f(norm_val(pm, bval * 0.8), norm_val(m, bval * 0.8), t))
+            shapes.push(open_shape([(tx80, ty80 - 9.0), (tx80, ty80 + 9.0)], stroke=p().foreground, width=1.6))
+          }
+          // Crossing dot and vertical dashed drop line (only when over budget)
+          if is_over {
+            let cx = x_of(cd - 1)
+            let cy = y_of_norm(b_norm_shown())
+            let dot_a = arc_parts::clamp01(t)
+            shapes.push(dash_shape([(cx, cy), (cx, pad_t + ph)], 3.0, 3.0, stroke=arc_charts::with_alpha(p().danger, 0.72 * dot_a), width=1.2))
+            shapes.push(arc_charts::disc(cx, cy, 4.5, p().surface, edge=arc_charts::with_alpha(p().danger, dot_a), edge_w=2.0))
+          }
+          // Today dot
+          if n_act > 0 {
+            let ti = imin(total_days, n_act - 1)
+            shapes.push(arc_charts::disc(x_of(ti), y_blend(ti, m.daily_actual[ti], pmid), 3.5, p().series_1))
+          }
+          shapes
+        }))
+
+        // Y-axis tick labels
+        for g in 0..<(5 + 1) {
+          let _ = plot.box(fn(yl : view::View) -> Unit {
+            let _ = place_xy(
+              yl,
+              fn() -> Double { 0.0 },
+              fn() -> Double { y_of_norm(g.to_double() / 5.0) - 7.0 },
+            ).width(view::Live::Is(Some(44.0))).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).points(view::Live::Is(false))
+            let _ = txt(yl, fn() -> String {
+              let m = current_m()
+              let lo = metric_y_min(m)
+              let v = lo + (m.y_max - lo) * g.to_double() / 5.0
+              if v == 0.0 { "0" } else if m.id == "storage" { arc_charts::fmt_grouped(v, decimals=1, keep_zeros=false) + m.unit_suffix } else { iround(v).to_string() + m.unit_suffix }
+            }, 11.0, fn() -> Int64 { p().text_muted }, tabular=true)
+          })
+        }
+
+        // Today label (dynamic based on actuals length)
+        let _ = plot.show(fn() -> Bool { current_m().daily_actual.length() > 0 }, fn(tl : view::View) -> Unit {
+          let _ = place_xy(
+            tl,
+            fn() -> Double {
+              let n_act = current_m().daily_actual.length()
+              arc_parts::clampd(x_of(imin(total_days, imax(0, n_act - 1))) - 18.0, pad_l, cw_now() - 40.0)
+            },
+            fn() -> Double { 0.0 },
+          ).points(view::Live::Is(false))
+          let _ = stxt(tl, "Today", 11.5, fn() -> Int64 { p().text_muted }, weight=500)
+        })
+
+        // 80% threshold label
+        let _ = plot.show(fn() -> Bool {
+          let m = current_m()
+          let (mid, _, _) = project_forecast(m.daily_actual, total_days)
+          let cd80 = crossing_day(mid, budget_val.get() * 0.8)
+          cd80 > 0 && cd80 <= total_days + 1
+        }, fn(l80 : view::View) -> Unit {
+          let _ = place_xy(
+            l80,
+            fn() -> Double {
+              let m = current_m()
+              let (mid, _, _) = project_forecast(m.daily_actual, total_days)
+              let cd80 = crossing_day(mid, budget_val.get() * 0.8)
+              x_of(imax(0, cd80 - 1)) - 34.0
+            },
+            fn() -> Double {
+              let m = current_m()
+              y_of_norm(norm_val(m, budget_val.get() * 0.8)) - 22.0
+            },
+          ).points(view::Live::Is(false))
+          let _ = stxt(l80, "80%", 11.5, fn() -> Int64 { p().text_secondary }, weight=500, tabular=true)
+        })
+
+        // 100% crossing label
+        let _ = plot.show(fn() -> Bool {
+          let m = current_m()
+          let (mid, _, _) = project_forecast(m.daily_actual, total_days)
+          let cd = crossing_day(mid, budget_val.get())
+          cd > 0 && cd <= total_days + 1
+        }, fn(l100 : view::View) -> Unit {
+          let _ = place_xy(
+            l100,
+            fn() -> Double {
+              let m = current_m()
+              let (mid, _, _) = project_forecast(m.daily_actual, total_days)
+              let cd = crossing_day(mid, budget_val.get())
+              x_of(imax(0, cd - 1)) - 40.0
+            },
+            fn() -> Double { y_of_norm(b_norm_shown()) - 22.0 },
+          ).points(view::Live::Is(false))
+          let _ = stxt(l100, "100%", 11.5, fn() -> Int64 { p().text_secondary }, weight=500, tabular=true)
+        })
+
+        // Draggable Budget pill handle
+        let _ = plot.box(fn(bh : view::View) -> Unit {
+          let _ = place_xy(
+            bh,
+            fn() -> Double { pad_l + 8.0 },
+            fn() -> Double { y_of_norm(b_norm_shown()) - 13.0 },
+          )
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(5.0))
+          .padding(view::Live::Is((10.0, 4.0, 12.0, 4.0)))
+          .radius(view::Live::Is(999.0))
+          .ground(view::Live::By(fn() -> Int64 { p().surface }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) }))
+          .points(view::Live::Is(false))
+          let _ = data_icon(bh, "grip", 12.0, fn() -> Int64 { p().text_muted }, width=2.2)
+          let _ = txt(bh, fn() -> String { "Budget" }, 12.0, fn() -> Int64 { p().text_secondary }, weight=400)
+          let _ = txt(bh, fn() -> String {
+            let m = current_m()
+            arc_charts::fmt_fixed(budget_val.get(), metric_budget_decimals(m)) + m.unit_suffix
+          }, 12.0, fn() -> Int64 { p().foreground }, weight=600, tabular=true)
+        })
+
+        // X-axis date ticks (reactive to responsive width, fade if colliding with crossing pill)
+        for d_tick in [1, 8, 15, 22, 29] {
+          let _ = plot.box(fn(xl : view::View) -> Unit {
+            let _ = place_xy(
+              xl,
+              fn() -> Double { arc_parts::clampd(x_of(d_tick - 1) - 18.0, pad_l - 8.0, cw_now() - 44.0) },
+              fn() -> Double { pad_t + ph + 10.0 },
+            )
+            .alpha(view::Live::By(fn() -> Double {
+              let m = current_m()
+              let (mid, _, _) = project_forecast(m.daily_actual, total_days)
+              let cd = crossing_day(mid, budget_val.get())
+              if cd > 0 && cd <= total_days + 1 {
+                let cx = x_of(cd - 1)
+                let tx = arc_parts::clampd(x_of(d_tick - 1), pad_l + 8.0, cw_now() - 26.0)
+                if (tx - cx).abs() < 42.0 { 0.0 } else { 1.0 }
+              } else { 1.0 }
+            }))
+            .points(view::Live::Is(false))
+            let _ = stxt(xl, "Sep " + d_tick.to_string(), 11.0, fn() -> Int64 { p().text_muted })
+          })
+        }
+
+        // Red-bordered crossing date pill on X-axis (e.g. Sep 26)
+        let _ = plot.show(fn() -> Bool {
+          let m = current_m()
+          let (mid, _, _) = project_forecast(m.daily_actual, total_days)
+          let cd = crossing_day(mid, budget_val.get())
+          cd > 0 && cd <= total_days + 1
+        }, fn(cpill : view::View) -> Unit {
+          let _ = place_xy(
+            cpill,
+            fn() -> Double {
+              let m = current_m()
+              let (mid, _, _) = project_forecast(m.daily_actual, total_days)
+              let cd = crossing_day(mid, budget_val.get())
+              arc_parts::clampd(x_of(imax(0, cd - 1)) - 28.0, pad_l - 6.0, cw_now() - 62.0)
+            },
+            fn() -> Double { pad_t + ph + 6.0 },
+          )
+          .padding(view::Live::Is((8.0, 2.0, 8.0, 2.0)))
+          .radius(view::Live::Is(999.0))
+          .ground(view::Live::By(fn() -> Int64 { p().surface }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().danger) }))
+          .points(view::Live::Is(false))
+          let _ = txt(cpill, fn() -> String {
+            let m = current_m()
+            let (mid, _, _) = project_forecast(m.daily_actual, total_days)
+            let cd = crossing_day(mid, budget_val.get())
+            fmt_sep_day(cd)
+          }, 11.0, fn() -> Int64 { p().danger }, weight=500, tabular=true)
+        })
+      })
+
+      // Alert rule toggle chips (blue tint when enabled)
+      let _ = root.box(fn(arow : view::View) -> Unit {
+        let _ = arow.row(view::Live::Is(true)).wraps(view::Live::Is(Some(6.0))).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+        let _ = stxt(arow, "Alert at", 12.5, fn() -> Int64 { p().text_muted })
+        let chip = fn(pct : Int, sig : signals::Signal[Bool]) -> Unit {
+          let _ = arow.box(fn(c : view::View) -> Unit {
+            let _ = c
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(6.0))
+            .padding(view::Live::Is((10.0, 5.0, 12.0, 5.0)))
+            .radius(view::Live::Is(999.0))
+            .ground(view::Live::By(fn() -> Int64 { if sig.get() { arc_charts::with_alpha(p().series_1, 0.12) } else { p().surface } }))
+            .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, if sig.get() { arc_charts::with_alpha(p().series_1, 0.35) } else { p().border }) }))
+            .focusable(view::Live::Is(true))
+            .presses(view::Live::Is(true)).on_press(fn() -> Unit { sig.set(!sig.get()) })
+            let _ = c.show(fn() -> Bool { sig.get() }, fn(ic : view::View) -> Unit {
+              let _ = data_icon(ic, "check", 12.0, fn() -> Int64 { p().series_1 }, width=2.0)
+            })
+            let _ = stxt(c, pct.to_string() + "%", 12.0, fn() -> Int64 { if sig.get() { p().series_1 } else { p().foreground } }, weight=600, tabular=true)
+            let _ = txt(c, fn() -> String {
+              let m = current_m()
+              let (mid, _, _) = project_forecast(m.daily_actual, total_days)
+              let cd = crossing_day(mid, budget_val.get() * pct.to_double() / 100.0)
+              if cd <= 0 { "Not expected" } else if cd <= m.daily_actual.length() { "Reached " + fmt_sep_day(cd) } else { "Expected " + fmt_sep_day(cd) }
+            }, 11.5, fn() -> Int64 { if sig.get() { p().series_1 } else { p().text_muted } })
+          })
+        }
+        chip(50, rule_50)
+        chip(80, rule_80)
+        chip(100, rule_100)
+      })
+
+      // Compact chart legend (below Alert at row matching reference)
+      let _ = root.box(fn(lrow : view::View) -> Unit {
+        let _ = lrow.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(18.0))
+        let _ = lrow.box(fn(a : view::View) -> Unit {
+          let _ = a.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+          let _ = a.box(fn(sw : view::View) -> Unit { let _ = sw.size(14.0, 2.0).ground(view::Live::By(fn() -> Int64 { p().series_1 })) })
+          let _ = stxt(a, "Actual", 12.0, fn() -> Int64 { p().text_secondary })
+        })
+        let _ = lrow.box(fn(b : view::View) -> Unit {
+          let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+          let _ = b.box(fn(sw : view::View) -> Unit {
+            let _ = sw.size(14.0, 2.0).points(view::Live::Is(false)).shapes(view::Live::By(fn() -> Array[paint::Shape] {
+              [dash_shape([(0.0, 1.0), (14.0, 1.0)], 3.0, 2.5, stroke=p().series_1, width=1.6)]
+            }))
+          })
+          let _ = stxt(b, "Forecast", 12.0, fn() -> Int64 { p().text_secondary })
+        })
+        let _ = lrow.box(fn(c : view::View) -> Unit {
+          let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+          let _ = c.box(fn(sw : view::View) -> Unit {
+            let _ = sw.size(10.0, 10.0).radius(view::Live::Is(2.0)).ground(view::Live::By(fn() -> Int64 { arc_charts::with_alpha(p().series_1, 0.16) }))
+          })
+          let _ = stxt(c, "Likely range", 12.0, fn() -> Int64 { p().text_secondary })
+        })
+        let _ = lrow.box(fn(d : view::View) -> Unit {
+          let _ = d.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+          let _ = d.box(fn(sw : view::View) -> Unit { let _ = sw.size(14.0, 2.0).ground(view::Live::By(fn() -> Int64 { p().danger })) })
+          let _ = stxt(d, "Over budget", 12.0, fn() -> Int64 { p().text_secondary })
+        })
+      })
+    })
+  })
+}
+
+/// JSX tag wrapper for `usage_forecast_node`.
+pub fn UsageForecast(parent : view::View, metrics? : Array[ForecastMetric], loc~ : String = "") -> view::View {
+  usage_forecast_node(parent, metrics?=metrics, loc=loc)
+}

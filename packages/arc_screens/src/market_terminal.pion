@@ -1,0 +1,625 @@
+// Market terminal screen: a broker's accounts by what they watch, hold, ordered and did, the candles of the symbol at
+// hand, and beside them the ticket that trades it. Prices move while it is live.
+
+import "arc_parts"
+import "arc_tokens"
+import "signals"
+import "ui"
+import "view"
+
+/// What the parts of the screen share.
+struct MarketDesk {
+  workspace : String
+  user : String
+  syms : signals::Signal[Array[MarketSymbol]]
+  lists : signals::Signal[Array[(String, Array[String])]]
+  list_at : signals::Signal[Int]
+  accts : signals::Signal[Array[MarketAccount]]
+  acct : signals::Signal[Int]
+  /// What stands under each account's name in the menu, and what happened in it.
+  notes : Array[String]
+  events : signals::Signal[Array[Array[MarketEvent]]]
+  /// "trade", "positions", "orders" or "activity".
+  page : signals::Signal[String]
+  rail : signals::Signal[Bool]
+  ticker : signals::Signal[String]
+  range : signals::Signal[String]
+  live : signals::Signal[Bool]
+  ma20 : signals::Signal[Bool]
+  ma50 : signals::Signal[Bool]
+  side : signals::Signal[String]
+  kind : signals::Signal[String]
+  shares : signals::Signal[Int]
+  limit : signals::Signal[Double]
+  shares_field : ui::Field
+  limit_field : ui::Field
+  /// The candle looked at, or -1.
+  cross : signals::Signal[Int]
+  /// How far down the chart the pointer is, or -1 where the keys look.
+  cross_y : signals::Signal[Double]
+  /// The candles from which to which the chart shows, where it was zoomed or moved.
+  span : signals::Signal[Option[(Double, Double)]]
+  /// Whether the candles go along with the pointer now.
+  panning : signals::Ref[Bool]
+  canvas : signals::Ref[Option[view::View]]
+  orders_of : signals::Signal[String]
+  events_of : signals::Signal[String]
+  /// The column the positions go by, and whether the greatest is first.
+  sort : signals::Signal[(String, Bool)]
+  /// The position whose details are open, or "".
+  drawer : signals::Signal[String]
+  error : signals::Signal[String]
+  /// What the ticket's button is at: "" for its label, "on" while it is placed, "done" with `filled`.
+  phase : signals::Signal[String]
+  filled : signals::Signal[String]
+  phases : signals::Ref[Int]
+  /// The one order handed in at a time. What it needs stays reserved until it is answered.
+  reserved : signals::Ref[Option[(Int, MarketOrder)]]
+  place_epoch : signals::Ref[Int]
+  ids : signals::Ref[Int]
+  ticks : signals::Ref[Int]
+  canceling : signals::Signal[Array[String]]
+  toast : signals::Signal[String]
+  toasts : signals::Ref[Int]
+  told : signals::Signal[String]
+  /// The symbol carried along its list and how far it is from where it was taken.
+  lift : signals::Signal[(String, Double)]
+  raised : signals::Signal[String]
+  /// The rows of the symbols watched and of the positions, to have the focus.
+  rows : signals::Ref[Array[(String, view::View)]]
+  /// Candles once worked out, by symbol and range.
+  drawn : signals::Ref[Array[(String, MarketSeries)]]
+  root : signals::Ref[Option[view::View]]
+  wide : signals::Signal[Double]
+  /// How wide the candles' part of the chart is.
+  plot : signals::Signal[Double]
+  on_place : (MarketOrder) -> Unit
+  on_cancel : (String) -> Unit
+  on_place_task : Option[(MarketOrder, arc_parts::ArcTask) -> Unit]
+  on_cancel_task : Option[(MarketOrder, arc_parts::ArcTask) -> Unit]
+}
+
+fn mkt_find(all : Array[MarketSymbol], ticker : String) -> Option[MarketSymbol] {
+  for s in all { if s.ticker == ticker { return Some(s) } }
+  None
+}
+
+fn MarketDesk::quote(self : MarketDesk, ticker : String) -> Option[MarketSymbol] { mkt_find(self.syms.get(), ticker) }
+
+/// The symbol at hand; one nobody knows has no price.
+fn MarketDesk::here(self : MarketDesk) -> MarketSymbol {
+  let ticker = self.ticker.get()
+  match self.quote(ticker) {
+    Some(s) => s
+    None => MarketSymbol::{ ticker: or_s(ticker, "\u{2014}"), name: "Unknown symbol", exchange: "", price: 0.0, prev_close: 0.0, volatility: 0.0, volume_label: "0", seed: 1 }
+  }
+}
+
+fn MarketDesk::known(self : MarketDesk) -> MarketSymbol { signals::untracked(fn() -> MarketSymbol { self.here() }) }
+
+fn MarketDesk::account(self : MarketDesk) -> MarketAccount {
+  let all = self.accts.get()
+  all[clamp_idx(self.acct.get(), all.length())]
+}
+
+fn MarketDesk::account_known(self : MarketDesk) -> MarketAccount { signals::untracked(fn() -> MarketAccount { self.account() }) }
+
+fn mkt_held(acct : MarketAccount, ticker : String) -> Int {
+  for h in acct.holdings { if h.ticker == ticker { return h.shares } }
+  0
+}
+
+fn MarketDesk::held(self : MarketDesk, ticker : String) -> Int { mkt_held(self.account(), ticker) }
+
+/// What the account at hand is worth: its cash, and what it holds at the prices now.
+fn MarketDesk::worth(self : MarketDesk) -> Double {
+  let acct = self.account()
+  let mut all = acct.buying_power
+  for h in acct.holdings { match self.quote(h.ticker) { Some(s) => all = all + s.price * h.shares.to_double(); None => () } }
+  all
+}
+
+fn MarketDesk::working(self : MarketDesk) -> Int {
+  let mut n = 0
+  for o in self.account().orders { if o.status == "Working" { n = n + 1 } }
+  n
+}
+
+fn MarketDesk::list(self : MarketDesk) -> (String, Array[String]) {
+  let all = self.lists.get()
+  all[clamp_idx(self.list_at.get(), all.length())]
+}
+
+/// The tickers of the list at hand that have a price.
+fn MarketDesk::watched(self : MarketDesk) -> Array[String] {
+  let all = self.syms.get()
+  let out : Array[String] = []
+  for t in self.list().1 { if mkt_find(all, t) is Some(_) { out.push(t) } }
+  out
+}
+
+fn MarketDesk::change(self : MarketDesk, how : () -> Unit) -> Unit {
+  match self.root.v { Some(root) => view::transition(how, within=root); None => how() }
+}
+
+/// Does something `ms` from now.
+fn MarketDesk::after(self : MarketDesk, ms : Double, act : () -> Unit) -> Unit {
+  match self.root.v { Some(root) => { let _ = root.at_moment(root.cause_at() + ms, act) }; None => () }
+}
+
+fn MarketDesk::say(self : MarketDesk, text : String) -> Unit {
+  self.toasts.v += 1
+  let turn = self.toasts.v
+  // One told of over another waits until that has gone.
+  let was = self.toast.untracked()
+  if was != "" && was != text {
+    self.change(fn() -> Unit { self.toast.set("") })
+    self.after(200.0, fn() -> Unit { if self.toasts.v == turn { self.change(fn() -> Unit { self.toast.set(text) }) } })
+  } else {
+    self.change(fn() -> Unit { self.toast.set(text) })
+  }
+  self.after(5000.0, fn() -> Unit { if self.toasts.v == turn { self.hush() } })
+}
+
+fn MarketDesk::hush(self : MarketDesk) -> Unit { self.toasts.v += 1; self.change(fn() -> Unit { self.toast.set("") }) }
+
+// What is looked at.
+
+fn MarketDesk::go_page(self : MarketDesk, page : String) -> Unit { self.change(fn() -> Unit { self.page.set(page); self.drawer.set("") }) }
+
+fn MarketDesk::see(self : MarketDesk, ticker : String) -> Unit {
+  if self.ticker.untracked() == ticker { return }
+  self.ticker.set(ticker)
+  self.whole()
+  self.error.set("")
+  self.rest_button()
+  self.set_limit()
+}
+
+fn MarketDesk::go_range(self : MarketDesk, range : String) -> Unit { self.range.set(range); self.whole() }
+
+/// The chart as it is at first.
+fn MarketDesk::whole(self : MarketDesk) -> Unit { self.span.set(None); self.cross.set(-1) }
+
+fn MarketDesk::go_list(self : MarketDesk, at : Int) -> Unit { self.change(fn() -> Unit { self.list_at.set(at) }) }
+
+fn MarketDesk::add_list(self : MarketDesk) -> Unit {
+  let next = self.lists.untracked().copy()
+  next.push(("Watchlist \{next.length() + 1}", []))
+  self.lists.set(next)
+  self.go_list(next.length() - 1)
+}
+
+fn MarketDesk::set_list(self : MarketDesk, tickers : Array[String]) -> Unit {
+  let next = self.lists.untracked().copy()
+  let at = clamp_idx(self.list_at.untracked(), next.length())
+  next[at] = (next[at].0, tickers)
+  self.change(fn() -> Unit { self.lists.set(next) })
+}
+
+/// Puts the symbol at hand on the list, or takes it off.
+fn MarketDesk::star(self : MarketDesk) -> Unit {
+  let ticker = self.ticker.untracked()
+  if self.known().price <= 0.0 { return }
+  let (name, tickers) = signals::untracked(fn() -> (String, Array[String]) { self.list() })
+  let had = str_list_has(tickers, ticker)
+  self.set_list(toggle_str_id(tickers, ticker))
+  self.told.set(if had { "\{ticker} removed from \{name}" } else { "\{ticker} added to \{name}" })
+}
+
+/// Puts a symbol at another place on its list. Tells whether it could.
+fn MarketDesk::move_to(self : MarketDesk, ticker : String, to : Int) -> Bool {
+  let tickers = signals::untracked(fn() -> Array[String] { self.list().1 })
+  let mut from = -1
+  for i, t in tickers { if t == ticker { from = i } }
+  if from < 0 || to < 0 || to >= tickers.length() || to == from { return false }
+  let next : Array[String] = []
+  for t in tickers { if t != ticker { next.push(t) } }
+  next.insert(to, ticker)
+  self.raised.set(ticker)
+  self.set_list(next)
+  self.told.set("\{ticker} moved to \{to + 1} of \{next.length()}")
+  true
+}
+
+fn MarketDesk::place_of(self : MarketDesk, ticker : String) -> Int {
+  for i, t in self.watched() { if t == ticker { return i } }
+  -1
+}
+
+/// The next symbol of the list, or the one at `to`.
+fn MarketDesk::step(self : MarketDesk, by : Int, to? : Int) -> Unit {
+  let all = signals::untracked(fn() -> Array[String] { self.watched() })
+  if all.length() == 0 { return }
+  let at = signals::untracked(fn() -> Int { self.place_of(self.ticker.get()) })
+  let next = match to { Some(i) => clamp_idx(i, all.length()); None => if at < 0 { 0 } else { clamp_idx(at + by, all.length()) } }
+  self.see(all[next])
+  self.to_row("watch \{all[next]}", true)
+}
+
+fn MarketDesk::go_account(self : MarketDesk, at : Int) -> Unit {
+  self.change(fn() -> Unit { self.acct.set(at); self.drawer.set("") })
+  self.error.set("")
+  self.rest_button()
+}
+
+// Orders.
+
+/// The limit asked for at first: a little under the price to buy, over it to sell.
+fn MarketDesk::set_limit(self : MarketDesk) -> Unit {
+  self.limit.set(mkt_cents(self.known().price * (if self.side.untracked() == "Buy" { 0.99 } else { 1.01 })))
+  // What was being typed goes with the limit it was for.
+  self.limit_field.set(arc_data::fixed_number(self.limit.untracked(), decimals=2, group=false))
+}
+
+fn MarketDesk::go_side(self : MarketDesk, side : String) -> Unit {
+  if self.side.untracked() == side { return }
+  self.side.set(side)
+  self.error.set("")
+  self.rest_button()
+  self.set_limit()
+}
+
+fn MarketDesk::go_kind(self : MarketDesk, kind : String) -> Unit {
+  if self.kind.untracked() == kind { return }
+  if kind == "Limit" { self.set_limit() }
+  self.error.set("")
+  self.rest_button()
+  self.change(fn() -> Unit { self.kind.set(kind) })
+}
+
+fn MarketDesk::rest_button(self : MarketDesk) -> Unit {
+  if self.phase.untracked() == "done" { self.phases.v += 1; self.phase.set("") }
+}
+
+/// What an order is filled at with the symbol at `now`, unless it waits.
+fn mkt_fill(side : String, kind : String, limit : Double, now : Double) -> Option[Double] {
+  if kind == "Market" || (side == "Buy" && now <= limit) || (side == "Sell" && now >= limit) { Some(now) } else { None }
+}
+
+/// The account once a fill is paid for.
+fn mkt_settle(acct : MarketAccount, o : MarketOrder) -> MarketAccount {
+  let sum = o.price * o.shares.to_double()
+  let next : Array[MarketHolding] = []
+  let mut had = false
+  for h in acct.holdings {
+    if h.ticker != o.ticker { next.push(h); continue }
+    had = true
+    if o.side == "Buy" {
+      let all = h.shares + o.shares
+      next.push(mkt_holding(h.ticker, all, (h.avg_cost * h.shares.to_double() + sum) / all.to_double()))
+    } else if h.shares > o.shares {
+      next.push(mkt_holding(h.ticker, h.shares - o.shares, h.avg_cost))
+    }
+  }
+  if !had && o.side == "Buy" { next.push(mkt_holding(o.ticker, o.shares, o.price)) }
+  { ..acct, holdings: next, buying_power: if o.side == "Buy" { acct.buying_power - sum } else { acct.buying_power + sum } }
+}
+
+fn MarketDesk::log(self : MarketDesk, at : Int, o : MarketOrder) -> Unit {
+  let next : Array[Array[MarketEvent]] = []
+  for i, own in self.events.untracked() {
+    if i != at { next.push(own); continue }
+    let more = [mkt_fill_event(o)]
+    for e in own { more.push(e) }
+    next.push(more)
+  }
+  self.events.set(next)
+}
+
+fn MarketDesk::set_account(self : MarketDesk, at : Int, acct : MarketAccount) -> Unit {
+  let next = self.accts.untracked().copy()
+  next[at] = acct
+  self.change(fn() -> Unit { self.accts.set(next) })
+}
+
+/// Fills the orders of every account that the prices have come to, with what an order being placed leaves them.
+fn MarketDesk::fill_waiting(self : MarketDesk) -> Unit {
+  let prices = self.syms.untracked()
+  for ai, start in self.accts.untracked() {
+    let mut acct = start
+    let orders : Array[MarketOrder] = []
+    let filled : Array[MarketOrder] = []
+    for o in start.orders {
+      let now = match mkt_find(prices, o.ticker) { Some(s) => s.price; None => 0.0 }
+      let due = if o.status == "Working" && now > 0.0 { mkt_fill(o.side, o.kind, o.price, now) } else { None }
+      match due {
+        Some(px) => {
+          let mut cash = acct.buying_power
+          let mut shares = mkt_held(acct, o.ticker)
+          match self.reserved.v {
+            Some((at, held)) if at == ai => if held.side == "Buy" { cash = cash - held.price * held.shares.to_double() } else if held.ticker == o.ticker { shares = shares - held.shares }
+            _ => ()
+          }
+          if (o.side == "Buy" && cash >= px * o.shares.to_double()) || (o.side == "Sell" && shares >= o.shares) {
+            let done = { ..o, price: px, status: "Filled" }
+            acct = mkt_settle(acct, done)
+            orders.push(done)
+            filled.push(done)
+            continue
+          }
+        }
+        None => ()
+      }
+      orders.push(o)
+    }
+    if filled.length() == 0 { continue }
+    self.set_account(ai, { ..acct, orders: orders })
+    for o in filled { self.log(ai, o); self.say("\{if o.side == "Buy" { "Bought" } else { "Sold" }} \{o.shares} \{o.ticker} at \{fmt_usd(o.price)}") }
+  }
+}
+
+/// How far each step takes a price, as a part of an ordinary one: over all of them it comes back to where it was.
+let mkt_steps : Array[Double] = [-0.6, 1.0, 0.7, -0.8, 0.5, -1.0, -0.9, 0.6, -0.5, 0.9, 0.8, -0.7, -1.0, 1.0, -0.5, 0.5]
+
+/// The next prices: two symbols in three have one each time.
+fn MarketDesk::tick(self : MarketDesk) -> Unit {
+  self.ticks.v += 1
+  let step = self.ticks.v
+  let next : Array[MarketSymbol] = []
+  for i, s in self.syms.untracked() {
+    if (i + step) % 3 == 0 { next.push(s); continue }
+    next.push({ ..s, price: arc_parts::dmax(0.01, mkt_cents(s.price + s.prev_close * arc_parts::dmax(0.004, s.volatility) * 0.06 * mkt_steps[(step + i * 5) % 16])) })
+  }
+  self.syms.set(next)
+  self.fill_waiting()
+}
+
+fn MarketDesk::order_ids(self : MarketDesk) -> Array[String] {
+  let out : Array[String] = []
+  for a in self.accts.untracked() { for o in a.orders { out.push(o.id) } }
+  out
+}
+
+/// Hands in what the ticket says, or says what is wrong with it.
+fn MarketDesk::place(self : MarketDesk) -> Unit {
+  if self.phase.untracked() == "on" { return }
+  let ticker = self.ticker.untracked()
+  let s = match mkt_find(self.syms.untracked(), ticker) { Some(s) => s; None => { self.error.set(if ticker == "" { "Select a symbol first" } else { "Unknown symbol \{ticker}" }); return } }
+  let shares = self.shares.untracked()
+  if shares <= 0 { self.error.set("Shares must be at least 1"); return }
+  let (side, kind) = (self.side.untracked(), self.kind.untracked())
+  let limit = self.limit.untracked()
+  if kind == "Limit" && limit <= 0.0 { self.error.set("Enter a valid limit price"); return }
+  let fill = mkt_fill(side, kind, limit, s.price)
+  let price = match fill { Some(px) => px; None => limit }
+  let at = clamp_idx(self.acct.untracked(), self.accts.untracked().length())
+  let acct = self.accts.untracked()[at]
+  if side == "Buy" && price * shares.to_double() > acct.buying_power { self.error.set("Insufficient buying power (\{fmt_usd(acct.buying_power)})"); return }
+  if side == "Sell" && shares > mkt_held(acct, ticker) { self.error.set("Only \{mkt_held(acct, ticker)} shares held"); return }
+  self.error.set("")
+  let made = mkt_order(alloc_unique_id(self.ids, "ord", self.order_ids()), side, shares, ticker, kind, price, "14:05", if fill is Some(_) { "Filled" } else { "Working" })
+  self.reserved.v = Some((at, made))
+  self.phases.v += 1
+  self.phase.set("on")
+  let answer = fn(ok : Bool) -> Unit {
+    self.reserved.v = None
+    if ok { self.placed(at, made); return }
+    self.phase.set("")
+    self.error.set("Order rejected by host")
+    self.say("Order rejected")
+  }
+  self.place_epoch.v += 1
+  match self.on_place_task {
+    Some(hand) => hand(made, arc_parts::task_for(self.place_epoch, answer))
+    None => self.after(60.0, fn() -> Unit { answer(true) })
+  }
+}
+
+fn MarketDesk::placed(self : MarketDesk, at : Int, o : MarketOrder) -> Unit {
+  let acct = self.accts.untracked()[at]
+  let orders = [o]
+  for x in acct.orders { orders.push(x) }
+  let kept = { ..acct, orders: orders }
+  let done = o.status == "Filled"
+  self.set_account(at, if done { mkt_settle(kept, o) } else { kept })
+  if done { self.log(at, o) }
+  (self.on_place)(o)
+  self.filled.set(if done { "Filled at \{fmt_usd(o.price)}" } else { "Order placed" })
+  self.told.set(if done { "Filled \{o.side} \{o.shares} \{o.ticker} at \{fmt_usd(o.price)}" } else { "\{o.side} \{o.shares} \{o.ticker} is working at \{fmt_usd(o.price)}" })
+  self.phases.v += 1
+  let turn = self.phases.v
+  self.phase.set("done")
+  self.after(1800.0, fn() -> Unit { if self.phases.v == turn { self.phase.set("") } })
+}
+
+fn MarketDesk::cancel(self : MarketDesk, id : String) -> Unit {
+  if str_list_has(self.canceling.untracked(), id) { return }
+  let at = clamp_idx(self.acct.untracked(), self.accts.untracked().length())
+  let find = fn() -> Option[MarketOrder] { for o in self.accts.untracked()[at].orders { if o.id == id { return Some(o) } }; None }
+  let was = match find() { Some(o) if o.status == "Working" => o; _ => return }
+  let apply = fn() -> Unit {
+    match find() {
+      Some(o) if o.status == "Working" => {
+        let acct = self.accts.untracked()[at]
+        let orders : Array[MarketOrder] = []
+        for x in acct.orders { orders.push(if x.id == id { { ..x, status: "Canceled" } } else { x }) }
+        self.change(fn() -> Unit { self.set_account(at, { ..acct, orders: orders }) })
+        (self.on_cancel)(id)
+        self.told.set("Canceled \{mkt_order_words(o)}")
+      }
+      Some(o) if o.status == "Filled" => self.say("\{mkt_order_words(o)} was already filled")
+      _ => self.say("That order is no longer working")
+    }
+  }
+  match self.on_cancel_task {
+    Some(hand) => {
+      self.canceling.set(toggle_str_id(self.canceling.untracked(), id))
+      hand(was, arc_parts::task_for(ui::ref_new(1), fn(ok : Bool) -> Unit {
+        self.canceling.set(toggle_str_id(self.canceling.untracked(), id))
+        if ok { apply() } else { self.say("Could not cancel \{mkt_order_words(was)}") }
+      }))
+    }
+    None => apply()
+  }
+}
+
+/// "sell 4 MSFT"
+fn mkt_order_words(o : MarketOrder) -> String { "\{arc_parts::lower_ascii(o.side)} \{o.shares} \{o.ticker}" }
+
+fn MarketDesk::key_pressed(self : MarketDesk, k : view::Key, root : view::View) -> Bool {
+  let writing = ui::focused_editor_in_node(root)
+  if k.code == ui::key_escape && k.mods == 0 {
+    if writing { return false }
+    if self.cross.untracked() >= 0 { self.cross.set(-1); return true }
+    if self.drawer.untracked() != "" { self.close_drawer(); return true }
+    return false
+  }
+  if writing { return false }
+  if (k.mods & ui::mod_alt) != 0 && (k.code == ui::key_code_up || k.code == ui::key_code_down) {
+    let ticker = self.ticker.untracked()
+    let at = signals::untracked(fn() -> Int { self.place_of(ticker) })
+    let _ = self.move_to(ticker, if k.code == ui::key_code_up { at - 1 } else { at + 1 })
+    return true
+  }
+  if self.page.untracked() != "trade" || (k.mods & (ui::mod_alt | ui::mod_ctrl | ui::mod_cmd)) != 0 { return false }
+  // A control that has the focus keeps its keys: these are the chart's, or of no control at all.
+  let on_chart = match self.canvas.v { Some(v) => v.focused(); None => false }
+  if !on_chart && signals::untracked(fn() -> Bool { arc_parts::focus_in(root) }) { return false }
+  let shift = (k.mods & ui::mod_shift_key) != 0
+  if on_chart && k.code == ui::key_code_home { self.look_by(0, to=-1); return true }
+  if on_chart && k.code == ui::key_code_end { self.look_by(0, to=1); return true }
+  if k.code == ui::key_of_char('+') || k.code == ui::key_of_char('=') { self.zoom(0.7); return true }
+  if k.code == ui::key_of_char('-') { self.zoom(1.0 / 0.7); return true }
+  if k.code == ui::key_of_char('0') { self.whole(); return true }
+  if k.code == ui::key_code_left { self.look_by(if shift { -10 } else { -1 }); return true }
+  if k.code == ui::key_code_right { self.look_by(if shift { 10 } else { 1 }); return true }
+  false
+}
+
+/// Build the full Market terminal screen. Without `symbols` it has its own twelve and their three lists.
+pub fn market_terminal_node(
+  parent : view::View,
+  workspace~ : String = "Kestrel",
+  symbols? : Array[MarketSymbol],
+  watchlists? : Array[(String, Array[String])],
+  holdings? : Array[MarketHolding],
+  orders? : Array[MarketOrder],
+  accounts? : Array[(String, Double)],
+  account_items? : Array[MarketAccount],
+  user~ : String = "Ava Mitchell",
+  buying_power~ : Double = 24860.35,
+  default_ticker? : String,
+  default_range~ : String = "6M",
+  default_averages~ : Array[Int] = [20],
+  default_page~ : String = "trade",
+  live~ : Bool = true,
+  tick_interval~ : Double = 1.2,
+  on_place_order~ : (MarketOrder) -> Unit = fn(_o : MarketOrder) -> Unit { () },
+  on_cancel_order~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  on_place_order_task? : (MarketOrder, arc_parts::ArcTask) -> Unit,
+  on_cancel_order_task? : (MarketOrder, arc_parts::ArcTask) -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  let syms = match symbols { Some(s) => s; None => default_market_symbols() }
+  let every : Array[String] = []
+  for s in syms { every.push(s.ticker) }
+  let lists : Array[(String, Array[String])] = []
+  // A list that names nothing has them all.
+  match watchlists { Some(given) => { for l in given { lists.push((l.0, if l.1.length() > 0 { l.1 } else { every })) } }; None => () }
+  if lists.length() == 0 { if symbols is None { for l in default_market_lists() { lists.push(l) } } else { lists.push(("Watchlist", every)) } }
+  let first : MarketAccount = MarketAccount::{
+    name: "Individual", buying_power: buying_power,
+    holdings: match holdings { Some(h) => h; None => default_market_holdings() }, orders: match orders { Some(o) => o; None => default_market_orders() },
+  }
+  let own = holdings is None && orders is None && accounts is None && account_items is None
+  let accts : Array[MarketAccount] = match (account_items, accounts) {
+    (Some(xs), _) if xs.length() > 0 => xs
+    (_, Some(xs)) if xs.length() > 0 => {
+      let out : Array[MarketAccount] = []
+      for i, a in xs { out.push(if i == 0 { { ..first, name: a.0, buying_power: a.1 } } else { MarketAccount::{ name: a.0, buying_power: a.1, holdings: [], orders: [] } }) }
+      out
+    }
+    _ => if own { [first, default_market_retirement()] } else { [first] }
+  }
+  let notes : Array[String] = []
+  let events : Array[Array[MarketEvent]] = []
+  for i, a in accts {
+    notes.push(if own { if i == 0 { "\{workspace} brokerage \u{00B7}\u{00B7}\u{00B7}4821" } else { "\{workspace} retirement \u{00B7}\u{00B7}\u{00B7}0937" } } else { "\{workspace}, \{fmt_usd(a.buying_power)} in cash" })
+    let past : Array[MarketEvent] = []
+    if own { for e in default_market_events(i) { past.push(e) } } else { for o in a.orders { if o.status == "Filled" { past.push(mkt_fill_event(o)) } } }
+    events.push(past)
+  }
+  let mut ticker = if syms.length() > 0 { syms[0].ticker } else { "" }
+  for t in lists[0].1 { if str_list_has(every, t) { ticker = t; break } }
+  let g = MarketDesk::{
+    workspace: workspace, user: user, syms: project_wide(signals::signal(syms)), lists: project_wide(signals::signal(lists)), list_at: project_wide(signals::signal(0)),
+    accts: project_wide(signals::signal(accts)), acct: project_wide(signals::signal(0)), notes: notes, events: project_wide(signals::signal(events)),
+    page: project_wide(signals::signal(default_page)), rail: project_wide(signals::signal(true)), ticker: project_wide(signals::signal(match default_ticker { Some(t) if syms.length() > 0 => t; _ => ticker })), range: project_wide(signals::signal(default_range)),
+    live: project_wide(signals::signal(live)), ma20: project_wide(signals::signal(default_averages.contains(20))), ma50: project_wide(signals::signal(default_averages.contains(50))),
+    side: project_wide(signals::signal("Buy")), kind: project_wide(signals::signal("Market")), shares: project_wide(signals::signal(10)), limit: project_wide(signals::signal(0.0)), shares_field: ui::Field::new(), limit_field: ui::Field::new(), cross: project_wide(signals::signal(-1)), cross_y: project_wide(signals::signal(-1.0)), panning: ui::ref_new(false), canvas: ui::ref_new(None), span: project_wide(signals::signal(None)),
+    orders_of: project_wide(signals::signal("All")), events_of: project_wide(signals::signal("All")), sort: project_wide(signals::signal(("value", true))), drawer: project_wide(signals::signal("")),
+    error: project_wide(signals::signal("")), phase: project_wide(signals::signal("")), filled: project_wide(signals::signal("")), phases: ui::ref_new(0), reserved: ui::ref_new(None), place_epoch: ui::ref_new(0), ids: ui::ref_new(200), ticks: ui::ref_new(0),
+    canceling: project_wide(signals::signal([])), toast: project_wide(signals::signal("")), toasts: ui::ref_new(0), told: project_wide(signals::signal("")), lift: project_wide(signals::signal(("", 0.0))), raised: project_wide(signals::signal("")), rows: ui::ref_new([]),
+    drawn: ui::ref_new([]), root: ui::ref_new(None), wide: project_wide(signals::signal(1142.0)), plot: project_wide(signals::signal(0.0)),
+    on_place: on_place_order, on_cancel: on_cancel_order, on_place_task: on_place_order_task, on_cancel_task: on_cancel_order_task,
+  }
+  g.set_limit()
+  parent.box(loc=loc, fn(host : view::View) -> Unit {
+    let _ = host.fill().min_width(Some(0.0)).min_height(Some(0.0))
+    g.root.v = Some(host)
+    let _ = host.show(fn() -> Bool { g.live.get() && g.syms.get().length() > 0 }, fn(clock : view::View) -> Unit {
+      let _ = clock.over(true).size(0.0, 0.0).points(false).while_active_every(arc_parts::dmax(100.0, tick_interval * 1000.0), fn() -> Unit { g.tick() }, later=true)
+    })
+    let _ = screen_shell(
+      host,
+      workspace=fn() -> String { g.account().name },
+      mark_kind="steps",
+      header_height=80.0,
+      page_title=fn() -> String { "" },
+      header_body=fn(head : view::View, open_nav : () -> Unit, narrow : () -> Bool) -> Unit { g.header(head, open_nav, narrow) },
+      workspace_items=[],
+      workspace_menu_header=fn(menu : view::View, close : () -> Unit) -> Unit { g.workspace_menu(menu, close) },
+      account_name=user,
+      account_email=mkt_mail(user),
+      account_seed=0,
+      account_menu=fn(menu : view::View, close : () -> Unit) -> Unit { g.account_menu(menu, close) },
+      account_width=256.0,
+      account_aside=true,
+      sheet_width=288.0,
+      sidebar_rail_sig=g.rail,
+      toast_msg=fn() -> String { g.toast.get() },
+      on_dismiss_toast=fn() -> Unit { g.hush() },
+      aria_label="Market terminal",
+      on_key_screen=fn(k : view::Key, root : view::View) -> Bool { g.key_pressed(k, root) },
+      sidebar_body=fn(inner : view::View, rail : () -> Bool) -> Unit { g.sidebar(inner, rail) },
+      side_column=fn(col : view::View) -> Unit { g.watch_column(col) },
+      side_column_width=232.0,
+      main_body=fn(main : view::View) -> Unit { g.main(main) },
+    )
+    s_live(host, fn() -> String { g.told.get() })
+  })
+}
+
+fn mkt_mail(user : String) -> String { "\{arc_parts::lower_ascii(user).split(" ").join(".")}@example.com" }
+
+/// `<MarketTerminal />`
+pub fn MarketTerminal(
+  parent : view::View,
+  workspace~ : String = "Kestrel",
+  symbols? : Array[MarketSymbol],
+  watchlists? : Array[(String, Array[String])],
+  holdings? : Array[MarketHolding],
+  orders? : Array[MarketOrder],
+  accounts? : Array[(String, Double)],
+  account_items? : Array[MarketAccount],
+  user~ : String = "Ava Mitchell",
+  buying_power~ : Double = 24860.35,
+  default_ticker? : String,
+  default_range~ : String = "6M",
+  default_averages~ : Array[Int] = [20],
+  default_page~ : String = "trade",
+  live~ : Bool = true,
+  tick_interval~ : Double = 1.2,
+  on_place_order~ : (MarketOrder) -> Unit = fn(_o : MarketOrder) -> Unit { () },
+  on_cancel_order~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  on_place_order_task? : (MarketOrder, arc_parts::ArcTask) -> Unit,
+  on_cancel_order_task? : (MarketOrder, arc_parts::ArcTask) -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  market_terminal_node(
+    parent, workspace=workspace, symbols?=symbols, watchlists?=watchlists, holdings?=holdings, orders?=orders, accounts?=accounts, account_items?=account_items, user=user, buying_power=buying_power,
+    default_ticker?=default_ticker, default_range=default_range, default_averages=default_averages, default_page=default_page, live=live, tick_interval=tick_interval, on_place_order=on_place_order,
+    on_cancel_order=on_cancel_order, on_place_order_task?=on_place_order_task, on_cancel_order_task?=on_cancel_order_task, loc=loc,
+  )
+}

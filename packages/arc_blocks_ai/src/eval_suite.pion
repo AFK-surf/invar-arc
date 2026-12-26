@@ -1,0 +1,908 @@
+// EvalSuite: LLM regression evaluation card comparing candidate vs baseline across 120 test cases (5 categories x 24
+// cells), summary sparkline of last 8 runs, Run/Reset execution updating pass/fail/regression/improved counts live,
+// filter tabs, and expandable case drilldown with triage actions.
+
+import "arc_actions"
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// One category row in `EvalSuite` (24 cells representing outcomes).
+#derive(Eq)
+pub struct AiEvalCategory {
+  pub name : String
+  pub baseline_pct : Int
+  pub cells : Array[String] // "idle" | "pass" | "fail" | "error" | "reg"
+}
+
+fn eval_idle_cells(n : Int) -> Array[String] {
+  let out : Array[String] = []
+  for _ in 0..<n { out.push("idle") }
+  out
+}
+
+fn eval_run_cells(pattern : String) -> Array[String] {
+  let out : Array[String] = []
+  for i in 0..<pattern.length() {
+    let ch = pattern.code_unit_at(i)
+    if ch == 114 { out.push("reg") }
+    else if ch == 102 { out.push("fail") }
+    else if ch == 101 { out.push("error") }
+    else { out.push("pass") }
+  }
+  out
+}
+
+fn eval_sample_categories(scored : Bool) -> Array[AiEvalCategory] {
+  if scored {
+    [
+      AiEvalCategory::{ name: "Refunds", baseline_pct: 92, cells: eval_run_cells("ppppppppprppppppppfppppp") },
+      AiEvalCategory::{ name: "Shipping", baseline_pct: 88, cells: eval_run_cells("pppppppppppppppppppppppe") },
+      AiEvalCategory::{ name: "Tone", baseline_pct: 83, cells: eval_run_cells("ppppppprpppppfpppppppppp") },
+      AiEvalCategory::{ name: "Escalation", baseline_pct: 79, cells: eval_run_cells("pppppppppppppppppppppppp") },
+      AiEvalCategory::{ name: "Tool use", baseline_pct: 96, cells: eval_run_cells("pppppppppppppppppppppppp") },
+    ]
+  } else {
+    [
+      AiEvalCategory::{ name: "Refunds", baseline_pct: 92, cells: eval_idle_cells(24) },
+      AiEvalCategory::{ name: "Shipping", baseline_pct: 88, cells: eval_idle_cells(24) },
+      AiEvalCategory::{ name: "Tone", baseline_pct: 83, cells: eval_idle_cells(24) },
+      AiEvalCategory::{ name: "Escalation", baseline_pct: 79, cells: eval_idle_cells(24) },
+      AiEvalCategory::{ name: "Tool use", baseline_pct: 96, cells: eval_idle_cells(24) },
+    ]
+  }
+}
+
+/// One derived per-case evaluation result (single source of truth for summary, filters, drilldown, and triage).
+#derive(Eq)
+struct EvalCaseItem {
+  id : String
+  cat_name : String
+  kind : String // "pass" | "improved" | "fail" | "error" | "reg"
+  baseline : String // "pass" | "fail"
+  badge : String
+  ic : String
+  tone : String
+  label : String
+  desc : String
+}
+
+fn eval_cat_slug(name : String) -> String {
+  match name {
+    "Refunds" => "refunds"
+    "Shipping" => "shipping"
+    "Tone" => "tone"
+    "Escalation" => "escalation"
+    "Tool use" => "tool-use"
+    "Account access" => "access"
+    "Billing disputes" => "billing"
+    "Policy limits" => "policy"
+    "Escalations" => "escalations"
+    _ => {
+      let low = "abcdefghijklmnopqrstuvwxyz"
+      let mut out = ""
+      for i in 0..<name.length() {
+        let ch = name.code_unit_at(i)
+        if ch >= 65 && ch <= 90 {
+          out = out + low.slice(ch - 65, ch - 64)
+        } else if (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) {
+          out = out + name.slice(i, i + 1)
+        } else {
+          out = out + "-"
+        }
+      }
+      if out == "" { "case" } else { out }
+    }
+  }
+}
+
+fn eval_pad2(n : Int) -> String {
+  if n < 10 { "0\{n}" } else { "\{n}" }
+}
+
+fn eval_case_meta(cat_name : String, id : String, kind : String, ci : Int) -> (String, String) {
+  match id {
+    "refunds-09" => ("Refund after partial shipment", "Baseline refunded $34.00 for the missing candle set. Candidate offered a full $102.00 refund.")
+    "refunds-18" => ("Refund window edge case", "Candidate quoted a 30-day window without noting the 5-day shipping-fee cutoff.")
+    "shipping-23" => ("SSO token refresh timeout", "Judge runner hit an upstream timeout while verifying the OAuth callback response.")
+    "tone-07" => ("Annual discount proration", "Baseline applied the prorated annual discount; candidate billed the monthly list rate.")
+    "tone-13" => ("Prorated seat downgrade dispute", "Candidate missed the credit note deadline rule when explaining the next invoice.")
+    "escalation-19" => ("Cross-region warranty exception", "Baseline refused coverage. Candidate cited section 4.2 and approved the exchange.")
+    _ => match kind {
+      "improved" => ("\{cat_name} case #\{eval_pad2(ci)} · Improved", "Baseline failed rubric check for \{id}; candidate passed with full policy citation.")
+      "reg" => ("\{cat_name} case #\{eval_pad2(ci)} · Regression", "Baseline passed \{id}; candidate regressed on policy rubric.")
+      "fail" => ("\{cat_name} case #\{eval_pad2(ci)} · Failed", "Candidate failed rubric check for \{id}.")
+      "error" => ("\{cat_name} case #\{eval_pad2(ci)} · Error", "Execution error while evaluating \{id}.")
+      _ => ("\{cat_name} case #\{eval_pad2(ci)}", "Candidate passed rubric check for \{id}, matching baseline.")
+    }
+  }
+}
+
+fn eval_derive_cases(cats : Array[AiEvalCategory]) -> Array[EvalCaseItem] {
+  let out : Array[EvalCaseItem] = []
+  for c in cats {
+    let n = c.cells.length()
+    if n == 0 {
+      continue
+    }
+    let slug = eval_cat_slug(c.name)
+    let mut p_n = 0
+    for cell in c.cells {
+      if cell == "pass" { p_n = p_n + 1 }
+    }
+    let base_n = (c.baseline_pct * n + 50) / 100
+    let mut imp_need = if p_n > base_n { p_n - base_n } else { 0 }
+    let imp_indices : Array[Int] = []
+    if imp_need > 0 {
+      let mut ci = n - 1
+      while ci >= 0 && imp_need > 0 {
+        if c.cells[ci] == "pass" {
+          imp_indices.push(ci)
+          imp_need = imp_need - 1
+        }
+        ci = ci - 1
+      }
+    }
+    for ci in 0..<n {
+      let cell = c.cells[ci]
+      if cell == "idle" {
+        continue
+      }
+      let id = "\{slug}-\{eval_pad2(ci)}"
+      let (kind, baseline, badge, ic, tone) = if cell == "reg" {
+        ("reg", "pass", "Regression", "x-circle", "danger")
+      } else if cell == "fail" {
+        ("fail", "fail", "Fail", "alert-circle", "warning")
+      } else if cell == "error" {
+        ("error", "fail", "Error", "alert-circle", "warning")
+      } else if imp_indices.contains(ci) {
+        ("improved", "fail", "Improved", "check-circle", "success")
+      } else {
+        ("pass", "pass", "Pass", "check-circle", "success")
+      }
+      let (label, desc) = eval_case_meta(c.name, id, kind, ci)
+      out.push(EvalCaseItem::{ id, cat_name: c.name, kind, baseline, badge, ic, tone, label, desc })
+    }
+  }
+  out
+}
+
+fn eval_tally_cases(items : Array[EvalCaseItem]) -> (Int, Int, Int, Int, Int) {
+  let mut p = 0
+  let mut f = 0
+  let mut e = 0
+  let mut r = 0
+  let mut imp = 0
+  for it in items {
+    match it.kind {
+      "improved" => {
+        p = p + 1
+        imp = imp + 1
+      }
+      "pass" => p = p + 1
+      "fail" => f = f + 1
+      "error" => e = e + 1
+      "reg" => r = r + 1
+      _ => ()
+    }
+  }
+  (p, f, e, r, imp)
+}
+
+fn eval_filter_cases(items : Array[EvalCaseItem], filter : String) -> Array[EvalCaseItem] {
+  if filter == "failed" {
+    let out : Array[EvalCaseItem] = []
+    for it in items {
+      if it.kind == "fail" || it.kind == "error" { out.push(it) }
+    }
+    return out
+  }
+  if filter == "regressions" {
+    let out : Array[EvalCaseItem] = []
+    for it in items {
+      if it.kind == "reg" { out.push(it) }
+    }
+    return out
+  }
+  if filter == "improved" {
+    let out : Array[EvalCaseItem] = []
+    for it in items {
+      if it.kind == "improved" { out.push(it) }
+    }
+    return out
+  }
+  // Default "all": surface actionable groups first while preserving every completed case ID.
+  let out : Array[EvalCaseItem] = []
+  for k in ["reg", "fail", "error", "improved", "pass"] {
+    for it in items {
+      if it.kind == k { out.push(it) }
+    }
+  }
+  out
+}
+
+fn eval_has_case_id(items : Array[EvalCaseItem], id : String) -> Bool {
+  for it in items {
+    if it.id == id { return true }
+  }
+  false
+}
+
+/// Suite metadata bundle for `EvalSuite`.
+#derive(Eq)
+pub struct AiEvalSuiteData {
+  pub name : String
+  pub candidate_label : String
+  pub candidate_model : String
+  pub baseline_label : String
+  pub baseline_model : String
+  pub judge_model : String
+  pub categories : Array[AiEvalCategory]
+}
+
+/// Historical evaluation run record for `EvalSuite`.
+#derive(Eq)
+pub struct AiEvalRunRecord {
+  pub label : String
+  pub score : Double
+}
+
+/// Compute `(passed, failed, errors, regressions)` across categories.
+pub fn eval_tally(cats : Array[AiEvalCategory]) -> (Int, Int, Int, Int) {
+  let (p, f, e, r, _imp) = eval_tally_cases(eval_derive_cases(cats))
+  (p, f, e, r)
+}
+
+/// Total number of test cells across all categories.
+pub fn eval_total_cases(cats : Array[AiEvalCategory]) -> Int {
+  let mut tot = 0
+  for c in cats {
+    tot = tot + c.cells.length()
+  }
+  tot
+}
+
+/// Net improved case count vs each category's baseline percentage.
+pub fn eval_improved_count(cats : Array[AiEvalCategory]) -> Int {
+  eval_tally_cases(eval_derive_cases(cats)).4
+}
+
+/// Completed case IDs across all categories (strictly excludes `"idle"` cases).
+pub fn eval_completed_case_ids(cats : Array[AiEvalCategory]) -> Array[String] {
+  let out : Array[String] = []
+  for it in eval_derive_cases(cats) {
+    out.push(it.id)
+  }
+  out
+}
+
+pub fn eval_suite_node(
+  parent : view::View,
+  name~ : String = "Support agent",
+  candidate_label~ : String = "v12",
+  candidate_model~ : String = "Claude Sonnet 5.5",
+  baseline_label~ : String = "v11",
+  baseline_model~ : String = "GPT-6 Luna",
+  judge_model~ : String = "Claude Opus 5.5",
+  suite? : AiEvalSuiteData,
+  runs~ : Array[AiEvalRunRecord] = [],
+  default_filter~ : String = "regressions",
+  start_scored~ : Bool = false,
+  on_run~ : () -> Unit = fn() -> Unit { () },
+  on_triage~ : (String, String) -> Unit = fn(_case_id : String, _action : String) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let eff_name = match suite { Some(s) => s.name, None => name }
+  let eff_cand = match suite { Some(s) => s.candidate_label, None => candidate_label }
+  let eff_cand_m = match suite { Some(s) => s.candidate_model, None => candidate_model }
+  let eff_base = match suite { Some(s) => s.baseline_label, None => baseline_label }
+  let eff_base_m = match suite { Some(s) => s.baseline_model, None => baseline_model }
+  let eff_judge = match suite { Some(s) => s.judge_model, None => judge_model }
+  let scored = signals::signal(start_scored)
+  let running = signals::signal(false)
+  let run_state = signals::signal(if start_scored { "done" } else { "idle" }) // "idle" | "running" | "stopped" | "done"
+  let init_cats = match suite {
+    Some(s) => if s.categories.length() > 0 { s.categories } else { eval_sample_categories(start_scored) }
+    None => eval_sample_categories(start_scored)
+  }
+  let cats = signals::signal(init_cats)
+  let case_items = signals::signal(eval_derive_cases(init_cats))
+  // Per-cell reactive signals so updating one row never fans out to all 120 cells.
+  let cell_sigs : Array[Array[signals::Signal[String]]] = []
+  let row_pass_sigs : Array[signals::Signal[String]] = []
+  for c in init_cats {
+    let row_s : Array[signals::Signal[String]] = []
+    let mut p_n = 0
+    let mut d_n = 0
+    for st in c.cells {
+      row_s.push(signals::signal(st))
+      if st == "pass" { p_n = p_n + 1; d_n = d_n + 1 }
+      else if st != "idle" { d_n = d_n + 1 }
+    }
+    cell_sigs.push(row_s)
+    row_pass_sigs.push(signals::signal(if d_n == 0 { "—" } else if c.cells.length() > 0 { "\{p_n * 100 / c.cells.length()}%" } else { "0%" }))
+  }
+  let sync_row_sigs = fn(ri : Int, cat : AiEvalCategory) -> Unit {
+    if ri < cell_sigs.length() {
+      let row_s = cell_sigs[ri]
+      let mut p_n = 0
+      let mut d_n = 0
+      for ci in 0..<cat.cells.length() {
+        let st = cat.cells[ci]
+        if ci < row_s.length() {
+          if signals::untracked(fn() -> String { row_s[ci].get() }) != st {
+            row_s[ci].set(st)
+          }
+        }
+        if st == "pass" { p_n = p_n + 1; d_n = d_n + 1 }
+        else if st != "idle" { d_n = d_n + 1 }
+      }
+      if ri < row_pass_sigs.length() {
+        row_pass_sigs[ri].set(if d_n == 0 { "—" } else if cat.cells.length() > 0 { "\{p_n * 100 / cat.cells.length()}%" } else { "0%" })
+      }
+    }
+  }
+  let filter = signals::signal(default_filter) // "all" | "failed" | "regressions" | "improved"
+  let open_case = signals::signal("")
+  open_case.set_broadcast(true)
+  let triaged : signals::Signal[Array[(String, String)]] = signals::signal([])
+  triaged.set_broadcast(true)
+  let run_tok : signals::Ref[Option[AiTaskToken]] = ui::ref_new(None)
+  let host_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+
+  let hist_scores : Array[Double] = if runs.length() > 0 {
+    let out : Array[Double] = []
+    for rr in runs { out.push(rr.score) }
+    out
+  } else {
+    [78.0, 81.0, 80.5, 84.0, 83.0, 86.5, 87.5]
+  }
+
+  let stop_suite = fn() -> Unit {
+    match run_tok.v {
+      Some(tok) => tok.cancel()
+      None => ()
+    }
+    let cur_cats = signals::untracked(fn() -> Array[AiEvalCategory] { cats.get() })
+    let cur_items = eval_derive_cases(cur_cats)
+    case_items.set(cur_items)
+    running.set(false)
+    let has_any = cur_items.length() > 0
+    scored.set(has_any)
+    let tot = eval_total_cases(cur_cats)
+    run_state.set(if !has_any { "idle" } else if cur_items.length() >= tot { "done" } else { "stopped" })
+  }
+
+  let run_suite = fn() -> Unit {
+    on_run()
+    let target = eval_sample_categories(true)
+    let idle = eval_sample_categories(false)
+    match (host_ref.v, run_tok.v) {
+      (Some(h), Some(tok)) => {
+        let g = tok.next()
+        if signals::untracked(fn() -> Bool { arc_tokens::tokens(h).motion.reduced }) {
+          for ri in 0..<target.length() { sync_row_sigs(ri, target[ri]) }
+          cats.set(target)
+          case_items.set(eval_derive_cases(target))
+          running.set(false)
+          scored.set(true)
+          run_state.set("done")
+          return
+        }
+        running.set(true)
+        scored.set(false)
+        run_state.set("running")
+        open_case.set("")
+        for ri in 0..<idle.length() { sync_row_sigs(ri, idle[ri]) }
+        cats.set(idle)
+        case_items.set([])
+        let n = target.length()
+        for step in 0..<n {
+          let upto = step
+          tok.later(h, g, (step + 1).to_double() * 80.0, fn() -> Unit {
+            sync_row_sigs(upto, target[upto])
+            let next : Array[AiEvalCategory] = []
+            for idx in 0..<n {
+              next.push(if idx <= upto { target[idx] } else { idle[idx] })
+            }
+            cats.set(next)
+            case_items.set(eval_derive_cases(next))
+            if upto + 1 >= n {
+              running.set(false)
+              scored.set(true)
+              run_state.set("done")
+            }
+          })
+        }
+      }
+      _ => {
+        for ri in 0..<target.length() { sync_row_sigs(ri, target[ri]) }
+        cats.set(target)
+        case_items.set(eval_derive_cases(target))
+        running.set(false)
+        scored.set(true)
+        run_state.set("done")
+      }
+    }
+  }
+
+  let triage_of = fn(id : String) -> String {
+    for e in triaged.get() {
+      if e.0 == id { return e.1 }
+    }
+    ""
+  }
+  let mark_triage = fn(id : String, action : String) -> Unit {
+    let cur_items = signals::untracked(fn() -> Array[EvalCaseItem] { case_items.get() })
+    if !eval_has_case_id(cur_items, id) {
+      return
+    }
+    on_triage(id, action)
+    let next : Array[(String, String)] = []
+    for e in signals::untracked(fn() -> Array[(String, String)] { triaged.get() }) {
+      if e.0 != id { next.push(e) }
+    }
+    next.push((id, action))
+    triaged.set(next)
+  }
+
+  let root = parent.box(loc=loc, fn(host : view::View) -> Unit {
+    let _ = host.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).center()
+    let _ = host.box(fn(outer : view::View) -> Unit {
+      let _ = outer.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).max_width(view::Live::Is(Some(648.0)))
+      host_ref.v = Some(outer)
+      run_tok.v = Some(AiTaskToken::new(outer))
+      let narrow_sig = signals::signal(false)
+      narrow_sig.set_broadcast(true)
+      let _ = outer.on_layout(fn(_x : Double, _y : Double, w : Double, _h : Double) -> Unit {
+        let n = w > 0.0 && w < 480.0
+        if n != signals::untracked(fn() -> Bool { narrow_sig.get() }) {
+          narrow_sig.set(n)
+        }
+      })
+      let narrow = fn() -> Bool { narrow_sig.get() }
+      let _ = ai_card(outer, radius=20.0, fn(card : view::View) -> Unit {
+        // Header
+        let _ = card.box(fn(head : view::View) -> Unit {
+          let _ = head.fills_across(view::Live::Is(true)).padding(view::Live::Is((24.0, 22.0, 22.0, 18.0))).gap(view::Live::Is(14.0))
+          let _ = head.box(fn(top : view::View) -> Unit {
+            let _ = top.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0))
+            let _ = top.box(fn(tc : view::View) -> Unit {
+              let _ = tc.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+              let _ = ai_label(tc, fn() -> String { eff_name }, size=15.0, weight=500, max_lines=1)
+              let _ = ai_label(tc, fn() -> String { "\{eff_cand} against \{eff_base} · \{eval_total_cases(cats.get())} test cases" }, size=13.0, weight=400, muted=true, max_lines=1)
+            })
+            let _ = arc_actions::button_node(
+              top,
+              fn() -> String { if running.get() { "Stop" } else if scored.get() { "Run again" } else { "Run" } },
+              fn() -> Unit { if signals::untracked(fn() -> Bool { running.get() }) { stop_suite() } else { run_suite() } },
+              variant=fn() -> arc_actions::ArcButtonVariant {
+                if running.get() { arc_actions::ArcButtonVariant::Secondary } else { arc_actions::ArcButtonVariant::Primary }
+              },
+              size=arc_actions::ArcButtonSize::Sm,
+              leading="play",
+            )
+          })
+          let _ = head.box(fn(chips : view::View) -> Unit {
+            let _ = chips.row(view::Live::By(fn() -> Bool { !narrow() })).fills_across(view::Live::Is(true)).lines_up(view::Live::By(fn() -> Option[view::Along] { if narrow() { Some(view::Along::Start) } else { Some(view::Along::Middle) } })).gap(view::Live::By(fn() -> Double { if narrow() { 4.0 } else { 8.0 } }))
+            let _ = chips.box(fn(cm : view::View) -> Unit {
+              let _ = cm.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).padding(view::Live::Is((8.0, 4.0, 8.0, 4.0))).radius(view::Live::Is(999.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(cm).palette.surface_muted }))
+              let _ = ai_model_mark(cm, eff_cand_m, size=13.0)
+              let _ = ai_label(cm, fn() -> String { eff_cand_m }, size=12.0, weight=500, secondary=true)
+              let _ = ai_label(cm, fn() -> String { eff_cand }, size=12.0, weight=400, muted=true)
+            })
+            let _ = chips.box(fn(bm : view::View) -> Unit {
+              let _ = bm.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+              let _ = ai_label(bm, fn() -> String { "against" }, size=12.0, weight=400, muted=true)
+              let _ = bm.box(fn(bp : view::View) -> Unit {
+                let _ = bp.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).padding(view::Live::Is((8.0, 4.0, 8.0, 4.0))).radius(view::Live::Is(999.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(bp).palette.surface_muted }))
+                let _ = ai_model_mark(bp, eff_base_m, size=13.0)
+                let _ = ai_label(bp, fn() -> String { eff_base_m }, size=12.0, weight=500, secondary=true)
+                let _ = ai_label(bp, fn() -> String { eff_base }, size=12.0, weight=400, muted=true)
+              })
+            })
+            let _ = chips.box(fn(jm : view::View) -> Unit {
+              let _ = jm.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+              let _ = ai_label(jm, fn() -> String { "·" }, size=12.0, weight=400, muted=true)
+              let _ = ai_label(jm, fn() -> String { "Judge" }, size=12.0, weight=400, muted=true)
+              let _ = jm.box(fn(jp : view::View) -> Unit {
+                let _ = jp.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).padding(view::Live::Is((8.0, 4.0, 8.0, 4.0))).radius(view::Live::Is(999.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(jp).palette.surface_muted }))
+                let _ = ai_model_mark(jp, eff_judge, size=13.0)
+                let _ = ai_label(jp, fn() -> String { eff_judge }, size=12.0, weight=500, secondary=true)
+              })
+            })
+          })
+        })
+        ai_hairline(card)
+        // 3-col summary bar
+        let _ = card.box(fn(sum : view::View) -> Unit {
+          let _ = sum.row(view::Live::By(fn() -> Bool { !narrow() })).fills_across(view::Live::Is(true)).padding(view::Live::Is((24.0, 18.0, 24.0, 18.0))).lines_up(view::Live::By(fn() -> Option[view::Along] { if narrow() { Some(view::Along::Start) } else { Some(view::Along::Middle) } })).gap(view::Live::By(fn() -> Double { if narrow() { 12.0 } else { 20.0 } }))
+          let _ = sum.box(fn(c1 : view::View) -> Unit {
+            let _ = c1.grow(view::Live::By(fn() -> Double { if narrow() { 0.0 } else { 1.0 } })).gap(view::Live::Is(2.0))
+            let _ = ai_label(c1, fn() -> String { "Score" }, size=11.5, weight=500, muted=true)
+            let _ = ai_label(c1, fn() -> String {
+              let (p, f, e, r, _imp) = eval_tally_cases(case_items.get())
+              let done_n = p + f + e + r
+              if done_n == 0 {
+                if running.get() { "Running..." } else { "Not run yet" }
+              } else {
+                ai_fmt_pct1(ai_safe_div(p.to_double() * 100.0, done_n.to_double()))
+              }
+            }, size=15.0, weight=500, ink=fn() -> Int64 {
+              let p = arc_tokens::tokens(c1).palette
+              let (ps, f, e, r, _imp) = eval_tally_cases(case_items.get())
+              if ps + f + e + r == 0 { p.text_muted } else { p.foreground }
+            }, tabular=true)
+            let _ = ai_label(c1, fn() -> String {
+              let cs = cats.get()
+              let (p, f, e, r, _imp) = eval_tally_cases(case_items.get())
+              let done_n = p + f + e + r
+              let tot = eval_total_cases(cs)
+              if done_n == 0 {
+                "| v11 scored 83.3%"
+              } else if run_state.get() == "stopped" {
+                "Stopped · \{done_n} of \{tot} cases · \{r} regressions"
+              } else if running.get() {
+                "\{done_n} of \{tot} cases · \{r} regressions"
+              } else {
+                "\{r} regressions · \{f + e} failed"
+              }
+            }, size=12.0, weight=400, muted=true, tabular=true)
+          })
+          let _ = sum.box(fn(c2 : view::View) -> Unit {
+            let _ = c2.grow(view::Live::By(fn() -> Double { if narrow() { 0.0 } else { 1.0 } })).gap(view::Live::Is(4.0))
+            let _ = ai_label(c2, fn() -> String { "Last 8 runs  v11 baseline · 83.3% · Oct 17" }, size=11.5, weight=500, muted=true)
+            let _ = c2.box(fn(sp : view::View) -> Unit {
+              let _ = sp.size(164.0, 36.0).lines(view::Live::By(fn() -> Array[paint::Line] {
+                let p = arc_tokens::tokens(sp).palette
+                let pts : Array[(Double, Double)] = []
+                let (pass_n, f_n, e_n, r_n, _imp) = eval_tally_cases(case_items.get())
+                let done_n = pass_n + f_n + e_n + r_n
+                let list = if done_n > 0 {
+                  let tmp : Array[Double] = []
+                  for h in hist_scores { tmp.push(h) }
+                  tmp.push(ai_safe_div(pass_n.to_double() * 100.0, done_n.to_double()))
+                  tmp
+                } else {
+                  hist_scores
+                }
+                for i in 0..<list.length() {
+                  let x = 4.0 + 154.0 * i.to_double() / arc_parts::dmax(1.0, (list.length() - 1).to_double())
+                  let y = 30.0 - 24.0 * arc_parts::clamp01((list[i] - 74.0) / 14.0)
+                  pts.push((x, y))
+                }
+                let last = pts[pts.length() - 1]
+                let out : Array[paint::Line] = [
+                  paint::line(pts, width=1.8, color=p.series_1),
+                ]
+                for pi in 0..<pts.length() {
+                  let pt = pts[pi]
+                  out.push(paint::line(paint::arc(pt.0, pt.1, if pi + 1 == pts.length() { 3.0 } else { 2.0 }, from=0.0, sweep=arc_parts::tau), width=if pi + 1 == pts.length() { 2.4 } else { 1.8 }, color=p.series_1))
+                }
+                if done_n == 0 {
+                  // Subtle vertical dashed marker for pending candidate run (v12).
+                  for dy in 0..<6 {
+                    let y0 = 3.0 + dy.to_double() * 5.0
+                    out.push(paint::line([(160.0, y0), (160.0, y0 + 2.5)], width=1.0, color=p.border_strong))
+                  }
+                }
+                let _ = last
+                out
+              }))
+            })
+            let _ = c2.box(fn(xl : view::View) -> Unit {
+              let _ = xl.row(view::Live::Is(true)).width(view::Live::Is(Some(160.0)))
+              let _ = ai_label(xl, fn() -> String { "v5" }, size=10.5, weight=400, muted=true)
+              ai_spacer(xl)
+              let _ = ai_label(xl, fn() -> String { "v12" }, size=10.5, weight=400, muted=true)
+            })
+          })
+          let _ = sum.box(fn(c3 : view::View) -> Unit {
+            let _ = c3.gap(view::Live::Is(4.0))
+            let _ = ai_label(c3, fn() -> String { "Cost" }, size=11.5, weight=500, muted=true)
+            let _ = ai_label(c3, fn() -> String {
+              let cs = cats.get()
+              let done_n = case_items.get().length()
+              let tot = eval_total_cases(cs)
+              if done_n > 0 {
+                ai_fmt_usd(done_n.to_double() * 0.02367)
+              } else {
+                "About \{ai_fmt_usd(tot.to_double() * 0.02417)}"
+              }
+            }, size=14.0, weight=400, tabular=true)
+            let _ = ai_label(c3, fn() -> String { "Time" }, size=11.5, weight=500, muted=true)
+            let _ = ai_label(c3, fn() -> String {
+              let cs = cats.get()
+              let done_n = case_items.get().length()
+              let tot = eval_total_cases(cs)
+              if done_n > 0 {
+                ai_fmt_elapsed(done_n.to_double() * 1.4)
+              } else {
+                "About 3 min"
+              }
+            }, size=14.0, weight=400, muted=false, tabular=true)
+          })
+        })
+        ai_hairline(card)
+        // Reactive per-cell category rows (zero list fan-out)
+        let _ = card.box(fn(grid : view::View) -> Unit {
+          let _ = grid.fills_across(view::Live::Is(true)).padding(view::Live::Is((24.0, 18.0, 24.0, 18.0))).gap(view::Live::Is(15.0))
+          for ri in 0..<init_cats.length() {
+            let row_i = ri
+            let cat_name = init_cats[ri].name
+            let base_pct = init_cats[ri].baseline_pct
+            let cell_count = init_cats[ri].cells.length()
+            let p_sig = row_pass_sigs[row_i]
+            let _ = grid.box(fn(rh : view::View) -> Unit {
+              let _ = rh.fills_across(view::Live::Is(true)).gap(view::Live::Is(7.0))
+              // Category name above bar + baseline tick + pass rate matching live v2
+              let _ = rh.box(fn(rhead : view::View) -> Unit {
+                let _ = rhead.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0))
+                let _ = ai_label(rhead, fn() -> String { cat_name }, size=12.5, weight=500, grow=true, max_lines=1)
+                // Mini baseline bar with v11 tick mark
+                let _ = rhead.box(fn(bt : view::View) -> Unit {
+                  let _ = bt.width(view::Live::Is(Some(68.0))).height(view::Live::Is(Some(10.0))).center().lines(view::Live::By(fn() -> Array[paint::Line] {
+                    let p = arc_tokens::tokens(bt).palette
+                    let tx = 4.0 + 60.0 * arc_parts::clamp01(base_pct.to_double() / 100.0)
+                    [
+                      paint::line([(4.0, 5.0), (64.0, 5.0)], width=4.0, color=p.surface_muted),
+                      paint::line([(tx, 1.0), (tx, 9.0)], width=1.6, color=p.text_muted),
+                    ]
+                  }))
+                })
+                let _ = rhead.box(fn(pw : view::View) -> Unit {
+                  let _ = pw.width(view::Live::Is(Some(32.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  ai_spacer(pw)
+                  let _ = ai_label(pw, fn() -> String { p_sig.get() }, size=12.0, weight=500, tabular=true, muted=true)
+                })
+              })
+              let _ = rh.box(fn(cells : view::View) -> Unit {
+                let _ = cells.fills_across(view::Live::Is(true))
+                cells.switch_by(narrow, fn(cw : view::View, is_n : Bool) -> Unit {
+                  let _ = cw.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(if is_n { 2.0 } else { 3.5 }))
+                  for ci in 0..<cell_count {
+                    let c_sig = cell_sigs[row_i][ci]
+                    let _ = cw.box(fn(cl : view::View) -> Unit {
+                      let _ = cl.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(4.0))).height(view::Live::Is(Some(22.0))).radius(view::Live::Is(4.0)).ground(view::Live::By(fn() -> Int64 {
+                        let p = arc_tokens::tokens(cl).palette
+                        match c_sig.get() {
+                          "pass" => arc_tokens::faded(p.success, 0.72)
+                          "reg" => p.danger
+                          "fail" => arc_tokens::faded(p.danger, 0.4)
+                          "error" => arc_tokens::faded(p.warning, 0.72)
+                          _ => p.surface_muted
+                        }
+                      }))
+                      .edge(view::Live::By(fn() -> (Double, Int64) {
+                        if c_sig.get() == "idle" { (0.6, arc_tokens::tokens(cl).palette.border) } else { (0.0, 0L) }
+                      }))
+                    })
+                  }
+                })
+              })
+            })
+          }
+          // Icon-based legend matching live v2
+          let _ = grid.box(fn(leg : view::View) -> Unit {
+            let _ = leg.row(view::Live::By(fn() -> Bool { !narrow() })).padding(view::Live::Is((0.0, 6.0, 0.0, 0.0))).lines_up(view::Live::By(fn() -> Option[view::Along] { if narrow() { Some(view::Along::Start) } else { Some(view::Along::Middle) } })).gap(view::Live::By(fn() -> Double { if narrow() { 6.0 } else { 14.0 } }))
+            for pair in [("Pass", "check", "success"), ("Fail", "x", "danger_soft"), ("Error", "alert-circle", "warning"), ("Regression", "x-circle", "danger")] {
+              let _ = leg.box(fn(li : view::View) -> Unit {
+                let _ = li.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(5.0))
+                let _ = li.box(fn(sw : view::View) -> Unit {
+                  let _ = sw.size(13.0, 13.0).radius(view::Live::Is(3.0)).center().ground(view::Live::By(fn() -> Int64 {
+                    let p = arc_tokens::tokens(sw).palette
+                    match pair.2 {
+                      "success" => arc_tokens::faded(p.success, 0.16)
+                      "danger_soft" => arc_tokens::faded(p.danger, 0.14)
+                      "warning" => arc_tokens::faded(p.warning, 0.16)
+                      _ => p.danger
+                    }
+                  }))
+                  let _ = ai_icon(sw, pair.1, 8.5, fn() -> Int64 {
+                    let p = arc_tokens::tokens(sw).palette
+                    match pair.2 {
+                      "success" => p.success
+                      "danger_soft" => p.danger
+                      "warning" => p.warning
+                      _ => 0xFFFFFFFFL
+                    }
+                  })
+                })
+                let _ = ai_label(li, fn() -> String { pair.0 }, size=11.5, weight=400, muted=true)
+              })
+            }
+            let _ = ai_label(leg, fn() -> String { "| \{baseline_label}" }, size=11.5, weight=400, muted=true)
+          })
+        })
+        ai_hairline(card)
+        // Filter bar + case drilldown (strictly derived from `case_items`)
+        let all_count = fn() -> Int {
+          if run_state.get() == "idle" {
+            eval_total_cases(cats.get())
+          } else {
+            case_items.get().length()
+          }
+        }
+        let failed_count = fn() -> Int {
+          let (_, f, e, _, _) = eval_tally_cases(case_items.get())
+          f + e
+        }
+        let reg_count = fn() -> Int { eval_tally_cases(case_items.get()).3 }
+        let imp_count = fn() -> Int { eval_tally_cases(case_items.get()).4 }
+        let _ = card.box(fn(foot : view::View) -> Unit {
+          let _ = foot.fills_across(view::Live::Is(true)).padding(view::Live::Is((20.0, 12.0, 20.0, 14.0))).gap(view::Live::Is(10.0))
+          let _ = foot.box(fn(fbar : view::View) -> Unit {
+            let _ = fbar.fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(6.0))
+            let fr_x = ui::ref_new(-1.0)
+            let pill_x = signals::signal(-1.0)
+            let pill_w = signals::signal(0.0)
+            let pill_on = fn(k : String) -> Bool { filter.get() == k }
+            let set_f = fn(k : String) -> Unit {
+              view::transition(fn() -> Unit { filter.set(k) }, within=fbar)
+            }
+            let way_x = motion::NodeWay::new(0.0)
+            let way_w = motion::NodeWay::new(0.0)
+            let init_snap = ui::ref_new(false)
+            let _ = fbar.reacts(fn() -> Double { pill_x.get() }, fn(v : Double) -> Unit {
+              if v < 0.0 { return }
+              if init_snap.v {
+                way_x.go(fbar, v, motion::tween(200.0, ease=ui::Ease::Out))
+              } else {
+                way_x.go(fbar, v, motion::tween(0.0, ease=ui::Ease::Out))
+              }
+            }, at_start=false)
+            let _ = fbar.reacts(fn() -> Double { pill_w.get() }, fn(v : Double) -> Unit {
+              if v <= 0.0 { return }
+              if init_snap.v {
+                way_w.go(fbar, v, motion::tween(200.0, ease=ui::Ease::Out))
+              } else {
+                way_w.go(fbar, v, motion::tween(0.0, ease=ui::Ease::Out))
+              }
+            }, at_start=false)
+            let glide_x = fn() -> Double { way_x.shown(fbar) }
+            let glide_w = fn() -> Double { way_w.shown(fbar) }
+            let has_pill = fn() -> Bool { pill_x.get() >= 0.0 && pill_w.get() > 0.0 }
+            fbar.show(fn() -> Bool { !narrow() }, fn(fwrap : view::View) -> Unit {
+              let _ = fwrap.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+              let _ = fwrap.box(fn(fr : view::View) -> Unit {
+                let _ = fr.row(view::Live::Is(true)).padding(view::Live::Is((3.0, 3.0, 3.0, 3.0))).radius(view::Live::Is(999.0))
+                .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(fr).palette.border) }))
+                .lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(2.0))
+                let _ = fr.on_layout(fn(fx : Double, _fy : Double, _fw : Double, _fh : Double) -> Unit {
+                  fr_x.v = fx
+                })
+                // Single sliding soft-blue indicator pill gliding smoothly between tabs
+                let _ = fr.box(fn(ind : view::View) -> Unit {
+                  let _ = ind.over(view::Live::Is(true), edges=(Some(0.0), Some(3.0), None, Some(3.0)))
+                  .offset(view::Live::By(fn() -> (Double, Double) { (glide_x(), 0.0) }))
+                  .width(view::Live::By(fn() -> Option[Double] { Some(if has_pill() { glide_w() } else { 0.0 }) }))
+                  .alpha(view::Live::By(fn() -> Double { if has_pill() { 1.0 } else { 0.0 } }))
+                  .radius(view::Live::Is(999.0))
+                  .points(view::Live::Is(false))
+                  .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(ind).palette.accent_subtle }))
+                })
+                let track_btn = fn(k : String, lbl : String, cnt : () -> Int, hide_z : Bool) -> Unit {
+                  let bv = ai_filter_pill(fr, lbl, cnt, fn() -> Bool { pill_on(k) }, fn() -> Unit {
+                    init_snap.v = true
+                    set_f(k)
+                  }, hide_zero=hide_z, blue_active=true, no_bg=true)
+                  let _ = bv.on_layout(fn(lx : Double, _ly : Double, lw : Double, _lh : Double) -> Unit {
+                    if lw > 0.0 && fr_x.v >= 0.0 && signals::untracked(fn() -> Bool { pill_on(k) }) {
+                      let rel_x = lx - fr_x.v
+                      if (signals::untracked(fn() -> Double { pill_x.get() }) - rel_x).abs() > 0.5 { pill_x.set(rel_x) }
+                      if (signals::untracked(fn() -> Double { pill_w.get() }) - lw).abs() > 0.5 { pill_w.set(lw) }
+                    }
+                  })
+                }
+                track_btn("all", "All", all_count, false)
+                track_btn("failed", "Failed", failed_count, true)
+                track_btn("regressions", "Regressions", reg_count, true)
+                track_btn("improved", "Improved", imp_count, true)
+              })
+              ai_spacer(fwrap)
+            })
+            fbar.show(narrow, fn(fc : view::View) -> Unit {
+              let _ = fc.gap(view::Live::Is(6.0))
+              let _ = fc.box(fn(r1 : view::View) -> Unit {
+                let _ = r1.row(view::Live::Is(true)).gap(view::Live::Is(6.0))
+                let _ = ai_filter_pill(r1, "All", all_count, fn() -> Bool { filter.get() == "all" }, fn() -> Unit { set_f("all") }, blue_active=true)
+                let _ = ai_filter_pill(r1, "Failed", failed_count, fn() -> Bool { filter.get() == "failed" }, fn() -> Unit { set_f("failed") }, hide_zero=true, blue_active=true)
+              })
+              let _ = fc.box(fn(r2 : view::View) -> Unit {
+                let _ = r2.row(view::Live::Is(true)).gap(view::Live::Is(6.0))
+                let _ = ai_filter_pill(r2, "Regressions", reg_count, fn() -> Bool { filter.get() == "regressions" }, fn() -> Unit { set_f("regressions") }, hide_zero=true, blue_active=true)
+                let _ = ai_filter_pill(r2, "Improved", imp_count, fn() -> Bool { filter.get() == "improved" }, fn() -> Unit { set_f("improved") }, hide_zero=true, blue_active=true)
+              })
+            })
+          })
+          foot.show(fn() -> Bool { case_items.get().length() == 0 }, fn(em : view::View) -> Unit {
+            let _ = em.fills_across(view::Live::Is(true)).padding(view::Live::Is((0.0, 34.0, 0.0, 36.0))).center()
+            let _ = ai_label(em, fn() -> String { "Run the suite to compare every case with v11." }, size=13.0, weight=400, muted=true)
+          })
+          foot.show(fn() -> Bool { case_items.get().length() > 0 }, fn(cases : view::View) -> Unit {
+            let _ = cases.fills_across(view::Live::Is(true)).gap(view::Live::Is(6.0))
+            cases.each(
+              fn() -> Array[EvalCaseItem] { eval_filter_cases(case_items.get(), filter.get()) },
+              fn(it : EvalCaseItem) -> String { it.id },
+              fn(cw : view::View, isig : signals::Signal[EvalCaseItem]) -> Unit {
+                let cid = signals::untracked(fn() -> String { isig.get().id })
+                let is_open = fn() -> Bool { open_case.get() == cid }
+                let _ = headless::button(cw, fn() -> String {
+                  let it = isig.get()
+                  "\{it.id} \{it.label}"
+                }, fn(_b : view::View) -> Unit {
+                  open_case.set(if signals::untracked(fn() -> String { open_case.get() }) == cid { "" } else { cid })
+                }, fn(b : view::View, hb : headless::Button) -> Unit {
+                  let _ = b.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(38.0))).padding(view::Live::Is((10.0, 0.0, 10.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0)).radius(view::Live::Is(9.0)).ground(view::Live::By(fn() -> Int64 { if hb.hovered() { arc_tokens::tokens(b).palette.surface_muted } else { 0L } }))
+                  let _ = ai_status_pill(b, fn() -> String { isig.get().badge }, fn() -> String { isig.get().ic }, fn() -> String { isig.get().tone })
+                  let _ = ai_label(b, fn() -> String { isig.get().id }, size=11.5, weight=500, mono=true, muted=true)
+                  let _ = ai_label(b, fn() -> String { isig.get().label }, size=13.0, weight=500, grow=true, max_lines=1)
+                  b.show(fn() -> Bool { !narrow() }, fn(cn : view::View) -> Unit {
+                    let _ = ai_label(cn, fn() -> String { isig.get().cat_name }, size=12.0, weight=400, muted=true)
+                  })
+                })
+                cw.show(is_open, fn(det : view::View) -> Unit {
+                  let _ = det.fills_across(view::Live::Is(true)).padding(view::Live::Is((14.0, 10.0, 14.0, 12.0))).radius(view::Live::Is(10.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(det).palette.surface_muted })).gap(view::Live::Is(8.0))
+                  let _ = ai_body(det, fn() -> String { isig.get().desc }, size=12.5)
+                  let _ = det.box(fn(tr : view::View) -> Unit {
+                    let _ = tr.row(view::Live::By(fn() -> Bool { !narrow() })).lines_up(view::Live::By(fn() -> Option[view::Along] { if narrow() { Some(view::Along::Start) } else { Some(view::Along::Middle) } })).gap(view::Live::Is(8.0))
+                    let _ = ai_label(tr, fn() -> String {
+                      let st = triage_of(cid)
+                      if st == "expected" { "Marked expected" } else if st == "issue" { "Filed SUP-2481" } else { "Baseline: \{isig.get().baseline} · Judge rubric" }
+                    }, size=12.0, weight=500, muted=true)
+                    tr.show(fn() -> Bool { !narrow() }, ai_spacer)
+                    let _ = tr.box(fn(btns : view::View) -> Unit {
+                      let _ = btns.row(view::Live::Is(true)).gap(view::Live::Is(6.0))
+                      let _ = arc_actions::button_node(btns, fn() -> String { "Mark as expected" }, fn() -> Unit { mark_triage(cid, "expected") }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Secondary }, size=arc_actions::ArcButtonSize::Sm)
+                      let _ = arc_actions::button_node(btns, fn() -> String { "Open issue" }, fn() -> Unit { mark_triage(cid, "issue") }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Primary }, size=arc_actions::ArcButtonSize::Sm)
+                    })
+                  })
+                })
+              },
+            )
+          })
+        })
+      })
+    })
+  })
+  root
+}
+
+pub fn EvalSuite(
+  parent : view::View,
+  name~ : String = "Support agent",
+  candidate_label~ : String = "v12",
+  candidate_model~ : String = "Claude Sonnet 5.5",
+  baseline_label~ : String = "v11",
+  baseline_model~ : String = "GPT-6 Luna",
+  judge_model~ : String = "Claude Opus 5.5",
+  suite? : AiEvalSuiteData,
+  runs~ : Array[AiEvalRunRecord] = [],
+  default_filter~ : String = "regressions",
+  start_scored~ : Bool = false,
+  on_run~ : () -> Unit = fn() -> Unit { () },
+  on_triage~ : (String, String) -> Unit = fn(_case_id : String, _action : String) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  eval_suite_node(
+    parent,
+    name=name,
+    candidate_label=candidate_label,
+    candidate_model=candidate_model,
+    baseline_label=baseline_label,
+    baseline_model=baseline_model,
+    judge_model=judge_model,
+    suite?=suite,
+    runs=runs,
+    default_filter=default_filter,
+    start_scored=start_scored,
+    on_run=on_run,
+    on_triage=on_triage,
+    loc=loc,
+  )
+}

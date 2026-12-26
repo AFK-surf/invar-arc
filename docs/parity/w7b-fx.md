@@ -61,7 +61,14 @@ Overview: `shots/w7b-light.png`, `shots/w7b-dark.png` (every effect in its frame
 | Charge session | the 50 % axis label a third of the way across; packets crowding the cable | labels at 0, the middle and the end; 12 packets; the curve's taper as the reference's (0.26 of peak at 80 %) |
 | Gesture onboarding | a 428 pt card (read off the wrong scale) | the reference's 521 pt card, 504 × 453 stage, 15 / 13 pt rows |
 | Gesture onboarding steps | 6 pt dots, an 18 pt pill | the reference's 8 pt dots and 22 × 8 pt pill, the first pill where the reference's starts |
-| Cursor trail draw | the item count off its line; a toolbar 390 pt wide; the selected tool unmarked | the count centred on the title's line; 40 pt tools 1 pt apart; the selected tool on a grey disc |
+| Cursor trail draw | the item count off its line; a toolbar 390 pt wide; the selected tool unmarked | the count centred on the title's line; 40 pt tools 1 pt apart; active Pen and Snap shapes buttons use soft accent fill + accent stroke, snap pill shows short shape name with accent check |
+| Celebrate button | pill corners (`h * 0.5`) | 13 pt rounded-rect corners matching live v2 |
+| Slide to confirm | translucent 8% fill, muted track remaining under collapse, muted chevron/spinner | solid accent liquid fill, richer muted track fading cleanly on collapse, accent chevron and spinner, solid accent check disc on confirm |
+| Ticket tear | detached the left body instead of the right stub | body stays anchored (20 pt left corners) while the right accent stub leans, detaches, tilts, falls, and fades on tear |
+| Dot matrix loader | 362 ms delay before glyph colour on success/failure; grey inactive dots | immediate glyph colour transition with soft tinted inactive grid (5 variants in 1 row) |
+| Image trail | 161 × 201 pt portrait cards with 90 pt spacing | 116 × 116 pt square cards with 55 pt spacing |
+| Orbit logos | bordered active chip, solid connected dot, long idle hint, legacy detail card | soft accent active chip (no border), green check badge on connected logos, `"Choose an integration."` hint, v2 detail card (`< > ×`, soft green `✓ Connected` pill, `Docs ↗`) |
+| Prize wheel | muted hub/pointer, left-aligned idle heading, quick click ignored | solid accent hub with white `Spin` + 12-o'clock dot, solid accent pointer, featured slice text in accent, centred idle heading/hint, quick click spins at medium strength |
 
 ## Kept on purpose
 

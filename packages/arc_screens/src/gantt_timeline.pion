@@ -1,0 +1,1295 @@
+// Gantt timeline screen: a roadmap in collapsible lanes (by phase, team or owner) over a day, week or month scale,
+// with dependency lines, conflicts, dragging and resizing, a sortable list, an updates feed, saved views, undo and a
+// details panel that shows the whole plan or one task of it.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// What the parts of the screen share.
+struct Gantt {
+  groups : Array[GanttGroup]
+  teams : Array[GanttTeam]
+  links : Array[GanttLink]
+  title : String
+  today : String
+  first : String
+  days : Int
+  tasks : signals::Signal[Array[GanttTask]]
+  updates : signals::Signal[Array[GanttUpdate]]
+  query : signals::Signal[String]
+  field : ui::Field
+  owners : signals::Signal[Array[String]]
+  selected : signals::Signal[String]
+  panel_open : signals::Signal[Bool]
+  saved : signals::Signal[String]
+  drag : signals::Signal[(String, String, Double)]
+  // The task let go of last, and how far from its days its start and its length were then: `settling` runs from 1 to 0.
+  settle : signals::Signal[(String, Double, Double)]
+  settling : motion::NodeWay
+  pan : motion::NodeWay
+  pan_told : signals::Signal[Bool]
+  room : signals::Ref[Double]
+  /// The task just made, whose name the panel asks for first.
+  fresh : signals::Ref[String]
+  scale : () -> Double
+  plan : () -> GanttPlan
+  /// How many times the plan has changed, and which rows' names wait as they go to their places in it (gantt_meets).
+  meets : () -> (Int, Array[(String, Double, Double)])
+  /// Takes the tasks as they now are: what the status line says, what the updates feed says about which task, and,
+  /// where several such steps make one (typing a name, sliding the progress), the name of that step.
+  commit : (Array[GanttTask], String, String, String, String) -> Unit
+  remove : (String) -> Unit
+  toggle : (String) -> Unit
+}
+
+let gantt_names : Double = 252.0
+let gantt_head : Double = 52.0
+let gantt_bar : Double = 24.0
+
+fn gantt_scale_of(zoom : String) -> Double {
+  match zoom {
+    "day" => 34.0
+    "month" => 5.0
+    _ => 15.0
+  }
+}
+
+/// Rows and lanes go to their new places on one critically damped spring.
+fn gantt_row_spec(m : arc_tokens::ArcMotion) -> motion::Spec {
+  if m.reduced { motion::tween(0.0, ease=ui::Ease::Linear) } else { motion::spring(ratio=1.0, stiffness=gantt_stiff, threshold=0.01) }
+}
+
+/// A row fades in over 180 ms and out over 140.
+fn gantt_fade(v : view::View, on : () -> Bool) -> () -> Double {
+  arc_parts::follows(v, on, fn(m : arc_tokens::ArcMotion) -> motion::Spec {
+    motion::tween(if m.reduced { 0.0 } else if signals::untracked(on) { 180.0 } else { 140.0 }, ease=ui::Ease::cubic_bezier(0.22, 1.0, 0.36, 1.0))
+  })
+}
+
+fn Gantt::row_at(self : Gantt, id : String) -> (Double, Bool) {
+  for row in (self.plan)().rows { if row.0 == id { return (row.1, row.2) } }
+  (0.0, false)
+}
+
+/// A task's row as `v` follows it: how far down it lies and how much of it shows.
+fn Gantt::follows_row(self : Gantt, v : view::View, id : String) -> (() -> Double, () -> Double) {
+  let last = ui::ref_new(signals::untracked(fn() -> Double { self.row_at(id).0 }))
+  let y = arc_parts::springs(v, fn() -> Double {
+    // A row filtered away fades where it lies.
+    for row in (self.plan)().rows { if row.0 == id { last.v = row.1 } }
+    last.v
+  }, gantt_row_spec)
+  (y, gantt_fade(v, fn() -> Bool { self.row_at(id).1 }))
+}
+
+fn Gantt::day(self : Gantt, iso : String) -> Double {
+  diff_days_iso(self.first, iso).to_double()
+}
+
+/// Where a task's bar starts and how wide it is as `v` draws it, with what a drag has moved it by or what is left of
+/// one just ended.
+fn Gantt::bar_of(self : Gantt, v : view::View, t : GanttTask) -> (Double, Double) {
+  let ppd = (self.scale)()
+  let (id, mode, dx) = self.drag.get()
+  let x = self.day(t.start) * ppd
+  let w = gantt_length(t).to_double() * ppd
+  if id != t.id {
+    let (last, off, more) = self.settle.get()
+    if last != t.id { return (x, w) }
+    let left = self.settling.shown(v)
+    return (x + off * left, w + more * left)
+  }
+  match mode {
+    "start" => { let d = arc_parts::dmin(dx, w - ppd); (x + d, w - d) }
+    "end" => (x, arc_parts::dmax(ppd, w + dx))
+    _ => (x + dx, w)
+  }
+}
+
+/// The task as a drag of `dx` would leave it.
+fn Gantt::dragged(self : Gantt, t : GanttTask, mode : String, dx : Double) -> GanttTask {
+  let by = round_i(dx / (self.scale)())
+  match mode {
+    "start" => {
+      let most = gantt_length(t) - 1
+      { ..t, start: add_days_iso(t.start, if by > most { most } else { by }) }
+    }
+    "end" => {
+      let least = 1 - gantt_length(t)
+      { ..t, end: add_days_iso(t.end, if by < least { least } else { by }) }
+    }
+    _ => { ..t, start: add_days_iso(t.start, by), end: add_days_iso(t.end, by) }
+  }
+}
+
+fn gantt_dates(t : GanttTask) -> String {
+  if t.milestone { return fmt_short_iso(t.start) }
+  let n = gantt_length(t)
+  "\{fmt_short_iso(t.start)} to \{fmt_short_iso(t.end)}, \{n} \{if n == 1 { "day" } else { "days" }}"
+}
+
+fn Gantt::replace(self : Gantt, t : GanttTask, note : String, deed : String, step~ : String = "") -> Unit {
+  let next : Array[GanttTask] = []
+  for x in self.tasks.untracked() { next.push(if x.id == t.id { t } else { x }) }
+  (self.commit)(next, note, deed, t.id, step)
+}
+
+fn Gantt::select(self : Gantt, id : String) -> Unit {
+  self.selected.set(id)
+  self.panel_open.set(true)
+}
+
+fn Gantt::task(self : Gantt, id : String) -> Option[GanttTask] {
+  gantt_find(self.tasks.get(), id)
+}
+
+/// The task as it is now, unfollowed.
+fn Gantt::known(self : Gantt, id : String) -> GanttTask {
+  match gantt_find(self.tasks.untracked(), id) {
+    Some(t) => t
+    None => GanttTask::{ id: id, name: "", group: "", team: "", start: self.today, end: self.today, progress: 0.0, assignee: "", seed: 0, depends_on: [], milestone: false }
+  }
+}
+
+/// How far the chart may be pushed left where `room` of it shows.
+fn Gantt::pan_most(self : Gantt, room : Double) -> Double {
+  arc_parts::dmax(0.0, self.days.to_double() * (self.scale)() - room)
+}
+
+fn Gantt::pan_rest(self : Gantt, room : Double) -> Double {
+  arc_parts::dmin(self.pan_most(room), arc_parts::dmax(0.0, ((self.day(self.today) + 0.5) * (self.scale)() - 0.3 * room).round()))
+}
+
+/// How far the chart is pushed left now, unfollowed, at `ppd` points a day.
+fn Gantt::pan_now(self : Gantt, ppd : Double) -> Double {
+  if self.pan_told.untracked() { return self.pan.target() }
+  let room = self.room.v
+  let at = signals::untracked(fn() -> Double { (self.day(self.today) + 0.5) * ppd })
+  arc_parts::dmin(arc_parts::dmax(0.0, self.days.to_double() * ppd - room), arc_parts::dmax(0.0, (at - 0.3 * room).round()))
+}
+
+/// Pushes the chart to `to`, from where it lies.
+fn Gantt::pan_put(self : Gantt, to : Double) -> Unit {
+  let most = signals::untracked(fn() -> Double { self.pan_most(self.room.v) })
+  self.pan.put(arc_parts::dmin(most, arc_parts::dmax(0.0, to)).round())
+  self.pan_told.set(true)
+}
+
+/// How far the chart is pushed left, as `v` draws it: today a third in until it is moved.
+fn Gantt::pan_on(self : Gantt, v : view::View, room : Double) -> Double {
+  if !self.pan_told.get() { return self.pan_rest(room) }
+  arc_parts::dmin(self.pan_most(room), arc_parts::dmax(0.0, self.pan.shown(v)))
+}
+
+// ---------------------------------------------------------------------------
+// Timeline
+// ---------------------------------------------------------------------------
+
+/// Keeps the words of a task's row, or of a lane's head, out of sight while they would be read over another's
+/// (gantt_meets). `comes`: it has come with this very change.
+fn Gantt::words_wait(self : Gantt, slot : view::View, id : String, comes : Bool) -> Unit {
+  if arc_parts::tokens_now(slot).motion.reduced { return }
+  let goes = motion::NodeWay::new(1.0)
+  let back = motion::NodeWay::new(0.0)
+  let seen = fn() -> Double { arc_parts::clamp01(goes.shown(slot) + back.shown(slot)) }
+  let meet = fn() -> Unit {
+    for m in signals::untracked(self.meets).1 {
+      if m.0 != id { continue }
+      let at = slot.cause_at()
+      goes.go_from(slot, signals::untracked(seen), 0.0, motion::tween(arc_parts::dmin(m.1, 60.0), ease=ui::Ease::Linear), at=at)
+      back.go_from(slot, 0.0, 1.0, motion::tween(100.0, ease=ui::Ease::Out), at=at + m.2)
+    }
+  }
+  if comes { meet() }
+  slot.reacts(fn() -> Int { (self.meets)().0 }, fn(_n : Int) -> Unit { meet() }, at_start=false)
+  let round = slot.parent()
+  screen_words.provide(slot, view::Live::By(fn() -> Double { seen() * (match round { Some(p) => screen_words.get(p); None => 1.0 }) }))
+}
+
+/// A row of the names column or the chart, `gantt_row` tall across `into`, at its task's place while it shows.
+fn Gantt::task_layer(self : Gantt, into : view::View, make : (view::View, signals::Signal[GanttTask], () -> Double, () -> Double) -> Unit) -> Unit {
+  let stands = ui::ref_new(false)
+  let _ = into.each(fn() -> Array[GanttTask] { self.tasks.get() }, fn(t : GanttTask) -> String { t.id }, fn(slot : view::View, sig : signals::Signal[GanttTask]) -> Unit {
+    sig.set_broadcast(true)
+    let id = sig.untracked().id
+    let (y, shade) = self.follows_row(slot, id)
+    self.words_wait(slot, id, stands.v)
+    let _ = slot.over(view::Live::Is(true)).over_at(view::Live::Is((Some(0.0), Some(0.0), Some(0.0), None))).height(view::Live::Is(Some(gantt_row)))
+    .offset(view::Live::By(fn() -> (Double, Double) { (0.0, y()) }))
+    let _ = slot.show(fn() -> Bool { self.row_at(id).1 || shade() > 0.0 }, fn(row : view::View) -> Unit {
+      let _ = row.fill().points(view::Live::By(fn() -> Bool { self.row_at(id).1 }))
+      make(row, sig, y, shade)
+    })
+  })
+  stands.v = true
+}
+
+fn Gantt::select_ground(_self : Gantt, v : view::View) -> Int64 {
+  let tk = arc_tokens::tokens(v)
+  if tk.dark() { arc_tokens::faded(tk.palette.foreground, 0.07) } else { arc_tokens::mix(tk.palette.accent, 0.08, tk.palette.surface) }
+}
+
+fn Gantt::names_column(self : Gantt, col : view::View, height : () -> Double) -> Unit {
+  let _ = col.box(fn(rules : view::View) -> Unit {
+    let _ = rules.over(view::Live::Is(true)).fill().points(view::Live::Is(false)).rects(view::Live::By(fn() -> Array[paint::Rect] {
+      let p = arc_tokens::tokens(rules).palette
+      let w = match rules.laid_size_told() { Some((w, _)) => w; None => gantt_names }
+      let out : Array[paint::Rect] = []
+      let n = (height() / gantt_row).to_int()
+      for i in 0..<n { out.push(paint::rect(0.0, (i + 1).to_double() * gantt_row - 1.0, w - 1.0, 1.0, color=p.border_subtle)) }
+      out.push(paint::rect(w - 1.0, 0.0, 1.0, height(), color=p.border_subtle))
+      out
+    }))
+  })
+  self.task_layer(col, fn(row : view::View, sig : signals::Signal[GanttTask], _y : () -> Double, shade : () -> Double) -> Unit {
+    let id = sig.untracked().id
+    let selected = fn() -> Bool { self.selected.get() == id }
+    let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(gantt_row - 0.0))).padding(view::Live::Is((16.0, 0.0, 16.0, 0.0))).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .margin(view::Live::Is((0.0, 0.0, 0.0, 0.0)))
+    .alpha(view::Live::By(shade))
+    .ground(view::Live::By(fn() -> Int64 {
+      if selected() { self.select_ground(row) } else if row.pointed_in() { arc_tokens::faded(arc_tokens::tokens(row).palette.surface_muted, 0.6) } else { 0L }
+    }))
+    .presses(view::Live::Is(true))
+    .on_press(fn() -> Unit { self.select(id) })
+    let _ = row.pick(fn() -> String { sig.get().assignee }, fn(face : view::View, name : String) -> Unit { let _ = orb_avatar(face, name, 0, size=20.0) })
+    let _ = s_text(row, fn() -> String { sig.get().name }, size=13.0, cut=true, ink=fn() -> Int64 {
+      let p = arc_tokens::tokens(row).palette
+      if selected() { p.link_accent } else { p.text_secondary }
+    })
+    let _ = row.show(fn() -> Bool { gantt_has_conflict(sig.get(), self.tasks.get()) }, fn(warn : view::View) -> Unit {
+      let _ = gantt_status_mark(warn, fn() -> String { "conflict" }, 13.0)
+    })
+    s_spacer(row)
+    let _ = s_text(row, fn() -> String { fmt_short_iso(sig.get().end) }, size=12.0, tabular=true, ink=fn() -> Int64 { arc_tokens::tokens(row).palette.text_muted })
+  })
+  // The heads lie over the rows, which fade as they go in under them.
+  let stands = ui::ref_new(false)
+  let _ = col.each(fn() -> Array[String] {
+    let out : Array[String] = []
+    for lane in (self.plan)().lanes { out.push(lane.id) }
+    out
+  }, fn(id : String) -> String { id }, fn(slot : view::View, sig : signals::Signal[String]) -> Unit {
+    let id = sig.untracked()
+    let kept = ui::ref_new(signals::untracked(fn() -> GanttLane { self.lane(id) }))
+    let lane = fn() -> GanttLane {
+      let now = self.lane(id)
+      if now.id != "" { kept.v = now }
+      kept.v
+    }
+    self.words_wait(slot, "lane \{id}", stands.v)
+    let y = arc_parts::springs(slot, fn() -> Double { lane().y }, gantt_row_spec)
+    let turn = arc_parts::follows(slot, fn() -> Bool { lane().open }, fn(m : arc_tokens::ArcMotion) -> motion::Spec {
+      if m.reduced { motion::tween(0.0, ease=ui::Ease::Linear) } else { motion::spring(ratio=1.0, stiffness=1050.0, threshold=0.001) }
+    })
+    let _ = slot.over(view::Live::Is(true)).over_at(view::Live::Is((Some(0.0), Some(0.0), Some(1.0), None))).height(view::Live::Is(Some(gantt_row - 1.0)))
+    .offset(view::Live::By(fn() -> (Double, Double) { (0.0, y()) }))
+    let _ = headless::button(slot, fn() -> String { "\{lane().name}, \{lane().tasks.length()} tasks" }, fn(_b : view::View) -> Unit { (self.toggle)(id) }, fn(row : view::View, hb : headless::Button) -> Unit {
+      let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(gantt_row - 1.0))).padding(view::Live::Is((12.0, 1.0, 16.0, 0.0))).gap(view::Live::Is(7.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .ground(view::Live::By(fn() -> Int64 {
+        if hb.hovered() { arc_tokens::faded(arc_tokens::tokens(row).palette.surface_muted, 0.6) } else { 0L }
+      }))
+      arc_parts::focus_outline(row, fn() -> Bool { arc_parts::focus_shown_in(row) }, fn() -> Double { 0.0 }, inset=true)
+      let _ = row.box(fn(c : view::View) -> Unit {
+        let _ = c.size(16.0, 16.0).center().shrink(view::Live::Is(0.0))
+        let _ = s_icon(c, "chevron-right", 14.0, fn() -> Int64 { arc_tokens::tokens(c).palette.text_muted }).turn(view::Live::By(fn() -> Double { turn() * 1.570796 }))
+      })
+      let _ = s_text(row, fn() -> String { lane().name }, size=13.0, weight=500, cut=true)
+      s_spacer(row)
+      let _ = s_text(row, fn() -> String { "\{lane().tasks.length()}" }, size=12.0, tabular=true, ink=fn() -> Int64 { arc_tokens::tokens(row).palette.text_muted })
+    })
+  })
+  stands.v = true
+}
+
+fn Gantt::lane(self : Gantt, id : String) -> GanttLane {
+  for lane in (self.plan)().lanes { if lane.id == id { return lane } }
+  GanttLane::{ id: "", name: "", tasks: [], open: false, y: 0.0 }
+}
+
+/// The months and days over the chart for one zoom, each at its day.
+fn Gantt::ticks(self : Gantt, into : view::View, zoom : String) -> Unit {
+  let ppd = gantt_scale_of(zoom)
+  let coarse : Array[(Int, String)] = []
+  let fine : Array[(Int, String, Bool)] = []
+  let (y0, m0, _) = parse_iso(self.first)
+  let today = diff_days_iso(self.first, self.today)
+  for i in 0..<self.days {
+    let (y, m, d) = parse_iso(add_days_iso(self.first, i))
+    let starts = d == 1
+    if zoom == "month" {
+      if starts && (m - 1) % 3 == 0 { coarse.push((i, "Q\{(m - 1) / 3 + 1} \{y}")) }
+      if starts { fine.push((i, month_short(m), false)) }
+    } else {
+      if i == 0 {
+        if days_in_month(y0, m0) - d > 5 { coarse.push((i, "\{month_name(m)} \{y}")) }
+      } else if starts {
+        coarse.push((i, if m == 1 { "\{month_name(m)} \{y}" } else { month_name(m) }))
+      }
+      let dow = dow_mon(y, m, d)
+      if zoom == "day" { if i != today { fine.push((i, "\{d}", dow >= 5)) } } else if dow == 0 { fine.push((i, "\{d}", false)) }
+    }
+  }
+  for c in coarse {
+    let _ = into.box(fn(b : view::View) -> Unit {
+      let _ = b.over(view::Live::Is(true)).over_at(view::Live::Is((Some(c.0.to_double() * ppd + 8.0), Some(8.0), None, None)))
+      let _ = s_text(b, fn() -> String { c.1 }, size=12.0, weight=500, line=17.0)
+    })
+  }
+  for f in fine {
+    let _ = into.box(fn(b : view::View) -> Unit {
+      let mid = zoom == "day"
+      let _ = b.over(view::Live::Is(true)).over_at(view::Live::Is((Some(f.0.to_double() * ppd + (if mid { 0.0 } else { 6.0 })), None, None, Some(8.2))))
+      if mid { let _ = b.width(view::Live::Is(Some(ppd))).center() }
+      let _ = s_text(b, fn() -> String { f.1 }, size=12.0, line=17.0, tabular=true, ink=fn() -> Int64 {
+        let ink = arc_tokens::tokens(b).palette.text_muted
+        if f.2 { arc_tokens::faded(ink, 0.55) } else { ink }
+      })
+    })
+  }
+}
+
+/// Today's name over its line at one zoom.
+fn Gantt::today_tag(self : Gantt, into : view::View, zoom : String) -> Unit {
+  let _ = into.box(fn(tag : view::View) -> Unit {
+    let w = 14.0 + arc_parts::text_w("Today", 12.0, weight=500, tracking=-0.065)
+    let _ = tag.over(view::Live::Is(true)).over_at(view::Live::Is((Some((self.day(self.today) + 0.5) * gantt_scale_of(zoom) - w * 0.5), Some(27.0), None, None)))
+    .width(view::Live::Is(Some(w))).height(view::Live::Is(Some(18.0))).center().radius(view::Live::Is(9.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(tag).palette.accent }))
+    let _ = s_text(tag, fn() -> String { "Today" }, size=12.0, weight=500, line=17.0, ink=fn() -> Int64 { arc_tokens::tokens(tag).palette.accent_foreground })
+  })
+}
+
+/// The weekends and the lines of one zoom: every day by days, else every week, with the stronger line where the week
+/// (by days), the first week of a month (by weeks) or the month itself begins. Months are too fine to tell weekends in.
+fn Gantt::grid(self : Gantt, v : view::View, height : () -> Double, zoom : String) -> Array[paint::Rect] {
+  let p = arc_tokens::tokens(v).palette
+  let ppd = gantt_scale_of(zoom)
+  let h = height()
+  let out : Array[paint::Rect] = []
+  let mut d = 0
+  if zoom != "month" {
+    let band = arc_tokens::faded(p.foreground, 0.015)
+    while d < self.days {
+      out.push(paint::rect((d + 5).to_double() * ppd, 0.0, 2.0 * ppd, h, color=band))
+      d = d + 7
+    }
+  }
+  for i in 0..<self.days {
+    let (_, _, dd) = parse_iso(add_days_iso(self.first, i))
+    let monday = i % 7 == 0
+    let strong = match zoom {
+      "day" => monday
+      "month" => dd == 1
+      _ => monday && dd <= 7
+    }
+    if strong || monday || zoom == "day" {
+      out.push(paint::rect(i.to_double() * ppd, 0.0, 1.0, h, color=if strong { p.border } else { p.border_subtle }))
+    }
+  }
+  out
+}
+
+/// What each zoom draws of its own, fading in over the one before, which stays where it lay.
+fn Gantt::tiers(self : Gantt, canvas : view::View, zoom : () -> String, room : () -> Double, make : (view::View, String) -> Unit) -> Unit {
+  for z in ["day", "week", "month"] {
+    let _ = canvas.box(fn(tier : view::View) -> Unit {
+      let on = fn() -> Bool { zoom() == z }
+      let shade = gantt_fade(tier, on)
+      screen_words_after(tier, on, 180.0, 62.0, false)
+      let lay = ui::ref_new(0.0)
+      let _ = tier.over(view::Live::Is(true)).fill().points(view::Live::Is(false)).alpha(view::Live::By(shade))
+      .offset(view::Live::By(fn() -> (Double, Double) {
+        let pan = self.pan_on(tier, room())
+        if on() { lay.v = pan }
+        (pan - lay.v, 0.0)
+      }))
+      let _ = tier.show(fn() -> Bool { on() || shade() > 0.0 }, fn(t : view::View) -> Unit {
+        let _ = t.over(view::Live::Is(true)).fill().points(view::Live::Is(false))
+        make(t, z)
+      })
+    })
+  }
+}
+
+/// One dependency's line, following both its rows.
+fn Gantt::arrow(self : Gantt, into : view::View, from_id : String, to_id : String) -> Unit {
+  let _ = into.box(fn(v : view::View) -> Unit {
+    let _ = v.over(view::Live::Is(true)).fill().points(view::Live::Is(false))
+    let (y0, a0) = self.follows_row(v, from_id)
+    let (y1, a1) = self.follows_row(v, to_id)
+    let lit = fn() -> Bool {
+      let sel = self.selected.get()
+      sel != "" && (sel == from_id || sel == to_id)
+    }
+    let glow = arc_parts::follows(v, lit, fn(m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween(if m.reduced { 0.0 } else { 220.0 }, ease=ui::Ease::Out) })
+    let _ = v.shapes(view::Live::By(fn() -> Array[paint::Shape] {
+      let shade = arc_parts::dmin(a0(), a1())
+      if shade <= 0.0 { return [] }
+      match (self.task(from_id), self.task(to_id)) {
+        (Some(a), Some(b)) => {
+          let p = arc_tokens::tokens(v).palette
+          let ppd = (self.scale)()
+          let (ax, aw) = self.bar_of(v, a)
+          let (bx, _) = self.bar_of(v, b)
+          let sx = if a.milestone { ax + 0.5 * ppd + 7.0 } else { ax + aw + 1.0 }
+          let tx = if b.milestone { bx + 0.5 * ppd - 8.0 } else { bx - 2.0 }
+          let bad = b.progress < 1.0 && diff_days_iso(a.end, b.start) < 0
+          let ink = if bad { p.danger } else { p.text_muted }
+          let half = gantt_row * 0.5
+          [paint::shape_of(gantt_shape(gantt_arrow(sx, y0() + half, tx, y1() + half), 1.0), stroke=arc_tokens::faded(ink, (if bad { 1.0 } else { 0.85 }) * shade * (0.3 + 0.7 * glow())), width=if lit() { 1.75 } else { 1.25 })]
+        }
+        _ => []
+      }
+    }))
+  })
+}
+
+/// Ends the drag of a task, `v` springing on to its days once `then` has said which they are.
+fn Gantt::let_go(self : Gantt, v : view::View, id : String, then : () -> Unit) -> Unit {
+  let (x, w) = signals::untracked(fn() -> (Double, Double) { self.bar_of(v, self.known(id)) })
+  self.drag.set(("", "", 0.0))
+  then()
+  self.settle.set(("", 0.0, 0.0))
+  let (to_x, to_w) = signals::untracked(fn() -> (Double, Double) { self.bar_of(v, self.known(id)) })
+  self.settling.put(1.0)
+  self.settle.set((id, x - to_x, w - to_w))
+  self.settling.go(v, 0.0, if arc_parts::tokens_now(v).motion.reduced { motion::tween(0.0, ease=ui::Ease::Linear) } else { motion::spring(ratio=1.0, stiffness=1090.0, threshold=0.001) })
+}
+
+/// Lets `v` be moved, or taken by an edge and made longer or shorter; a press that goes nowhere selects.
+fn Gantt::draggable(self : Gantt, v : view::View, sig : signals::Signal[GanttTask]) -> Unit {
+  let from = ui::ref_new(0.0)
+  let mode = ui::ref_new("move")
+  let went = ui::ref_new(false)
+  let _ = v
+  .cursor(view::Live::By(fn() -> Option[view::Cursor] { Some(if self.drag.get().0 == sig.get().id { view::Cursor::Grabbing } else { view::Cursor::Grab }) }))
+  .on_drag(fn(d : view::Drag) -> Unit {
+    let t = sig.untracked()
+    match d.kind {
+      view::DragIs::Down => {
+        from.v = d.wx
+        // Alt and the arrows then move the one that was pressed.
+        let _ = v.ask_focus(visible=false)
+        went.v = false
+        mode.v = if t.milestone || d.w < 28.0 { "move" } else if d.x < 8.0 { "start" } else if d.x > d.w - 8.0 { "end" } else { "move" }
+      }
+      view::DragIs::Moved => {
+        let dx = d.wx - from.v
+        if dx > 3.0 || dx < -3.0 {
+          if !went.v { self.selected.set(t.id) }
+          went.v = true
+        }
+        if went.v { self.drag.set((t.id, mode.v, dx)) }
+      }
+      view::DragIs::Up => {
+        if went.v {
+          let next = signals::untracked(fn() -> GanttTask { self.dragged(t, mode.v, d.wx - from.v) })
+          self.let_go(v, t.id, fn() -> Unit {
+            if next.start != t.start || next.end != t.end { self.replace(next, "\{t.name}: \{gantt_dates(next)}", "moved \{t.name} to \{fmt_short_iso(next.start)}") }
+          })
+        } else {
+          self.select(t.id)
+        }
+        went.v = false
+      }
+      view::DragIs::Off => {
+        if went.v { self.let_go(v, t.id, fn() -> Unit { () }) }
+        went.v = false
+      }
+    }
+  }, captures=true)
+  .presses(view::Live::Is(true))
+  .focusable(view::Live::Is(true), keys=0)
+  .on_press(fn() -> Unit { self.select(sig.untracked().id) })
+  .on_key(fn(k : view::Key) -> Bool {
+    if !v.focused() || k.mods != 0 || (k.code != ui::key_code_enter && k.code != ui::key_of_char(' ')) { return false }
+    self.select(sig.untracked().id)
+    true
+  })
+  .says(view::Live::By(fn() -> Option[view::Said] {
+    let t = sig.get()
+    let done = if t.milestone { "" } else { ", \{round_i(t.progress * 100.0)}% done" }
+    let late = if gantt_has_conflict(t, self.tasks.get()) { ", starts before a task it depends on ends" } else { "" }
+    Some(view::said(view::Role::Button, label="\{t.name}, \{gantt_dates(t)}\{done}\{late}"))
+  }))
+}
+
+fn Gantt::bar(self : Gantt, row : view::View, sig : signals::Signal[GanttTask], shade : () -> Double) -> Unit {
+  let selected = fn() -> Bool { self.selected.get() == sig.get().id }
+  let late = fn() -> Bool { gantt_has_conflict(sig.get(), self.tasks.get()) }
+  let _ = row.box(fn(bar : view::View) -> Unit {
+    let tone = fn(share : Double) -> Int64 {
+      let tk = arc_tokens::tokens(bar)
+      arc_tokens::mix(tk.palette.accent, share, tk.palette.surface)
+    }
+    let lift = fn() -> Double { if arc_tokens::tokens(bar).dark() { 0.02 } else { 0.0 } }
+    let width = fn() -> Double { self.bar_of(bar, sig.get()).1 }
+    let _ = bar.over(view::Live::Is(true))
+    .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) { (Some(self.bar_of(bar, sig.get()).0), Some((gantt_row - gantt_bar) * 0.5), None, None) }))
+    .width(view::Live::By(fn() -> Option[Double] { Some(width()) }))
+    .height(view::Live::Is(Some(gantt_bar)))
+    .group_alpha(view::Live::By(shade))
+    self.draggable(bar, sig)
+    let _ = bar.box(fn(track : view::View) -> Unit {
+      let _ = track.over(view::Live::Is(true)).fill().radius(view::Live::Is(8.0)).points(view::Live::Is(false))
+      .ground(view::Live::By(fn() -> Int64 { tone(0.13 + lift() + (if bar.pointed_in() && self.drag.get().0 == "" { 0.06 } else { 0.0 })) }))
+      .edge(view::Live::By(fn() -> (Double, Int64) {
+        let p = arc_tokens::tokens(track).palette
+        if late() { (1.5, p.danger) } else if selected() { (1.5, p.accent) } else { (1.0, arc_tokens::faded(p.accent, 0.32 + lift())) }
+      }))
+    })
+    // What is done covers the edge.
+    let _ = bar.box(fn(track : view::View) -> Unit {
+      let _ = track.over(view::Live::Is(true)).fill().clips(view::Live::Is(true)).radius(view::Live::Is(8.0)).points(view::Live::Is(false))
+      let _ = track.box(fn(fill : view::View) -> Unit {
+        let _ = fill.over(view::Live::Is(true)).over_at(view::Live::Is((Some(0.0), Some(0.0), None, Some(0.0))))
+        .width(view::Live::By(fn() -> Option[Double] { Some(width() * arc_parts::clamp01(sig.get().progress)) }))
+        .ground(view::Live::By(fn() -> Int64 { tone(0.30 + lift()) }))
+      })
+    })
+    let _ = bar.show(fn() -> Bool { width() > 34.0 }, fn(label : view::View) -> Unit {
+      let _ = label.over(view::Live::Is(true)).fill().center().points(view::Live::Is(false))
+      let _ = s_text(label, fn() -> String { "\{round_i(sig.get().progress * 100.0)}%" }, size=12.0, tabular=true)
+    })
+    let grip = arc_parts::follows(bar, fn() -> Bool { bar.pointed_in() || self.drag.get().0 == sig.get().id }, toolbar_tween)
+    for end in [false, true] {
+      let _ = bar.box(fn(h : view::View) -> Unit {
+        let _ = h.over(view::Live::Is(true)).over_at(view::Live::Is((if end { None } else { Some(0.5) }, Some(6.0), if end { Some(0.5) } else { None }, None))).size(3.0, 12.0).radius(view::Live::Is(1.5)).points(view::Live::Is(false))
+        .ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(arc_tokens::tokens(h).palette.accent, 0.7 * grip()) }))
+      })
+    }
+  })
+}
+
+fn Gantt::milestone(self : Gantt, row : view::View, sig : signals::Signal[GanttTask], shade : () -> Double) -> Unit {
+  let _ = row.box(fn(mark : view::View) -> Unit {
+    let _ = mark.over(view::Live::Is(true))
+    .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) { (Some(self.bar_of(mark, sig.get()).0 + 0.5 * (self.scale)() - 9.0), Some((gantt_row - gantt_bar) * 0.5), None, None) }))
+    .size(18.0, gantt_bar)
+    .center()
+    .alpha(view::Live::By(shade))
+    self.draggable(mark, sig)
+    let _ = mark.pick(fn() -> Bool { self.selected.get() == sig.get().id }, fn(slot : view::View, on : Bool) -> Unit {
+      let ink = fn(p : arc_tokens::ArcPalette) -> Int64 { if gantt_has_conflict(sig.get(), self.tasks.get()) { p.danger } else { p.accent } }
+      let _ = slot.size(18.0, 18.0).center()
+      if on {
+        let _ = slot.box(fn(ring : view::View) -> Unit {
+          let _ = ring.over(view::Live::Is(true)).size(18.0, 18.0).radius(view::Live::Is(5.5)).turn(view::Live::Is(0.785398)).ground(view::Live::By(fn() -> Int64 { ink(arc_tokens::tokens(ring).palette) }))
+        })
+      }
+      let _ = gantt_diamond(slot, 18.0, 11.0, 2.0, ink, halo=2.0)
+    })
+    let _ = mark.box(fn(label : view::View) -> Unit {
+      // As wide as its words: the mark it hangs from is far narrower.
+      let wide = fn() -> Double {
+        arc_parts::text_w(sig.get().name, 12.0, weight=500, tracking=-0.065) + 6.0 + arc_parts::text_w(fmt_short_iso(sig.get().start), 12.0, tracking=-0.065) + 4.0
+      }
+      let _ = label.over(view::Live::Is(true)).over_at(view::Live::Is((Some(20.0), Some(0.0), None, None))).width(view::Live::By(fn() -> Option[Double] { Some(wide()) })).height(view::Live::Is(Some(gantt_bar))).row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).points(view::Live::Is(false))
+      let _ = s_text(label, fn() -> String { sig.get().name }, size=12.0, weight=500)
+      let _ = s_text(label, fn() -> String { fmt_short_iso(sig.get().start) }, size=12.0, tabular=true, ink=fn() -> Int64 { arc_tokens::tokens(label).palette.text_muted })
+    })
+  })
+}
+
+/// Where a dragged bar will land, dashed, under the bars.
+fn Gantt::landing(self : Gantt, into : view::View) -> Unit {
+  let _ = into.pick(fn() -> String { self.drag.get().0 }, fn(slot : view::View, id : String) -> Unit {
+    if id == "" || self.known(id).milestone { return }
+    let _ = slot.over(view::Live::Is(true)).fill().points(view::Live::Is(false))
+    let y = signals::untracked(fn() -> Double { self.row_at(id).0 }) + (gantt_row - gantt_bar) * 0.5
+    let landed = fn() -> GanttTask { let d = self.drag.get(); self.dragged(self.known(id), d.1, d.2) }
+    let width = fn() -> Double { gantt_length(landed()).to_double() * (self.scale)() - 1.0 }
+    let _ = slot.box(fn(ghost : view::View) -> Unit {
+      let _ = ghost.over(view::Live::Is(true))
+      .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) { (Some(self.day(landed().start) * (self.scale)() + 0.5), Some(y + 0.5), None, None) }))
+      .width(view::Live::By(fn() -> Option[Double] { Some(width()) }))
+      .height(view::Live::Is(Some(gantt_bar - 1.0)))
+      // Each dash is one stroke, so that its ink, which shows what is under it, lies there once.
+      .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+        [paint::shape_of(paint::dashed_outlines(width(), gantt_bar - 1.0, 7.5, 1.0), stroke=arc_tokens::faded(arc_tokens::tokens(ghost).palette.foreground, 0.45), width=1.0)]
+      }))
+    })
+  })
+}
+
+/// The dates a drag gives its task, over its bar, fading as the task is let go of.
+fn Gantt::drag_dates(self : Gantt, into : view::View) -> Unit {
+  let last = ui::ref_new("")
+  let _ = into.pick(fn() -> String {
+    let id = self.drag.get().0
+    if id != "" { last.v = id }
+    last.v
+  }, fn(slot : view::View, id : String) -> Unit {
+    if id == "" { return }
+    let _ = slot.over(view::Live::Is(true)).fill().points(view::Live::Is(false))
+    let held = fn() -> Bool { self.drag.get().0 == id }
+    let task = fn() -> GanttTask { match self.task(id) { Some(t) => t; None => self.known(id) } }
+    let shade = motion::NodeWay::new(0.0)
+    let come = motion::NodeWay::new(0.0)
+    slot.reacts(held, fn(on : Bool) -> Unit {
+      let m = arc_parts::tokens_now(slot).motion
+      let way = fn(ms : Double, ease : ui::Ease) -> motion::Spec { motion::tween(if m.reduced { 0.0 } else { ms }, ease=ease) }
+      if on {
+        come.put(0.0)
+        come.go(slot, 1.0, way(150.0, ui::Ease::cubic_bezier(0.22, 1.0, 0.36, 1.0)))
+        shade.go(slot, 1.0, way(150.0, ui::Ease::cubic_bezier(0.22, 1.0, 0.36, 1.0)))
+      } else {
+        shade.go(slot, 0.0, way(120.0, ui::Ease::cubic_bezier(0.0, 0.0, 0.58, 1.0)))
+      }
+    }, at_start=true)
+    let _ = slot.show(fn() -> Bool { held() || shade.shown(slot) > 0.0 }, fn(tip : view::View) -> Unit {
+      let _ = tip.over(view::Live::Is(true))
+      .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) {
+        let (x, w) = self.bar_of(tip, task())
+        (Some(x + w * 0.5 - 110.0), Some(self.row_at(id).0 + (gantt_row - gantt_bar) * 0.5 - 28.0), None, None)
+      }))
+      .width(view::Live::Is(Some(220.0)))
+      .height(view::Live::Is(Some(22.0)))
+      .center()
+      .group_alpha(view::Live::By(fn() -> Double { shade.shown(tip) }))
+      .offset(view::Live::By(fn() -> (Double, Double) { (0.0, 4.0 * (1.0 - come.shown(tip))) }))
+      .scale(view::Live::By(fn() -> Double { 0.955 + 0.045 * come.shown(tip) }))
+      let _ = tip.box(fn(face : view::View) -> Unit {
+        let _ = face.height(view::Live::Is(Some(22.0))).padding(view::Live::Is((8.0, 0.0, 8.0, 0.0))).center().radius(view::Live::Is(8.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(face).palette.foreground }))
+        let _ = s_text(face, fn() -> String {
+          let (_, mode, dx) = self.drag.get()
+          gantt_dates(if held() { self.dragged(task(), mode, dx) } else { task() })
+        }, size=12.0, weight=500, tabular=true, ink=fn() -> Int64 { arc_tokens::tokens(face).palette.background })
+      })
+    })
+  })
+}
+
+fn Gantt::chart(self : Gantt, host : view::View, zoom : () -> String, scroll : view::Scroll) -> Unit {
+  let room = fn() -> Double {
+    match host.laid_size_told() { Some((w, _)) => arc_parts::dmax(0.0, w - self.names_width(host)); None => 866.0 }
+  }
+  let mask = fn(v : view::View) -> (Double, Double, Double, Double) {
+    let pan = self.pan_on(v, room())
+    (if pan > 0.5 { 28.0 } else { 0.0 }, 0.0, if pan < self.pan_most(room()) - 0.5 || self.pan_most(room()) <= 0.0 { 40.0 } else { 0.0 }, 0.0)
+  }
+  let wide = fn() -> Option[Double] { Some(arc_parts::dmax(self.days.to_double() * (self.scale)(), room())) }
+  let _ = host.reacts(fn() -> Double { room() }, fn(w : Double) -> Unit { self.room.v = w })
+  let was = ui::ref_new(signals::untracked(self.scale))
+  // Another scale keeps the day in the middle where it is.
+  let _ = host.reacts(self.scale, fn(ppd : Double) -> Unit {
+    let half = self.room.v * 0.5
+    self.pan_put((self.pan_now(was.v) + half) / was.v * ppd - half)
+    was.v = ppd
+  }, at_start=false)
+  let _ = host.on_wheel_moves(fn(w : view::Wheel) -> Bool {
+    if w.dx.abs() <= w.dy.abs() { return false }
+    self.pan_put(self.pan_now(signals::untracked(self.scale)) + w.dx)
+    true
+  })
+  let _ = host.box(fn(head : view::View) -> Unit {
+    let _ = head.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(gantt_head + 1.0))).shrink(view::Live::Is(0.0))
+    let rules = fn(v : view::View, side : Bool) -> Array[paint::Rect] {
+      let p = arc_tokens::tokens(v).palette
+      let w = match v.laid_size_told() { Some((w, _)) => w; None => 0.0 }
+      let out = [paint::rect(0.0, 0.0, w, 1.0, color=p.border), paint::rect(0.0, gantt_head, w, 1.0, color=p.border_subtle)]
+      if side { out.push(paint::rect(w - 1.0, 1.0, 1.0, gantt_head - 1.0, color=p.border_subtle)) }
+      out
+    }
+    let _ = head.box(fn(corner : view::View) -> Unit {
+      let _ = corner.width(view::Live::By(fn() -> Option[Double] { Some(self.names_width(host)) })).fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((20.0, 27.0, 0.0, 0.0)))
+      .rects(view::Live::By(fn() -> Array[paint::Rect] { rules(corner, true) }))
+      let _ = s_text(corner, fn() -> String { let n = (self.plan)().open_tasks; "\{n} \{if n == 1 { "task" } else { "tasks" }}" }, size=12.0, line=17.0, tabular=true, ink=fn() -> Int64 { arc_tokens::tokens(corner).palette.text_muted })
+    })
+    let _ = head.box(fn(scale : view::View) -> Unit {
+      let _ = scale.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).fills_across(view::Live::Is(true)).clips(view::Live::Is(true)).fades(view::Live::By(fn() -> (Double, Double, Double, Double) { mask(scale) }), smooth=false)
+      // The rules fade with the days, so they are drawn inside what fades.
+      let _ = scale.box(fn(lines : view::View) -> Unit {
+        let _ = lines.over(view::Live::Is(true)).fill().points(view::Live::Is(false)).rects(view::Live::By(fn() -> Array[paint::Rect] { rules(lines, false) }))
+      })
+      let _ = scale.box(fn(canvas : view::View) -> Unit {
+        let _ = canvas.over(view::Live::Is(true)).over_at(view::Live::Is((Some(0.0), Some(1.0), None, None))).width(view::Live::By(wide)).height(view::Live::Is(Some(gantt_head - 1.0)))
+        .offset(view::Live::By(fn() -> (Double, Double) { (-self.pan_on(canvas, room()), 0.0) }))
+        self.tiers(canvas, zoom, room, fn(t : view::View, z : String) -> Unit {
+          self.ticks(t, z)
+          self.today_tag(t, z)
+        })
+      })
+    })
+  })
+  let _ = host.box(fn(body : view::View) -> Unit {
+    let tall = fn() -> Double {
+      let seen = match body.laid_size_told() { Some((_, h)) => h; None => 637.0 }
+      arc_parts::dmax(seen, (self.plan)().height)
+    }
+    let _ = body.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+    .fades(view::Live::By(fn() -> (Double, Double, Double, Double) {
+      let seen = match body.laid_size_told() { Some((_, h)) => h; None => 637.0 }
+      let at = scroll.at(body.tree)
+      let most = arc_parts::dmax(0.0, (self.plan)().height - seen)
+      (0.0, if at > 0.5 { 16.0 } else { 0.0 }, 0.0, if at < most - 0.5 { 32.0 } else { 0.0 })
+    }), smooth=false)
+    let _ = body.scrolls(scroll, fn(inner : view::View) -> Unit {
+      let _ = inner.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).height(view::Live::By(fn() -> Option[Double] { Some(tall()) }))
+      let _ = inner.box(fn(names : view::View) -> Unit {
+        let _ = names.width(view::Live::By(fn() -> Option[Double] { Some(self.names_width(host)) })).fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).clips(view::Live::Is(true))
+        self.names_column(names, tall)
+      })
+      let _ = inner.box(fn(view_port : view::View) -> Unit {
+        let _ = view_port.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).fills_across(view::Live::Is(true)).clips(view::Live::Is(true)).fades(view::Live::By(fn() -> (Double, Double, Double, Double) { mask(view_port) }), smooth=false).bounds_input(view::Live::Is(true))
+        let _ = view_port.box(fn(canvas : view::View) -> Unit {
+          let _ = canvas.over(view::Live::Is(true)).over_at(view::Live::Is((Some(0.0), Some(0.0), None, Some(0.0)))).width(view::Live::By(wide))
+          .offset(view::Live::By(fn() -> (Double, Double) { (-self.pan_on(canvas, room()), 0.0) }))
+          self.tiers(canvas, zoom, room, fn(t : view::View, z : String) -> Unit { let _ = t.rects(view::Live::By(fn() -> Array[paint::Rect] { self.grid(t, tall, z) })) })
+          let _ = canvas.box(fn(lines : view::View) -> Unit {
+            let _ = lines.over(view::Live::Is(true)).fill().points(view::Live::Is(false)).rects(view::Live::By(fn() -> Array[paint::Rect] {
+              let ink = arc_tokens::tokens(lines).palette.border_subtle
+              let across = match wide() { Some(w) => w; None => 0.0 }
+              let out : Array[paint::Rect] = []
+              for i in 0..<(tall() / gantt_row).to_int() { out.push(paint::rect(0.0, (i + 1).to_double() * gantt_row - 1.0, across, 1.0, color=ink)) }
+              out
+            }))
+          })
+          self.task_layer(canvas, fn(row : view::View, sig : signals::Signal[GanttTask], _y : () -> Double, shade : () -> Double) -> Unit {
+            let _ = row.points(view::Live::Is(false)).alpha(view::Live::By(shade)).ground(view::Live::By(fn() -> Int64 { if self.selected.get() == sig.get().id { self.select_ground(row) } else { 0L } }))
+          })
+          let _ = canvas.each(fn() -> Array[String] {
+            let out : Array[String] = []
+            for lane in (self.plan)().lanes { out.push(lane.id) }
+            out
+          }, fn(id : String) -> String { id }, fn(slot : view::View, sig : signals::Signal[String]) -> Unit { self.summary(slot, sig.untracked()) })
+          let _ = canvas.box(fn(arrows : view::View) -> Unit {
+            let _ = arrows.over(view::Live::Is(true)).fill().points(view::Live::Is(false))
+            let _ = arrows.each(fn() -> Array[(String, String)] {
+              let out : Array[(String, String)] = []
+              for t in self.tasks.get() { for dep in t.depends_on { out.push((dep, t.id)) } }
+              out
+            }, fn(e : (String, String)) -> String { "\{e.0}>\{e.1}" }, fn(slot : view::View, sig : signals::Signal[(String, String)]) -> Unit {
+              let _ = slot.over(view::Live::Is(true)).fill().points(view::Live::Is(false))
+              let e = sig.untracked()
+              self.arrow(slot, e.0, e.1)
+            })
+          })
+          let _ = canvas.box(fn(line : view::View) -> Unit {
+            let _ = line.over(view::Live::Is(true)).over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) { (Some((self.day(self.today) + 0.5) * (self.scale)()), Some(0.0), None, Some(0.0)) })).width(view::Live::Is(Some(1.0))).points(view::Live::Is(false))
+            .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(line).palette.accent }))
+          })
+          self.landing(canvas)
+          self.task_layer(canvas, fn(row : view::View, sig : signals::Signal[GanttTask], _y : () -> Double, shade : () -> Double) -> Unit {
+            if sig.untracked().milestone { self.milestone(row, sig, shade) } else { self.bar(row, sig, shade) }
+          })
+          self.drag_dates(canvas)
+        })
+      })
+    }, slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), fill=false)
+  })
+  let _ = host.show(fn() -> Bool { (self.plan)().lanes.length() == 0 }, fn(none : view::View) -> Unit {
+    let _ = none.over(view::Live::Is(true)).over_at(view::Live::Is((Some(0.0), Some(gantt_head), Some(0.0), Some(0.0)))).center()
+    let _ = none.box(fn(card : view::View) -> Unit { self.no_match(card) })
+  })
+}
+
+/// What stands where every task is filtered away, or where there are none.
+fn Gantt::no_match(self : Gantt, card : view::View) -> Unit {
+  let bare = fn() -> Bool { self.tasks.get().length() == 0 }
+  let _ = card.padding(view::Live::Is((20.0, 16.0, 20.0, 16.0))).gap(view::Live::Is(12.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).radius(view::Live::Is(12.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(card).palette.surface }))
+  let _ = s_text(card, fn() -> String { if bare() { "No tasks in this plan yet" } else { "No tasks match these filters" } }, size=13.0, ink=fn() -> Int64 { arc_tokens::tokens(card).palette.text_secondary })
+  let _ = card.show(fn() -> Bool { !bare() }, fn(slot : view::View) -> Unit {
+    let _ = s_btn(slot, fn() -> String { "Show all tasks" }, fn() -> Unit { self.show_all() })
+  })
+}
+
+fn Gantt::show_all(self : Gantt) -> Unit {
+  self.query.set("")
+  self.field.set("")
+  self.owners.set([])
+  self.saved.set("")
+}
+
+fn Gantt::names_width(_self : Gantt, host : view::View) -> Double {
+  match host.laid_size_told() {
+    Some((w, _)) if w < 560.0 => 136.0
+    _ => gantt_names
+  }
+}
+
+/// The thin bar over a lane: from its first day to its last, filled by what is done.
+fn Gantt::summary(self : Gantt, slot : view::View, id : String) -> Unit {
+  let kept = ui::ref_new(signals::untracked(fn() -> GanttLane { self.lane(id) }))
+  let lane = fn() -> GanttLane {
+    let now = self.lane(id)
+    if now.id != "" { kept.v = now }
+    kept.v
+  }
+  let y = arc_parts::springs(slot, fn() -> Double { lane().y }, gantt_row_spec)
+  let width = fn() -> Double { gantt_span(lane().tasks, self.first).1.to_double() * (self.scale)() }
+  let _ = slot.over(view::Live::Is(true))
+  .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) { (Some(gantt_span(lane().tasks, self.first).0.to_double() * (self.scale)()), Some(21.5), None, None) }))
+  .width(view::Live::By(fn() -> Option[Double] { Some(width()) }))
+  .height(view::Live::Is(Some(5.0)))
+  .clips(view::Live::Is(true))
+  .radius(view::Live::Is(2.5))
+  .points(view::Live::Is(false))
+  .offset(view::Live::By(fn() -> (Double, Double) { (0.0, y()) }))
+  .ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(arc_tokens::tokens(slot).palette.foreground, 0.1) }))
+  let _ = slot.box(fn(done : view::View) -> Unit {
+    let _ = done.width(view::Live::By(fn() -> Option[Double] { Some(width() * gantt_share(lane().tasks)) })).height(view::Live::Is(Some(5.0))).radius(view::Live::Is(2.5))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(arc_tokens::tokens(done).palette.link_accent, 0.55) }))
+  })
+}
+
+/// The search field, the owners, the grouping and, over the chart, its scale and the way back to today.
+fn Gantt::toolbar(self : Gantt, main : view::View, page : () -> String, grouping : signals::Signal[String], zoom : () -> String, set_zoom : (String) -> Unit) -> Unit {
+  let _ = main.box(fn(tb : view::View) -> Unit {
+    let _ = tb.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(48.0))).padding(view::Live::Is((33.0, 0.0, 33.0, 0.0))).gap(view::Live::Is(4.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0))
+    // What narrows the plan gives way to the scale: it scrolls sideways in what room is left.
+    let _ = tb.box(fn(room : view::View) -> Unit {
+      let _ = room.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(48.0))).margin(view::Live::Is((-4.0, 0.0, 0.0, 0.0))).clips(view::Live::Is(true))
+      let _ = room.scrolls(view::Scroll::across(), fn(line : view::View) -> Unit {
+        let _ = line.row(view::Live::Is(true)).height(view::Live::Is(Some(48.0))).padding(view::Live::Is((4.0, 0.0, 4.0, 0.0))).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        let _ = s_search(line, self.field, fn() -> String { self.query.get() }, fn(v : String) -> Unit { self.query.set(v) }, placeholder="Filter tasks", label="Filter tasks", shortcut="/", icon_size=16.0, pad_l=13.0, gap=8.0, width=208.0, radius=14.0, sunken=true).shrink(view::Live::Is(0.0))
+        self.owner_menu(line)
+        self.group_menu(line, grouping)
+      }, fill=false)
+    })
+    let _ = tb.show(fn() -> Bool { page() == "timeline" }, fn(end : view::View) -> Unit {
+      let _ = end.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0))
+      let _ = s_seg(end, [("day", "Day"), ("week", "Week"), ("month", "Month")], zoom, set_zoom, idle_ink=fn(p : arc_tokens::ArcPalette) -> Int64 { p.foreground }, aria_label="Timeline zoom")
+      let _ = s_btn(end, fn() -> String { "Today" }, fn() -> Unit {
+        let to = signals::untracked(fn() -> Double { self.pan_rest(self.room.v) })
+        self.pan_put(self.pan_now(signals::untracked(self.scale)))
+        self.pan.go(main, to, arc_parts::tokens_now(main).motion.smooth)
+      }, icon="target", quiet_icons=true)
+    })
+  })
+}
+
+/// Under the chart: a new task, what was last done and the way back from it.
+fn Gantt::footer(_self : Gantt, main : view::View, add : () -> Unit, status : () -> String, can_undo : () -> Bool, undo : () -> Unit, reset : () -> Unit) -> Unit {
+  let _ = main.box(fn(foot : view::View) -> Unit {
+    let _ = foot.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(64.0))).padding(view::Live::Is((33.0, 0.0, 33.0, 1.0))).gap(view::Live::Is(4.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0))
+    .rects(view::Live::By(fn() -> Array[paint::Rect] {
+      let w = match foot.laid_size_told() { Some((w, _)) => w; None => 0.0 }
+      [paint::rect(0.0, 0.0, w, 1.0, color=arc_tokens::tokens(foot).palette.border_subtle)]
+    }))
+    let _ = s_btn(foot, fn() -> String { "New task" }, add, primary=true, icon="plus")
+    let _ = foot.box(fn(said : view::View) -> Unit {
+      let _ = said.row(view::Live::Is(true)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((13.0, 0.0, 13.0, 0.0)))
+      let _ = s_text(said, status, size=12.0, line=17.4, cut=true, tabular=false, ink=fn() -> Int64 { arc_tokens::tokens(said).palette.text_muted })
+      s_live(said, status)
+    })
+    let off = fn() -> Bool { !can_undo() }
+    let _ = s_btn(foot, fn() -> String { "Undo" }, undo, ghost=true, icon="undo", quiet_label=true, disabled=off, disabled_alpha=1.0)
+    let _ = s_btn(foot, fn() -> String { "Reset" }, reset, ghost=true, icon="rotate-ccw", quiet_label=true, disabled=off, disabled_alpha=1.0, aria_label="Reset the plan")
+  })
+}
+
+pub fn gantt_timeline_node(
+  parent : view::View,
+  initial_tasks : Array[GanttTask],
+  groups~ : Array[GanttGroup] = default_gantt_groups(),
+  teams~ : Array[GanttTeam] = default_gantt_teams(),
+  updates~ : Array[GanttUpdate] = default_gantt_updates(),
+  title~ : String = "Atlas 4.0",
+  workspace~ : String = "Waypoint",
+  today~ : String = "2026-11-12",
+  default_zoom~ : String = "week",
+  default_grouping~ : String = "phase",
+  default_collapsed~ : Array[String] = ["discovery", "design", "launch"],
+  on_zoom_change~ : (String) -> Unit = fn(_z : String) -> Unit { () },
+  on_collapsed_change~ : (Array[String]) -> Unit = fn(_xs : Array[String]) -> Unit { () },
+  on_tasks_change~ : (Array[GanttTask]) -> Unit = fn(_xs : Array[GanttTask]) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let me = "Emma Collins"
+  let counter = ui::ref_new(0)
+  let tasks = signals::signal(initial_tasks)
+  let feed = signals::signal(updates)
+  // What each step came after: the tasks and updates before it, whose it was and the step's own name.
+  let past : signals::Ref[Array[(Array[GanttTask], Array[GanttUpdate], String, String)]] = ui::ref_new([])
+  let can_undo = signals::signal(false)
+  let status = signals::signal("Drag to reschedule or resize a task")
+  let page = signals::signal("timeline")
+  let zoom = signals::signal(default_zoom)
+  let grouping = signals::signal(default_grouping)
+  let collapsed = signals::signal(default_collapsed)
+  let query = signals::signal("")
+  let owners = signals::signal(empty_strs())
+  let saved = signals::signal("")
+  let selected = signals::signal("")
+  for s in [tasks] { s.set_broadcast(true) }
+  for s in [zoom, grouping, query, saved, selected] { s.set_broadcast(true) }
+  collapsed.set_broadcast(true)
+  owners.set_broadcast(true)
+  let settle = signals::signal(("", 0.0, 0.0))
+  settle.set_broadcast(true)
+  let drag = signals::signal(("", "", 0.0))
+  drag.set_broadcast(true)
+  let pan_told = signals::signal(false)
+  pan_told.set_broadcast(true)
+
+  // The chart runs whole weeks: from the Monday a week before the first start to four weeks past the last end.
+  let mut from = today
+  let mut till = today
+  for t in initial_tasks {
+    if diff_days_iso(from, t.start) < 0 { from = t.start }
+    if diff_days_iso(till, t.end) > 0 { till = t.end }
+  }
+  let (fy, fm, fd) = parse_iso(add_days_iso(from, -7))
+  let first = add_days_iso(from, -7 - dow_mon(fy, fm, fd))
+  let days = (diff_days_iso(first, till) + 28 + 6) / 7 * 7
+
+  let in_view = fn(t : GanttTask, all : Array[GanttTask], which : String) -> Bool {
+    match which {
+      "mine" => t.assignee == me
+      "risk" => gantt_at_risk(t, all, today)
+      "soon" => diff_days_iso(today, t.start) <= 14 && diff_days_iso(today, t.end) >= 0
+      _ => true
+    }
+  }
+  let shown = fn() -> Array[GanttTask] {
+    let all = tasks.get()
+    let q = trim_s(query.get())
+    let who = owners.get()
+    let which = saved.get()
+    let out : Array[GanttTask] = []
+    for t in all {
+      if in_view(t, all, which) && (who.length() == 0 || str_list_has(who, t.assignee)) && (q == "" || ci_has(t.name, q) || ci_has(t.assignee, q)) { out.push(t) }
+    }
+    out
+  }
+  let plan = signals::computed(fn(_prev : Option[GanttPlan]) -> GanttPlan { gantt_plan(shown(), grouping.get(), groups, teams, collapsed.get()) })
+  plan.set_broadcast(true)
+  let lay : signals::Ref[Array[GanttMove]] = ui::ref_new([])
+  let meets = signals::computed(fn(prev : Option[(Int, Array[(String, Double, Double)])]) -> (Int, Array[(String, Double, Double)]) {
+    let p = plan.get()
+    let next : Array[GanttMove] = []
+    let put = fn(id : String, head : Bool, to : Double, seen : Bool) -> Unit {
+      let mut m = GanttMove::{ id: id, head: head, from: to, was: false, to: to, seen: seen }
+      for old in lay.v { if old.id == id && (!head || old.seen) { m = { ..m, from: old.to, was: old.seen } } }
+      next.push(m)
+    }
+    for l in p.lanes { put("lane \{l.id}", true, l.y, true) }
+    for r in p.rows { put(r.0, false, r.1, r.2) }
+    // What is filtered away stays where it lay; a head goes at once.
+    for old in lay.v {
+      let mut kept = old.head
+      for m in next { if m.id == old.id { kept = true } }
+      if !kept { next.push({ ..old, from: old.to, was: old.seen, seen: false }) }
+    }
+    lay.v = next
+    match prev { Some(p) => (p.0 + 1, gantt_meets(next)); None => (0, []) }
+  })
+  meets.set_broadcast(true)
+  let commit = fn(next : Array[GanttTask], note : String, deed : String, id : String, step : String) -> Unit {
+    let name = match gantt_find(next, id) { Some(t) => t.name; None => match gantt_find(tasks.untracked(), id) { Some(t) => t.name; None => "" } }
+    let stack = past.v
+    let goes_on = step != "" && stack.length() > 0 && stack[stack.length() - 1].3 == step
+    let before = if goes_on { stack[stack.length() - 1].1 } else { feed.untracked() }
+    if !goes_on {
+      stack.push((tasks.untracked(), before, name, step))
+      if stack.length() > 50 { let _ = stack.remove(0) }
+    }
+    can_undo.set(true)
+    tasks.set(next)
+    on_tasks_change(next)
+    let told : Array[String] = []
+    for u in before { told.push(u.id) }
+    let list = [GanttUpdate::{ id: alloc_unique_id(counter, "u", told), author: me, text: deed, at: "Just now", task: id, fresh: true }]
+    for u in before { list.push(u) }
+    feed.set(list)
+    status.set(note)
+  }
+  let gone = fn(id : String) -> Unit { if gantt_find(tasks.untracked(), id) is None { selected.set("") } }
+  let undo = fn() -> Unit {
+    match past.v.pop() {
+      Some((was, told, name, _)) => {
+        tasks.set(was)
+        feed.set(told)
+        on_tasks_change(was)
+        gone(selected.untracked())
+        status.set(if name == "" { "Undid the last change" } else { "Undid the change to \{name}" })
+      }
+      None => ()
+    }
+    can_undo.set(past.v.length() > 0)
+  }
+  let reset = fn() -> Unit {
+    if past.v.length() == 0 { return }
+    past.v = []
+    can_undo.set(false)
+    tasks.set(initial_tasks)
+    feed.set(updates)
+    on_tasks_change(initial_tasks)
+    gone(selected.untracked())
+    status.set("The plan is back to how it was")
+  }
+  let open_lane = fn(id : String) -> Unit {
+    let t = match gantt_find(tasks.untracked(), id) { Some(t) => t; None => return }
+    let lane = match grouping.untracked() { "team" => "team:\{t.team}"; "owner" => "owner:\{t.assignee}"; _ => t.group }
+    if str_list_has(collapsed.untracked(), lane) {
+      let next = toggle_str_id(collapsed.untracked(), lane)
+      collapsed.set(next)
+      on_collapsed_change(next)
+    }
+  }
+  let panel_open = signals::signal(false)
+  let g = Gantt::{
+    groups: groups, teams: teams, links: default_gantt_links(), title: title, today: today, first: first, days: days,
+    tasks: tasks, updates: feed, query: query, field: ui::Field::new(), owners: owners, selected: selected,
+    panel_open: panel_open, saved: saved, drag: drag, settle: settle, settling: motion::NodeWay::new(0.0), pan: motion::NodeWay::new(0.0), pan_told: pan_told, room: ui::ref_new(866.0), fresh: ui::ref_new(""),
+    scale: fn() -> Double { gantt_scale_of(zoom.get()) },
+    plan: fn() -> GanttPlan { plan.get() },
+    meets: fn() -> (Int, Array[(String, Double, Double)]) { meets.get() },
+    commit: commit,
+    remove: fn(id : String) -> Unit {
+      let next : Array[GanttTask] = []
+      let mut name = ""
+      for t in tasks.untracked() {
+        if t.id == id { name = t.name; continue }
+        let deps : Array[String] = []
+        for d in t.depends_on { if d != id { deps.push(d) } }
+        next.push({ ..t, depends_on: deps })
+      }
+      selected.set("")
+      commit(next, "Deleted \{name}. Undo brings it back", "deleted \{name}", id, "")
+    },
+    toggle: fn(id : String) -> Unit {
+      let next = toggle_str_id(collapsed.untracked(), id)
+      collapsed.set(next)
+      on_collapsed_change(next)
+    },
+  }
+  let add = fn() -> Unit {
+    let ids : Array[String] = []
+    let next : Array[GanttTask] = []
+    for t in tasks.untracked() { ids.push(t.id); next.push(t) }
+    let mut group = if groups.length() > 0 { groups[0].id } else { "build" }
+    for x in groups { if x.id == "build" { group = x.id } }
+    let mut team = if teams.length() > 0 { teams[0].id } else { "" }
+    for x in teams { if x.id == "mobile" { team = x.id } }
+    let id = alloc_unique_id(counter, "gt", ids)
+    let mut at = next.length()
+    for i in 0..<next.length() { if next[i].group == group { at = i + 1 } }
+    let mut phase = group
+    for x in groups { if x.id == group { phase = x.name } }
+    next.insert(at, GanttTask::{ id: id, name: "Untitled task", group: group, team: team, start: today, end: add_days_iso(today, 4), progress: 0.0, assignee: me, seed: 0, depends_on: [], milestone: false })
+    commit(next, "Added Untitled task. Name it in the details panel", "added a task to \{phase}", id, "")
+    open_lane(id)
+    g.fresh.v = id
+    g.select(id)
+  }
+  let keys = fn(k : view::Key, root : view::View) -> Bool {
+    if !arc_parts::focus_in(root) { return false }
+    if k.code == ui::key_escape {
+      if ui::focused_editor_in_node(root) && query.untracked() != "" { query.set(""); g.field.set(""); return true }
+      if selected.untracked() != "" { selected.set(""); return true }
+      if panel_open.untracked() { panel_open.set(false); return true }
+      return false
+    }
+    if ui::focused_editor_in_node(root) || page.untracked() == "updates" { return false }
+    if k.mods == 0 && k.code == ui::key_of_char('/') { g.field.focus(); return true }
+    let id = selected.untracked()
+    let step = if k.code == ui::key_code_right { 1 } else if k.code == ui::key_code_left { -1 } else { 0 }
+    if (k.mods & ui::mod_alt) != 0 && step != 0 {
+      match gantt_find(tasks.untracked(), id) {
+        Some(t) => {
+          let longer = (k.mods & ui::mod_shift_key) != 0 && !t.milestone
+          if longer && gantt_length(t) + step < 1 { return true }
+          let next = { ..t, start: if longer { t.start } else { add_days_iso(t.start, step) }, end: add_days_iso(t.end, step) }
+          g.replace(next, "\{t.name}: \{gantt_dates(next)}", "moved \{t.name} to \{fmt_short_iso(next.start)}")
+          return true
+        }
+        None => return false
+      }
+    }
+    let down = if k.code == ui::key_code_down { 1 } else if k.code == ui::key_code_up { -1 } else { 0 }
+    if k.mods != 0 || down == 0 { return false }
+    let list : Array[String] = []
+    for r in signals::untracked(fn() -> GanttPlan { plan.get() }).rows { if r.2 { list.push(r.0) } }
+    if list.length() == 0 { return false }
+    let mut at = if down > 0 { -1 } else { list.length() }
+    for i in 0..<list.length() { if list[i] == id { at = i } }
+    selected.set(list[clamp_idx(at + down, list.length())])
+    true
+  }
+  let go = fn(to : String, view_id : String) -> Unit {
+    page.set(to)
+    saved.set(view_id)
+  }
+  let count_fresh = fn(list : Array[GanttUpdate]) -> Int {
+    let mut n = 0
+    for u in list { if u.fresh { n = n + 1 } }
+    n
+  }
+  // The feed counts as read once it was looked at, until something new comes.
+  let read = signals::signal(0)
+
+  screen_shell(
+    parent,
+    workspace=fn() -> String { workspace },
+    mark_kind="gateway",
+    workspace_items=[(workspace, "Roadmap \u{00B7} \{title}"), ("Atlas mobile", "Companion plan")],
+    page_title=fn() -> String { match page.get() { "list" => "List"; "updates" => "Updates"; _ => "Timeline" } },
+    header_height=64.0,
+    wide_crumb=true,
+    panel_card=true,
+    tabular=false,
+    breadcrumb_mid=fn() -> String { title },
+    page_meta=fn() -> String {
+      let all = tasks.get()
+      let named = match saved.get() { "mine" => "My tasks"; "risk" => "At risk"; "soon" => "Next two weeks"; _ => "" }
+      if page.get() == "updates" { let n = feed.get().length(); "\{n} \{if n == 1 { "update" } else { "updates" }}" }
+      else if named != "" { "\{named} \u{00B7} \{shown().length()} of \{all.length()}" }
+      else { "\{all.length()} \{if all.length() == 1 { "task" } else { "tasks" }} \u{00B7} \{round_i(gantt_share(all) * 100.0)}% done" }
+    },
+    account_name=me,
+    account_email="emma@example.com",
+    account_seed=0,
+    panel_open=panel_open,
+    panel_width=320.0,
+    panel_title=fn() -> String { match g.task(selected.get()) { Some(t) => t.name; None => title } },
+    aria_label="Gantt timeline",
+    loc=loc,
+    on_key_screen=keys,
+    sidebar_body=fn(sb : view::View, rail : () -> Bool) -> Unit {
+      let _ = shell_nav_item(sb, fn() -> String { "Timeline" }, "gantt", fn() -> Bool { page.get() == "timeline" && saved.get() == "" }, fn() -> Unit { go("timeline", "") }, rail=rail, strong_ink=true)
+      let _ = shell_nav_item(sb, fn() -> String { "List" }, "list-checks", fn() -> Bool { page.get() == "list" && saved.get() == "" }, fn() -> Unit { go("list", "") }, rail=rail, strong_ink=true)
+      let _ = shell_nav_item(sb, fn() -> String { "Updates" }, "history", fn() -> Bool { page.get() == "updates" }, fn() -> Unit {
+        go("updates", "")
+        read.set(count_fresh(feed.untracked()))
+      }, count=fn() -> String {
+        let n = count_fresh(feed.get()) - read.get()
+        if n <= 0 || page.get() == "updates" { "" } else { "\{n}" }
+      }, rail=rail, strong_ink=true)
+      shell_section_label(sb, "\{title} milestones", icon="flag", rail=rail, strong_ink=true)
+      shell_rail_part(sb, rail, fn(ms : view::View) -> Unit {
+        let _ = ms.fills_across(view::Live::Is(true)).margin(view::Live::Is((0.0, 0.0, 0.0, -1.0))).each(fn() -> Array[GanttTask] {
+          let out : Array[GanttTask] = []
+          for t in tasks.get() { if t.milestone { out.push(t) } }
+          out
+        }, fn(t : GanttTask) -> String { t.id }, fn(slot : view::View, sig : signals::Signal[GanttTask]) -> Unit {
+          let _ = slot.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(33.0)))
+          let past_day = fn() -> Bool { diff_days_iso(sig.get().end, today) > 0 }
+          let _ = headless::button(slot, fn() -> String { "\{sig.get().name}, \{fmt_short_iso(sig.get().start)}\{if past_day() { ", reached" } else { "" }}" }, fn(_b : view::View) -> Unit {
+            let id = sig.untracked().id
+            open_lane(id)
+            g.select(id)
+          }, fn(row : view::View, hb : headless::Button) -> Unit {
+            let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(32.0))).padding(view::Live::Is((8.0, 0.0, 8.0, 0.0))).gap(view::Live::Is(10.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).radius(view::Live::Is(8.0))
+            .ground(view::Live::By(fn() -> Int64 { if hb.hovered() { arc_tokens::tokens(row).palette.surface_muted } else { 0L } }))
+            arc_parts::focus_outline(row, fn() -> Bool { arc_parts::focus_shown_in(row) }, fn() -> Double { 8.0 }, inset=true)
+            let _ = gantt_diamond(row, 16.0, 8.0, 1.5, fn(p : arc_tokens::ArcPalette) -> Int64 { p.accent })
+            let _ = s_text(row, fn() -> String { sig.get().name }, size=13.0, line=18.85, cut=true, ink=fn() -> Int64 {
+              let p = arc_tokens::tokens(row).palette
+              if past_day() { p.text_muted } else { p.foreground }
+            })
+            s_spacer(row)
+            let _ = s_text(row, fn() -> String { fmt_short_iso(sig.get().start) }, size=12.0, line=17.4, tabular=true, ink=fn() -> Int64 { arc_tokens::tokens(row).palette.text_muted })
+          })
+        })
+      })
+      shell_section_label(sb, "Saved views", icon="sliders", rail=rail, strong_ink=true)
+      shell_rail_part(sb, rail, fn(sb : view::View) -> Unit {
+        let _ = sb.gap(view::Live::Is(2.0))
+        for v in [("mine", "My tasks", "user"), ("risk", "At risk", "alert-triangle"), ("soon", "Next two weeks", "calendar")] {
+          let _ = shell_nav_item(sb, fn() -> String { v.1 }, v.2, fn() -> Bool { saved.get() == v.0 }, fn() -> Unit { go(if page.untracked() == "list" { "list" } else { "timeline" }, v.0) }, count=fn() -> String {
+            let all = tasks.get()
+            let mut n = 0
+            for t in all { if in_view(t, all, v.0) && (v.0 != "mine" || (t.milestone || t.progress < 1.0)) { n = n + 1 } }
+            "\{n}"
+          }, strong_ink=true)
+        }
+      })
+    },
+    header_actions=fn(acts : view::View) -> Unit {
+      let _ = s_btn(acts, fn() -> String { "Share" }, fn() -> Unit {
+        let _ = ui::clipboard_set("https://waypoint.example.com/roadmap/\{title}")
+        status.set("Copied the link to this plan")
+      }, icon="link", label_min=57.13)
+      let _ = acts.show(fn() -> Bool { page.get() != "timeline" }, fn(slot : view::View) -> Unit { let _ = s_btn(slot, fn() -> String { "New task" }, add, primary=true, icon="plus") })
+    },
+    main_body=fn(main : view::View) -> Unit {
+      let _ = main.fill().min_width(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0)))
+      let scroll = view::Scroll::new()
+      let _ = main.show(fn() -> Bool { page.get() != "updates" }, fn(slot : view::View) -> Unit {
+        let _ = slot.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+        g.toolbar(slot, fn() -> String { page.get() }, grouping, fn() -> String { zoom.get() }, fn(z : String) -> Unit { zoom.set(z); on_zoom_change(z) })
+      })
+      let turned = ui::ref_new(false)
+      let _ = main.pick(fn() -> String { page.get() }, fn(slot : view::View, which : String) -> Unit {
+        // Another page fades in; the first is simply there.
+        if turned.v {
+          let shade = arc_parts::presence(slot, enter=fn(m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween(if m.reduced { 0.0 } else { 180.0 }, ease=ui::Ease::cubic_bezier(0.22, 1.0, 0.36, 1.0)) }, exit_ms=0.0)
+          let _ = slot.alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(shade()) }))
+        }
+        turned.v = true
+        let _ = slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(0.0)))
+        match which {
+          "list" => g.list_page(slot)
+          "updates" => g.updates_page(slot)
+          _ => {
+            let _ = slot.box(fn(host : view::View) -> Unit {
+              let _ = host.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(0.0))).margin(view::Live::Is((33.0, 16.0, 33.0, 0.0)))
+              g.chart(host, fn() -> String { zoom.get() }, scroll)
+            })
+            g.footer(slot, add, fn() -> String { status.get() }, fn() -> Bool { can_undo.get() }, undo, reset)
+          }
+        }
+      })
+    },
+    panel_body=fn(panel : view::View) -> Unit {
+      let _ = panel.pick(fn() -> String { if g.task(selected.get()) is Some(_) { selected.get() } else { "" } }, fn(slot : view::View, id : String) -> Unit {
+        let _ = slot.fills_across(view::Live::Is(true))
+        if id == "" { g.overview(slot) } else { g.details(slot, id) }
+      })
+    },
+  )
+}
+
+/// `<GanttTimeline />`
+pub fn GanttTimeline(
+  parent : view::View,
+  tasks? : Array[GanttTask],
+  tasks_by? : () -> Array[GanttTask],
+  groups~ : Array[GanttGroup] = default_gantt_groups(),
+  teams~ : Array[GanttTeam] = default_gantt_teams(),
+  updates~ : Array[GanttUpdate] = default_gantt_updates(),
+  title~ : String = "Atlas 4.0",
+  workspace~ : String = "Waypoint",
+  today~ : String = "2026-11-12",
+  default_zoom~ : String = "week",
+  default_grouping~ : String = "phase",
+  default_collapsed~ : Array[String] = ["discovery", "design", "launch"],
+  on_zoom_change~ : (String) -> Unit = fn(_z : String) -> Unit { () },
+  on_collapsed_change~ : (Array[String]) -> Unit = fn(_xs : Array[String]) -> Unit { () },
+  on_tasks_change~ : (Array[GanttTask]) -> Unit = fn(_xs : Array[GanttTask]) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let init = match tasks_by {
+    Some(f) => signals::untracked(f)
+    None =>
+    match tasks {
+      Some(xs) => xs
+      None => default_gantt_tasks()
+    }
+  }
+  gantt_timeline_node(
+    parent,
+    init,
+    groups=groups,
+    teams=teams,
+    updates=updates,
+    title=title,
+    workspace=workspace,
+    today=today,
+    default_zoom=default_zoom,
+    default_grouping=default_grouping,
+    default_collapsed=default_collapsed,
+    on_zoom_change=on_zoom_change,
+    on_collapsed_change=on_collapsed_change,
+    on_tasks_change=on_tasks_change,
+    loc=loc,
+  )
+}

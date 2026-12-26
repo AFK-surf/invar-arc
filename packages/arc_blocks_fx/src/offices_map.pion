@@ -1,0 +1,745 @@
+// Offices map: dotted equirectangular world map shaded by real subsolar daylight, pulsing open
+// offices with local times, great-circle arcs between offices, and a gliding office detail card.
+
+import "arc_fx"
+import "arc_parts"
+import "arc_tokens"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// One global office pin on `OfficesMap`.
+pub struct OfficePin {
+  pub id : String
+  pub city : String
+  pub country : String
+  pub lat : Double
+  pub lon : Double
+  pub utc_offset_min : Int
+  pub address : String
+  pub headcount : Int
+  pub label_left : Bool
+}
+
+/// Default eight offices spanning Los Angeles to Sydney.
+pub fn default_offices() -> Array[OfficePin] {
+  [
+    OfficePin::{ id: "la", city: "Los Angeles", country: "United States", lat: 34.05, lon: -118.24, utc_offset_min: -480, address: "100 Example Blvd, Floor 12", headcount: 38, label_left: true },
+    OfficePin::{ id: "nyc", city: "New York", country: "United States", lat: 40.71, lon: -74.01, utc_offset_min: -300, address: "112 Mercer St", headcount: 48, label_left: false },
+    OfficePin::{ id: "london", city: "London", country: "United Kingdom", lat: 51.51, lon: -0.13, utc_offset_min: 0, address: "18 Clerkenwell Rd", headcount: 64, label_left: false },
+    OfficePin::{ id: "lisbon", city: "Lisbon", country: "Portugal", lat: 38.72, lon: -9.14, utc_offset_min: 0, address: "Rua do Alecrim 42", headcount: 27, label_left: true },
+    OfficePin::{ id: "bengaluru", city: "Bengaluru", country: "India", lat: 12.97, lon: 77.59, utc_offset_min: 330, address: "24 Indiranagar 100ft Rd", headcount: 35, label_left: false },
+    OfficePin::{ id: "singapore", city: "Singapore", country: "Singapore", lat: 1.35, lon: 103.82, utc_offset_min: 480, address: "88 Market St", headcount: 29, label_left: true },
+    OfficePin::{ id: "tokyo", city: "Tokyo", country: "Japan", lat: 35.68, lon: 139.65, utc_offset_min: 540, address: "1-2-3 Example-cho", headcount: 31, label_left: true },
+    OfficePin::{ id: "sydney", city: "Sydney", country: "Australia", lat: -33.87, lon: 151.21, utc_offset_min: 660, address: "145 Surry Hills Rd", headcount: 22, label_left: true },
+  ]
+}
+
+fn office_local_hm(utc_minutes : Int, offset_min : Int) -> (Int, Int) {
+  let raw = (utc_minutes + offset_min) % 1440
+  let m = if raw < 0 { raw + 1440 } else { raw }
+  (m / 60, m % 60)
+}
+
+fn office_is_open(utc_minutes : Int, offset_min : Int, start_h : Int, end_h : Int) -> Bool {
+  let (h, _) = office_local_hm(utc_minutes, offset_min)
+  h >= start_h && h < end_h
+}
+
+fn find_office(offices : Array[OfficePin], id : String) -> Option[OfficePin] {
+  if id == "" {
+    return None
+  }
+  for o in offices {
+    if o.id == id {
+      return Some(o)
+    }
+  }
+  None
+}
+
+fn office_open_list(offices : Array[OfficePin], utc : Int, start_h : Int, end_h : Int) -> Array[OfficePin] {
+  let out : Array[OfficePin] = []
+  for o in offices {
+    if office_is_open(utc, o.utc_offset_min, start_h, end_h) {
+      out.push(o)
+    }
+  }
+  out
+}
+
+fn office_cycle_pair(offices : Array[OfficePin], utc : Int, start_h : Int, end_h : Int, cid : String) -> Option[(OfficePin, OfficePin)] {
+  let open_list = office_open_list(offices, utc, start_h, end_h)
+  if open_list.length() < 2 {
+    return None
+  }
+  let mut ci = 0
+  for k in 0..<open_list.length() {
+    if open_list[k].id == cid {
+      ci = k
+    }
+  }
+  let nxt = (ci + 1) % open_list.length()
+  Some((open_list[ci], open_list[nxt]))
+}
+
+/// Dotted daylight-shaded world map of global offices.
+pub fn offices_map_node(
+  parent : view::View,
+  offices~ : Array[OfficePin] = default_offices(),
+  title~ : () -> String = fn() -> String { "Our offices" },
+  description~ : () -> String = fn() -> String { "Select a city to meet the local team." },
+  utc_minutes? : () -> Int,
+  active_office_id? : () -> String,
+  on_active_office_change~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  working_start_hour~ : Int = 9,
+  working_end_hour~ : Int = 18,
+  working_hours? : (Int, Int),
+  auto_cycle~ : Bool = true,
+  autoplay? : Bool,
+  image_for? : (OfficePin) -> String,
+  loc~ : String = "",
+) -> view::View {
+  let office_image = fn(o : OfficePin) -> String {
+    match image_for {
+      Some(f) => f(o)
+      None => ""
+    }
+  }
+  let (wh_start, wh_end) = match working_hours {
+    Some(pair) => pair
+    None => (working_start_hour, working_end_hour)
+  }
+  let do_autoplay = match autoplay {
+    Some(v) => v
+    None => auto_cycle
+  }
+  let (active_id, set_active) = arc_parts::owned_state(active_office_id, "", on_active_office_change)
+  let live_utc = signals::signal(fx_utc_now_minutes())
+  let utc_now = match utc_minutes {
+    Some(f) => f
+    None => fn() -> Int { live_utc.get() }
+  }
+  let hovered_id = signals::signal("")
+  let focused_id = signals::signal("")
+  let cycle_id = signals::signal("")
+  let cycle_idx = ui::ref_new(1)
+  let pinned_id = ui::ref_new("")
+  let opened_by_transient = ui::ref_new(false)
+  let suppressed_id = ui::ref_new("")
+  let sync_transient = fn() -> Unit {
+    if pinned_id.v != "" {
+      return
+    }
+    let h = hovered_id.untracked()
+    let f = focused_id.untracked()
+    let cand = if h != "" { h } else { f }
+    if cand != "" && cand == suppressed_id.v {
+      return
+    }
+    if cand != "" {
+      if signals::untracked(active_id) != cand {
+        opened_by_transient.v = true
+        set_active(cand)
+      }
+    } else if opened_by_transient.v {
+      opened_by_transient.v = false
+      if signals::untracked(active_id) != "" {
+        set_active("")
+      }
+    }
+  }
+  let dots = geo_land_dots(2.15, 1.95)
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    if utc_minutes is None {
+      let _ = root.while_active_every(30000.0, fn() -> Unit {
+        live_utc.set(fx_utc_now_minutes())
+      }, later=true)
+    }
+    if do_autoplay && offices.length() > 0 {
+      let _ = root.while_active_every(4200.0, fn() -> Unit {
+        if arc_tokens::tokens(root).motion.reduced || hovered_id.untracked() != "" || focused_id.untracked() != "" || pinned_id.v != "" || signals::untracked(active_id) != "" {
+          return
+        }
+        let open_list = office_open_list(offices, signals::untracked(utc_now), wh_start, wh_end)
+        if open_list.length() > 0 {
+          let i = cycle_idx.v % open_list.length()
+          cycle_idx.v = i + 1
+          cycle_id.set(open_list[i].id)
+        } else {
+          cycle_id.set("")
+        }
+      }, later=true)
+    }
+    let is_narrow = fn() -> Bool {
+      match root.laid_size_told() {
+        Some((w, _)) => w < 480.0
+        None => false
+      }
+    }
+    let open_count = fn() -> Int {
+      let utc = utc_now()
+      let mut n = 0
+      for o in offices {
+        if office_is_open(utc, o.utc_offset_min, wh_start, wh_end) {
+          n = n + 1
+        }
+      }
+      n
+    }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .padding(view::Live::By(fn() -> (Double, Double, Double, Double) {
+      let px = if is_narrow() { 18.0 } else { 28.0 }
+      (px, 24.0, px, 24.0)
+    }))
+    .gap(view::Live::Is(20.0))
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Region, label=title())) }))
+    // Header row with title left & open-now live indicator right
+    let _ = root.box(fn(hdr : view::View) -> Unit {
+      let _ = hdr
+      .fills_across(view::Live::Is(true))
+      .row(view::Live::By(fn() -> Bool { !is_narrow() }))
+      .lies_along(view::Live::Is(view::Lies::Between))
+      .lines_up(view::Live::Is(Some(view::Along::End)))
+      .gap(view::Live::Is(12.0))
+      let _ = hdr.box(fn(left : view::View) -> Unit {
+        let _ = left.gap(view::Live::Is(4.0))
+        let _ = fx_heading(left, title, 20.0, weight=500, tracking=-0.02)
+        let _ = fx_copy(left, description, size=13.0)
+      })
+      let _ = hdr.box(fn(cnt : view::View) -> Unit {
+        let green_ink = fn() -> Int64 { if arc_tokens::tokens(cnt).dark() { 0x4FC998FFL } else { 0x1E8762FFL } }
+        let _ = cnt.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0))
+        .padding(view::Live::Is((10.0, 5.0, 10.0, 5.0))).radius(view::Live::Is(999.0))
+        .ground(view::Live::By(fn() -> Int64 { fx_alpha(green_ink(), if arc_tokens::tokens(cnt).dark() { 0.14 } else { 0.08 }) }))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, fx_alpha(green_ink(), 0.28)) }))
+        let _ = fx_icon(cnt, "clock-3", 13.5, green_ink)
+        let _ = fx_label(
+          cnt,
+          fn() -> String { open_count().to_string() + " of " + offices.length().to_string() + " open now" },
+          12.5,
+          green_ink,
+          weight=500,
+          tabular=true,
+        )
+      })
+    })
+    // Map stage (~2:1 equirectangular aspect so continents stay properly proportioned)
+    let _ = root.box(fn(stage : view::View) -> Unit {
+      let _ = stage
+      .fills_across(view::Live::Is(true))
+      .height(view::Live::By(fn() -> Option[Double] {
+        let sw = match stage.laid_size_told() {
+          Some((w, _)) => w
+          None => 640.0
+        }
+        Some(arc_parts::clampd((sw * 0.48).round(), 200.0, 400.0))
+      }))
+      .clips(view::Live::Is(true))
+      .focusable(view::Live::Is(true), keys=1)
+      .says(view::Live::Is(Some(view::said(view::Role::Group, label="Global offices map"))))
+      .on_key(fn(k : view::Key) -> Bool {
+        if !fx_focus_in(stage) {
+          return false
+        }
+        if offices.length() == 0 {
+          return false
+        }
+        let cur = active_id()
+        let mut idx = -1
+        for i in 0..<offices.length() {
+          if offices[i].id == cur {
+            idx = i
+          }
+        }
+        if k.code == ui::key_code_right {
+          let next = if idx < 0 { 0 } else { (idx + 1) % offices.length() }
+          pinned_id.v = offices[next].id
+          opened_by_transient.v = false
+          suppressed_id.v = ""
+          set_active(offices[next].id)
+          true
+        } else if k.code == ui::key_code_left {
+          let prev = if idx <= 0 { offices.length() - 1 } else { idx - 1 }
+          pinned_id.v = offices[prev].id
+          opened_by_transient.v = false
+          suppressed_id.v = ""
+          set_active(offices[prev].id)
+          true
+        } else if k.code == ui::key_code_home {
+          pinned_id.v = offices[0].id
+          opened_by_transient.v = false
+          suppressed_id.v = ""
+          set_active(offices[0].id)
+          true
+        } else if k.code == ui::key_code_end {
+          let last_id = offices[offices.length() - 1].id
+          pinned_id.v = last_id
+          opened_by_transient.v = false
+          suppressed_id.v = ""
+          set_active(last_id)
+          true
+        } else if k.code == ui::key_escape {
+          pinned_id.v = ""
+          opened_by_transient.v = false
+          suppressed_id.v = ""
+          set_active("")
+          true
+        } else {
+          false
+        }
+      })
+      // Daylight-shaded dot matrix + great-circle arcs
+      let _ = stage.box(fn(dots_layer : view::View) -> Unit {
+        let _ = dots_layer.over(view::Live::Is(true)).points(view::Live::Is(false)).shapes(
+          view::Live::By(fn() -> Array[paint::Shape] {
+            let (w, h) = fx_size(dots_layer)
+            if w < 10.0 || h < 10.0 {
+              return []
+            }
+            let p = arc_tokens::tokens(dots_layer).palette
+            let dark = arc_tokens::tokens(dots_layer).dark()
+            let (sun_lon, sun_lat) = geo_subsolar(utc_now().to_double(), 265)
+            // 4 alpha buckets for fast batched drawing across solar terminator
+            let buckets : Array[Array[(Array[Double], Bool)]] = [[], [], [], []]
+            let r = fx_clamp(w / 760.0, 0.9, 1.35)
+            for pt in dots {
+              let (x, y) = geo_equirect(pt.0, pt.1, w, h)
+              let dl = geo_daylight(pt.0, pt.1, sun_lon, sun_lat)
+              let b = if dl < 0.25 { 0 } else if dl < 0.52 { 1 } else if dl < 0.78 { 2 } else { 3 }
+              buckets[b].push((arc_fx::circle_pts(x, y, r, n=6), true))
+            }
+            let out : Array[paint::Shape] = []
+            let alphas = if dark { [0.16, 0.28, 0.42, 0.56] } else { [0.12, 0.22, 0.34, 0.46] }
+            for b in 0..<4 {
+              if buckets[b].length() > 0 {
+                out.push(paint::shape_of(buckets[b], fill=fx_alpha(p.foreground, alphas[b])))
+              }
+            }
+            out
+          }),
+        )
+      })
+      // Interactive office pins and labels
+      for i in 0..<offices.length() {
+        let o = offices[i]
+        let _ = stage.box(fn(pin : view::View) -> Unit {
+          let is_open = fn() -> Bool { office_is_open(utc_now(), o.utc_offset_min, wh_start, wh_end) }
+          let is_active = fn() -> Bool { active_id() == o.id }
+          let is_lit = fn() -> Bool {
+            is_open() || is_active() || hovered_id.get() == o.id || focused_id.get() == o.id || cycle_id.get() == o.id
+          }
+          pin.reacts(fn() -> Bool { pin.pointed() }, fn(on : Bool) -> Unit {
+            if on {
+              if suppressed_id.v != o.id {
+                suppressed_id.v = ""
+              }
+              hovered_id.set(o.id)
+            } else {
+              if hovered_id.untracked() == o.id {
+                hovered_id.set("")
+              }
+              if suppressed_id.v == o.id && focused_id.untracked() != o.id {
+                suppressed_id.v = ""
+              }
+            }
+            sync_transient()
+          }, at_start=false)
+          pin.reacts(fn() -> Bool { pin.focused() }, fn(on : Bool) -> Unit {
+            if on {
+              if suppressed_id.v != o.id {
+                suppressed_id.v = ""
+              }
+              focused_id.set(o.id)
+            } else {
+              if focused_id.untracked() == o.id {
+                focused_id.set("")
+              }
+              if suppressed_id.v == o.id && hovered_id.untracked() != o.id {
+                suppressed_id.v = ""
+              }
+            }
+            sync_transient()
+          }, at_start=false)
+          let _ = pin
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+          .size(36.0, 36.0)
+          .center()
+          .radius(view::Live::Is(18.0))
+          .offset(view::Live::By(fn() -> (Double, Double) {
+            let (w, h) = fx_size(stage)
+            let (px, py) = geo_equirect(o.lon, o.lat, w, h)
+            (px - 18.0, py - 18.0)
+          }))
+          .focusable(view::Live::Is(true), keys=1)
+          .says(view::Live::By(fn() -> Option[view::Said] {
+            let (hh, mm) = office_local_hm(utc_now(), o.utc_offset_min)
+            let st = if is_open() { "open" } else { "closed" }
+            Some(view::said(view::Role::Button, label=o.city + ", " + o.country + ", " + fx_pad2(hh) + ":" + fx_pad2(mm) + ", " + st, selected=is_active()))
+          }))
+          .on_press(fn() -> Unit {
+            if pinned_id.v == o.id || (active_id() == o.id && !opened_by_transient.v) {
+              pinned_id.v = ""
+              opened_by_transient.v = false
+              suppressed_id.v = o.id
+              set_active("")
+            } else {
+              pinned_id.v = o.id
+              opened_by_transient.v = false
+              suppressed_id.v = ""
+              set_active(o.id)
+            }
+          })
+          // Pin circle (solid when open/lit, hollow ring when closed)
+          let _ = pin.box(fn(dot : view::View) -> Unit {
+            let _ = dot.size(9.0, 9.0).radius(view::Live::Is(4.5)).points(view::Live::Is(false))
+            .ground(view::Live::By(fn() -> Int64 {
+              let p = arc_tokens::tokens(dot).palette
+              if is_lit() { p.accent } else { p.background }
+            }))
+            .edge(view::Live::By(fn() -> (Double, Int64) {
+              let p = arc_tokens::tokens(dot).palette
+              (1.6, if is_lit() { p.accent } else { p.text_secondary })
+            }))
+          })
+          arc_parts::focus_outline(pin, fn() -> Bool { pin.focus_shown() }, fn() -> Double { 18.0 }, inset=true)
+        })
+      }
+      arc_parts::focus_outline(stage, fn() -> Bool { stage.focus_shown() }, fn() -> Double { 12.0 }, inset=true)
+    })
+    // Wrapping city selector tab pills below the map with smooth sliding active indicator
+    if offices.length() > 0 {
+      let tab_active_id = fn() -> String {
+        let aid = active_id()
+        if aid != "" { aid } else { offices[0].id }
+      }
+      let _ = root.box(fn(tabs : view::View) -> Unit {
+        let _ = tabs.row(view::Live::Is(true)).wraps(view::Live::Is(Some(6.0))).fills_across(view::Live::Is(true)).gap(view::Live::Is(6.0))
+        let pill_x = signals::signal(0.0)
+        let pill_y = signals::signal(0.0)
+        let pill_w = signals::signal(0.0)
+        let pill_h = signals::signal(0.0)
+        let pill_ready = signals::signal(false)
+        let tabs_ox : signals::Ref[Double] = ui::ref_new(0.0)
+        let tabs_oy : signals::Ref[Double] = ui::ref_new(0.0)
+        let _ = tabs.on_layout(fn(tx : Double, ty : Double, _tw : Double, _th : Double) -> Unit {
+          tabs_ox.v = tx
+          tabs_oy.v = ty
+        })
+        let pill_xs : Array[signals::Signal[Double]] = []
+        let pill_ys : Array[signals::Signal[Double]] = []
+        let pill_ws : Array[signals::Signal[Double]] = []
+        let pill_hs : Array[signals::Signal[Double]] = []
+        for _ in 0..<offices.length() {
+          pill_xs.push(signals::signal(0.0))
+          pill_ys.push(signals::signal(0.0))
+          pill_ws.push(signals::signal(0.0))
+          pill_hs.push(signals::signal(0.0))
+        }
+        let gx = arc_parts::springs(tabs, fn() -> Double { pill_x.get() }, fn(_m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween(260.0, ease=ui::Ease::Out) })
+        let gy = arc_parts::springs(tabs, fn() -> Double { pill_y.get() }, fn(_m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween(260.0, ease=ui::Ease::Out) })
+        let gw = arc_parts::springs(tabs, fn() -> Double { pill_w.get() }, fn(_m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween(260.0, ease=ui::Ease::Out) })
+        let _ = tabs.reacts(tab_active_id, fn(aid : String) -> Unit {
+          for idx in 0..<offices.length() {
+            if offices[idx].id == aid {
+              let wv = pill_ws[idx].untracked()
+              if wv > 1.0 {
+                pill_x.set(pill_xs[idx].untracked())
+                pill_y.set(pill_ys[idx].untracked())
+                pill_w.set(wv)
+                pill_h.set(pill_hs[idx].untracked())
+                pill_ready.set(true)
+              }
+            }
+          }
+        })
+        let _ = tabs.box(fn(ind : view::View) -> Unit {
+          let _ = ind
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+          .points(view::Live::Is(false))
+          .offset(view::Live::By(fn() -> (Double, Double) { (gx(), gy()) }))
+          .width(view::Live::By(fn() -> Option[Double] { Some(arc_parts::dmax(1.0, gw())) }))
+          .height(view::Live::By(fn() -> Option[Double] { Some(arc_parts::dmax(1.0, pill_h.get())) }))
+          .alpha(view::Live::By(fn() -> Double { if pill_ready.get() { 1.0 } else { 0.0 } }))
+          .radius(view::Live::Is(999.0))
+          .ground(view::Live::By(fn() -> Int64 {
+            let p = arc_tokens::tokens(ind).palette
+            fx_alpha(p.accent, if arc_tokens::tokens(ind).dark() { 0.22 } else { 0.12 })
+          }))
+        })
+        for oi in 0..<offices.length() {
+          let idx = oi
+          let o = offices[oi]
+          let is_sel = fn() -> Bool { tab_active_id() == o.id }
+          let _ = tabs.box(fn(tab : view::View) -> Unit {
+            let _ = tab
+            .padding(view::Live::Is((10.0, 5.0, 10.0, 5.0)))
+            .radius(view::Live::Is(999.0))
+            .ground(view::Live::By(fn() -> Int64 {
+              let p = arc_tokens::tokens(tab).palette
+              if !pill_ready.get() && is_sel() {
+                fx_alpha(p.accent, if arc_tokens::tokens(tab).dark() { 0.22 } else { 0.12 })
+              } else if !is_sel() && tab.pointed() {
+                p.surface_muted
+              } else {
+                0L
+              }
+            }))
+            .focusable(view::Live::Is(true), keys=1)
+            .says(view::Live::By(fn() -> Option[view::Said] {
+              Some(view::said(view::Role::Tab, label=o.city, selected=is_sel()))
+            }))
+            .on_press(fn() -> Unit {
+              pinned_id.v = o.id
+              opened_by_transient.v = false
+              suppressed_id.v = ""
+              set_active(o.id)
+            })
+            let _ = tab.on_layout(fn(lx : Double, ly : Double, lw : Double, lh : Double) -> Unit {
+              let rx = lx - tabs_ox.v
+              let ry = ly - tabs_oy.v
+              pill_xs[idx].set(rx)
+              pill_ys[idx].set(ry)
+              pill_ws[idx].set(lw)
+              pill_hs[idx].set(lh)
+              if signals::untracked(tab_active_id) == o.id && lw > 1.0 {
+                pill_x.set(rx)
+                pill_y.set(ry)
+                pill_w.set(lw)
+                pill_h.set(lh)
+                pill_ready.set(true)
+              }
+            })
+            let _ = fx_label(tab, fn() -> String { o.city }, 13.0, fn() -> Int64 {
+              let p = arc_tokens::tokens(tab).palette
+              if is_sel() { p.accent } else { p.text_secondary }
+            }, weight=500)
+            arc_parts::focus_outline(tab, fn() -> Bool { tab.focus_shown() }, fn() -> Double { 999.0 }, inset=true)
+          })
+        }
+      })
+    }
+    // Horizontal city detail card below tabs (shows preview of first office at rest, active office when selected,
+    // and hides completely when offices is empty or controlled active_office_id is invalid)
+    let card_office = fn() -> Option[OfficePin] {
+      match find_office(offices, active_id()) {
+        Some(o) => Some(o)
+        None => if active_id() == "" && offices.length() > 0 { Some(offices[0]) } else { None }
+      }
+    }
+    let _ = root.show(fn() -> Bool { card_office() is Some(_) }, fn(card_wrap : view::View) -> Unit {
+      let cur = fn() -> Option[OfficePin] { card_office() }
+      let has_explicit = fn() -> Bool { find_office(offices, active_id()) is Some(_) }
+      let _ = card_wrap
+      .fills_across(view::Live::Is(true))
+      .row(view::Live::By(fn() -> Bool { !is_narrow() }))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .padding(view::Live::Is((12.0, 12.0, 16.0, 12.0)))
+      .gap(view::Live::Is(18.0))
+      .says(view::Live::By(fn() -> Option[view::Said] {
+        let cname = match cur() { Some(o) => o.city; None => "" }
+        Some(view::said(view::Role::Group, label=cname + " office details"))
+      }))
+      fx_card_shell(card_wrap, radius=18.0, shadow=false)
+      // Left office photo (when supplied) or sunlit/dusk architectural vector fallback
+      let _ = card_wrap.box(fn(art : view::View) -> Unit {
+        let _ = art
+        .width(view::Live::By(fn() -> Option[Double] { if is_narrow() { None } else { Some(220.0) } }))
+        .fills_across(view::Live::By(is_narrow))
+        .height(view::Live::Is(Some(140.0)))
+        .shrink(view::Live::Is(0.0))
+        .radius(view::Live::Is(12.0))
+        .clips(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        art.pick(fn() -> String {
+          match cur() {
+            Some(o) => office_image(o)
+            None => ""
+          }
+        }, fn(at : view::View, src : String) -> Unit {
+          if src != "" {
+            let _ = at.over(view::Live::Is(true)).image(Some((src, "", 0))).image_covers(true)
+          } else {
+            let _ = at.over(view::Live::Is(true)).shapes(view::Live::By(fn() -> Array[paint::Shape] {
+              let is_open_now = match cur() {
+                Some(o) => office_is_open(utc_now(), o.utc_offset_min, wh_start, wh_end)
+                None => true
+              }
+              let sky = if is_open_now { 0x3B82C4FFL } else { 0x1E3A5FFFL }
+              let mid_band = if is_open_now { 0x6AA3D6FFL } else { 0x4A6583FFL }
+              let warm_a = if is_open_now { 0xE6D3B8FFL } else { 0xD2B495FFL }
+              let warm_b = if is_open_now { 0xBFA88EFFL } else { 0x8F7963FFL }
+              let shadow_c = if is_open_now { 0x264463FFL } else { 0x182534FFL }
+              [
+                arc_fx::fill_of([0.0, 0.0, 220.0, 0.0, 220.0, 140.0, 0.0, 140.0], sky),
+                arc_fx::fill_of([0.0, 56.0, 220.0, 40.0, 220.0, 140.0, 0.0, 140.0], mid_band),
+                arc_fx::fill_of([0.0, 140.0, 0.0, 48.0, 92.0, 18.0, 132.0, 140.0], warm_a),
+                arc_fx::fill_of([74.0, 140.0, 128.0, 10.0, 220.0, 54.0, 220.0, 140.0], warm_b),
+                arc_fx::fill_of([116.0, 140.0, 148.0, 62.0, 178.0, 74.0, 166.0, 140.0], shadow_c),
+                arc_fx::stroke_of([56.0, 140.0, 72.0, 58.0], shadow_c, 3.0),
+                arc_fx::stroke_of([72.0, 58.0, 52.0, 46.0], shadow_c, 2.0),
+                arc_fx::stroke_of([72.0, 58.0, 92.0, 42.0], shadow_c, 2.0),
+                arc_fx::stroke_of([72.0, 58.0, 66.0, 32.0], shadow_c, 2.0),
+              ]
+            }))
+          }
+        }, at_once=true)
+      })
+      // Right metadata column
+      let _ = card_wrap.box(fn(info : view::View) -> Unit {
+        let _ = info.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(8.0))
+        let _ = info.box(fn(top : view::View) -> Unit {
+          let _ = top.fills_across(view::Live::Is(true)).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::Between)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(8.0))
+          let _ = top.box(fn(tt : view::View) -> Unit {
+            let _ = tt.gap(view::Live::Is(2.0))
+            let _ = fx_label(tt, fn() -> String { match cur() { Some(o) => o.city; None => "" } }, 16.0, fn() -> Int64 { arc_tokens::tokens(tt).palette.foreground }, weight=600)
+            let _ = fx_label(tt, fn() -> String { match cur() { Some(o) => o.country; None => "" } }, 13.0, fn() -> Int64 { arc_tokens::tokens(tt).palette.text_muted }, weight=400)
+          })
+          let _ = top.box(fn(tr : view::View) -> Unit {
+            let _ = tr.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+            tr.switch_by(fn() -> Bool {
+              match cur() {
+                Some(o) => office_is_open(utc_now(), o.utc_offset_min, wh_start, wh_end)
+                None => false
+              }
+            }, fn(iv : view::View, is_op_hdr : Bool) -> Unit {
+              let _ = fx_icon(iv, if is_op_hdr { "sun" } else { "clock-3" }, 13.5, fn() -> Int64 { arc_tokens::tokens(iv).palette.text_muted })
+            })
+            let _ = fx_label(tr, fn() -> String {
+              match cur() {
+                Some(o) => {
+                  let (hh, mm) = office_local_hm(utc_now(), o.utc_offset_min)
+                  fx_pad2(hh) + ":" + fx_pad2(mm)
+                }
+                None => ""
+              }
+            }, 13.5, fn() -> Int64 { arc_tokens::tokens(tr).palette.text_secondary }, weight=500, tabular=true)
+            let _ = has_explicit
+          })
+        })
+        let _ = info.box(fn(status_row : view::View) -> Unit {
+          let _ = status_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+          let is_op = fn() -> Bool {
+            match cur() {
+              Some(o) => office_is_open(utc_now(), o.utc_offset_min, wh_start, wh_end)
+              None => false
+            }
+          }
+          let _ = status_row.box(fn(pill : view::View) -> Unit {
+            let _ = pill.padding(view::Live::Is((10.0, 3.0, 10.0, 3.0))).radius(view::Live::Is(999.0))
+            .ground(view::Live::By(fn() -> Int64 {
+              let p = arc_tokens::tokens(pill).palette
+              if is_op() { fx_alpha(p.success, 0.12) } else { p.surface_muted }
+            }))
+            .edge(view::Live::By(fn() -> (Double, Int64) {
+              let p = arc_tokens::tokens(pill).palette
+              (1.0, if is_op() { fx_alpha(p.success, 0.30) } else { p.border })
+            }))
+            let _ = fx_label(pill, fn() -> String {
+              if is_op() { "Open now" } else { "Opens at " + fx_pad2(wh_start) + ":00" }
+            }, 12.0, fn() -> Int64 {
+              let p = arc_tokens::tokens(pill).palette
+              if is_op() { p.success } else { p.text_secondary }
+            }, weight=500)
+          })
+          let _ = fx_label(status_row, fn() -> String {
+            match cur() {
+              Some(o) => {
+                let diff_h = (o.utc_offset_min - (-480)) / 60
+                if diff_h == 0 {
+                  "\u{00B7} Same time as you"
+                } else if diff_h > 0 {
+                  "\u{00B7} " + diff_h.to_string() + "h ahead of you"
+                } else {
+                  "\u{00B7} " + (-diff_h).to_string() + "h behind you"
+                }
+              }
+              None => ""
+            }
+          }, 12.0, fn() -> Int64 { arc_tokens::tokens(status_row).palette.text_muted }, weight=400, tabular=true)
+        })
+        let _ = info.box(fn(team_row : view::View) -> Unit {
+          let _ = team_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0))
+          let _ = team_row.box(fn(orbs : view::View) -> Unit {
+            let _ = orbs.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            for si in 0..<3 {
+              let sd = 11 + si * 7
+              let _ = orbs.box(fn(ow : view::View) -> Unit {
+                let _ = ow.margin(view::Live::Is((if si == 0 { 0.0 } else { -7.0 }, 0.0, 0.0, 0.0)))
+                .radius(view::Live::Is(999.0))
+                .edge(view::Live::By(fn() -> (Double, Int64) { (1.5, arc_tokens::tokens(ow).palette.surface) }))
+                let _ = arc_parts::glass_avatar(ow, 22.0, sd % 12)
+              })
+            }
+          })
+          let _ = fx_label(team_row, fn() -> String {
+            match cur() {
+              Some(o) => o.headcount.to_string() + " people"
+              None => ""
+            }
+          }, 12.5, fn() -> Int64 { arc_tokens::tokens(team_row).palette.text_secondary }, weight=500, tabular=true)
+        })
+        let _ = fx_copy(info, fn() -> String {
+          match cur() {
+            Some(o) => o.address
+            None => ""
+          }
+        }, size=12.5, muted=true)
+      })
+    })
+    fx_status(root, fn() -> String {
+      let id = active_id()
+      if id != "" && find_office(offices, id) is Some(_) {
+        id + " office selected"
+      } else {
+        let base = open_count().to_string() + " of " + offices.length().to_string() + " open now"
+        if do_autoplay && !arc_tokens::tokens(root).motion.reduced {
+          match office_cycle_pair(offices, utc_now(), wh_start, wh_end, cycle_id.get()) {
+            Some(pair) => base + ", " + pair.0.city + " to " + pair.1.city
+            None => base
+          }
+        } else {
+          base
+        }
+      }
+    })
+  })
+}
+
+/// JSX tag for `offices_map_node`.
+pub fn OfficesMap(
+  parent : view::View,
+  offices~ : Array[OfficePin] = default_offices(),
+  title~ : view::Live[String] = view::Live::Is("Our offices"),
+  title_by? : () -> String,
+  description~ : view::Live[String] = view::Live::Is("Select a city to meet the local team."),
+  description_by? : () -> String,
+  utc_minutes? : Int,
+  utc_minutes_by? : () -> Int,
+  active_office_id? : String,
+  active_office_id_by? : () -> String,
+  on_active_office_change~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  working_hours? : (Int, Int),
+  auto_cycle~ : Bool = true,
+  autoplay? : Bool,
+  image_for? : (OfficePin) -> String,
+  loc~ : String = "",
+) -> view::View {
+  offices_map_node(
+    parent,
+    offices=offices,
+    title=arc_parts::live_getter(title, title_by),
+    description=arc_parts::live_getter(description, description_by),
+    utc_minutes?=arc_parts::opt_getter(utc_minutes, utc_minutes_by),
+    active_office_id?=arc_parts::opt_getter(active_office_id, active_office_id_by),
+    on_active_office_change=on_active_office_change,
+    working_hours?=working_hours,
+    auto_cycle=auto_cycle,
+    autoplay?=autoplay,
+    image_for?=image_for,
+    loc=loc,
+  )
+}

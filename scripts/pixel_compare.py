@@ -252,6 +252,73 @@ def samples(img, box):
     return {"background": bg, "fill": fill, "edge": edge, "ink": ink}
 
 
+def content_region_metrics(a, b, bg_tol=6, diff_thresh=24, blank_pct=0.3):
+    """Measure diff inside the union non-background bbox of `a` and `b`, and detect blank candidates.
+
+    Normal components enforce `cand_ink_pct >= blank_pct` (0.3%). Tiny-icon previews whose reference
+    itself carries very little ink (`ref_ink_pct < 2.0%`) pass down to `0.2%` so legitimate minimal
+    triggers (e.g. a collapsed circular search icon) are not falsely flagged blank.
+    """
+    w, h = a.w, a.h
+    n = w * h
+    bg_a = a.corner()
+    bg_b = b.corner()
+    ref_ink = 0
+    cand_ink = 0
+    ux0, uy0, ux1, uy1 = w, h, -1, -1
+    for y in range(h):
+        row = y * w
+        for x in range(w):
+            o = (row + x) * 3
+            ca = (a.px[o], a.px[o + 1], a.px[o + 2])
+            cb = (b.px[o], b.px[o + 1], b.px[o + 2])
+            in_a = delta(ca, bg_a) > bg_tol
+            in_b = delta(cb, bg_b) > bg_tol
+            if in_a:
+                ref_ink += 1
+            if in_b:
+                cand_ink += 1
+            if in_a or in_b:
+                if x < ux0:
+                    ux0 = x
+                if x > ux1:
+                    ux1 = x
+                if y < uy0:
+                    uy0 = y
+                if y > uy1:
+                    uy1 = y
+    ref_ink_pct = round(100.0 * ref_ink / n, 3) if n else 0.0
+    cand_ink_pct = round(100.0 * cand_ink / n, 3) if n else 0.0
+    tiny_icon_exempt = ref_ink_pct < 2.0 and cand_ink_pct >= 0.2
+    blank_fail = (cand_ink_pct < blank_pct) and not tiny_icon_exempt
+    if ux1 < 0:
+        return {
+            "content_bbox": None,
+            "content_diff24_pct": 0.0,
+            "ref_ink_pct": ref_ink_pct,
+            "cand_ink_pct": cand_ink_pct,
+            "blank_fail": blank_fail,
+        }
+    changed = 0
+    bw = ux1 - ux0 + 1
+    bh = uy1 - uy0 + 1
+    for y in range(uy0, uy1 + 1):
+        row = y * w
+        for x in range(ux0, ux1 + 1):
+            o = (row + x) * 3
+            d = max(abs(a.px[o] - b.px[o]), abs(a.px[o + 1] - b.px[o + 1]), abs(a.px[o + 2] - b.px[o + 2]))
+            if d > diff_thresh:
+                changed += 1
+    area = bw * bh
+    return {
+        "content_bbox": [ux0, uy0, bw, bh],
+        "content_diff24_pct": round(100.0 * changed / area, 2) if area else 0.0,
+        "ref_ink_pct": ref_ink_pct,
+        "cand_ink_pct": cand_ink_pct,
+        "blank_fail": blank_fail,
+    }
+
+
 def compare(ref, cand, box=None, threshold=2, loose=16, heat=None, glyphs=None):
     """`glyphs`: rectangles (x, y, w, h, reference pixels) where words and icons are drawn; changes outside them are
     counted on their own (`outside_glyphs`), what the shapes, colours and geometry alone leave."""
@@ -326,6 +393,7 @@ def compare(ref, cand, box=None, threshold=2, loose=16, heat=None, glyphs=None):
             "pixels": out_loose,
             "bbox": [ox0, oy0, ox1 - ox0 + 1, oy1 - oy0 + 1] if ox1 >= 0 else None,
         }
+    content = content_region_metrics(a, b)
     return {
         "size": [w, h],
         "outside_glyphs": res_glyph,
@@ -334,6 +402,10 @@ def compare(ref, cand, box=None, threshold=2, loose=16, heat=None, glyphs=None):
         "rmse": round((sq / (n * 3)) ** 0.5, 3),
         "max_delta": max_d,
         "changed_pct": {f"t{threshold}": round(100.0 * strict_n / n, 3), f"t{loose}": round(100.0 * loose_n / n, 3)},
+        "content_diff24_pct": content["content_diff24_pct"],
+        "cand_ink_pct": content["cand_ink_pct"],
+        "blank_fail": content["blank_fail"],
+        "content_bbox": content["content_bbox"],
         "loose_bbox": [lx0, ly0, lx1 - lx0 + 1, ly1 - ly0 + 1] if lx1 >= 0 else None,
         "ref_box": list(box) if box else None,
         "cand_box": list(cbox) if cbox else None,
@@ -373,6 +445,7 @@ def main(argv=None):
     ap.add_argument("--threshold", type=int, default=2)
     ap.add_argument("--loose", type=int, default=16)
     ap.add_argument("--glyphs", help="X,Y,W,H[;X,Y,W,H...]: where words and icons are drawn (reference pixels)")
+    ap.add_argument("--fail-on-blank", action="store_true", help="exit non-zero when candidate ink pct < 0.3%% (tiny-icon exempt when ref < 2.0%% and cand >= 0.2%%)")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     box = tuple(int(round(float(v))) for v in a.box.split(",")) if a.box else None
@@ -382,17 +455,21 @@ def main(argv=None):
     except Exception as e:  # noqa: BLE001 - reported as JSON
         print(json.dumps({"ok": False, "error": str(e)}))
         return 1
-    res["ok"] = True
+    res["ok"] = not (a.fail_on_blank and res["blank_fail"])
     if a.json:
         print(json.dumps(res, indent=2))
     else:
         c = res["changed_pct"]
-        print(f"rmse {res['rmse']}  max {res['max_delta']}  changed {c}  size {res['size']}")
+        flag = " BLANK_FAIL" if res["blank_fail"] else ""
+        print(
+            f"rmse {res['rmse']}  max {res['max_delta']}  changed {c}  "
+            f"content_diff24 {res['content_diff24_pct']}%  cand_ink {res['cand_ink_pct']}%{flag}  size {res['size']}"
+        )
         if res.get("outside_glyphs"):
             print(f"  outside words and icons: {res['outside_glyphs']}")
         for k, v in res["colours"].items():
             print(f"  {k:<10} ref {v['ref']}  cand {v['cand']}  delta {v['delta']}")
-    return 0
+    return 0 if res["ok"] else 2
 
 
 if __name__ == "__main__":

@@ -67,12 +67,6 @@ pub fn sankey_up_cache_key(l : SankeyLayout) -> Array[Double] {
   out
 }
 
-/// Highlight enter duration (ms) for active link partial reveal (unified across ribbon and node bars).
-pub let sankey_hl_enter_ms : Double = 242.0
-
-/// Highlight exit tween duration (ms) for active link fade-out.
-pub let sankey_hl_exit_ms : Double = 201.0
-
 /// Number of drifting particles along a ribbon of stack thickness `w`.
 pub fn sankey_particle_count(w : Double) -> Int {
   arc_parts::imax(1, (w / 4.8).round().to_int())
@@ -98,11 +92,6 @@ pub fn sankey_particle_edge_fade(t : Double, edge~ : Double = 0.14) -> Double {
   let b = arc_parts::clamp01((1.0 - t) / e)
   let s = if a < b { a } else { b }
   s * s * (3.0 - 2.0 * s)
-}
-
-/// Decouples link highlight exit width from opacity so fading highlights shrink cleanly without dimming thin edges.
-pub fn sankey_link_hl_style(hl_k : Double) -> (Double, Double) {
-  (arc_parts::clamp01(hl_k), 1.0)
 }
 
 /// Looks up or computes `sankey_upstream_info(l, target)` using a shared ordered topology/geometry cache.
@@ -134,6 +123,7 @@ pub struct SankeyLayout {
   pub link_vs : Array[Double]
   pub link_vt : Array[Double]
   pub link_w : Array[Double]
+  pub link_value : Array[Double]
 }
 
 /// Columns of `nodes` from `links` (a node's given column, else its longest distance from a source).
@@ -197,17 +187,23 @@ pub fn sankey_layout(nodes : Array[ArcSankeyNode], links : Array[ArcSankeyLink],
   let ls : Array[Int] = []
   let lt : Array[Int] = []
   let lv : Array[Double] = []
+  // (in the nodes' order whatever order they are given in, so each morphs into itself when the data changes)
+  let given : Array[(Int, Int, Double)] = []
   for l in links {
     let s = index(l.source)
     let t = index(l.target)
     let v = arc_parts::dmax(0.0, finite(l.value))
     if s >= 0 && t >= 0 && v > 0.0 {
-      ls.push(s)
-      lt.push(t)
-      lv.push(v)
-      vout[s] = vout[s] + v
-      vin[t] = vin[t] + v
+      given.push((s, t, v))
     }
+  }
+  headless_core::array_sort_by(given, fn(a : (Int, Int, Double), b : (Int, Int, Double)) -> Int { (a.0 - b.0) * n + a.1 - b.1 })
+  for f in given {
+    ls.push(f.0)
+    lt.push(f.1)
+    lv.push(f.2)
+    vout[f.0] = vout[f.0] + f.2
+    vin[f.1] = vin[f.1] + f.2
   }
   let value : Array[Double] = []
   for i in 0..<n {
@@ -311,7 +307,7 @@ pub fn sankey_layout(nodes : Array[ArcSankeyNode], links : Array[ArcSankeyLink],
       b = b + w[j]
     }
   }
-  SankeyLayout::{ col, u, v0, v1, value, cols, link_src: ls, link_dst: lt, link_vs: vs, link_vt: vt, link_w: w }
+  SankeyLayout::{ col, u, v0, v1, value, cols, link_src: ls, link_dst: lt, link_vs: vs, link_vt: vt, link_w: w, link_value: lv }
 }
 
 /// The share of each link's flow that passes through node `at` (traced downstream and upstream, each node mixing
@@ -483,6 +479,57 @@ pub fn sankey_particle_alpha(base_alpha : Double, off : Double, band_frac : Doub
   }
 }
 
+/// What of each ribbon, then of each node, a highlight pours: what passes through node `node` (-1: none), or through
+/// ribbon `link` alone and, by its share, the ribbons just before and after it.
+fn sankey_poured(l : SankeyLayout, node : Int, link : Int) -> Array[Double] {
+  let out : Array[Double] = []
+  let n = l.u.length()
+  let nl = l.link_src.length()
+  if node >= 0 && node < n {
+    let tr = sankey_trace(l, node)
+    for t in tr {
+      out.push(t)
+    }
+    for i in 0..<n {
+      let mut came = 0.0
+      let mut left = 0.0
+      for j in 0..<nl {
+        if l.link_dst[j] == i {
+          came = came + tr[j] * l.link_w[j]
+        }
+        if l.link_src[j] == i {
+          left = left + tr[j] * l.link_w[j]
+        }
+      }
+      out.push(if i == node { 1.0 } else { arc_parts::clamp01(safe_div(arc_parts::dmax(came, left), l.v1[i] - l.v0[i])) })
+    }
+  } else if link >= 0 && link < nl {
+    let hs = l.link_src[link]
+    let hd = l.link_dst[link]
+    let hw = l.link_w[link]
+    let before = arc_parts::clamp01(safe_div(hw, sankey_direct_inflow(l, hs)))
+    let after = arc_parts::clamp01(safe_div(hw, sankey_direct_outflow(l, hd)))
+    for j in 0..<nl {
+      out.push(if j == link { 1.0 } else if l.link_dst[j] == hs { before } else if l.link_src[j] == hd { after } else { 0.0 })
+    }
+    let shares = sankey_link_node_shares(l, link)
+    for i in 0..<n {
+      out.push(arc_parts::clamp01(safe_div(shares[i], l.v1[i] - l.v0[i])))
+    }
+  } else {
+    for _k in 0..<(nl + n) {
+      out.push(0.0)
+    }
+  }
+  out
+}
+
+/// How much of a ribbon stays while a highlight pours through others.
+let sankey_back : Double = 0.34
+
+/// The room over the first column's top.
+let sankey_top : Double = 4.0
+
 /// A Sankey diagram in `parent`.
 pub fn sankey_flow_node(
   parent : view::View,
@@ -542,13 +589,13 @@ pub fn sankey_flow_node(
       let label_gutter = 100.0
       let stage_h = fn() -> Double { if upright() { arc_parts::dmax(480.0, height) } else { height } }
       let span_u = fn() -> Double { if upright() { stage_h() - 40.0 } else { arc_parts::dmax(room.width() - label_gutter, 40.0) } }
-      let span_v = fn() -> Double { if upright() { room.width() } else { stage_h() } }
+      let span_v = fn() -> Double { if upright() { room.width() } else { stage_h() - sankey_top } }
       let lay = fn() -> SankeyLayout { sankey_layout(nodes(), links(), span_u(), span_v(), gap=if upright() { 22.0 } else { 14.0 }) }
       // stage columns' names
       let _ = body.gap(view::Live::Is(12.0))
       if columns.length() > 0 {
         let _ = body.box(fn(st : view::View) -> Unit {
-          let _ = st.height(view::Live::By(fn() -> Option[Double] { Some(if upright() { 0.0 } else { 24.0 }) }))
+          let _ = st.height(view::Live::By(fn() -> Option[Double] { Some(if upright() { 0.0 } else { 20.0 }) }))
           st.each_of(
             fn() -> Array[(Int, String)] {
               if upright() {
@@ -567,7 +614,7 @@ pub fn sankey_flow_node(
               let _ = words_at(row, fn() -> String { it.1 }, fn() -> (Double, Double) {
                 let l = lay()
                 let u = if l.cols <= 1 { 0.0 } else { (span_u() - 10.0) * it.0.to_double() / (l.cols - 1).to_double() }
-                (u, 10.0)
+                (u, 8.5)
               }, ink=fn() -> Int64 { p().text_muted })
             },
           )
@@ -576,7 +623,7 @@ pub fn sankey_flow_node(
       let _ = body.box(fn(plot : view::View) -> Unit {
         let _ = plot.height(view::Live::By(fn() -> Option[Double] { Some(stage_h()) }))
         // Geometry: everything in (u, v), drawn as (x, y) or turned upright.
-        let xy = fn(u : Double, v : Double) -> (Double, Double) { if upright() { (v, u) } else { (u, v) } }
+        let xy = fn(u : Double, v : Double) -> (Double, Double) { if upright() { (v, u) } else { (u, v + sankey_top) } }
         let grow = draw_in(plot, ms=800.0)
         let shown = follow(plot, fn() -> Array[Double] {
           let l = lay()
@@ -661,7 +708,7 @@ pub fn sankey_flow_node(
           }
           cur
         }
-        let hue_of = fn(l : SankeyLayout, i : Int) -> Int64 {
+        let rank_of = fn(l : SankeyLayout, i : Int) -> Int {
           let s = source_of(l, i)
           let mut rank = 0
           for k in 0..<s {
@@ -669,12 +716,13 @@ pub fn sankey_flow_node(
               rank = rank + 1
             }
           }
-          series_ink(p(), rank)
+          rank
         }
+        let hue_of = fn(l : SankeyLayout, i : Int) -> Int64 { series_ink(p(), rank_of(l, i)) }
         let pick_all = fn(x : Double, y : Double) -> Int {
           let g = signals::untracked(geo)
           let (l, _s) = g
-          let (u, v) = if signals::untracked(upright) { (y, x) } else { (x, y) }
+          let (u, v) = if signals::untracked(upright) { (y, x) } else { (x, y - sankey_top) }
           // Nodes take precedence over links when pointer is right on a node bar.
           for i in 0..<l.u.length() {
             let (nu, a, b) = signals::untracked(fn() -> (Double, Double, Double) { node_at(g, i) })
@@ -708,7 +756,17 @@ pub fn sankey_flow_node(
           }
           -1
         }
-        let hovered_raw = fn() -> Int { plot.pointer_piece(pick_all) }
+        // (what is pointed at and where, to 2 pt, in one number: the tooltip goes with the pointer)
+        let hovered_at = fn() -> Int {
+          plot.pointer_piece(fn(x : Double, y : Double) -> Int {
+            let i = pick_all(x, y)
+            if i < 0 || i > 2000 { -1 } else { (i * 1024 + clampi((y * 0.5).round().to_int(), 1024)) * 1024 + clampi((x * 0.5).round().to_int(), 1024) }
+          })
+        }
+        let hovered_raw = fn() -> Int {
+          let h = hovered_at()
+          if h < 0 { -1 } else { h / 1048576 }
+        }
         let active_link = fn() -> Int {
           let h = hovered_raw()
           if h >= 1000 { h - 1000 } else { -1 }
@@ -823,88 +881,36 @@ pub fn sankey_flow_node(
           radius=10.0,
         )
         rd_ref.v = Some(rd)
-        let traced = follow(plot, fn() -> Array[Double] {
-          let a = active_node()
-          let l = lay()
-          if a < 0 { map_d(l.link_w, fn(_w : Double) -> Double { 0.0 }) } else { sankey_trace(l, a) }
-        }, spec_of=fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
-        let last_al = ui::ref_new(-1)
-        let al_fade = motion::NodeWay::new(0.0)
-        plot.reacts(active_link, fn(cur : Int) -> Unit {
-          let m = arc_parts::tokens_now(plot).motion
-          if cur >= 0 {
-            last_al.v = cur
-            if m.reduced { al_fade.put(1.0) } else { al_fade.go(plot, 1.0, motion::tween(sankey_hl_enter_ms, ease=ui::Ease::Linear)) }
-          } else if m.reduced {
-            al_fade.put(0.0)
-          } else {
-            al_fade.go(plot, 0.0, motion::tween(sankey_hl_exit_ms, ease=ui::Ease::Linear))
-          }
-        }, at_start=false)
+        // What the highlight pours of each ribbon and node, how far the rest steps back for it, and its hue: a node's
+        // source's, the accent for a ribbon (kept while it drains).
+        let poured = follow(plot, fn() -> Array[Double] { sankey_poured(lay(), active_node(), active_link()) })
+        let part_of = fn(k : Int) -> Double {
+          let a = poured.now(plot)
+          if k < a.length() { arc_parts::clamp01(a[k]) } else { 0.0 }
+        }
+        let back = glide(plot, fn() -> Double { if active_node() >= 0 || active_link() >= 0 { 1.0 } else { 0.0 } }, spec_of=fn(m : arc_tokens::ArcMotion) -> motion::Spec { arc_parts::eased(m, 140.0) })
+        let hue_from = signals::signal(-1)
+        plot.reacts(fn() -> (Int, Int) { (active_node(), active_link()) }, fn(at : (Int, Int)) -> Unit { if at.0 >= 0 || at.1 >= 0 { hue_from.set(at.0) } }, at_start=false)
+        let glow = fn(l : SankeyLayout) -> Int64 {
+          let i = hue_from.get()
+          if i >= 0 && i < l.u.length() { hue_of(l, i) } else { p().accent }
+        }
         let _ = layer(plot, fn(rb : view::View) -> Unit {
           let _ = rb.shapes(
             view::Live::By(fn() -> Array[paint::Shape] {
               let g = geo()
               let (l, _s) = g
               let out : Array[paint::Shape] = []
-              let a = active_node()
-              let live_al = if a < 0 { active_link() } else { -1 }
-              let af = if a < 0 { arc_parts::clamp01(al_fade.shown(rb)) } else { 0.0 }
-              let al = if live_al >= 0 {
-                live_al
-              } else if af > 0.01 && last_al.v >= 0 && last_al.v < l.link_src.length() {
-                last_al.v
-              } else {
-                -1
-              }
-              let hl_k = af
-              let hl_k_bg = hl_k * hl_k * hl_k * hl_k
-              let dim_t = if a >= 0 { 1.0 } else if live_al >= 0 { 1.0 } else { hl_k_bg }
-              let tr = traced.now(rb)
+              let k = 1.0 - (1.0 - sankey_back) * back()
+              let lit = with_alpha(glow(l), 0.34)
               for j in 0..<l.link_src.length() {
-                if j == al && hl_k > 0.99 {
-                  continue
-                }
                 let src = l.link_src[j]
-                let base = if l.col[src] == 0 { with_alpha(hue_of(l, src), 0.22) } else { with_alpha(p().foreground, 0.09) }
-                let ink = if a >= 0 {
-                  with_alpha(p().foreground, 0.05)
-                } else if al >= 0 && dim_t > 0.01 {
-                  let dim = if l.col[src] == 0 { with_alpha(hue_of(l, src), 0.075) } else { with_alpha(p().foreground, 0.045) }
-                  mix(base, dim, dim_t)
-                } else {
-                  base
-                }
-                out.push(paint::shape_of([ribbon(g, j, 0.0, 1.0)], fill=ink))
+                out.push(paint::shape_of([ribbon(g, j, 0.0, 1.0)], fill=if l.col[src] == 0 { with_alpha(hue_of(l, src), 0.22 * k) } else { with_alpha(p().foreground, 0.09 * k) }))
               }
-              if a >= 0 {
-                let glow = hue_of(l, a)
-                for j in 0..<l.link_src.length() {
-                  let t = if j < tr.length() { tr[j] } else { 0.0 }
-                  if t > 0.005 {
-                    out.push(paint::shape_of([ribbon(g, j, 0.0, t)], fill=with_alpha(glow, 0.34)))
-                  }
-                }
-              } else if al >= 0 && al < l.link_src.length() && hl_k > 0.01 {
-                // Proportional upstream/downstream sub-segments flowing through the active link, unified with node highlight progress.
-                let hs = l.link_src[al]
-                let hd = l.link_dst[al]
-                let hw = l.link_w[al]
-                let direct_in = sankey_direct_inflow(l, hs)
-                let src_denom = arc_parts::dmax(0.0001, if direct_in > 0.0 { direct_in } else { l.v1[hs] - l.v0[hs] })
-                let src_share = arc_parts::clamp01(safe_div(hw, src_denom))
-                let direct_out = sankey_direct_outflow(l, hd)
-                let dst_denom = arc_parts::dmax(0.0001, if direct_out > 0.0 { direct_out } else { l.v1[hd] - l.v0[hd] })
-                let dst_share = arc_parts::clamp01(safe_div(hw, dst_denom))
-                let (hl_w, a_k) = sankey_link_hl_style(hl_k)
-                for j in 0..<l.link_src.length() {
-                  if j == al {
-                    out.push(paint::shape_of([ribbon(g, j, 0.0, hl_w)], fill=with_alpha(mix(p().foreground, p().surface, 0.22), 0.40 * a_k)))
-                  } else if l.link_dst[j] == hs && src_share > 0.005 {
-                    out.push(paint::shape_of([ribbon(g, j, 0.0, src_share * hl_w)], fill=with_alpha(mix(p().foreground, p().surface, 0.22), 0.40 * a_k)))
-                  } else if l.link_src[j] == hd && dst_share > 0.005 {
-                    out.push(paint::shape_of([ribbon(g, j, 0.0, dst_share * hl_w)], fill=with_alpha(mix(p().foreground, p().surface, 0.22), 0.40 * a_k)))
-                  }
+              for j in 0..<l.link_src.length() {
+                let t = part_of(j)
+                if t > 0.002 {
+                  out.push(paint::shape_of([ribbon(g, j, 0.0, t)], fill=lit))
                 }
               }
               out
@@ -941,56 +947,14 @@ pub fn sankey_flow_node(
               } else {
                 last_clock.v
               }
-              let a = active_node()
-              let live_al = if a < 0 { active_link() } else { -1 }
-              let af = if a < 0 { arc_parts::clamp01(al_fade.shown(pl)) } else { 0.0 }
-              let al = if live_al >= 0 {
-                live_al
-              } else if af > 0.01 && last_al.v >= 0 && last_al.v < l.link_src.length() {
-                last_al.v
-              } else {
-                -1
-              }
-              let hl_k = af
-              let hl_k_bg = hl_k * hl_k * hl_k * hl_k
-              let dim_t = if a >= 0 { 1.0 } else if live_al >= 0 { 1.0 } else { hl_k_bg }
-              let tr = traced.now(pl)
-              let (hl_w, _a_k) = sankey_link_hl_style(hl_k)
-              let al_hs = if al >= 0 && al < l.link_src.length() { l.link_src[al] } else { -1 }
-              let al_hd = if al >= 0 && al < l.link_dst.length() { l.link_dst[al] } else { -1 }
-              let al_hw = if al >= 0 && al < l.link_w.length() { l.link_w[al] } else { 0.0 }
-              let src_share = if al_hs >= 0 {
-                let din = sankey_direct_inflow(l, al_hs)
-                arc_parts::clamp01(safe_div(al_hw, arc_parts::dmax(0.0001, if din > 0.0 { din } else { l.v1[al_hs] - l.v0[al_hs] })))
-              } else {
-                0.0
-              }
-              let dst_share = if al_hd >= 0 {
-                let dout = sankey_direct_outflow(l, al_hd)
-                arc_parts::clamp01(safe_div(al_hw, arc_parts::dmax(0.0001, if dout > 0.0 { dout } else { l.v1[al_hd] - l.v0[al_hd] })))
-              } else {
-                0.0
-              }
-              let fg = p().foreground
+              let dim_t = back()
+              let still = p().foreground
+              let lit = glow(l)
               for j in 0..<l.link_src.length() {
                 let (vs, vt, w) = link_at(g, j)
                 let (us, _a, _b) = node_at(g, l.link_src[j])
                 let (ut, _c, _d) = node_at(g, l.link_dst[j])
-                let band_frac = if a >= 0 {
-                  if j < tr.length() { tr[j] } else { 0.0 }
-                } else if al >= 0 && dim_t > 0.01 {
-                  if j == al {
-                    hl_w
-                  } else if l.link_dst[j] == al_hs {
-                    src_share * hl_w
-                  } else if l.link_src[j] == al_hd {
-                    dst_share * hl_w
-                  } else {
-                    0.0
-                  }
-                } else {
-                  1.0
-                }
+                let band_frac = part_of(j)
                 let count = sankey_particle_count(w)
                 for k in 0..<count {
                   let (t, off) = sankey_particle_phase(clock, j, k, count=count)
@@ -1000,8 +964,9 @@ pub fn sankey_flow_node(
                     let u = lerp(us + 10.0, ut, t)
                     let v = lerp(vs, vt, e) + w * (0.1 + 0.8 * off)
                     let (x, y) = xy(u, v)
-                    let pa = sankey_particle_alpha(0.64 * pf * ef, off, band_frac, if a >= 0 || al >= 0 { dim_t } else { 0.0 })
-                    out.push(disc(x, y, sankey_particle_radius, with_alpha(fg, pa)))
+                    let within = 0.1 + 0.8 * off <= band_frac
+                    let pa = sankey_particle_alpha((if within { lerp(0.5, 1.0, dim_t) } else { 0.5 }) * pf * ef, off, band_frac, dim_t)
+                    out.push(disc(x, y, sankey_particle_radius, with_alpha(if within { mix(still, lit, dim_t) } else { still }, pa)))
                   }
                 }
               }
@@ -1015,52 +980,21 @@ pub fn sankey_flow_node(
               let g = geo()
               let (l, _s) = g
               let out : Array[paint::Rect] = []
-              let a = active_node()
-              let live_al = if a < 0 { active_link() } else { -1 }
-              let af = if a < 0 { arc_parts::clamp01(al_fade.shown(nd)) } else { 0.0 }
-              let al = if live_al >= 0 {
-                live_al
-              } else if af > 0.01 && last_al.v >= 0 && last_al.v < l.link_src.length() {
-                last_al.v
-              } else {
-                -1
-              }
-              let hl_k = af
-              let hl_k_bg = hl_k * hl_k * hl_k * hl_k
-              let dim_t = if a >= 0 { 1.0 } else if live_al >= 0 { 1.0 } else { hl_k_bg }
-              let (hl_w, _a_k) = sankey_link_hl_style(hl_k)
-              let node_shares = if al >= 0 && hl_k > 0.01 {
-                sankey_link_node_shares(l, al)
-              } else {
-                []
+              let k = 0.62 * back()
+              let nl = l.link_src.length()
+              let block = fn(u : Double, a : Double, b : Double, color : Int64) -> Unit {
+                let (x, y) = xy(u, a)
+                let (x1, y1) = xy(u + 10.0, b)
+                let c = arc_parts::dmin(2.5, (b - a) * 0.5)
+                out.push(paint::rect(x, y, x1 - x, y1 - y, color=color, corners=(c, c, c, c)))
               }
               for i in 0..<l.u.length() {
                 let (u, v0, v1) = node_at(g, i)
                 if v1 - v0 > 0.1 {
-                  let ink0 = if l.col[i] == 0 { hue_of(l, i) } else { mix(p().foreground, p().surface, 0.22) }
-                  let dim_ink = if l.col[i] == 0 { mix(hue_of(l, i), p().surface, 0.62) } else { mix(p().foreground, p().surface, 0.72) }
-                  let ink = if a >= 0 && a != i {
-                    dim_ink
-                  } else if al >= 0 && dim_t > 0.01 {
-                    mix(ink0, dim_ink, dim_t)
-                  } else if a == i {
-                    hue_of(l, i)
-                  } else {
-                    ink0
-                  }
-                  let (x, y) = xy(u, v0)
-                  let (x1, y1) = xy(u + 10.0, v1)
-                  out.push(paint::rect(x, y, x1 - x, y1 - y, color=ink, corners=(3.0, 3.0, 3.0, 3.0)))
-                  if al >= 0 && hl_k > 0.01 && i < node_shares.length() && node_shares[i] > 0.01 {
-                    let full_h = l.v1[i] - l.v0[i]
-                    let h_scale = if full_h > 0.0001 { (v1 - v0) / full_h } else { 0.0 }
-                    let h_hl = arc_parts::clampd(node_shares[i] * hl_w * h_scale, 0.0, v1 - v0)
-                    if h_hl > 0.1 {
-                      let (sx, sy) = xy(u, v0)
-                      let (sx1, sy1) = xy(u + 10.0, v0 + h_hl)
-                      let bot_r = if h_hl >= v1 - v0 - 0.5 { 3.0 } else { 0.0 }
-                      out.push(paint::rect(sx, sy, sx1 - sx, sy1 - sy, color=mix(p().foreground, p().surface, 0.12), corners=(3.0, 3.0, bot_r, bot_r)))
-                    }
+                  block(u, v0, v1, if l.col[i] == 0 && k > 0.0 { series_mix_oklab(p(), rank_of(l, i), 1.0 - k, p().surface) } else if l.col[i] == 0 { hue_of(l, i) } else { mix_oklab(p().surface, k, neutral_ink(p(), 0.72)) })
+                  let h = (v1 - v0) * part_of(nl + i)
+                  if h > 0.1 {
+                    block(u, v0, v0 + h, glow(l))
                   }
                 }
               }
@@ -1078,10 +1012,10 @@ pub fn sankey_flow_node(
               let out : Array[NodeLabel] = []
               for i in 0..<imin(ns.length(), l.u.length()) {
                 let (u, _a, _b) = node_at(g, i)
-                let v0 = l.v0[i]
-                let v1 = l.v1[i]
+                // (where the node is on its way to its place: its words go with it)
+                let (v0, v1) = if 3 * i + 2 < g.1.length() { (g.1[3 * i + 1], g.1[3 * i + 2]) } else { (l.v0[i], l.v1[i]) }
                 if l.value[i] > 0.0 {
-                  let (x, y) = if upright() { xy(u + 14.0, v0) } else { xy(u + 16.0, (v0 + v1) * 0.5 - 8.0) }
+                  let (x, y) = if upright() { xy(u + 14.0, v0) } else { xy(u + 17.0, (v0 + v1) * 0.5) }
                   out.push(NodeLabel::{ key: ns[i].id, name: ns[i].label, value: format_value(l.value[i]), x, y, small: l.v1[i] - l.v0[i] < 30.0 })
                 }
               }
@@ -1089,14 +1023,16 @@ pub fn sankey_flow_node(
             },
             fn(l : NodeLabel) -> String { l.key },
             fn(row : view::View, spot : signals::Signal[NodeLabel]) -> Unit {
+              // (a soft ground of the surface's colour keeps them clear of what drifts under them)
+              let halo = view::Live::By(fn() -> (Double, Int64) { (3.0, with_alpha(p().surface, 0.8)) })
               let _ = words_at(row, fn() -> String { spot.get().name }, fn() -> (Double, Double) {
                 let s = spot.get()
-                (s.x, if s.small { s.y + 8.0 } else { s.y })
-              }, ink=fn() -> Int64 { p().text_secondary })
+                (s.x, if s.small { s.y - 1.5 } else { s.y - 9.8 })
+              }, ink=fn() -> Int64 { p().text_secondary }).words_halo(halo)
               let _ = words_at(row, fn() -> String { spot.get().value }, fn() -> (Double, Double) {
                 let s = spot.get()
-                if s.small { (s.x + arc_parts::text_w(s.name, 12.0, weight=400, tracking=0.0) + 8.0, s.y + 8.0) } else { (s.x, s.y + 16.0) }
-              }, size=13.0, weight=500, ink=fn() -> Int64 { p().foreground }, tabular=true)
+                if s.small { (s.x + arc_parts::text_w(s.name, 12.0, weight=400) + 6.0, s.y - 1.5) } else { (s.x, s.y + 6.5) }
+              }, size_by=fn() -> Double { if spot.get().small { 12.0 } else { 13.0 } }, weight=500, ink=fn() -> Int64 { p().foreground }, tabular=true).words_halo(halo)
             },
           )
         })
@@ -1135,20 +1071,24 @@ pub fn sankey_flow_node(
             }
             let al = active_link()
             let ns = nodes()
-            let ls = links()
-            if al >= 0 && al < l.link_src.length() && al < ls.length() {
+            if al >= 0 && al < l.link_src.length() {
               let s = l.link_src[al]
               let d = l.link_dst[al]
-              let lv = ls[al].value
+              let lv = l.link_value[al]
               let s_name = if s < ns.length() { ns[s].label } else { "" }
               let d_name = if d < ns.length() { ns[d].label } else { "" }
               let sp = fmt_pct(safe_div(lv, l.value[s]))
               let dp = fmt_pct(safe_div(lv, l.value[d]))
-              return [tip_row(with_unit(format_value(lv), unit), "", active=true, size=15.0), tip_row(sp + " of " + s_name + ", " + dp + " of " + d_name, "")]
+              return [tip_row(with_unit(format_value(lv), unit), "", active=true, size=14.0), tip_row(sp + " of " + s_name + ", " + dp + " of " + d_name, "", quiet=true)]
             }
             []
           },
           fn(tw : Double, th : Double) -> (Double, Double) {
+            // (under the pointer's end where it points, beside what is read where the keyboard does)
+            let h = hovered_at()
+            if h >= 0 {
+              return tip_place((h % 1024).to_double() * 2.0, (h / 1024 % 1024).to_double() * 2.0 + th + 28.0, tw, th, room.width(), stage_h())
+            }
             let a = active_node()
             let g = geo()
             let (l, _s) = g
@@ -1157,25 +1097,22 @@ pub fn sankey_flow_node(
               let (x, y) = xy(u, v0)
               return tip_place(x, y + 20.0, tw, th, room.width(), stage_h())
             }
-            let al = active_link()
-            if al >= 0 && al < l.link_src.length() {
-              let (vs, vt, w) = link_at(g, al)
-              let (us, _a, _b) = node_at(g, l.link_src[al])
-              let (ut, _c, _d) = node_at(g, l.link_dst[al])
-              let (x, y) = xy((us + 10.0 + ut) * 0.5, (vs + vt + w) * 0.5)
-              return tip_place(arc_parts::dmax(0.0, x - 29.5), arc_parts::dmax(0.0, y - 79.0), tw, th, room.width(), stage_h())
-            }
             (0.0, 0.0)
           },
           tight_empty=true,
           pad_x=13.0,
           row_size=12.0,
+          title_gap=1.4,
+          row_h=19.9,
+          drop=0.5,
+          tail=1.8,
         )
       })
     })
     if particle_toggle {
       let _ = fig.show(fn() -> Bool { !chart_reduced(fig) }, fn(ft : view::View) -> Unit {
-        let _ = ft.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End))
+        // (a 36 pt target drawing a 32 pt button: the row gives 2 pt back above and below)
+        let _ = ft.row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).margin(view::Live::Is((0.0, -2.0, 0.0, -2.0)))
         let _ = headless::toggle(
           ft,
           headless::ToggleKind::Button,
@@ -1194,18 +1131,33 @@ pub fn sankey_flow_node(
             .lines_up(view::Live::Is(Some(view::Along::Middle)))
             .gap(view::Live::Is(8.0))
             .height(view::Live::Is(Some(36.0)))
-            .padding(view::Live::Is((10.0, 0.0, 12.0, 0.0)))
-            .radius(view::Live::Is(18.0))
-            .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, if b.pointed() { p().border_strong } else { p().border }) }))
+            .padding(view::Live::Is((13.0, 0.0, 13.0, 0.0)))
+            .radius(view::Live::Is(15.0))
+            let on_ink = arc_parts::eased_ink(b, fn() -> Int64 { if particles_on() { p().accent_foreground } else { p().foreground } })
+            let _ = layer(b, fn(face : view::View) -> Unit {
+              let ground = arc_parts::eased_ink(b, fn() -> Int64 { if particles_on() { if b.pointed() { arc_tokens::mix(p().accent, 0.91, if chart_dark(b) { 0xFFFFFFFFL } else { 0x000000FFL }) } else { p().accent } } else if b.pointed() { arc_parts::quiet_hover(arc_tokens::tokens(b)) } else { p().surface } })
+              let edge = arc_parts::eased_ink(b, fn() -> Int64 { if particles_on() { p().accent } else { p().border } })
+              let _ = face
+              .over(view::Live::Is(true), edges=(Some(0.0), Some(2.0), Some(0.0), Some(2.0)))
+              .radius(view::Live::Is(13.0))
+              .ground(view::Live::By(ground))
+              .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, edge()) }))
+            })
             arc_parts::press_scale(b, fn() -> Bool { true })
-            arc_parts::focus_outline(b, fn() -> Bool { b.focus_shown() }, fn() -> Double { 18.0 })
+            arc_parts::focus_outline(b, fn() -> Bool { b.focus_shown() }, fn() -> Double { 15.0 })
+            // three dots, rising one after the other while the particles drift
             let _ = b.box(fn(ic : view::View) -> Unit {
-              let _ = ic.size(14.0, 4.0).rects(view::Live::By(fn() -> Array[paint::Rect] {
-                let ink = if particles_on() { p().foreground } else { p().text_muted }
-                [paint::rect(0.0, 0.0, 3.0, 3.0, color=ink, corners=(1.5, 1.5, 1.5, 1.5)), paint::rect(5.5, 0.0, 3.0, 3.0, color=ink, corners=(1.5, 1.5, 1.5, 1.5)), paint::rect(11.0, 0.0, 3.0, 3.0, color=ink, corners=(1.5, 1.5, 1.5, 1.5))]
+              let _ = ic.size(14.0, 7.0).shrink(view::Live::Is(0.0)).points(view::Live::Is(false)).shapes(view::Live::By(fn() -> Array[paint::Shape] {
+                let out : Array[paint::Shape] = []
+                let t = if particles_on() { ic.cycle(1200.0) } else { 0.0 }
+                for k in 0..<3 {
+                  let up = if particles_on() { 1.0 - dmath::cos(arc_parts::tau * (t - k.to_double() * 0.125)) } else { 0.0 }
+                  out.push(disc(1.5 + 5.5 * k.to_double(), 3.8 - up, 1.5, on_ink()))
+                }
+                out
               }))
             })
-            let _ = chart_words(b, fn() -> String { "Flow" }, 13.0, fn() -> Int64 { if particles_on() { p().foreground } else { p().text_secondary } })
+            let _ = chart_words(b, fn() -> String { "Flow" }, 13.0, on_ink, weight=500)
           },
         )
       })

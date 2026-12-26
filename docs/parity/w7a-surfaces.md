@@ -95,3 +95,33 @@ fixes below. Most of what is left on the photo surfaces is the photographs thems
 | Demo scenery (comment pins and dot grid on the dock canvas, avatar on the orbit card, "Reset photo" button) | Part of the reference demos, not of the components. |
 | Dark-theme percentages of control center, sheet stack, link unfurl, booking pill, code magic move and lightbox gallery | The aligner's content box slips on these dark frames (offsets of 27–244 px instead of a few); their light rows, which align, are the measure. |
 | Glyph shapes / advance widths | Invar draws with the platform UI face; the reference uses Inter. Sizes, weights and line heights match. |
+
+## Live v2 alignment (Batch 5 — first 13 surfaces)
+
+- `00_parts::pill_button`: `look=2` solid primary CTAs switched to `palette.accent` ground with `palette.accent_foreground` ink.
+- `ActivityRings`: selected day cell now uses soft `faded(accent, 0.14)` fill and `accent` label ink.
+- `BookingPill`: trigger calendar icon uses `accent`; expanded date-strip lens and selected time slot use `accent` ground + `accent_foreground` ink.
+- `CodeMagicMove`: active step indicator pill fill switched to `accent`.
+- `ControlCenter`: active tile uses `faded(accent, 0.14)` ground with solid `accent` icon disc (`accent_foreground` icon); lit volume/text-size meter bars switched to `accent`.
+- `DateReel`: selected reel lens tinted with `faded(accent, 0.12)` + subtle accent edge; active preset pill uses `faded(accent, 0.14)` + `accent` text/edge; `Schedule` CTA uses solid `accent` + `accent_foreground`.
+- `FeedbackMorph`: trigger icon uses `accent`; expanded `Send` CTA uses `accent` ground + `accent_foreground` text/icon.
+- `GooeyMenu`: trigger FAB, action bubbles, and retracting necks/drops switched to `accent` with `accent_foreground` icons.
+- `KeycapKeyboard`: `Return` / accent cap uses `accent` face with `accent_foreground` icon.
+
+## Live v2 alignment (Batch 6 — last 13 surfaces)
+
+- `00_parts::count_badge`: badge ink on `palette.accent` uses `palette.accent_foreground` directly so dark mode stays white-on-blue.
+- `LinkUnfurl`: send circle button switched to `accent` ground + `accent_foreground` icon.
+- `LiquidTabBar`: gliding lens pill and notification count badge switched to `accent` ground with `accent_foreground` icons/labels (and inverted white badge when covered by the lens).
+- `NowPlaying`: filled expanded play/pause disc switched to `accent` + `accent_foreground`; played waveform bars switched to `accent`.
+- `ProductGallery`: selected thumbnail ring, color swatch ring, and active size pill switched to `accent` (`accent_foreground` ink).
+- `ShareSheet`: `Share` trigger pill, morph start ground, and bottom `Send` CTA switched to `accent` + `accent_foreground`.
+- `TimeDial`: dial hand, home sun/moon knob (`accent_foreground` glyph), and selected home city row (`faded(accent, 0.12)` + `accent` city name) aligned with live v2.
+
+## Live v2 alignment (Final polish)
+
+- `00_parts::icon_button`: `solid=true` circular next/action buttons (used by `BookingPill` step transitions) switched to `palette.accent` ground with `palette.accent_foreground` icon.
+- `FolderStack`: flipped frosted folder polarity to match live v2 high-contrast styling (dark smoked frosted folder in light mode, bright frosted folder in dark mode).
+- `WalletStack`: replaced the `radio` glyph with 3 concentric NFC arcs (`paint::arc`) and increased rear-card rest peek (`36pt`, `stack_top=116pt`) so rear card headers are clearly legible at rest.
+- `TimeDial` & `MorphLoader` (`w7a.pion`): removed the `1px` border on the selected home city row (`edge=(0, 0)`) and softened its fill (`0.08` light / `0.14` dark); switched `Find overlap` and `Succeed` demo CTA buttons to `variant={.Primary}`.
+- `KeycapKeyboard`: converged output/placeholder type size to `20pt` and caret height to `22pt` (keeping the idle caret before the placeholder per `keycap_keyboard_test.pion`).

@@ -1,0 +1,703 @@
+// TwoFactorSetup: a card of one height that adds an authenticator in three steps: its QR code and setup key, the
+// 6-digit code it shows, the backup codes to keep. A real code of the RFC stands in for the reader's phone.
+
+import "arc_parts"
+import "arc_pickers"
+import "arc_tokens"
+import "headless"
+import "hostapi"
+import "motion"
+import "paint"
+import "pixels"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+/// Current step in `TwoFactorSetup`.
+#derive(Eq)
+pub enum TwoFactorStep {
+  Scan
+  Verify
+  Backup
+  Enabled
+}
+
+fn TwoFactorStep::index(self : TwoFactorStep) -> Int {
+  match self { Scan => 0; Verify => 1; Backup => 2; Enabled => 3 }
+}
+
+let tf_codes : Array[String] = ["h4k7-2pmx", "9wqe-7r3d", "t2vn-8kfa", "m6xc-4jhb", "3rpz-q9we", "ky8d-5tmn", "a7fs-2xvq", "e5nh-6wc8"]
+
+let tf_account : String = "maya@northwind.example"
+
+let tf_wrong : String = "That code did not match. Try the newest one."
+
+/// What the card holds between its steps.
+struct TwoFa {
+  root : view::View
+  issuer : String
+  account : String
+  secret : String
+  codes : Array[String]
+  step : signals::Signal[TwoFactorStep]
+  /// 1 to a later step, -1 to one before.
+  way : signals::Ref[Double]
+  code : signals::Signal[String]
+  wrong : signals::Signal[String]
+  /// It checks a code, or turns the second factor on.
+  busy : signals::Signal[Bool]
+  kept : signals::Signal[Bool]
+  refused : signals::Signal[String]
+  told : signals::Signal[String]
+  now : signals::Signal[Int64]
+  clock : () -> Int64
+  /// Counts the turns, so that what waits lets go once the card has gone on.
+  turn : signals::Ref[Int]
+  phone : signals::Computed[Bool]
+  verify : Option[(String) -> Result[Unit, String]]
+  enable : Option[() -> String]
+  steps : (TwoFactorStep) -> Unit
+}
+
+fn TwoFa::later(self : TwoFa, ms : Double, then : () -> Unit) -> Unit {
+  let mine = self.turn.v
+  let _ = self.root.at_moment(self.root.cause_at() + ms, fn() -> Unit { if self.turn.v == mine { then() } })
+}
+
+fn TwoFa::goes(self : TwoFa, to : TwoFactorStep, said : String) -> Unit {
+  self.turn.v = self.turn.v + 1
+  self.way.v = if to.index() < self.step.untracked().index() { -1.0 } else { 1.0 }
+  self.busy.set(false)
+  self.wrong.set("")
+  self.refused.set("")
+  self.code.set("")
+  self.kept.set(false)
+  self.step.set(to)
+  self.told.set(said)
+  (self.steps)(to)
+  if to == TwoFactorStep::Verify { self.ticks() }
+}
+
+/// The clock of the codes, once a second while they are on show.
+fn TwoFa::ticks(self : TwoFa) -> Unit {
+  self.now.set((self.clock)())
+  self.later(1000.0, fn() -> Unit { self.ticks() })
+}
+
+fn TwoFa::checks(self : TwoFa, typed : String) -> Unit {
+  let code = clean_code(typed, true, 6)
+  if self.busy.untracked() || self.step.untracked() != TwoFactorStep::Verify || code.length() < 6 { return }
+  self.wrong.set("")
+  let ends = fn(result : Result[Unit, String], said : String) -> Unit {
+    match result {
+      Ok(()) => self.goes(TwoFactorStep::Backup, said)
+      Err(msg) => {
+        self.busy.set(false)
+        self.wrong.set(if msg != "" { msg } else { tf_wrong })
+        self.told.set(self.wrong.untracked())
+      }
+    }
+  }
+  match self.verify {
+    Some(ask) => ends(ask(code), "Code verified.")
+    None => {
+      self.busy.set(true)
+      self.told.set("Checking the code")
+      self.later(650.0, fn() -> Unit {
+        ends(if verify_totp(self.secret, code, (self.clock)()) { Ok(()) } else { Err(tf_wrong) }, "Code verified. Simulated, nothing was sent.")
+      })
+    }
+  }
+}
+
+fn TwoFa::turns_on(self : TwoFa) -> Unit {
+  if self.busy.untracked() || !self.kept.untracked() { return }
+  match self.enable {
+    Some(ask) => {
+      let refused = ask()
+      if refused == "" { self.goes(TwoFactorStep::Enabled, "Two-factor authentication is on.") } else { self.refused.set(refused) }
+    }
+    None => {
+      self.busy.set(true)
+      self.told.set("Turning on two-factor authentication")
+      self.later(600.0, fn() -> Unit { self.goes(TwoFactorStep::Enabled, "Two-factor authentication is on. Simulated, nothing was saved.") })
+    }
+  }
+}
+
+// ---------------------------------------------------------------- parts
+
+/// Words of 12 on lines of 16.
+fn tf_small(parent : view::View, words : () -> String, ink : (arc_tokens::ArcPalette) -> Int64, weight~ : Int = 400, tracking~ : Double = -0.065) -> view::View {
+  split_words(parent, words, ink, size=12.0, line=16.0, weight=weight, tracking=tracking, tabular=true)
+}
+
+/// A step's title over what it asks.
+fn tf_heading(parent : view::View, title : String, words : String) -> Unit {
+  let _ = split_words(parent, fn() -> String { title }, split_fg, line=14.3, weight=500, tracking=-0.39, display=true)
+  // (this line is shorter than the face's own: its words back up to the line's middle)
+  .height(view::Live::Is(Some(14.3)))
+  .offset(view::Live::Is((0.0, -1.0)))
+  .says(view::Live::Is(Some(view::said(view::Role::Heading, label=title))))
+  split_gap(parent, 4.0)
+  let _ = split_words(parent, fn() -> String { words }, split_2nd, tracking=-0.065, wraps=true)
+}
+
+/// Digits and letters of one width.
+fn tf_mono(parent : view::View, words : () -> String, ink : (arc_tokens::ArcPalette) -> Int64, size : Double, line : Double, tracking : Double, weight~ : Int = 400, raised~ : Double = 1.5) -> view::View {
+  parent.box(fn(t : view::View) -> Unit {
+    let _ = t
+    .words_runs(view::Live::By(fn() -> Array[text::Run] { [text::span(words(), mono=true, color=ink(arc_tokens::tokens(t).palette))] }), look=view::WordsLook::of(size, weight=weight, line=line, wrap=false, tracking=view::Spacing::Points(tracking)))
+    .shrink(view::Live::Is(0.0))
+    .offset(view::Live::Is((0.0, -raised)))
+  })
+}
+
+fn tf_line(p : arc_tokens::ArcPalette) -> Int64 { p.border_subtle }
+
+/// The code's own ink, the accent as a link has it.
+fn tf_code_ink(p : arc_tokens::ArcPalette) -> Int64 { p.link_accent }
+
+/// The three parts of the way, each filling from its left, green once all is done.
+fn TwoFa::rail(self : TwoFa, parent : view::View) -> Unit {
+  let _ = parent.box(fn(rail : view::View) -> Unit {
+    let _ = rail.row(view::Live::Is(true)).gap(view::Live::Is(4.0)).height(view::Live::Is(Some(4.0))).fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+    for i in 0..<3 {
+      let _ = rail.box(fn(part : view::View) -> Unit {
+        let _ = part.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(4.0))).radius(view::Live::Is(2.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(part).palette.surface_muted }))
+        let full = arc_parts::follows(part, fn() -> Bool { self.step.get().index() >= i }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { if m.reduced { m.snappy } else { motion::tween_to(duration=240.0, ease=arc_tokens::ease_enter) } })
+        let ink = arc_parts::eased_ink(part, fn() -> Int64 { let p = arc_tokens::tokens(part).palette; if self.step.get() == TwoFactorStep::Enabled { p.success } else { p.accent } })
+        let _ = part.box(fn(fill : view::View) -> Unit {
+          let _ = fill
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+          .width(view::Live::By(fn() -> Option[Double] { let w = match part.laid_size_told() { Some((w, _)) => w; None => 0.0 }; Some(w * arc_parts::clamp01(full())) }))
+          .alpha(view::Live::By(fn() -> Double { if full() > 0.002 { 1.0 } else { 0.0 } }))
+          .radius(view::Live::Is(2.0))
+          .ground(view::Live::By(ink))
+        })
+      })
+    }
+  })
+}
+
+/// Where the reader is, and that it is on.
+fn TwoFa::place(self : TwoFa, parent : view::View) -> Unit {
+  let _ = parent.box(fn(slot : view::View) -> Unit {
+    let _ = slot.height(view::Live::Is(Some(16.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::End)))
+    cancel_turns(slot, fn() -> String { if self.step.get() == TwoFactorStep::Enabled { "On" } else { "Step" } }, right=true, fn(cell : view::View, now : String) -> Unit {
+      if now == "On" {
+        let _ = cell.box(fn(on : view::View) -> Unit {
+          let _ = on.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0)).shrink(view::Live::Is(0.0))
+          let _ = arc_parts::glyph_node(on, "check", 16.0, fn() -> Int64 { arc_tokens::tokens(on).palette.success }, stroke=1.6)
+          let _ = tf_small(on, fn() -> String { "On" }, fn(p : arc_tokens::ArcPalette) -> Int64 { p.success }, weight=500)
+        })
+      } else {
+        let at = signals::computed(fn(was : Option[Int]) -> Int { let i = self.step.get().index(); if i < 3 { i + 1 } else { was.unwrap_or(3) } })
+        let _ = tf_small(cell, fn() -> String { "Step \{at.get()} of 3" }, split_muted)
+      }
+    })
+  })
+}
+
+// ---------------------------------------------------------------- scan
+
+/// The marks of the two apps: a star of six coloured arms, a keyhole on a blue disc.
+fn tf_star(parent : view::View) -> Unit {
+  let _ = parent.box(fn(m : view::View) -> Unit {
+    let inks = [0xEA4335FFL, 0x4285F4FFL, 0x4285F4FFL, 0x34A853FFL, 0xFBBC04FFL, 0xEA4335FFL]
+    let arms : Array[paint::Line] = []
+    for i in [3, 4, 5, 0, 1, 2] {
+      let a = (i.to_double() / 6.0 - 0.25) * arc_parts::tau
+      arms.push(paint::line([(8.0, 8.0), (8.0 + a.cos() * 5.75, 8.0 + a.sin() * 5.75)], width=3.0, color=inks[i]))
+    }
+    let _ = m.size(16.0, 16.0).shrink(view::Live::Is(0.0)).lines(view::Live::Is(arms))
+  })
+}
+
+fn tf_keyhole(parent : view::View) -> Unit {
+  let _ = parent.box(fn(m : view::View) -> Unit {
+    let _ = m.size(16.0, 16.0).shrink(view::Live::Is(0.0)).center().radius(view::Live::Is(8.0)).ground(view::Live::Is(0x145FE4FFL))
+    let _ = m.box(fn(k : view::View) -> Unit { let _ = k.size(3.0, 9.6).radius(view::Live::Is(0.6)).ground(view::Live::Is(0xFFFFFFFFL)) })
+  })
+}
+
+fn TwoFa::apps(self : TwoFa, parent : view::View) -> Unit {
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::By(fn() -> Double { if self.phone.get() { 8.0 } else { 16.0 } })).shrink(view::Live::Is(0.0))
+    for name in ["Google Authenticator", "1Password"] {
+      let _ = row.box(fn(app : view::View) -> Unit {
+        let _ = app.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).shrink(view::Live::Is(0.0))
+        if name == "1Password" { tf_keyhole(app) } else { tf_star(app) }
+        let _ = tf_small(app, fn() -> String { name }, split_2nd)
+      })
+    }
+  })
+}
+
+/// The button that copies the setup key: 32 drawn in the 36 a finger needs, its icon a check for a while.
+fn TwoFa::copies_key(self : TwoFa, parent : view::View) -> Unit {
+  let copied = signals::signal(false)
+  let turns = ui::ref_new(0)
+  let press = fn(b : view::View) -> Unit {
+    hostapi::clip_set_text(self.secret, "Setup key")
+    turns.v = turns.v + 1
+    let mine = turns.v
+    copied.set(true)
+    self.told.set("Setup key copied")
+    let _ = b.at_moment(b.cause_at() + 1600.0, fn() -> Unit { if turns.v == mine { copied.set(false) } })
+  }
+  let _ = headless::button(parent, fn() -> String { "Copy setup key" }, press, fn(b : view::View, hb : headless::Button) -> Unit {
+    let _ = b.size(36.0, 36.0).center().shrink(view::Live::Is(0.0))
+    let lit = fn() -> Bool { hb.hovered() || hb.pressed() }
+    arc_parts::press_scale(b, fn() -> Bool { true })
+    let ground = arc_parts::quiet_ground(b, lit)
+    let ink = arc_parts::eased_ink(b, fn() -> Int64 { let p = arc_tokens::tokens(b).palette; if lit() { p.foreground } else { p.text_secondary } })
+    let _ = b.box(fn(face : view::View) -> Unit {
+      let _ = face.size(32.0, 32.0).center().radius(view::Live::Is(13.0)).ground(view::Live::By(ground)).points(view::Live::Is(false))
+      let done = arc_parts::eases_to(face, fn() -> Bool { copied.get() }, ms=140.0)
+      let drawn = arc_parts::stroke_drawn(face, arc_parts::draws_in(face, fn() -> Bool { copied.get() }))
+      let _ = face.box(fn(mark : view::View) -> Unit {
+        let _ = mark.size(16.0, 16.0)
+        let _ = mark.box(fn(g : view::View) -> Unit {
+          let _ = g.over(view::Live::Is(true)).alpha(view::Live::By(fn() -> Double { 1.0 - done() }))
+          let _ = arc_parts::glyph_node(g, "copy", 16.0, ink)
+        })
+        let _ = mark.box(fn(g : view::View) -> Unit {
+          let _ = g.over(view::Live::Is(true)).alpha(view::Live::By(done))
+          let _ = arc_parts::check_mark(g, 16.0, ink, drawn, width=1.75)
+        })
+      })
+      arc_parts::focus_outline(face, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 13.0 })
+    })
+  })
+}
+
+fn TwoFa::key(self : TwoFa, parent : view::View) -> Unit {
+  let _ = tf_small(parent, fn() -> String { "Can\u{2019}t scan it? Enter this key" }, split_muted)
+  split_gap(parent, 8.0)
+  let _ = parent.box(fn(box : view::View) -> Unit {
+    let _ = box
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .height(view::Live::Is(Some(44.0)))
+    .fills_across(view::Live::Is(true))
+    .shrink(view::Live::Is(0.0))
+    .padding(view::Live::Is((13.0, 0.0, 3.0, 0.0)))
+    .radius(view::Live::Is(12.0))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(box).palette.border) }))
+    let _ = tf_mono(box, fn() -> String { format_setup_key(self.secret) }, split_fg, 13.0, 18.85, 0.52)
+    cancel_spacer(box)
+    self.copies_key(box)
+  })
+}
+
+fn TwoFa::scan(self : TwoFa, body : view::View) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  let small = signals::untracked(fn() -> Bool { self.phone.get() })
+  let side = if small { 112.0 } else { 168.0 }
+  let _ = body.box(fn(row : view::View) -> Unit {
+    let _ = row.row(across).gap(view::Live::Is(if small { 16.0 } else { 20.0 })).fills_across(across).shrink(still)
+    let _ = qr_view(row, fn() -> String { otpauth_uri(self.issuer, self.account, self.secret) }, side, min_version=7, radius=14.0, soft_edge=true, label=fn() -> String { "QR code that adds " + self.issuer + " for " + self.account + " to an authenticator app" })
+    let _ = row.box(fn(col : view::View) -> Unit {
+      let _ = col.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(side)))
+      tf_heading(col, "Scan the QR code", "Add " + self.issuer + " in your authenticator app.")
+      if !small {
+        split_gap(col, 16.0)
+        self.apps(col)
+        cancel_spacer(col)
+        self.key(col)
+      }
+    })
+  })
+  if small {
+    split_gap(body, 16.0)
+    self.apps(body)
+    split_gap(body, 16.0)
+    self.key(body)
+  }
+}
+
+// ---------------------------------------------------------------- verify
+
+/// The mark of the account in the authenticator: a needle, its left side in the light.
+fn tf_needle(parent : view::View) -> Unit {
+  let _ = parent.box(fn(m : view::View) -> Unit {
+    let _ = m.size(28.0, 28.0).shrink(view::Live::Is(0.0))
+    let halves = [("M14 3L14 20L5.5 24Z", true), ("M14 3L22.5 24L14 20Z", false)]
+    for half in halves {
+      let _ = m.box(fn(h : view::View) -> Unit {
+        let _ = h.over(view::Live::Is(true)).size(28.0, 28.0).shapes(view::Live::Is([paint::shape_of(pixels::svg_path(half.0, 0.0), fill=0xFFFFFFFFL)]))
+        .tint(view::Live::By(fn() -> Int64 { let p = arc_tokens::tokens(h).palette; if half.1 { arc_tokens::mix(p.foreground, 0.62, p.surface) } else { p.foreground } }))
+      })
+    }
+  })
+}
+
+/// How much of the 30 seconds is left, as a ring that runs out.
+fn TwoFa::ring(self : TwoFa, parent : view::View) -> Unit {
+  let _ = parent.box(fn(r : view::View) -> Unit {
+    let _ = r.size(16.0, 16.0).shrink(view::Live::Is(0.0)).lines(view::Live::By(fn() -> Array[paint::Line] {
+      let p = arc_tokens::tokens(r).palette
+      let share = self.left().to_double() / 30.0
+      [
+        paint::line(paint::arc(8.0, 8.0, 6.0, from=0.0, sweep=arc_parts::tau), width=2.0, color=p.border_subtle),
+        paint::line(paint::arc(8.0, 8.0, 6.0, from=-arc_parts::tau * 0.25, sweep=arc_parts::tau * share), width=2.0, color=p.link_accent),
+      ]
+    }))
+  })
+}
+
+fn TwoFa::left(self : TwoFa) -> Int { 30 - (self.now.get() % 30L).to_int() }
+
+/// The reader's phone, for the preview: the account with the code of these 30 seconds, which a tap fills in.
+fn TwoFa::phone_row(self : TwoFa, body : view::View, small : Bool) -> Unit {
+  let press = fn(_v : view::View) -> Unit {
+    if self.busy.untracked() { return }
+    let code = totp_code(self.secret, (self.clock)())
+    self.code.set(code)
+    self.checks(code)
+  }
+  let _ = headless::button(body, fn() -> String { "Simulated authenticator: fill in the current code for " + self.issuer }, press, fn(b : view::View, hb : headless::Button) -> Unit {
+    let lit = fn() -> Bool { hb.hovered() || hb.pressed() }
+    let side = if small { 9.0 } else { 13.0 }
+    let ground = arc_parts::quiet_ground(b, lit)
+    let edge = arc_parts::eased_ink(b, fn() -> Int64 { let p = arc_tokens::tokens(b).palette; if lit() { arc_tokens::mix(p.foreground, 0.03, p.border_strong) } else { p.border_subtle } })
+    let _ = b
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .height(view::Live::Is(Some(54.0)))
+    .fills_across(view::Live::Is(true))
+    .shrink(view::Live::Is(0.0))
+    .padding(view::Live::Is((side, 0.0, side, 0.0)))
+    .radius(view::Live::Is(14.0))
+    .ground(view::Live::By(ground))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, edge()) }))
+    arc_parts::press_scale(b, fn() -> Bool { true })
+    if !small {
+      tf_needle(b)
+      let _ = b.box(fn(g : view::View) -> Unit { let _ = g.size(12.0, 1.0).shrink(view::Live::Is(0.0)) })
+    }
+    let _ = b.box(fn(who : view::View) -> Unit {
+      let _ = who.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+      let _ = split_words(who, fn() -> String { self.issuer }, split_fg, line=20.0, weight=500, tracking=0.0)
+      let _ = tf_small(who, fn() -> String { self.account }, split_muted, weight=500, tracking=0.0)
+    })
+    let size = if small { 13.0 } else { 14.0 }
+    let _ = tf_mono(b, fn() -> String {
+      let c = totp_code(self.secret, self.now.get())
+      if c.length() < 6 { c } else { c.view(0, 3).to_string() + " " + c.view(3, 6).to_string() }
+    }, tf_code_ink, size, size * 1.45, size * 0.06, weight=500, raised=0.0).margin(view::Live::Is((8.0, 0.0, if small { 6.0 } else { 16.0 }, 0.0)))
+    self.ring(b)
+    let _ = b.box(fn(s : view::View) -> Unit {
+      let _ = s.width(view::Live::Is(Some(23.2))).margin(view::Live::Is((8.0, 0.0, 0.0, 0.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::End)))
+      let _ = split_words(s, fn() -> String { "\{self.left()}s" }, split_muted, size=12.0, line=17.4, weight=500, tracking=0.0, tabular=true)
+    })
+    arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 14.0 })
+  })
+}
+
+/// Under the slots: what the row over them is for, or what is wrong with the code.
+fn TwoFa::message(self : TwoFa, body : view::View) -> Unit {
+  let hint = if self.verify is None { "Tap the demo code to fill it in." } else { "" }
+  let _ = body.box(fn(slot : view::View) -> Unit {
+    let _ = slot.fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(16.0))).shrink(view::Live::Is(0.0))
+    cancel_turns(slot, fn() -> String { let w = self.wrong.get(); if w != "" { "!" + w } else { hint } }, fn(cell : view::View, now : String) -> Unit {
+      if now.length() > 1 && now.starts_with("!") {
+        let words = now.view(1, now.length()).to_string()
+        let danger = fn(p : arc_tokens::ArcPalette) -> Int64 { p.danger }
+        let _ = cell.box(fn(row : view::View) -> Unit {
+          let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(8.0)).shrink(view::Live::Is(0.0))
+          let _ = arc_parts::glyph_node(row, "alert-circle", 16.0, fn() -> Int64 { arc_tokens::tokens(row).palette.danger }, stroke=1.6)
+          let _ = row.box(fn(t : view::View) -> Unit {
+            let _ = t
+            .words(view::Live::Is(words), look=view::WordsLook::of(12.0, weight=400, line=16.0, wrap=true, tracking=view::Spacing::Points(-0.065)))
+            .ink(view::Live::By(fn() -> Int64 { danger(arc_tokens::tokens(t).palette) }))
+            .max_width(view::Live::By(fn() -> Option[Double] { match slot.laid_size_told() { Some((w, _)) if w > 24.0 => Some(w - 24.0); _ => None } }))
+            .says(view::Live::Is(Some(view::said(view::Role::Alert, label=words))))
+          })
+        })
+      } else if now != "" {
+        let _ = tf_small(cell, fn() -> String { now }, split_muted)
+      }
+    })
+  })
+}
+
+fn TwoFa::verify_step(self : TwoFa, body : view::View) -> Unit {
+  let small = signals::untracked(fn() -> Bool { self.phone.get() })
+  tf_heading(body, "Enter the 6-digit code", "Enter the " + self.issuer + " code. It changes every 30\u{00A0}seconds.")
+  split_gap(body, 16.0)
+  if self.verify is None {
+    self.phone_row(body, small)
+    split_gap(body, 16.0)
+  }
+  let _ = otp_slots_node(
+    body,
+    fn() -> String { "6-digit code" },
+    value=fn() -> String { self.code.get() },
+    on_value_change=fn(s : String) -> Unit { if s != self.code.untracked() { self.wrong.set("") }; self.code.set(s) },
+    on_complete=fn(s : String) -> Unit { self.checks(s) },
+    on_submit=fn(s : String) -> Unit { self.checks(s) },
+    error=fn() -> String { self.wrong.get() },
+    auto_focus=true,
+    slot_w=52.0,
+    slot_h=52.0,
+    gap=8.0,
+    fills=true,
+    look=otp_block_look,
+  )
+  split_gap(body, 14.0)
+  self.message(body)
+}
+
+// ---------------------------------------------------------------- the backup codes
+
+fn TwoFa::all_codes(self : TwoFa) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<self.codes.length() { sb.write_string((if i > 0 { "\n" } else { "" }) + self.codes[i]) }
+  sb.to_string()
+}
+
+/// The box that says the codes are kept.
+fn TwoFa::keeps(self : TwoFa, parent : view::View) -> Unit {
+  let words = "I saved my backup codes"
+  let _ = headless::toggle(parent, headless::ToggleKind::Checkbox, fn() -> String { words }, fn() -> Bool { self.kept.get() }, fn(v : Bool) -> Unit { self.kept.set(v) }, fn(row : view::View, tg : headless::Toggle) -> Unit {
+    let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(11.0)).height(view::Live::Is(Some(36.0))).shrink(view::Live::Is(0.0))
+    let _ = row.box(fn(box : view::View) -> Unit { arc_pickers::check_box_face(box, fn() -> arc_pickers::ArcCheck { if self.kept.get() { .On } else { .Off } }, tg) })
+    let _ = split_words(row, fn() -> String { words }, split_fg, weight=500, tracking=-0.065).says(view::Live::Is(None))
+  }, disabled=fn() -> Bool { self.busy.get() })
+}
+
+fn TwoFa::backup(self : TwoFa, body : view::View, download : Option[(String) -> Unit]) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  let small = signals::untracked(fn() -> Bool { self.phone.get() })
+  tf_heading(body, "Save your backup codes", "Each code works once if you lose your phone.")
+  split_gap(body, 16.0)
+  let _ = body.box(fn(list : view::View) -> Unit {
+    let pad = if small { 13.0 } else { 17.0 }
+    let _ = list.gap(view::Live::Is(8.0)).padding(view::Live::Is((pad, pad, pad, pad))).fills_across(across).shrink(still).radius(view::Live::Is(14.0))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(list).palette.surface_muted }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, tf_line(arc_tokens::tokens(list).palette)) }))
+    .says(view::Live::Is(Some(view::said(view::Role::List, label="Backup codes"))))
+    let cols = if small { 2 } else { 4 }
+    let mut at = 0
+    while at < self.codes.length() {
+      let first = at
+      let _ = list.box(fn(row : view::View) -> Unit {
+        let _ = row.row(across).gap(view::Live::Is(if small { 8.0 } else { 16.0 })).height(view::Live::Is(Some(20.0))).fills_across(across).shrink(still)
+        for c in 0..<cols {
+          let _ = row.box(fn(cell : view::View) -> Unit {
+            let _ = cell.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+            if first + c < self.codes.length() { let _ = tf_mono(cell, fn() -> String { self.codes[first + c] }, split_fg, 13.0, 20.0, -0.065) }
+          })
+        }
+      })
+      at = at + cols
+    }
+  })
+  split_gap(body, if small { 13.0 } else { 14.0 })
+  let acts = fn(row : view::View) -> Unit {
+    let _ = row.box(fn(pair : view::View) -> Unit {
+      let _ = pair.row(across).gap(view::Live::Is(8.0)).shrink(still)
+      sec_does(pair, "Download", "Saved", "download", 1900.0, fn() -> Unit {
+        match download { Some(cb) => cb(self.all_codes()); None => () }
+        self.told.set("Backup codes downloaded")
+      })
+      sec_copy(pair, "Copy", self.all_codes(), fn() -> Unit { self.told.set("Backup codes copied") })
+    })
+  }
+  if small {
+    self.keeps(body)
+    split_gap(body, 5.0)
+    acts(body)
+  } else {
+    let _ = body.box(fn(row : view::View) -> Unit {
+      let _ = row.row(across).lines_up(view::Live::Is(Some(view::Along::Middle))).fills_across(across).shrink(still)
+      self.keeps(row)
+      cancel_spacer(row)
+      acts(row)
+    })
+  }
+  otp_line(body, fn() -> String { self.refused.get() }, fn(p : arc_tokens::ArcPalette) -> Int64 { p.danger }, view::Role::Alert)
+}
+
+// ---------------------------------------------------------------- on
+
+fn TwoFa::on(self : TwoFa, body : view::View, added : String) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  let _ = body.box(fn(top : view::View) -> Unit {
+    let _ = top.row(across).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(16.0)).fills_across(across).shrink(still)
+    let _ = top.box(fn(ring : view::View) -> Unit {
+      let up = signals::signal(false)
+      let _ = ring.at_moment(ring.cause_at() + 60.0, fn() -> Unit { up.set(true) })
+      let drawn = arc_parts::stroke_drawn(ring, arc_parts::draws_in(ring, fn() -> Bool { up.get() }))
+      let ink = fn() -> Int64 { arc_tokens::tokens(ring).palette.success }
+      let _ = ring.size(40.0, 40.0).center().shrink(still).lines(view::Live::By(fn() -> Array[paint::Line] { [paint::line(paint::arc(20.0, 20.0, 18.5, from=0.0, sweep=arc_parts::tau), width=1.5, color=arc_tokens::faded(ink(), 0.28))] }))
+      let _ = arc_parts::check_mark(ring, 22.0, ink, drawn, width=2.1)
+    })
+    let _ = top.box(fn(col : view::View) -> Unit {
+      let _ = col.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      tf_heading(col, "Two-factor authentication is on", self.issuer + " will ask for a code when you sign in on a new device.")
+    })
+  })
+  split_gap(body, 16.0)
+  cancel_line(body, subtle=true)
+  let n = self.codes.length().to_string()
+  for item in [("smartphone", "Authenticator app", added), ("key", "Backup codes", n + " of " + n + " unused")] {
+    let _ = body.box(fn(row : view::View) -> Unit {
+      let _ = row.row(across).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0)).height(view::Live::Is(Some(47.0))).fills_across(across).shrink(still)
+      let _ = arc_parts::glyph_node(row, item.0, 16.0, fn() -> Int64 { arc_tokens::tokens(row).palette.text_secondary }, stroke=1.6)
+      let _ = split_words(row, fn() -> String { item.1 }, split_fg, tracking=-0.065)
+      cancel_spacer(row)
+      let _ = split_words(row, fn() -> String { item.2 }, split_muted, size=12.0, line=20.0, tracking=-0.065, tabular=true)
+    })
+    cancel_line(body, subtle=true)
+  }
+}
+
+// ---------------------------------------------------------------- the card
+
+/// Authenticator two-factor setup card in `parent`. `verify_code` and `on_enable` answer at once; without them the
+/// card checks the code itself and waits as a server would. Without `on_done` the last button starts it over.
+pub fn two_factor_setup_node(
+  parent : view::View,
+  issuer~ : String = "Northwind",
+  account~ : String = tf_account,
+  secret~ : String = "QK7MR2XD5LVNA3WE",
+  backup_codes~ : Array[String] = tf_codes,
+  verify_code? : (String) -> Result[Unit, String],
+  on_enable? : () -> String,
+  on_cancel? : () -> Unit,
+  on_download? : (String) -> Unit,
+  on_done? : () -> Unit,
+  on_step_change~ : (TwoFactorStep) -> Unit = fn(_s : TwoFactorStep) -> Unit { () },
+  added_label~ : String = "Added Oct 27, 2026",
+  clock_sec~ : () -> Int64 = fn() -> Int64 { (ui::wall_ms() / 1000.0).to_int64() },
+  loc~ : String = "",
+) -> view::View {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  parent.box(loc=loc, fn(host : view::View) -> Unit {
+    let _ = host.fills_across(across).justify(view::Lies::Middle)
+    let _ = centered_slot(host, 544.0, fn(card : view::View) -> Unit {
+      let f = TwoFa::{
+        root: card,
+        issuer: issuer,
+        account: account,
+        secret: secret,
+        codes: backup_codes,
+        step: signals::signal(TwoFactorStep::Scan),
+        way: ui::ref_new(1.0),
+        code: signals::signal(""),
+        wrong: signals::signal(""),
+        busy: signals::signal(false),
+        kept: signals::signal(false),
+        refused: signals::signal(""),
+        told: signals::signal(""),
+        now: signals::signal(clock_sec()),
+        clock: clock_sec,
+        turn: ui::ref_new(0),
+        phone: signals::broadcast_computed(fn(_was : Option[Bool]) -> Bool { match card.laid_size_told() { Some((w, _)) if w > 0.0 => w < 460.0; _ => false } }),
+        verify: verify_code,
+        enable: on_enable,
+        steps: on_step_change,
+      }
+      let _ = card
+      .radius(view::Live::Is(20.0))
+      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(card).palette.surface }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(card).palette.border) }))
+      .says(view::Live::Is(Some(view::said(view::Role::Region, label="Two-factor authentication"))))
+      status_region(card, fn() -> String { f.told.get() })
+      let _ = card.box(fn(head : view::View) -> Unit {
+        let _ = head.padding(view::Live::Is((21.0, 23.0, 21.0, 20.0))).gap(view::Live::Is(14.0)).fills_across(across).shrink(still)
+        let _ = head.box(fn(row : view::View) -> Unit {
+          let _ = row.row(across).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(20.0))).fills_across(across).shrink(still)
+          let _ = split_words(row, fn() -> String { "Two-factor authentication" }, split_fg, size=15.0, line=16.5, weight=500, tracking=-0.45, display=true)
+          .says(view::Live::Is(Some(view::said(view::Role::Heading, label="Two-factor authentication"))))
+          cancel_spacer(row)
+          f.place(row)
+        })
+        f.rail(head)
+      })
+      // (one height for every step; a phone's card is as tall as its longest one)
+      card.pick(fn() -> Bool { f.phone.get() }, at_once=true, fn(room : view::View, small : Bool) -> Unit {
+        let _ = room.fills_across(across).shrink(still)
+        arc_parts::step_room(room, fn() -> TwoFactorStep { f.step.get() }, fn(body : view::View, at : TwoFactorStep) -> Unit {
+          let _ = body.box(fn(face : view::View) -> Unit {
+            let _ = face.fills_across(across).shrink(still).min_height(view::Live::Is(Some(if small { 269.2 } else { 207.2 })))
+            match at {
+              Scan => f.scan(face)
+              Verify => f.verify_step(face)
+              Backup => f.backup(face, on_download)
+              Enabled => f.on(face, added_label)
+            }
+          })
+        }, pad=fn() -> (Double, Double, Double, Double) { (21.0, 0.0, 21.0, 20.0) }, tracks=true, ways=fn() -> arc_parts::StepWays { arc_parts::StepWays::{ comes: (12.0 * f.way.v, 0.0), goes: (-12.0 * f.way.v, 0.0) } })
+      })
+      cancel_line(card, subtle=true)
+      let _ = card.box(fn(foot : view::View) -> Unit {
+        let _ = foot.row(across).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(69.0))).fills_across(across).shrink(still).padding(view::Live::Is((9.0, 0.0, 21.0, 1.0)))
+        foot.pick(fn() -> Int { match f.step.get() { Verify => 1; Scan => if on_cancel is None { 0 } else { 2 }; _ => 0 } }, fn(slot : view::View, which : Int) -> Unit {
+          let _ = slot.shrink(still)
+          if which == 1 {
+            let _ = sec_button(slot, fn() -> String { "Back" }, fn() -> Unit { f.goes(TwoFactorStep::Scan, "") }, .Ghost)
+          } else if which == 2 {
+            let _ = sec_button(slot, fn() -> String { "Cancel" }, fn() -> Unit { match on_cancel { Some(cb) => cb(); None => () } }, .Ghost)
+          }
+        })
+        cancel_spacer(foot)
+        let label = fn() -> String { match f.step.get() { Scan => "Continue"; Verify => "Verify"; Backup => "Turn on"; Enabled => "Done" } }
+        let press = fn() -> Unit {
+          match f.step.untracked() {
+            Scan => f.goes(TwoFactorStep::Verify, "")
+            Verify => f.checks(f.code.untracked())
+            Backup => f.turns_on()
+            Enabled => match on_done { Some(cb) => cb(); None => f.goes(TwoFactorStep::Scan, "Demo restarted") }
+          }
+        }
+        let _ = sec_button(foot, label, press, .Primary, loading=fn() -> Bool { f.busy.get() }, disabled=fn() -> Bool {
+          match f.step.get() { Verify => f.code.get().length() < 6; Backup => !f.kept.get(); _ => false }
+        })
+      })
+    })
+  })
+}
+
+/// `<TwoFactorSetup issuer="Northwind" account="maya@northwind.example" />`
+pub fn TwoFactorSetup(
+  parent : view::View,
+  issuer~ : String = "Northwind",
+  account~ : String = tf_account,
+  secret~ : String = "QK7MR2XD5LVNA3WE",
+  backup_codes~ : Array[String] = tf_codes,
+  verify_code? : (String) -> Result[Unit, String],
+  on_enable? : () -> String,
+  on_cancel? : () -> Unit,
+  on_download? : (String) -> Unit,
+  on_done? : () -> Unit,
+  on_step_change~ : (TwoFactorStep) -> Unit = fn(_s : TwoFactorStep) -> Unit { () },
+  added_label~ : String = "Added Oct 27, 2026",
+  clock_sec~ : () -> Int64 = fn() -> Int64 { (ui::wall_ms() / 1000.0).to_int64() },
+  loc~ : String = "",
+) -> view::View {
+  two_factor_setup_node(
+    parent,
+    issuer=issuer,
+    account=account,
+    secret=secret,
+    backup_codes=backup_codes,
+    verify_code?=verify_code,
+    on_enable?=on_enable,
+    on_cancel?=on_cancel,
+    on_download?=on_download,
+    on_done?=on_done,
+    on_step_change=on_step_change,
+    added_label=added_label,
+    clock_sec=clock_sec,
+    loc=loc,
+  )
+}

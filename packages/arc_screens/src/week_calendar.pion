@@ -1,0 +1,710 @@
+// Week calendar screen: a week, its working days or one day by the hour, with a month to jump by, the calendars shown,
+// invites to answer and links others book time by. Events are made, moved, made longer and removed by pointer or keys.
+
+import "arc_parts"
+import "arc_tokens"
+import "signals"
+import "ui"
+import "view"
+
+/// Time taken on a day for an event not made yet.
+#derive(Eq)
+struct WeekDraft {
+  day : Int
+  from : Int
+  to : Int
+}
+
+/// An event in the hand: where it would be put, and whether only its end is held.
+#derive(Eq)
+struct WeekLift {
+  id : String
+  day : Int
+  from : Int
+  to : Int
+  sizing : Bool
+}
+
+/// What the hand holds of an event: where the pointer took it, where it is now, and how far the hours were scrolled.
+struct WeekHold {
+  it : WeekItem
+  sizing : Bool
+  first : Int
+  count : Int
+  from : (Double, Double)
+  scrolled : Double
+  now : (Double, Double)
+}
+
+let wk_no_lift : WeekLift = WeekLift::{ id: "", day: 0, from: 0, to: 0, sizing: false }
+
+/// What the parts of the screen share.
+struct WeekDesk {
+  workspace : String
+  zone : String
+  locale : String
+  today : Int
+  /// The hours shown.
+  opens : Int
+  shuts : Int
+  cals : Array[WeekCal]
+  items : signals::Signal[Array[WeekItem]]
+  others : Array[WeekItem]
+  /// The ids of those one was asked to, whatever has been answered since.
+  invited : Array[String]
+  /// "calendar", "invites" or "scheduling".
+  page : signals::Signal[String]
+  /// "week", "workweek" or "day".
+  look : signals::Signal[String]
+  day : signals::Signal[Int]
+  sunday : signals::Signal[Bool]
+  personal : signals::Signal[Bool]
+  hidden : signals::Signal[Array[String]]
+  beside : signals::Signal[Array[String]]
+  /// The first of the month the small calendar shows.
+  month : signals::Signal[Int]
+  agenda : signals::Signal[Bool]
+  cals_open : signals::Signal[Bool]
+  people_open : signals::Signal[Bool]
+  /// The event last pressed, which stays lit, and the one whose details are open.
+  lit : signals::Signal[String]
+  open : signals::Signal[String]
+  draft : signals::Signal[Option[WeekDraft]]
+  draft_cal : signals::Signal[String]
+  name : ui::Field
+  /// The event as it was before its name was written over, told once its details close.
+  before : signals::Ref[Option[WeekItem]]
+  /// Where what a dialog is about lies on the page as it opens: left, top, width.
+  anchor : signals::Signal[(Double, Double, Double)]
+  lift : signals::Signal[WeekLift]
+  hold : signals::Ref[Option[WeekHold]]
+  /// Whether time is being drawn on the page for a new event.
+  drawing : signals::Signal[Bool]
+  links : signals::Signal[Array[WeekLink]]
+  open_days : signals::Signal[Array[Int]]
+  copied : signals::Signal[(String, Bool)]
+  copies : signals::Ref[Int]
+  toast : signals::Signal[String]
+  told : signals::Signal[String]
+  undone : signals::Ref[Array[() -> Unit]]
+  shown : signals::Ref[Option[signals::Computed[Array[WeekItem]]]]
+  room : signals::Signal[(Double, Double)]
+  scroll : view::Scroll
+  hours : signals::Ref[Option[view::View]]
+  faces : signals::Ref[Array[(String, view::View)]]
+  spots : signals::Ref[Array[view::View]]
+  counter : signals::Ref[Int]
+  on_create : (WeekEvent) -> Unit
+  on_update : (WeekEvent) -> Unit
+  on_delete : (String) -> Unit
+  on_respond : (String, String) -> Unit
+  on_look : (String) -> Unit
+  on_events : (Array[WeekEvent]) -> Unit
+  on_chrome : (String) -> Unit
+}
+
+fn WeekDesk::cal(self : WeekDesk, id : String) -> Option[WeekCal] {
+  for c in self.cals { if c.id == id { return Some(c) } }
+  None
+}
+
+/// What the calendar an event is in is called: a person's own goes by their name.
+fn WeekDesk::cal_name(self : WeekDesk, id : String) -> String {
+  if id.starts_with("p:") { return id.slice(2, id.length()) }
+  match self.cal(id) { Some(c) => c.name; None => "" }
+}
+
+/// Whether the calendar is shown.
+fn WeekDesk::cal_on(self : WeekDesk, id : String) -> Bool {
+  if id.starts_with("p:") { return self.beside.get().contains(id.slice(2, id.length())) }
+  if self.hidden.get().contains(id) { return false }
+  !(self.personal.get() && (match self.cal(id) { Some(c) => c.account == "work"; None => false }))
+}
+
+fn WeekDesk::pick_shown(self : WeekDesk) -> Array[WeekItem] {
+  let out : Array[WeekItem] = []
+  for it in self.items.get() { if self.cal_on(it.ev.cal_id) { out.push(it) } }
+  for it in self.others { if self.cal_on(it.ev.cal_id) { out.push(it) } }
+  wk_sorted(out)
+}
+
+/// The events of the calendars shown, in the order they start.
+fn WeekDesk::visible(self : WeekDesk) -> Array[WeekItem] { match self.shown.v { Some(c) => c.get(); None => self.pick_shown() } }
+
+fn WeekDesk::find(self : WeekDesk, id : String) -> Option[WeekItem] {
+  for it in self.items.get() { if it.ev.id == id { return Some(it) } }
+  None
+}
+
+fn WeekDesk::known(self : WeekDesk, id : String) -> Option[WeekItem] { signals::untracked(fn() -> Option[WeekItem] { self.find(id) }) }
+
+/// The first day shown, and how many.
+fn WeekDesk::span(self : WeekDesk) -> (Int, Int) {
+  let first = wk_first(self.day.get(), self.sunday.get())
+  match self.look.get() {
+    "day" => (self.day.get(), 1)
+    "workweek" => (if self.sunday.get() { first + 1 } else { first }, 5)
+    _ => (first, 7)
+  }
+}
+
+/// The hours' own column, and how wide each day is among `count`. It narrows with the page beside the agenda.
+fn WeekDesk::gutter(self : WeekDesk) -> Double { 52.0 + 8.0 * arc_parts::clamp01((self.room.get().0 - 920.0) / 200.0) }
+
+fn WeekDesk::column(self : WeekDesk, count : Int) -> Double { arc_parts::dmax(1.0, (self.room.get().0 - self.gutter()) / count.to_double()) }
+
+fn WeekDesk::spot(self : WeekDesk, v : view::View) -> Unit {
+  let live = [v]
+  for x in self.spots.v { if x.alive() { live.push(x) } }
+  self.spots.v = live
+}
+
+/// Tells a change as a transition of what turns: outside one, what goes is gone at once.
+fn WeekDesk::turns(self : WeekDesk, change : () -> Unit) -> Unit {
+  let mut tell = change
+  for spot in self.spots.v {
+    let inner = tell
+    tell = fn() -> Unit { view::transition(inner, within=spot) }
+  }
+  tell()
+}
+
+fn WeekDesk::tell_chrome(self : WeekDesk) -> Unit {
+  signals::untracked(fn() -> Unit {
+    let day = self.day.get()
+    (self.on_chrome)("page=\{self.page.get()}|view=\{self.look.get()}|week=\{wk_iso(wk_first(day, self.sunday.get()))}|date=\{wk_iso(day)}")
+  })
+}
+
+fn WeekDesk::go(self : WeekDesk, page : String) -> Unit {
+  if self.page.untracked() == page { return }
+  self.shut()
+  self.turns(fn() -> Unit { self.page.set(page) })
+  self.tell_chrome()
+}
+
+fn WeekDesk::look_at(self : WeekDesk, look : String) -> Unit {
+  if self.look.untracked() == look { return }
+  self.shut()
+  self.turns(fn() -> Unit { self.look.set(look) })
+  (self.on_look)(look)
+  self.tell_chrome()
+}
+
+/// Makes `day` the one picked, and shows it.
+fn WeekDesk::go_day(self : WeekDesk, day : Int) -> Unit {
+  if self.day.untracked() == day && self.month.untracked() == wk_month(day, 0) { return }
+  self.turns(fn() -> Unit { self.day.set(day); self.month.set(wk_month(day, 0)) })
+  self.tell_chrome()
+}
+
+/// A week on or back, or a day where one is shown.
+fn WeekDesk::step(self : WeekDesk, by : Int) -> Unit {
+  self.shut()
+  self.go_day(self.day.untracked() + (if self.look.untracked() == "day" { by } else { by * 7 }))
+}
+
+fn WeekDesk::turn_month(self : WeekDesk, by : Int) -> Unit { self.turns(fn() -> Unit { self.month.set(wk_month(self.month.untracked(), by)) }) }
+
+fn WeekDesk::tell_events(self : WeekDesk) -> Unit {
+  let out : Array[WeekEvent] = []
+  for it in self.items.untracked() { out.push(it.ev) }
+  (self.on_events)(out)
+}
+
+/// Puts an event in the place of the one it was, or among the others.
+fn WeekDesk::put(self : WeekDesk, it : WeekItem) -> Unit {
+  let next : Array[WeekItem] = []
+  let mut there = false
+  for x in self.items.untracked() { if x.ev.id == it.ev.id { there = true; next.push(it) } else { next.push(x) } }
+  if !there { next.push(it) }
+  self.items.set(next)
+}
+
+fn WeekDesk::take_out(self : WeekDesk, id : String) -> Unit {
+  let next : Array[WeekItem] = []
+  for x in self.items.untracked() { if x.ev.id != id { next.push(x) } }
+  self.items.set(next)
+  if self.lit.untracked() == id { self.lit.set("") }
+  if self.open.untracked() == id { self.before.v = None; view::transition(fn() -> Unit { self.open.set("") }) }
+}
+
+/// Changes one event, tells the caller, and keeps the way back.
+fn WeekDesk::change(self : WeekDesk, was : WeekItem, now : WeekItem) -> Unit {
+  if was == now { return }
+  self.put(now)
+  self.undone.v.push(fn() -> Unit { self.put(was); (self.on_update)(was.ev); self.tell_events() })
+  (self.on_update)(now.ev)
+  self.tell_events()
+}
+
+fn WeekDesk::say(self : WeekDesk, words : String, toast~ : Bool = false) -> Unit {
+  self.told.set(words)
+  self.toast.set(if toast { words } else { "" })
+}
+
+fn WeekDesk::undo(self : WeekDesk) -> Unit {
+  self.toast.set("")
+  match self.undone.v.pop() { Some(back) => { back(); self.told.set("Undone") }; None => () }
+}
+
+fn WeekDesk::answer(self : WeekDesk, id : String, answer : String) -> Unit {
+  let was = match self.known(id) { Some(it) => it; None => return }
+  if was.ev.rsvp == answer { return }
+  self.turns(fn() -> Unit { self.put(was.with_event({ ..was.ev, rsvp: answer })) })
+  self.undone.v.push(fn() -> Unit {
+    let now = match self.known(id) { Some(it) => it; None => return }
+    self.turns(fn() -> Unit { self.put(now.with_event({ ..now.ev, rsvp: was.ev.rsvp })) })
+    (self.on_update)(was.ev)
+    self.tell_events()
+    (self.on_respond)(id, was.ev.rsvp)
+  })
+  (self.on_update)({ ..was.ev, rsvp: answer })
+  self.tell_events()
+  (self.on_respond)(id, answer)
+  self.told.set(match answer { "yes" => "Accepted \{was.ev.title}"; "maybe" => "Answered maybe to \{was.ev.title}"; "pending" => "Took back the answer to \{was.ev.title}"; _ => "Declined \{was.ev.title}" })
+  self.toast.set("")
+}
+
+fn WeekDesk::remove(self : WeekDesk, id : String) -> Unit {
+  let was = match self.known(id) { Some(it) => it; None => return }
+  self.take_out(id)
+  self.undone.v.push(fn() -> Unit { self.put(was); (self.on_create)(was.ev); self.tell_events() })
+  (self.on_delete)(id)
+  self.tell_events()
+  self.say("Deleted \{was.ev.title}", toast=true)
+}
+
+/// Puts an event on a day at a time, kept within the hours shown.
+fn WeekDesk::place(self : WeekDesk, id : String, day : Int, from : Int, to : Int, follow~ : Bool = true) -> Unit {
+  let was = match self.known(id) { Some(it) => it; None => return }
+  let sized = day == was.day && from == was.ev.start_min
+  let now = if was.ev.all_day { was.on_day(day) } else {
+    let (a, b) = self.within(from, to, sized)
+    let on = was.on_day(day)
+    on.with_event({ ..on.ev, start_min: a, end_min: b })
+  }
+  if now == was { return }
+  self.change(was, now)
+  if follow { self.go_day(day) }
+  self.say(if sized { "\{was.ev.title} now \{wk_span(now.ev.start_min, now.ev.end_min)}" } else if was.ev.all_day { "Moved \{was.ev.title} to \{wk_short(day, self.locale)}" } else { "Moved \{was.ev.title} to \{wk_short(day, self.locale)}, \{wk_time(now.ev.start_min)}" }, toast=true)
+}
+
+/// A stretch of time moved, or with only its end moved, to lie within the hours shown.
+fn WeekDesk::within(self : WeekDesk, from : Int, to : Int, sized : Bool) -> (Int, Int) {
+  let first = self.opens * 60
+  let last = self.shuts * 60
+  if sized { return (from, if to > last { last } else if to < from + 15 { from + 15 } else { to }) }
+  let long = to - from
+  let a = if from + long > last { last - long } else { from }
+  let b = if a < first { first } else { a }
+  (b, b + long)
+}
+
+/// Opens an event's details beside it, its name ready to be written over.
+fn WeekDesk::show(self : WeekDesk, id : String) -> Unit {
+  let it = match self.known(id) { Some(it) => it; None => { self.shut(); self.lit.set(id); return } }
+  if self.open.untracked() == id { self.shut(); return }
+  self.shut()
+  self.lit.set(id)
+  self.go_day(it.day)
+  self.name.set(it.ev.title)
+  self.anchor.set(signals::untracked(fn() -> (Double, Double, Double) { self.anchor_of(it) }))
+  view::transition(fn() -> Unit { self.open.set(id) })
+  self.name.focus()
+}
+
+/// Closes what is open over the page; a name written over is told now.
+fn WeekDesk::shut(self : WeekDesk) -> Unit {
+  let id = self.open.untracked()
+  match (self.before.v, self.known(id)) {
+    (Some(was), Some(now)) => if was.ev.title != now.ev.title {
+      if trim_s(now.ev.title) == "" { self.put(now.with_event({ ..now.ev, title: was.ev.title })) } else {
+        let back = now.with_event({ ..now.ev, title: was.ev.title })
+        self.put(back)
+        self.change(back, now)
+      }
+    }
+    _ => ()
+  }
+  self.before.v = None
+  if id == "" && self.draft.untracked() is None { return }
+  view::transition(fn() -> Unit { self.open.set(""); self.draft.set(None) })
+}
+
+fn WeekDesk::rename(self : WeekDesk, id : String, title : String) -> Unit {
+  let was = match self.known(id) { Some(it) => it; None => return }
+  if self.before.v is None { self.before.v = Some(was) }
+  self.put(was.with_event({ ..was.ev, title: title }))
+}
+
+/// Starts a new event on that day and time.
+fn WeekDesk::compose(self : WeekDesk, d : WeekDraft) -> Unit {
+  self.shut()
+  self.lit.set("")
+  self.go("calendar")
+  self.go_day(d.day)
+  self.name.set("")
+  self.draft_cal.set(if self.cals.length() > 0 { self.cals[0].id } else { "" })
+  let (_, high) = self.room.untracked()
+  let top = wk_y(d.from - self.opens * 60)
+  let at = match self.hours.v { Some(v) => self.scroll.at(v.tree); None => 0.0 }
+  if top < at || wk_y(d.to - self.opens * 60) > at + high - self.head() { self.scroll.put(arc_parts::dmax(0.0, top - 104.0)) }
+  self.anchor.set(signals::untracked(fn() -> (Double, Double, Double) { self.anchor_at(d.day, d.from, 0, 1) }))
+  view::transition(fn() -> Unit { self.draft.set(Some(d)) })
+  self.name.focus()
+}
+
+/// Starts one in the first whole hour from nine that is free on the day picked.
+fn WeekDesk::compose_free(self : WeekDesk) -> Unit {
+  let day = self.day.untracked()
+  let mut from = if self.opens > 9 { self.opens * 60 } else { 540 }
+  let items = self.items.untracked()
+  let mut busy = true
+  while busy && from + 60 <= self.shuts * 60 {
+    busy = false
+    for it in items { if it.day == day && !it.ev.all_day && it.ev.start_min < from + 60 && it.ev.end_min > from { busy = true } }
+    if busy { from = from + 60 }
+  }
+  let (a, b) = self.within(from, from + 60, false)
+  self.compose(WeekDraft::{ day: day, from: a, to: b })
+}
+
+fn WeekDesk::save(self : WeekDesk) -> Unit {
+  let d = match self.draft.untracked() { Some(d) => d; None => return }
+  let ids : Array[String] = []
+  for it in self.items.untracked() { ids.push(it.ev.id) }
+  let id = alloc_unique_id(self.counter, "we", ids)
+  let title = or_s(trim_s(self.name.text()), "New event")
+  let made = wk_kind(title, self.draft_cal.untracked(), d.from, d.to).item(id, d.day)
+  self.put(made)
+  self.undone.v.push(fn() -> Unit { self.take_out(id); (self.on_delete)(id); self.tell_events() })
+  view::transition(fn() -> Unit { self.draft.set(None) })
+  self.lit.set(id)
+  (self.on_create)(made.ev)
+  self.tell_events()
+  self.say("Created \{title}, \{wk_long(d.day)}, \{wk_time_full(d.from)} to \{wk_time_full(d.to)}")
+}
+
+fn WeekDesk::flip_cal(self : WeekDesk, id : String) -> Unit {
+  if self.personal.untracked() && (match self.cal(id) { Some(c) => c.account == "work"; None => false }) { self.personal.set(false); return }
+  self.hidden.set(toggle_str_id(self.hidden.untracked(), id))
+}
+
+fn WeekDesk::copy(self : WeekDesk, at : view::View, id : String, text : String) -> Unit {
+  self.copies.v = self.copies.v + 1
+  let own = self.copies.v
+  ui::clipboard_set_then(text, fn(ok : Bool) -> Unit {
+    self.copied.set((id, ok))
+    self.told.set(if ok { "Link copied" } else { "The link could not be copied" })
+    if at.alive() { at.at_moment(at.cause_at() + 1500.0, fn() -> Unit { if self.copies.v == own { self.copied.set(("", true)) } }) }
+  })
+}
+
+fn WeekDesk::copy_icon(self : WeekDesk, id : String) -> String { let (on, ok) = self.copied.get(); if on != id { "copy" } else if ok { "check" } else { "x" } }
+
+fn WeekDesk::face(self : WeekDesk, id : String) -> Option[view::View] {
+  for f in self.faces.v { if f.0 == id && f.1.alive() { return Some(f.1) } }
+  None
+}
+
+fn WeekDesk::focus_event(self : WeekDesk, id : String) -> Unit { match self.face(id) { Some(v) => { v.ask_focus() }; None => () } }
+
+/// The event the keys are on.
+fn WeekDesk::focused(self : WeekDesk) -> String {
+  signals::untracked(fn() -> String {
+    for f in self.faces.v { if f.1.alive() && f.1.focused() { return f.0 } }
+    ""
+  })
+}
+
+/// Goes from an event to the next of its day, or to the one nearest in time on the day beside.
+fn WeekDesk::walk(self : WeekDesk, id : String, across : Int, down : Int) -> Unit {
+  let (first, count) = signals::untracked(fn() -> (Int, Int) { self.span() })
+  let seen : Array[WeekItem] = []
+  for it in signals::untracked(fn() -> Array[WeekItem] { self.visible() }) { if it.day >= first && it.day < first + count && !it.ev.all_day { seen.push(it) } }
+  let mut at = -1
+  for i, it in seen { if it.ev.id == id { at = i } }
+  if at < 0 { return }
+  let from = seen[at]
+  if down != 0 {
+    if at + down >= 0 && at + down < seen.length() { self.focus_event(seen[at + down].ev.id); self.reveal(seen[at + down]) }
+    return
+  }
+  let mut day = from.day + across
+  while day >= first && day < first + count {
+    let mut best : Option[WeekItem] = None
+    for it in seen {
+      let far = fn(x : WeekItem) -> Int { let d = x.ev.start_min - from.ev.start_min; if d < 0 { -d } else { d } }
+      if it.day == day && (match best { Some(b) => far(it) < far(b); None => true }) { best = Some(it) }
+    }
+    match best { Some(it) => { self.focus_event(it.ev.id); self.reveal(it); return }; None => () }
+    day = day + across
+  }
+}
+
+/// Scrolls the hours until the event is seen.
+fn WeekDesk::reveal(self : WeekDesk, it : WeekItem) -> Unit {
+  let at = match self.hours.v { Some(v) => self.scroll.at(v.tree); None => return }
+  let high = self.room.untracked().1 - self.head()
+  let top = wk_y(it.ev.start_min - self.opens * 60)
+  let foot = wk_y(it.ev.end_min - self.opens * 60)
+  if top < at + 8.0 { self.scroll.spring_to(arc_parts::dmax(0.0, top - 8.0)) } else if foot > at + high - 24.0 { self.scroll.spring_to(arc_parts::dmin(top - 8.0, foot - high + 24.0)) }
+}
+
+fn WeekDesk::event_key(self : WeekDesk, k : view::Key, id : String) -> Bool {
+  let across = if k.code == ui::key_code_left { -1 } else if k.code == ui::key_code_right { 1 } else { 0 }
+  let down = if k.code == ui::key_code_up { -1 } else if k.code == ui::key_code_down { 1 } else { 0 }
+  let own = self.known(id)
+  if k.mods == 0 && (k.code == ui::key_code_delete || k.code == ui::key_code_backspace) { if own is Some(_) { self.remove(id) }; return true }
+  if across == 0 && down == 0 { return false }
+  if k.mods == 0 { self.walk(id, across, down); return true }
+  match own {
+    Some(it) if k.mods == ui::mod_alt => { self.place(id, it.day + across, it.ev.start_min + down * 15, it.ev.end_min + down * 15); true }
+    Some(it) if k.mods == ui::mod_alt + ui::mod_shift_key && !it.ev.all_day => { self.place(id, it.day, it.ev.start_min, it.ev.end_min + (down + across) * 15); true }
+    _ => false
+  }
+}
+
+fn WeekDesk::key_pressed(self : WeekDesk, k : view::Key, root : view::View) -> Bool {
+  if !screen_holds_keys(root) { return false }
+  if k.code == ui::key_escape && k.mods == 0 {
+    if self.lift.untracked().id != "" { self.lift.set(wk_no_lift); return true }
+    let id = self.open.untracked()
+    if id == "" && self.draft.untracked() is None { return false }
+    self.shut()
+    if id != "" { self.focus_event(id) }
+    return true
+  }
+  if ui::focused_editor_in_node(root) { return false }
+  if k.code == ui::key_of_char('z') && (k.mods == ui::mod_cmd || k.mods == ui::mod_ctrl) { self.undo(); return true }
+  if self.page.untracked() != "calendar" { return false }
+  let on = self.focused()
+  if on != "" { return self.event_key(k, on) }
+  if k.mods != 0 { return false }
+  if k.code == ui::key_code_left { self.step(-1); return true }
+  if k.code == ui::key_code_right { self.step(1); return true }
+  false
+}
+
+fn WeekDesk::waiting(self : WeekDesk) -> Array[WeekItem] {
+  let out : Array[WeekItem] = []
+  for it in wk_sorted(self.items.get()) { if it.waits() { out.push(it) } }
+  out
+}
+
+fn WeekDesk::title(self : WeekDesk) -> String {
+  match self.page.get() {
+    "invites" => "Invites"
+    "scheduling" => "Scheduling"
+    _ => {
+      let (first, count) = self.span()
+      if count == 1 { return "\{wk_weekday(first)}, \{locale_month_name(civil_from_days(first).1, self.locale)} \{civil_from_days(first).2}" }
+      let (y, m, _) = civil_from_days(first)
+      let (y2, m2, d2) = civil_from_days(first + count - 1)
+      if y != y2 { "\{wk_date(first, self.locale)}, \{y} to \{wk_date(first + count - 1, self.locale)}, \{y2}" } else if m != m2 { "\{wk_date(first, self.locale)} to \{wk_date(first + count - 1, self.locale)}, \{y}" } else { "\{wk_date(first, self.locale)} to \{d2}, \{y}" }
+    }
+  }
+}
+
+fn WeekDesk::meta(self : WeekDesk) -> String {
+  match self.page.get() {
+    "invites" => { let n = self.waiting().length(); if n == 0 { "All answered" } else { "\{n} waiting" } }
+    "scheduling" => { let n = self.links.get().length(); "\{n} booking link\{if n == 1 { "" } else { "s" }}" }
+    _ => "Week \{wk_number(self.span().0)}"
+  }
+}
+
+fn WeekDesk::header(self : WeekDesk, hdr : view::View) -> Unit {
+  hdr.box(fn(line : view::View) {
+    line.row(true).gap(6.0).lines_up(view::Along::Middle).shrink(1.0).min_width(0.0)
+    let turning = fn(line : view::View, words : () -> String, size : Double, weight : Int, line_h : Double, tracking : Double) -> Unit {
+      line.box(fn(slot : view::View) {
+        slot.shrink(1.0).min_width(0.0)
+        arc_parts::words_in_turn(slot, words, fn(cell : view::View, text : String, way : arc_parts::WordsWay) -> Unit {
+          cell.over(fn() { way.passed() }, edges=(Some(0.0), Some(0.0), None, None))
+          s_text(cell, fn() { text }, size=size, weight=weight, line=line_h, tracking=tracking, cut=true)
+        }, out_ms=80.0, ms=140.0)
+      })
+    }
+    turning(line, fn() { self.title() }, 20.0, 500, 26.0, -0.4)
+    // It stands at the end of the title as that is now, at once.
+    // After a longer title it waits until that is gone from under it.
+    let before = ui::ref_new(0)
+    line.pick(fn() { "\{self.title()} \{self.meta()}" }, fn(at : view::View, _t : String) {
+      let long = signals::untracked(fn() { self.title() }).length()
+      screen_words_after(at, fn() { true }, 140.0, 80.0, long < before.v)
+      before.v = long
+      at.shrink(0.0)
+      let words = signals::untracked(fn() { self.meta() })
+      s_text(at, fn() { words }, size=12.0, line=17.4, ink=muted_ink(at))
+    }, at_once=true)
+  })
+}
+
+fn WeekDesk::actions(self : WeekDesk, acts : view::View) -> Unit {
+  acts.pick(fn() { self.page.get() }, fn(row : view::View, page : String) {
+    row.row(true).gap(8.0).lines_up(view::Along::Middle).shrink(0.0)
+    if page == "scheduling" { s_btn(row, fn() { "New link" }, fn() { self.new_link() }, icon="plus", primary=true) }
+    if page != "calendar" { return }
+    s_btn(row, fn() { "Today" }, fn() { self.shut(); self.go_day(self.today) })
+    row.box(fn(steps : view::View) {
+      steps.row(true).shrink(0.0)
+      steps.pick(fn() { if self.look.get() == "day" { "day" } else { "week" } }, fn(two : view::View, unit : String) {
+        two.row(true)
+        screen_icon_btn(two, "Previous \{unit}", "chevron-left", 16.0, 32.0, fn() { self.step(-1) })
+        screen_icon_btn(two, "Next \{unit}", "chevron-right", 16.0, 32.0, fn() { self.step(1) })
+      })
+    })
+    row.box(fn(looks : view::View) {
+      looks.row(true).shrink(0.0).lines_up(view::Along::Middle)
+      s_seg(looks, [("week", "Week"), ("workweek", "Work week"), ("day", "Day")], fn() { self.look.get() }, fn(v : String) { self.look_at(v) }, aria_label="Days shown")
+      shell_when_folded(looks, 8.0, fn(at : view::View) -> Unit { s_btn(at, fn() { "New event" }, fn() { self.compose_free() }, icon="plus", primary=true, icon_only=true) })
+    })
+  }, at_once=true)
+  s_live(acts, fn() { self.told.get() })
+}
+
+fn WeekDesk::main(self : WeekDesk, main : view::View) -> Unit {
+  main.fill().min_width(0.0).min_height(0.0).clips(true).padding((1.0, 0.0, 1.0, 1.0))
+  main.box(fn(host : view::View) {
+    host.fill().min_width(0.0).min_height(0.0)
+    host.reacts(fn() -> (Double, Double) { match host.laid_size_told() { Some(s) => s; None => (0.0, 0.0) } }, fn(s : (Double, Double)) -> Unit { if s.0 > 0.0 { self.room.set(s) } })
+    self.spot(host)
+    screen_pages(host, fn() { self.page.get() }, fn(page : view::View, which : String) -> Unit {
+      page.over_at((Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      match which {
+        "invites" => self.invites(page)
+        "scheduling" => self.scheduling(page)
+        _ => self.grid(page)
+      }
+    })
+    host.box(fn(over : view::View) {
+      over.over(true).over_at((Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      self.dialogs(over)
+    })
+  })
+}
+
+/// Build the Week calendar screen. What is left out shows an example. `events` are laid in the week of `today_iso`,
+/// `day_idx` 0 for Monday; `calendars` are ids and names. `on_chrome_change` is told where the screen is.
+pub fn week_calendar_node(
+  parent : view::View,
+  workspace~ : String = "Northwind",
+  events? : Array[WeekEvent],
+  calendars? : Array[(String, String)],
+  default_view~ : String = "week",
+  default_date~ : String = "",
+  default_page~ : String = "calendar",
+  week_starts_on~ : Int = 1,
+  start_hour~ : Int = 0,
+  end_hour~ : Int = 24,
+  time_zone~ : String = "PST",
+  locale~ : String = "en-US",
+  today_iso~ : String = "2026-11-12",
+  on_create~ : (WeekEvent) -> Unit = fn(_e : WeekEvent) -> Unit { () },
+  on_update~ : (WeekEvent) -> Unit = fn(_e : WeekEvent) -> Unit { () },
+  on_delete~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  on_respond~ : (String, String) -> Unit = fn(_id : String, _ans : String) -> Unit { () },
+  on_view_change~ : (String) -> Unit = fn(_v : String) -> Unit { () },
+  on_events_change~ : (Array[WeekEvent]) -> Unit = fn(_xs : Array[WeekEvent]) -> Unit { () },
+  on_chrome_change~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let today = wk_day_of(today_iso, civil_days(2026, 11, 12))
+  let day = wk_day_of(default_date, today)
+  let monday = wk_first(today, false)
+  let opens = if start_hour >= 0 && start_hour < 23 { start_hour } else { 0 }
+  let shuts = if end_hour > opens && end_hour <= 24 { end_hour } else { 24 }
+  let own = events is None
+  let items = match events { Some(e) => wk_items_of(e, monday); None => default_wk_items(monday) }
+  let invited : Array[String] = []
+  for it in items { if it.waits() { invited.push(it.ev.id) } }
+  let d = WeekDesk::{
+    workspace: workspace, zone: time_zone, locale: locale, today: today, opens: opens, shuts: shuts,
+    cals: match calendars { Some(cs) => wk_calendars(cs); None => default_wk_calendars() },
+    items: project_wide(signals::signal(items)), invited: invited,
+    others: if own { wk_beside_items(monday) } else { [] },
+    page: project_wide(signals::signal(if default_page == "invites" || default_page == "scheduling" { default_page } else { "calendar" })),
+    look: project_wide(signals::signal(if default_view == "day" || default_view == "workweek" { default_view } else { "week" })),
+    day: project_wide(signals::signal(day)), sunday: project_wide(signals::signal(week_starts_on == 0)), personal: project_wide(signals::signal(false)),
+    hidden: project_wide(signals::signal([])), beside: project_wide(signals::signal([])), month: project_wide(signals::signal(wk_month(day, 0))),
+    agenda: project_wide(signals::signal(false)), cals_open: project_wide(signals::signal(true)), people_open: project_wide(signals::signal(false)),
+    lit: project_wide(signals::signal(if own && day == today { "we-11" } else { "" })), open: project_wide(signals::signal("")),
+    draft: project_wide(signals::signal(None)), draft_cal: project_wide(signals::signal("")), name: ui::Field::new(), before: ui::ref_new(None),
+    anchor: signals::signal((0.0, 0.0, 0.0)), lift: project_wide(signals::signal(wk_no_lift)), hold: ui::ref_new(None), drawing: project_wide(signals::signal(false)),
+    links: project_wide(signals::signal(default_wk_links())), open_days: project_wide(signals::signal([0, 1, 2, 3, 4])),
+    copied: project_wide(signals::signal(("", true))), copies: ui::ref_new(0), toast: project_wide(signals::signal("")), told: signals::signal(""), undone: ui::ref_new([]),
+    shown: ui::ref_new(None), room: project_wide(signals::signal((1182.0, 802.0))), scroll: view::Scroll::new(), hours: ui::ref_new(None), faces: ui::ref_new([]), spots: ui::ref_new([]), counter: ui::ref_new(50),
+    on_create: on_create, on_update: on_update, on_delete: on_delete, on_respond: on_respond, on_look: on_view_change, on_events: on_events_change, on_chrome: on_chrome_change,
+  }
+  let shown = signals::computed(fn(_prev : Option[Array[WeekItem]]) -> Array[WeekItem] { d.pick_shown() })
+  shown.set_broadcast(true)
+  d.shown.v = Some(shown)
+  if opens < 8 { d.scroll.put(((8 - opens) * 52 - 8).to_double()) }
+  d.tell_chrome()
+  screen_shell(
+    parent,
+    loc=loc,
+    workspace=fn() -> String { if d.personal.get() { "Personal" } else { workspace } },
+    mark_kind="halves",
+    mark_by=fn() -> String { if d.personal.get() { "twins" } else { "halves" } },
+    workspace_items=[],
+    workspace_width=288.0,
+    workspace_menu_header=fn(menu : view::View, close : () -> Unit) -> Unit { d.workspace_menu(menu, close) },
+    page_title=fn() -> String { "" },
+    account_name="Emma Collins",
+    account_email="emma@example.com",
+    account_seed=0,
+    account_width=256.0,
+    account_menu=fn(menu : view::View, close : () -> Unit) -> Unit { wk_account_menu(menu, close, "Emma Collins") },
+    panel_open=d.agenda,
+    panel_on=fn() -> Bool { d.page.get() == "calendar" },
+    panel_card=true,
+    panel_width=288.0,
+    panel_title=fn() -> String { "Agenda" },
+    panel_label=fn() -> String { if d.agenda.get() { "Hide agenda" } else { "Show agenda" } },
+    toast_msg=fn() -> String { d.toast.get() },
+    on_undo=fn() -> Unit { d.undo() },
+    on_dismiss_toast=fn() -> Unit { d.toast.set("") },
+    aria_label="Week calendar",
+    on_key_screen=fn(k : view::Key, root : view::View) -> Bool { d.key_pressed(k, root) },
+    sidebar_top=fn(side : view::View, rail : () -> Bool) -> Unit {
+      shell_rail_part(side, rail, gap=6.0, fades=true, when=fn() { d.page.get() == "calendar" }, fn(slot : view::View) {
+        s_btn(slot, fn() { "New event" }, fn() { d.compose_free() }, icon="plus", primary=true, full_width=true, radius=13.0)
+      })
+    },
+    sidebar_body=fn(inner : view::View, rail : () -> Bool) -> Unit { d.sidebar(inner, rail) },
+    header_center=fn(hdr : view::View) -> Unit { d.header(hdr) },
+    header_actions=fn(acts : view::View) -> Unit { d.actions(acts) },
+    main_body=fn(main : view::View) -> Unit { d.main(main) },
+    panel_body=fn(panel : view::View) -> Unit { d.zones(panel) },
+  )
+}
+
+/// `<WeekCalendar />`
+pub fn WeekCalendar(
+  parent : view::View,
+  workspace~ : String = "Northwind",
+  events? : Array[WeekEvent],
+  calendars? : Array[(String, String)],
+  default_view~ : String = "week",
+  default_date~ : String = "",
+  default_page~ : String = "calendar",
+  week_starts_on~ : Int = 1,
+  start_hour~ : Int = 0,
+  end_hour~ : Int = 24,
+  time_zone~ : String = "PST",
+  locale~ : String = "en-US",
+  today_iso~ : String = "2026-11-12",
+  on_create~ : (WeekEvent) -> Unit = fn(_e : WeekEvent) -> Unit { () },
+  on_update~ : (WeekEvent) -> Unit = fn(_e : WeekEvent) -> Unit { () },
+  on_delete~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  on_respond~ : (String, String) -> Unit = fn(_id : String, _ans : String) -> Unit { () },
+  on_view_change~ : (String) -> Unit = fn(_v : String) -> Unit { () },
+  on_events_change~ : (Array[WeekEvent]) -> Unit = fn(_xs : Array[WeekEvent]) -> Unit { () },
+  on_chrome_change~ : (String) -> Unit = fn(_s : String) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  week_calendar_node(parent, workspace=workspace, events?=events, calendars?=calendars, default_view=default_view, default_date=default_date, default_page=default_page, week_starts_on=week_starts_on, start_hour=start_hour, end_hour=end_hour, time_zone=time_zone, locale=locale, today_iso=today_iso, on_create=on_create, on_update=on_update, on_delete=on_delete, on_respond=on_respond, on_view_change=on_view_change, on_events_change=on_events_change, on_chrome_change=on_chrome_change, loc=loc)
+}

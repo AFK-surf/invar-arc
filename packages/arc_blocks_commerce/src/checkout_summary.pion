@@ -1,0 +1,459 @@
+// CheckoutSummary: one product's order before it is paid for. Lines and a promo code make the total, whose digits roll.
+// The code's field hands its place to the code it took, whose line opens among the others; a refused one says why under
+// the field. The pay button goes from idle to processing to paid, or says what failed and tries again.
+
+import "arc_actions"
+import "arc_data"
+import "arc_inputs"
+import "arc_parts"
+import "arc_tokens"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+/// A product item displayed in CheckoutSummary.
+pub struct CheckoutSummaryItem {
+  pub name : String
+  pub description : String
+  pub price : Double
+  pub period : String
+}
+
+/// An adjustment line (negative amount for a discount).
+pub struct CheckoutSummaryLine {
+  pub id : String
+  pub label : String
+  pub amount : Double
+  pub note : String
+}
+
+/// Result of validating a coupon in `CheckoutSummary`.
+#derive(Eq)
+pub struct CheckoutCouponResult {
+  pub ok : Bool
+  pub code : String
+  pub label : String
+  pub amount : Double
+  pub message : String
+}
+
+/// Tax line configuration for `CheckoutSummary` (`rate=None` shows `note` or `"Calculated at checkout"`).
+pub struct CheckoutTax {
+  pub label : String
+  pub rate : Option[Double]
+  pub note : String
+}
+
+/// Hosted checkout form submission metadata (`action` + hidden `fields`).
+pub struct CheckoutForm {
+  pub action : String
+  pub fields : Array[(String, String)]
+}
+
+/// The promo code field: what it says while empty, and who checks a code. `on_apply` answers once, now or later.
+pub struct CheckoutCoupon {
+  pub placeholder : String
+  pub on_apply : (String, (CheckoutCouponResult) -> Unit) -> Unit
+}
+
+/// The order shown where none is given: what it is, its line, its tax and the one code it takes.
+fn sample_item() -> CheckoutSummaryItem {
+  CheckoutSummaryItem::{ name: "Field notes, yearly", description: "Unlimited notebooks and sync", price: 96.0, period: "per year" }
+}
+
+fn sample_coupon(code : String) -> CheckoutCouponResult {
+  if upper_ascii(arc_parts::trim_spaces(code)) == "WELCOME10" {
+    CheckoutCouponResult::{ ok: true, code: "WELCOME10", label: "Welcome, 10% off", amount: 7.2, message: "" }
+  } else {
+    CheckoutCouponResult::{ ok: false, code: "", label: "", amount: 0.0, message: "Invalid code. Try WELCOME10." }
+  }
+}
+
+/// `CheckoutSummary` in `parent`. Without an `item` it shows a sample order, whose code and payment are played out.
+/// With one, `coupon` and `tax` stand only where given. `on_pay_async` answers through the two it is handed, paid or
+/// refused with why; `on_pay` is told once it is paid.
+pub fn checkout_summary_node(
+  parent : view::View,
+  title~ : String = "Order summary",
+  item? : CheckoutSummaryItem,
+  adjustments? : Array[CheckoutSummaryLine],
+  coupon? : CheckoutCoupon,
+  tax? : CheckoutTax,
+  currency~ : String = "$",
+  pay_label? : (String) -> String,
+  form? : CheckoutForm,
+  secure_note? : String,
+  footnote~ : String = "",
+  success_label~ : String = "Paid",
+  disabled~ : Bool = false,
+  on_pay~ : () -> Unit = fn() -> Unit { () },
+  on_pay_async? : (() -> Unit, (String) -> Unit) -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  let sample = item is None
+  let item = match item { Some(i) => i; None => sample_item() }
+  let adjustments = match adjustments {
+    Some(a) => a
+    None => if sample { [CheckoutSummaryLine::{ id: "yearly", label: "Yearly discount", amount: -24.0, note: "" }] } else { [] }
+  }
+  let tax = match tax {
+    Some(t) => Some(t)
+    None => if sample { Some(CheckoutTax::{ label: "Sales tax (8.5%)", rate: Some(0.085), note: "" }) } else { None }
+  }
+  let takes_code = sample || coupon is Some(_)
+  let promo = ui::Field::new()
+  let draft = signals::signal("")
+  let taken : signals::Signal[Option[CheckoutCouponResult]] = signals::signal(None)
+  let wrong = signals::signal("")
+  // How many codes were refused: each shakes the field.
+  let refused = signals::signal(0)
+  let checking = signals::signal(false)
+  checking.set_broadcast(true)
+  let phase = signals::signal("idle") // idle, processing, paid, error
+  phase.set_broadcast(true)
+  let pay_err = signals::signal("")
+  let busy = fn() -> Bool { let p = phase.get(); p == "processing" || p == "paid" }
+  let timers : Array[() -> Unit] = []
+  let alive = ui::ref_new(true)
+
+  let off = fn() -> Double { match taken.get() { Some(c) => arc_parts::dmax(0.0, c.amount); None => 0.0 } }
+  let discounted = fn() -> Double {
+    let mut sum = item.price
+    for a in adjustments { sum = sum + a.amount }
+    arc_parts::dmax(0.0, sum - off())
+  }
+  let tax_now = fn() -> Double {
+    match tax {
+      Some(t) => match t.rate { Some(r) => to_cents(discounted() * r).to_double() / 100.0; None => 0.0 }
+      None => 0.0
+    }
+  }
+  let total = fn() -> Double { discounted() + tax_now() }
+  // Cents are written once any amount has some.
+  let cents = signals::computed(fn(_was : Option[Bool]) -> Bool {
+    let part = fn(x : Double) -> Bool { to_cents(x) % 100L != 0L }
+    let mut any = part(item.price) || part(off()) || part(tax_now()) || part(total())
+    for a in adjustments { any = any || part(a.amount) }
+    any
+  })
+  let money = fn(x : Double) -> String { fmt_money(x, symbol=currency, show_cents=cents.get()) }
+  let pay_words = fn() -> String {
+    match phase.get() {
+      "processing" => "Processing"
+      "paid" => success_label
+      "error" => "Try again"
+      _ => match pay_label { Some(f) => f(money(total())); None => "Pay " + money(total()) }
+    }
+  }
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+
+  parent.box(loc=loc, fn(outer : view::View) -> Unit {
+    let _ = outer.row(across).fills_across(across).center()
+    outer.owns(fn() -> Unit {
+      alive.v = false
+      for stop in timers { stop() }
+    })
+    let pad = signals::broadcast_computed(fn(_was : Option[Double]) -> Double {
+      match outer.laid_size_told() { Some((w, _)) => arc_parts::clampd((w * 0.055).round(), 20.0, 24.0) + 1.0; None => 25.0 }
+    })
+
+    let apply = fn() -> Unit {
+      if signals::untracked(busy) || checking.untracked() { return }
+      let code = arc_parts::trim_spaces(draft.untracked())
+      if code == "" {
+        promo.focus()
+        return
+      }
+      wrong.set("")
+      checking.set(true)
+      let answer = fn(r : CheckoutCouponResult) -> Unit {
+        if !alive.v || !checking.untracked() { return }
+        checking.set(false)
+        if r.ok {
+          taken.set(Some(r))
+        } else {
+          wrong.set(if r.message != "" { r.message } else { "That code did not work" })
+          refused.set(refused.untracked() + 1)
+          promo.focus()
+        }
+      }
+      match coupon {
+        Some(c) => (c.on_apply)(code, answer)
+        None => timers.push(after(outer, 700.0, fn() -> Unit { answer(sample_coupon(code)) }))
+      }
+    }
+    let pay = fn() -> Unit {
+      if disabled || checking.untracked() || signals::untracked(busy) { return }
+      phase.set("processing")
+      pay_err.set("")
+      let ok = fn() -> Unit {
+        if alive.v && phase.untracked() == "processing" {
+          phase.set("paid")
+          on_pay()
+        }
+      }
+      let no = fn(why : String) -> Unit {
+        if alive.v && phase.untracked() == "processing" {
+          phase.set("error")
+          pay_err.set(if why != "" { why } else { "Payment failed. Try again." })
+        }
+      }
+      match on_pay_async {
+        Some(f) => f(ok, no)
+        None => timers.push(after(outer, 1200.0, ok))
+      }
+    }
+
+    let _ = outer.box(fn(root : view::View) -> Unit {
+      let _ = root
+      .grow(view::Live::Is(1.0))
+      .max_width(view::Live::Is(Some(440.0)))
+      .padding(view::Live::By(fn() -> (Double, Double, Double, Double) { let p = pad.get(); (p, p, p, p) }))
+      .radius(view::Live::Is(24.0))
+      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(root).palette.surface }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(root).palette.border) }))
+      .says(view::Live::Is(Some(view::said(view::Role::Region, label=title))))
+
+      let _ = root.box(fn(h : view::View) -> Unit {
+        let _ = arc_parts::display(h).words(view::Live::Is(title), look=arc_parts::display_look(15.0, 16.5)).ink(view::Live::By(fg_of(h))).shrink(still).points(view::Live::Is(false))
+      })
+      let _ = root.box(fn(prod : view::View) -> Unit {
+        let _ = prod.row(across).gap(view::Live::Is(12.0)).lines_up(view::Live::Is(Some(view::Along::Start))).height(view::Live::Is(Some(38.25))).margin(view::Live::Is((0.0, 16.0, 0.0, 0.0))).fills_across(across).shrink(still)
+        let _ = prod.box(fn(l : view::View) -> Unit {
+          let _ = l.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = stxt(l, item.name, 13.0, fg_of(l), weight=500, line=row_line).ellipsis_past(across)
+          if item.description != "" { let _ = stxt(l, item.description, 12.0, muted_of(l), tracking=arc_parts::text_tracking / 12.0, line=17.4).margin(view::Live::Is((0.0, 2.0, 0.0, 0.0))).ellipsis_past(across) }
+        })
+        let _ = prod.box(fn(r : view::View) -> Unit {
+          let _ = r.lines_up(view::Live::Is(Some(view::Along::End))).margin(view::Live::Is((0.0, 1.0, 0.0, 0.0))).shrink(still)
+          let _ = txt(r, fn() -> String { money(item.price) }, 13.0, fg_of(r), tabular=true, line=row_line)
+          if item.period != "" { let _ = stxt(r, item.period, 12.0, muted_of(r), tracking=arc_parts::text_tracking / 12.0, line=17.4, tabular=true) }
+        })
+      })
+
+      if takes_code {
+        let _ = root.box(fn(place : view::View) -> Unit {
+          let _ = place.margin(view::Live::Is((0.0, 16.0, 0.0, 0.0))).fills_across(across).shrink(still)
+          summary_code(place, match coupon { Some(c) => c.placeholder; None => "Try WELCOME10" }, promo, draft, taken, wrong, refused, fn() -> Bool { checking.get() }, busy, apply)
+        })
+      }
+
+      let line = fn(p : view::View, name : String, note : String, amount : () -> String, ink : (view::View) -> () -> Int64) -> Unit {
+        let _ = p.box(fn(r : view::View) -> Unit {
+          let _ = r.row(across).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(12.0)).padding(view::Live::Is((0.0, 5.0, 0.0, 5.0))).fills_across(across).shrink(still)
+          let _ = r.box(fn(l : view::View) -> Unit {
+            let _ = l.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            let _ = stxt(l, name, 13.0, sec_of(l), weight=500, line=row_line)
+            if note != "" { let _ = stxt(l, note, 12.0, muted_of(l), tracking=arc_parts::text_tracking / 12.0, line=17.4) }
+          })
+          let _ = txt(r, amount, 13.0, ink(r), tabular=true, line=row_line)
+        })
+      }
+      let tinted = fn(x : Double) -> (view::View) -> () -> Int64 {
+        if x < 0.0 { fn(v : view::View) -> () -> Int64 { fn() -> Int64 { arc_tokens::tokens(v).palette.success } } } else { fg_of }
+      }
+      let rule = fn(p : view::View) -> Unit {
+        let _ = p.box(fn(d : view::View) -> Unit {
+          let _ = d.height(view::Live::Is(Some(1.0))).fills_across(across).shrink(still).points(view::Live::Is(false)).ground(view::Live::By(fn() -> Int64 { let c = arc_tokens::tokens(d).palette; arc_tokens::mix(c.border, 0.55, c.surface) }))
+        })
+      }
+      let _ = root.box(fn(dl : view::View) -> Unit {
+        let _ = dl.margin(view::Live::Is((0.0, 16.0, 0.0, 0.0))).fills_across(across).shrink(still)
+        rule(dl)
+        let _ = dl.box(fn(rows : view::View) -> Unit {
+          let _ = rows.padding(view::Live::Is((0.0, 16.0, 0.0, 8.0))).fills_across(across).shrink(still)
+          line(rows, "Subtotal", "", fn() -> String { money(item.price) }, fg_of)
+          for a in adjustments { line(rows, a.label, a.note, fn() -> String { money(a.amount) }, tinted(a.amount)) }
+          // The code's line: its room opens under the others, and shuts over what it said.
+          let open = arc_parts::follows(rows, fn() -> Bool { taken.get() is Some(_) }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.smooth })
+          let seen = arc_parts::follows(rows, fn() -> Bool { taken.get() is Some(_) }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { arc_parts::eased(m, m.standard_ms) })
+          let said = signals::signal(("", 0.0))
+          rows.reacts(fn() -> Option[CheckoutCouponResult] { taken.get() }, fn(c : Option[CheckoutCouponResult]) -> Unit {
+            match c { Some(c) => said.set((if c.label != "" { c.label } else { c.code }, c.amount)); None => () }
+          })
+          arc_parts::uncovers(rows, open, fn(room : view::View) -> Unit {
+            let _ = room.alpha(view::Live::By(seen)).height(view::Live::Is(Some(row_line + 10.0)))
+            room.pick(fn() -> (String, Double) { said.get() }, fn(at : view::View, now : (String, Double)) -> Unit {
+              let _ = at.fills_across(across)
+              line(at, now.0, "", fn() -> String { money(-now.1) }, tinted(-1.0))
+            })
+          })
+          match tax {
+            Some(t) => {
+              let told = match t.rate { Some(_) => fn() -> String { money(tax_now()) }; None => fn() -> String { if t.note != "" { t.note } else { "Calculated at checkout" } } }
+              line(rows, t.label, "", told, if t.rate is None { muted_of } else { fg_of })
+            }
+            None => ()
+          }
+        })
+        rule(dl)
+        let _ = dl.box(fn(sum : view::View) -> Unit {
+          let _ = sum.row(across).lines_up(view::Live::Is(Some(view::Along::Start))).height(view::Live::Is(Some(45.0))).fills_across(across).shrink(still)
+          let _ = stxt(sum, "Total", 13.0, fg_of(sum), weight=500, line=row_line).margin(view::Live::Is((0.0, 17.6, 0.0, 0.0)))
+          spacer(sum)
+          sum.pick(fn() -> Bool { cents.get() }, fn(at : view::View, two : Bool) -> Unit {
+            let _ = arc_data::animated_counter_node(at, total, prefix=currency, decimals=if two { 2 } else { 0 }, size=20.0, weight=500, tracking=-0.4, roll=0.3, even=false).margin(view::Live::Is((0.0, 15.5, 0.0, 0.0)))
+          })
+        })
+      })
+
+      let _ = root.box(fn(foot : view::View) -> Unit {
+        let _ = foot.margin(view::Live::Is((0.0, 16.0, 0.0, 0.0))).fills_across(across).shrink(still)
+        field_note(foot, fn() -> String { pay_err.get() }, below=12.0)
+        let _ = arc_actions::button_node(foot, pay_words, pay,
+          leading_by=fn() -> String { match phase.get() { "paid" => "check"; "error" => "rotate-ccw"; _ => "lock" } },
+          loading=fn() -> Bool { phase.get() == "processing" },
+          disabled=fn() -> Bool { disabled || checking.get() || phase.get() == "paid" },
+          full_width=true, visual_height=42.0)
+        let _ = foot.box(fn(note : view::View) -> Unit {
+          let _ = note.row(across).center().gap(view::Live::Is(6.0)).margin(view::Live::Is((0.0, 8.0, 0.0, 0.0))).fills_across(across)
+          let _ = comm_icon(note, "lock", 14.0, muted_of(note), width=1.6)
+          let _ = stxt(note, match secure_note { Some(s) => s; None => if sample { "Simulated payment" } else { "Encrypted payment" } }, 12.0, muted_of(note), tracking=arc_parts::text_tracking / 12.0, line=17.4)
+        })
+        if footnote != "" {
+          let _ = foot.box(fn(fine : view::View) -> Unit {
+            let _ = fine.center().margin(view::Live::Is((0.0, 8.0, 0.0, 0.0))).fills_across(across)
+            let _ = stxt(fine, footnote, 12.0, muted_of(fine), tracking=arc_parts::text_tracking / 12.0, wrap=true, line=17.4)
+          })
+        }
+      })
+      match form {
+        Some(f) => {
+          let _ = root.box(fn(to : view::View) -> Unit {
+            let _ = to.size(0.0, 0.0).clips(across).points(view::Live::Is(false)).says(view::Live::Is(Some(view::said(view::Role::Group, label="Form target " + f.action))))
+          })
+        }
+        None => ()
+      }
+    })
+  })
+}
+
+/// The code's place: its field with the button that checks it, or the code it took with a way to take it off again.
+fn summary_code(
+  place : view::View,
+  hint : String,
+  field : ui::Field,
+  draft : signals::Signal[String],
+  taken : signals::Signal[Option[CheckoutCouponResult]],
+  wrong : signals::Signal[String],
+  refused : signals::Signal[Int],
+  checking : () -> Bool,
+  off : () -> Bool,
+  apply : () -> Unit,
+) -> Unit {
+  let across = view::Live::Is(true)
+  let middle = view::Live::Is(Some(view::Along::Middle))
+  let face = arc_parts::moves_by(place, fn() -> String { match taken.get() { Some(c) => c.code; None => "" } })
+  let m = arc_parts::tokens_now(place).motion
+  let (_, comes) = arc_parts::words_turn(m.fast_ms, m.considered_ms)
+  let first = ui::ref_new(true)
+  let _ = place.box(fn(stage : view::View) -> Unit {
+    let _ = stage.height(view::Live::Is(Some(38.0))).fills_across(across).shrink(view::Live::Is(0.0))
+    // The one that goes has faded before the other comes, a little smaller and out of focus at first.
+    let turn = fn(want : (String) -> Bool, small : Double, make : (view::View) -> Unit) -> Unit {
+      let _ = stage.show(fn() -> Bool { want(face()) }, fn(f : view::View) -> Unit {
+        let at_once = first.v
+        let seen = arc_parts::presence(f, enter=fn(_m : arc_tokens::ArcMotion) -> motion::Spec { if at_once { motion::tween(0.0, ease=ui::Ease::Linear) } else { comes } }, exit_ms=m.fast_ms)
+        let grown = motion::NodeWay::new(if at_once || m.reduced { 1.0 } else { small })
+        let _ = f.at_moment(f.cause_at() + arc_parts::words_wait(m.fast_ms), fn() -> Unit { grown.go(f, 1.0, arc_parts::tokens_now(f).motion.smooth) })
+        let _ = f.row(across).lines_up(middle).height(view::Live::Is(Some(38.0))).fills_across(across).shrink(view::Live::Is(0.0)).radius(view::Live::Is(14.0))
+        .group_alpha(view::Live::By(seen))
+        .scale(view::Live::By(fn() -> Double { grown.shown(f) }))
+        .blur(view::Live::By(fn() -> Double { if arc_tokens::tokens(f).motion.reduced { 0.0 } else { 3.0 * (1.0 - arc_parts::clamp01(seen())) } }))
+        .over(view::Live::By(fn() -> Bool { f.leaving() }), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+        make(f)
+      }, leave=m.fast_ms)
+    }
+    turn(fn(code : String) -> Bool { code == "" }, 0.98, fn(f : view::View) -> Unit {
+      let shake = motion::NodeWay::new(0.0)
+      f.reacts(fn() -> Int { refused.get() }, fn(_n : Int) -> Unit {
+        if !arc_parts::tokens_now(f).motion.reduced {
+          shake.put(1.0)
+          shake.go(f, 0.0, motion::tween(360.0, ease=ui::Ease::Out))
+        }
+      }, at_start=false)
+      let edge = arc_parts::eased_ink(f, fn() -> Int64 {
+        let p = arc_tokens::tokens(f).palette
+        if wrong.get() != "" { p.danger } else if field.focused() { p.accent } else { p.border_strong }
+      })
+      let (_, edited) = arc_inputs::text_value(f, field, Some(fn() -> String { draft.get() }), "", fn(s : String) -> Unit {
+        draft.set(s)
+        wrong.set("")
+      })
+      let _ = f
+      .padding(view::Live::Is((13.0, 0.0, 3.0, 0.0)))
+      .gap(view::Live::Is(4.0))
+      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(f).palette.surface }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, edge()) }))
+      .offset(view::Live::By(fn() -> (Double, Double) { let s = shake.shown(f); if s <= 0.001 { (0.0, 0.0) } else { ((s * 18.0).sin() * 4.0 * s, 0.0) } }))
+      let ed = arc_inputs::text_slot(f, field, line=row_line, label="Promo code", placeholder=fn() -> String { hint }, edited=edited, submitted=fn(_s : String) -> Unit { apply() })
+      let _ = ed.focusable(view::Live::By(fn() -> Bool { !off() }))
+      let _ = arc_actions::Button(f, label="Apply", variant=.Secondary, size=.Sm, loading_by=fn() -> Bool { checking() || taken.get() is Some(_) }, disabled_by=off, on_press=apply)
+    })
+    turn(fn(code : String) -> Bool { code != "" }, 0.97, fn(f : view::View) -> Unit {
+      let code = match taken.untracked() { Some(c) => c.code; None => "" }
+      let accent = fn() -> Int64 { arc_tokens::tokens(f).palette.link_accent }
+      let _ = f
+      .padding(view::Live::Is((15.0, 0.0, 7.0, 0.0)))
+      .gap(view::Live::Is(8.0))
+      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(f).palette.accent_soft }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(f).palette.border) }))
+      .says(view::Live::Is(Some(view::said(view::Role::Status, label="Code " + code + " applied"))))
+      let _ = comm_icon(f, "ticket", 16.0, accent, width=1.6)
+      let _ = stxt(f, code, 13.0, accent, weight=500, tracking=0.02, line=row_line)
+      let _ = stxt(f, "applied", 13.0, sec_of(f), line=row_line)
+      spacer(f)
+      let _ = icon_btn(f, fn() -> String { "Remove code " + code }, "close", fn() -> Unit {
+        if signals::untracked(off) { return }
+        // (cleared only now: the field that went still said it as it faded)
+        draft.set("")
+        taken.set(None)
+        let _ = after(place, 16.0, fn() -> Unit { field.focus() })
+      }, icon_size=14.0, side=32.0, disabled=off)
+    })
+    first.v = false
+  })
+  field_note(place, fn() -> String { wrong.get() }, gap=6.0)
+}
+
+/// `<CheckoutSummary />`
+pub fn CheckoutSummary(
+  parent : view::View,
+  title~ : String = "Order summary",
+  item? : CheckoutSummaryItem,
+  adjustments? : Array[CheckoutSummaryLine],
+  coupon? : CheckoutCoupon,
+  tax? : CheckoutTax,
+  currency~ : String = "$",
+  pay_label? : (String) -> String,
+  form? : CheckoutForm,
+  secure_note? : String,
+  footnote~ : String = "",
+  success_label~ : String = "Paid",
+  disabled~ : Bool = false,
+  on_pay~ : () -> Unit = fn() -> Unit { () },
+  on_pay_async? : (() -> Unit, (String) -> Unit) -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  checkout_summary_node(
+    parent,
+    title=title,
+    item?=item,
+    adjustments?=adjustments,
+    coupon?=coupon,
+    tax?=tax,
+    currency=currency,
+    pay_label?=pay_label,
+    form?=form,
+    secure_note?=secure_note,
+    footnote=footnote,
+    success_label=success_label,
+    disabled=disabled,
+    on_pay=on_pay,
+    on_pay_async?=on_pay_async,
+    loc=loc,
+  )
+}

@@ -1,0 +1,1298 @@
+// AgentApprovals: one human-in-the-loop approval card for agent tool calls with editable arguments, risk level badge,
+// Deny / Always allow menu (agent or workspace scope) / Approve (Enter), clickable queue rows, a Rules popover, an
+// expandable Resolved audit log, and guarded keyboard shortcuts (j/k, a/Enter, d).
+
+import "arc_actions"
+import "arc_data"
+import "arc_disclosure"
+import "arc_inputs"
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+/// One editable or locked tool-call argument row.
+#derive(Eq)
+pub struct AiApprovalArg {
+  pub key : String
+  pub label : String
+  pub value : String
+  pub editable : Bool
+  pub mono : Bool
+}
+
+pub fn AiApprovalArg::new(key : String, label : String, value : String, editable~ : Bool = true, mono~ : Bool = true) -> AiApprovalArg {
+  AiApprovalArg::{ key, label, value, editable, mono }
+}
+
+/// One pending agent tool-call approval request.
+#derive(Eq)
+pub struct AiApprovalRequest {
+  pub id : String
+  pub agent_id : String
+  pub agent_name : String
+  pub model : String
+  pub provider : String
+  pub tool_id : String
+  pub tool_name : String
+  pub tool_action : String
+  pub brand : String
+  pub title : String
+  pub summary : String
+  pub reason : String
+  pub args : Array[AiApprovalArg]
+  pub risk : String
+  pub age_label : String
+}
+
+/// Standing always-allow rule matching a tool id for one stable `agent_id` or the whole workspace.
+#derive(Eq)
+pub struct AiApprovalRule {
+  pub id : String
+  pub tool_id : String
+  pub action : String
+  pub rule_scope : String // "agent" | "workspace"
+  pub agent_id : String
+  pub scope_label : String // display-only label (never used for authorization matching)
+}
+
+/// Historical resolved approval entry.
+#derive(Eq)
+pub struct AiResolvedApproval {
+  pub id : String
+  pub agent_name : String
+  pub summary : String
+  pub outcome : String
+  pub decided_by : String
+  pub when : String
+}
+
+/// Outcome payload sent to `on_decision`.
+pub struct AiApprovalDecision {
+  pub request_id : String
+  pub outcome : String
+  pub rule_scope : String
+  pub rule_id : String
+  pub edited : Bool
+  pub decided_by : String
+  pub args : Array[AiApprovalArg]
+}
+
+#derive(Eq)
+struct FailedApprovalAttempt {
+  request_id : String
+  outcome : String
+  rule_scope : String
+  args_snapshot : Array[AiApprovalArg]
+  error_msg : String
+}
+
+fn appr_args_equal(a : Array[AiApprovalArg], b : Array[AiApprovalArg]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if a[i].key != b[i].key || a[i].value != b[i].value {
+      return false
+    }
+  }
+  true
+}
+
+fn appr_compute_args(req : AiApprovalRequest, edits : Array[(String, String, String)]) -> (Array[AiApprovalArg], Bool) {
+  let final_args : Array[AiApprovalArg] = []
+  let mut edited = false
+  for a in req.args {
+    let mut arg_val = a.value
+    for e in edits {
+      if e.0 == req.id && e.1 == a.key {
+        if e.2 != a.value { edited = true }
+        arg_val = e.2
+      }
+    }
+    final_args.push(AiApprovalArg::{ ..a, value: arg_val })
+  }
+  (final_args, edited)
+}
+
+fn appr_attempt_for(list : Array[FailedApprovalAttempt], req_id : String) -> Option[FailedApprovalAttempt] {
+  for att in list {
+    if att.request_id == req_id {
+      return Some(att)
+    }
+  }
+  None
+}
+
+fn appr_sample_requests() -> Array[AiApprovalRequest] {
+  [
+    AiApprovalRequest::{
+      id: "req-deploy-web",
+      agent_id: "deploy",
+      agent_name: "Deploy agent",
+      model: "Claude Opus 5.5",
+      provider: "anthropic",
+      tool_id: "vercel.deploy",
+      tool_name: "Vercel",
+      tool_action: "Deploy to production",
+      brand: "vercel",
+      title: "Run `vercel deploy --prod`",
+      summary: "Deploy northwind-web to production",
+      reason: "All 214 checks passed. The release window is open.",
+      args: [
+        AiApprovalArg::new("project", "Project", "northwind-web"),
+        AiApprovalArg::new("commit", "Commit", "8f3c2a1 Ship pricing v3", editable=false),
+        AiApprovalArg::new("target", "Target", "production"),
+        AiApprovalArg::new("regions", "Regions", "fra1, iad1"),
+      ],
+      risk: "high",
+      age_label: "2 min ago",
+    },
+    AiApprovalRequest::{
+      id: "req-gmail-refund",
+      agent_id: "support",
+      agent_name: "Support agent",
+      model: "GPT-6 Luna",
+      provider: "openai",
+      tool_id: "gmail.send",
+      tool_name: "Gmail",
+      tool_action: "Send email",
+      brand: "gmail",
+      title: "Send an email with Gmail",
+      summary: "Email Dana about her refund",
+      reason: "Dana asked for an update twice today, and the refund cleared in Stripe at 13:52.",
+      args: [
+        AiApprovalArg::new("to", "To", "dana@example.com"),
+        AiApprovalArg::new("subject", "Subject", "Your refund for order #48213", mono=false),
+        AiApprovalArg::new("body", "Body", "Hi Dana, I have refunded $129.00 to your Visa ending 4242. It usually arrives in 5 to 10 business days.", mono=false),
+      ],
+      risk: "medium",
+      age_label: "5 min ago",
+    },
+    AiApprovalRequest::{
+      id: "req-sql-migrate",
+      agent_id: "data",
+      agent_name: "Data agent",
+      model: "Gemini 4 Argon",
+      provider: "google",
+      tool_id: "postgres.update",
+      tool_name: "PostgreSQL",
+      tool_action: "Run UPDATE query",
+      brand: "postgresql",
+      title: "`UPDATE` 1,284 rows in PostgreSQL",
+      summary: "Move 1,284 legacy plans to team",
+      reason: "Dry run matched the expected billing cohort with zero orphan rows.",
+      args: [
+        AiApprovalArg::new("database", "Database", "billing_prod", editable=false),
+        AiApprovalArg::new("table", "Table", "subscriptions"),
+        AiApprovalArg::new("rows", "Matched", "1284", editable=false),
+      ],
+      risk: "high",
+      age_label: "7 min ago",
+    },
+    AiApprovalRequest::{
+      id: "req-deploy-docs",
+      agent_id: "deploy",
+      agent_name: "Deploy agent",
+      model: "Claude Opus 5.5",
+      provider: "anthropic",
+      tool_id: "vercel.deploy",
+      tool_name: "Vercel",
+      tool_action: "Deploy docs",
+      brand: "vercel",
+      title: "Publish `northwind-docs`",
+      summary: "Publish northwind-docs",
+      reason: "Link checker found 0 broken routes across 92 pages.",
+      args: [
+        AiApprovalArg::new("project", "Project", "northwind-docs"),
+        AiApprovalArg::new("target", "Target", "production"),
+      ],
+      risk: "medium",
+      age_label: "11 min ago",
+    },
+    AiApprovalRequest::{
+      id: "req-linear-close",
+      agent_id: "triage",
+      agent_name: "Triage agent",
+      model: "Claude Haiku 5.5",
+      provider: "anthropic",
+      tool_id: "linear.close",
+      tool_name: "Linear",
+      tool_action: "Close duplicate issues",
+      brand: "linear",
+      title: "Close 6 duplicates of `WEB-398`",
+      summary: "Close 6 duplicates of WEB-398",
+      reason: "All six share the same stack trace and were fixed in PR #1482.",
+      args: [
+        AiApprovalArg::new("canonical", "Canonical", "WEB-398", editable=false),
+        AiApprovalArg::new("count", "Duplicates", "6", editable=false),
+      ],
+      risk: "low",
+      age_label: "15 min ago",
+    },
+  ]
+}
+
+fn appr_sample_rules() -> Array[AiApprovalRule] {
+  [
+    AiApprovalRule::{ id: "rule-1", tool_id: "linear.read", action: "Read issues", rule_scope: "workspace", agent_id: "", scope_label: "Northwind" },
+    AiApprovalRule::{ id: "rule-2", tool_id: "sentry.list", action: "List errors", rule_scope: "agent", agent_id: "triage", scope_label: "Triage agent" },
+  ]
+}
+
+fn appr_sample_resolved() -> Array[AiResolvedApproval] {
+  [
+    AiResolvedApproval::{ id: "res-1", agent_name: "Deploy agent", summary: "Deploy staging preview #412", outcome: "approved", decided_by: "Emma Collins", when: "18m ago" },
+    AiResolvedApproval::{ id: "res-2", agent_name: "Support agent", summary: "Issue $19 credit to #8921", outcome: "approved", decided_by: "Emma Collins", when: "42m ago" },
+    AiResolvedApproval::{ id: "res-3", agent_name: "Data agent", summary: "Drop temp_audit_old table", outcome: "denied", decided_by: "Marcus Chen", when: "1h ago" },
+    AiResolvedApproval::{ id: "res-4", agent_name: "Triage agent", summary: "Label 4 flaky CI reports", outcome: "allowed", decided_by: "Rule", when: "2h ago" },
+    AiResolvedApproval::{ id: "res-5", agent_name: "Support agent", summary: "Resend receipt INV-0392", outcome: "approved", decided_by: "Emma Collins", when: "3h ago" },
+    AiResolvedApproval::{ id: "res-6", agent_name: "Deploy agent", summary: "Invalidate CDN cache /docs", outcome: "allowed", decided_by: "Rule", when: "5h ago" },
+  ]
+}
+
+fn appr_risk_meta(risk : String) -> (String, String, String) {
+  match risk {
+    "high" => ("High", "shield-x", "danger")
+    "low" => ("Low", "shield-check", "success")
+    _ => ("Medium", "shield-alert", "warning")
+  }
+}
+
+/// Strictly matches a rule against a request using stable `agent_id` only (never display names).
+/// Missing `agent_id` is denied for agent-scoped rules; only explicit `"workspace"` scope matches across agent IDs.
+pub fn appr_rule_covers(rule : AiApprovalRule, req : AiApprovalRequest) -> Bool {
+  if rule.tool_id != req.tool_id {
+    return false
+  }
+  if rule.rule_scope == "workspace" {
+    return true
+  }
+  rule.rule_scope == "agent" && rule.agent_id != "" && req.agent_id != "" && rule.agent_id == req.agent_id
+}
+
+fn appr_next_rule_id(existing : Array[AiApprovalRule], seq : signals::Ref[Int]) -> String {
+  while true {
+    let candidate = "rule-\{seq.v}"
+    seq.v = seq.v + 1
+    let mut clash = false
+    for r in existing {
+      if r.id == candidate { clash = true; break }
+    }
+    if !clash {
+      return candidate
+    }
+  }
+  "rule-fallback"
+}
+
+pub fn agent_approvals_node(
+  parent : view::View,
+  title~ : String = "Approvals",
+  reviewer~ : String = "Emma Collins",
+  workspace~ : String = "Northwind",
+  requests? : Array[AiApprovalRequest],
+  rules? : Array[AiApprovalRule],
+  resolved? : Array[AiResolvedApproval],
+  on_decision~ : (AiApprovalDecision) -> Unit = fn(_d : AiApprovalDecision) -> Unit { () },
+  on_submit? : (AiApprovalDecision, (Result[Unit, String]) -> Unit) -> Unit,
+  on_rule_change~ : (String, AiApprovalRule) -> Unit = fn(_kind : String, _r : AiApprovalRule) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let init_reqs = match requests { Some(rs) => rs, None => appr_sample_requests() }
+  let init_rules = match rules { Some(rs) => rs, None => appr_sample_rules() }
+  let init_res = match resolved { Some(rs) => rs, None => appr_sample_resolved() }
+  let queue = signals::signal(init_reqs)
+  let rule_list = signals::signal(init_rules)
+  let log_list = signals::signal(init_res)
+  let active_idx = signals::signal(0)
+  let resolved_open = signals::signal(false)
+  let rules_open = signals::signal(false)
+  let editing_key = signals::signal("")
+  let edit_draft = signals::signal("")
+  let edit_vals : signals::Signal[Array[(String, String, String)]] = signals::signal([])
+  let status_note = signals::signal("")
+  let pending_req_id = signals::signal("")
+  let approve_phase = signals::signal("")
+  let approve_agent = signals::signal("")
+  let leaving_focus : signals::Signal[Option[(AiApprovalRequest, String)]] = signals::signal(None)
+  let leaving_row : signals::Signal[Option[AiApprovalRequest]] = signals::signal(None)
+  let local_err : signals::Signal[Option[(String, String)]] = signals::signal(None)
+  let failed_attempts : signals::Signal[Array[FailedApprovalAttempt]] = signals::signal([])
+  let rule_seq = ui::ref_new(init_rules.length() + 1)
+  let card_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  let tok_ref : signals::Ref[Option[AiTaskToken]] = ui::ref_new(None)
+  let held_action_keys : signals::Ref[Array[Int]] = ui::ref_new([])
+  let alive = ui::ref_new(true)
+
+  let drop_attempt = fn(req_id : String) -> Unit {
+    let next : Array[FailedApprovalAttempt] = []
+    for att in signals::untracked(fn() -> Array[FailedApprovalAttempt] { failed_attempts.get() }) {
+      if att.request_id != req_id { next.push(att) }
+    }
+    failed_attempts.set(next)
+  }
+  let upsert_attempt = fn(item : FailedApprovalAttempt) -> Unit {
+    let next : Array[FailedApprovalAttempt] = []
+    for att in signals::untracked(fn() -> Array[FailedApprovalAttempt] { failed_attempts.get() }) {
+      if att.request_id != item.request_id { next.push(att) }
+    }
+    next.push(item)
+    failed_attempts.set(next)
+  }
+  let clear_local_err = fn(req_id : String) -> Unit {
+    match signals::untracked(fn() -> Option[(String, String)] { local_err.get() }) {
+      Some((rid, _)) => if rid == req_id { local_err.set(None) }
+      None => ()
+    }
+  }
+
+  let cur_req = fn() -> Option[AiApprovalRequest] {
+    let q = queue.get()
+    if q.length() == 0 {
+      None
+    } else {
+      let idx = ai_clamp_int(active_idx.get(), 0, q.length() - 1)
+      Some(q[idx])
+    }
+  }
+  let cur_attempt = fn() -> Option[FailedApprovalAttempt] {
+    match cur_req() {
+      Some(r) => appr_attempt_for(failed_attempts.get(), r.id)
+      None => None
+    }
+  }
+  let cur_error_msg = fn() -> String {
+    match cur_req() {
+      None => ""
+      Some(r) =>
+      match appr_attempt_for(failed_attempts.get(), r.id) {
+        Some(att) => att.error_msg
+        None =>
+        match local_err.get() {
+          Some((rid, msg)) => if rid == r.id { msg } else { "" }
+          None => ""
+        }
+      }
+    }
+  }
+  let get_arg_val = fn(req_id : String, key : String, fallback : String) -> String {
+    for entry in edit_vals.get() {
+      if entry.0 == req_id && entry.1 == key {
+        return entry.2
+      }
+    }
+    fallback
+  }
+  let set_arg_val = fn(req_id : String, key : String, value : String) -> Unit {
+    let cur = signals::untracked(fn() -> Array[(String, String, String)] { edit_vals.get() })
+    let next : Array[(String, String, String)] = []
+    let mut replaced = false
+    for entry in cur {
+      if entry.0 == req_id && entry.1 == key {
+        next.push((req_id, key, value))
+        replaced = true
+      } else {
+        next.push(entry)
+      }
+    }
+    if !replaced {
+      next.push((req_id, key, value))
+    }
+    edit_vals.set(next)
+    // Editing arguments invalidates any previously failed submission snapshot for this request.
+    drop_attempt(req_id)
+    clear_local_err(req_id)
+  }
+  let remove_rule = fn(id : String) -> Unit {
+    let cur = signals::untracked(fn() -> Array[AiApprovalRule] { rule_list.get() })
+    let next : Array[AiApprovalRule] = []
+    for r in cur {
+      if r.id == id {
+        on_rule_change("removed", r)
+      } else {
+        next.push(r)
+      }
+    }
+    rule_list.set(next)
+    status_note.set("Rule removed")
+  }
+  let decide = fn(outcome : String, rule_scope : String, expected_req_id : String) -> Unit {
+    if signals::untracked(fn() -> String { pending_req_id.get() }) != "" {
+      return
+    }
+    let q = signals::untracked(fn() -> Array[AiApprovalRequest] { queue.get() })
+    if q.length() == 0 {
+      return
+    }
+    let idx = ai_clamp_int(signals::untracked(fn() -> Int { active_idx.get() }), 0, q.length() - 1)
+    let req = q[idx]
+    if expected_req_id != "" && req.id != expected_req_id {
+      return
+    }
+    if rule_scope == "agent" && req.agent_id == "" {
+      drop_attempt(req.id)
+      local_err.set(Some((req.id, "Cannot create an agent-scoped rule without a stable agent id.")))
+      status_note.set("Missing agent id")
+      return
+    }
+    let edits = signals::untracked(fn() -> Array[(String, String, String)] { edit_vals.get() })
+    let (final_args, edited) = appr_compute_args(req, edits)
+    let payload = AiApprovalDecision::{ request_id: req.id, outcome, rule_scope, rule_id: "", edited, decided_by: reviewer, args: final_args }
+    let settled = ui::ref_new(false)
+    let finish = fn(res : Result[Unit, String]) -> Unit {
+      if settled.v || !alive.v {
+        return
+      }
+      let was_approved = signals::untracked(fn() -> String { approve_phase.get() }) == "approved"
+      settled.v = true
+      pending_req_id.set("")
+      approve_phase.set("")
+      approve_agent.set("")
+      match res {
+        Err(msg) => {
+          upsert_attempt(FailedApprovalAttempt::{
+            request_id: req.id,
+            outcome,
+            rule_scope,
+            args_snapshot: final_args,
+            error_msg: if msg == "" { "Approval failed. Try again." } else { msg },
+          })
+          clear_local_err(req.id)
+          status_note.set("Submission failed")
+        }
+        Ok(_) => {
+          drop_attempt(req.id)
+          clear_local_err(req.id)
+          let cur_rules = signals::untracked(fn() -> Array[AiApprovalRule] { rule_list.get() })
+          let maybe_rule : Option[AiApprovalRule] = if rule_scope != "" {
+            let rid = appr_next_rule_id(cur_rules, rule_seq)
+            let r = AiApprovalRule::{
+              id: rid,
+              tool_id: req.tool_id,
+              action: req.tool_action,
+              rule_scope: rule_scope,
+              agent_id: if rule_scope == "workspace" { "" } else { req.agent_id },
+              scope_label: if rule_scope == "workspace" { workspace } else { req.agent_name },
+            }
+            let next_rules : Array[AiApprovalRule] = []
+            for ex in cur_rules {
+              next_rules.push(ex)
+            }
+            next_rules.push(r)
+            rule_list.set(next_rules)
+            on_rule_change("added", r)
+            Some(r)
+          } else {
+            None
+          }
+          let created_rule_id = match maybe_rule {
+            Some(r) => r.id
+            None => ""
+          }
+          on_decision(AiApprovalDecision::{ ..payload, rule_id: created_rule_id })
+          let cur_q = signals::untracked(fn() -> Array[AiApprovalRequest] { queue.get() })
+          let next_q : Array[AiApprovalRequest] = []
+          let next_log : Array[AiResolvedApproval] = [
+            AiResolvedApproval::{ id: "log-\{req.id}", agent_name: req.agent_name, summary: req.summary, outcome, decided_by: reviewer, when: "Just now" },
+          ]
+          let mut auto_allowed = 0
+          for item in cur_q {
+            if item.id == req.id {
+              continue
+            }
+            match maybe_rule {
+              Some(r) =>
+              if appr_rule_covers(r, item) {
+                auto_allowed = auto_allowed + 1
+                drop_attempt(item.id)
+                let item_edits = signals::untracked(fn() -> Array[(String, String, String)] { edit_vals.get() })
+                let (item_args, item_edited) = appr_compute_args(item, item_edits)
+                on_decision(AiApprovalDecision::{ request_id: item.id, outcome: "allowed", rule_scope, rule_id: r.id, edited: item_edited, decided_by: "Rule", args: item_args })
+                next_log.push(AiResolvedApproval::{ id: "log-\{item.id}", agent_name: item.agent_name, summary: item.summary, outcome: "allowed", decided_by: "Rule", when: "Just now" })
+              } else {
+                next_q.push(item)
+              }
+              None => next_q.push(item)
+            }
+          }
+          for old in signals::untracked(fn() -> Array[AiResolvedApproval] { log_list.get() }) {
+            next_log.push(old)
+          }
+          let next_idx = if next_q.length() == 0 { 0 } else { ai_clamp_int(idx, 0, next_q.length() - 1) }
+          if was_approved && next_q.length() > 0 {
+            leaving_focus.set(Some((req, req.agent_name)))
+            leaving_row.set(Some(next_q[next_idx]))
+            match card_ref.v {
+              Some(host) => {
+                let _ = host.at_moment(host.cause_at() + 200.0, fn() -> Unit {
+                  if alive.v { leaving_focus.set(None) }
+                })
+                let _ = host.at_moment(host.cause_at() + 300.0, fn() -> Unit {
+                  if alive.v { leaving_row.set(None) }
+                })
+              }
+              None => ()
+            }
+          }
+          queue.set(next_q)
+          log_list.set(next_log)
+          editing_key.set("")
+          active_idx.set(next_idx)
+          status_note.set(
+            if outcome == "denied" {
+              "Denied"
+            } else if auto_allowed > 0 {
+              "Approved, rule allowed \{auto_allowed} more"
+            } else {
+              "Approved"
+            },
+          )
+        }
+      }
+    }
+    drop_attempt(req.id)
+    clear_local_err(req.id)
+    pending_req_id.set(req.id)
+    match on_submit {
+      Some(submit_fn) => submit_fn(payload, finish)
+      None =>
+      if outcome == "approved" && rule_scope == "" {
+        match (card_ref.v, tok_ref.v) {
+          (Some(host), Some(tok)) => {
+            let gen = tok.next()
+            approve_agent.set(req.agent_name)
+            approve_phase.set("sending")
+            tok.later(host, gen, 400.0, fn() -> Unit {
+              if alive.v && !settled.v {
+                approve_phase.set("approved")
+              }
+            })
+            tok.later(host, gen, 1100.0, fn() -> Unit {
+              if alive.v {
+                finish(Ok(()))
+              }
+            })
+          }
+          _ => finish(Ok(()))
+        }
+      } else {
+        finish(Ok(()))
+      }
+    }
+  }
+
+  let root = parent.box(loc=loc, fn(host : view::View) -> Unit {
+    let _ = host.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).center()
+    let _ = host.box(fn(outer : view::View) -> Unit {
+      let _ = outer.owns(fn() -> Unit {
+        alive.v = false
+        match tok_ref.v {
+          Some(t) => t.cancel()
+          None => ()
+        }
+      })
+      let _ = outer.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).max_width(view::Live::Is(Some(640.0)))
+      let is_narrow = fn() -> Bool { ai_is_narrow(outer, 520.0) }
+      let _ = ai_card(outer, radius=20.0, fn(card : view::View) -> Unit {
+        card_ref.v = Some(card)
+        tok_ref.v = Some(AiTaskToken::new(card))
+        let _ = card.focusable(view::Live::Is(true), keys=0).says(view::Live::Is(Some(view::said(view::Role::Region, label=title))))
+        // Header bar
+        let _ = card.box(fn(head : view::View) -> Unit {
+          let _ = head.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((24.0, 14.0, 20.0, 12.0))).gap(view::Live::Is(10.0))
+          let _ = ai_label(head, fn() -> String { title }, size=15.0, weight=500)
+          let _ = head.box(fn(pb : view::View) -> Unit {
+            let _ = pb.row(view::Live::Is(true)).height(view::Live::Is(Some(24.0))).padding(view::Live::Is((9.0, 0.0, 9.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).radius(view::Live::Is(999.0))
+            .ground(view::Live::By(fn() -> Int64 {
+              let p = arc_tokens::tokens(pb).palette
+              let n = queue.get().length()
+              arc_tokens::faded(if n == 0 { p.success } else { p.warning }, 0.14)
+            }))
+            .edge(view::Live::By(fn() -> (Double, Int64) {
+              let p = arc_tokens::tokens(pb).palette
+              let n = queue.get().length()
+              (1.0, arc_tokens::faded(if n == 0 { p.success } else { p.warning }, 0.35))
+            }))
+            let _ = ai_label(pb, fn() -> String {
+              let n = queue.get().length()
+              if n == 0 { "All clear" } else { "\{n} pending" }
+            }, size=12.0, weight=500, tabular=true, ink=fn() -> Int64 {
+              let p = arc_tokens::tokens(pb).palette
+              if queue.get().length() == 0 { p.success } else { p.warning }
+            })
+          })
+          ai_spacer(head)
+          let rpop = headless::Popover::new(fn() -> Bool { rules_open.get() }, fn(o : Bool) -> Unit { rules_open.set(o) })
+          let _ = rpop.trigger(head, fn() -> String { "Rules · \{rule_list.get().length()}" }, fn(btn : view::View, d : headless::Disclosure) -> Unit {
+            let _ = btn
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .height(view::Live::Is(Some(30.0)))
+            .padding(view::Live::Is((8.0, 0.0, 8.0, 0.0)))
+            .gap(view::Live::Is(5.0))
+            .radius(view::Live::Is(8.0))
+            .shrink(view::Live::Is(0.0))
+            .ground(view::Live::By(fn() -> Int64 {
+              let p = arc_tokens::tokens(btn).palette
+              if d.hovered() || d.open() { p.surface_muted } else { 0L }
+            }))
+            let _ = ai_label(btn, fn() -> String { "Rules · \{rule_list.get().length()}" }, size=13.0, weight=500, secondary=true, tabular=true)
+          })
+          let _ = rpop.layer(
+            arc_parts::top_host(head),
+            fn() -> String { "Always-allow rules" },
+            fn(pop : view::View, opener : Option[view::View]) -> Unit {
+              arc_parts::carry_tokens(pop, head)
+              let _ = pop
+              .float_beside(opener, side=view::Side::Bottom, along=view::Along::End, offset=6.0, padding=10.0)
+              .width(view::Live::Is(Some(280.0)))
+              .gap(view::Live::Is(8.0))
+              .pad_all(12.0)
+              .radius(view::Live::By(fn() -> Double { arc_tokens::tokens(pop).scale.radius_panel }))
+              .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(pop).palette.surface }))
+              .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(pop).palette.border) }))
+              .shadow(view::Live::By(fn() -> (Double, Double, Int64) {
+                if arc_tokens::tokens(pop).dark() { (55.0, 22.0, 0x00000057L) } else { (40.0, 27.0, 0x00000028L) }
+              }))
+              let _ = ai_label(pop, fn() -> String { "Always-allow rules" }, size=13.0, weight=600)
+              pop.show(fn() -> Bool { rule_list.get().length() == 0 }, fn(em : view::View) -> Unit {
+                let _ = ai_body(em, fn() -> String { "No standing rules configured yet." }, size=12.5, muted=true)
+              })
+              pop.each(fn() -> Array[AiApprovalRule] { rule_list.get() }, fn(r : AiApprovalRule) -> String { r.id }, fn(rh : view::View, rsig : signals::Signal[AiApprovalRule]) -> Unit {
+                let r = rsig.untracked()
+                let _ = rh.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+                let _ = rh.box(fn(meta : view::View) -> Unit {
+                  let _ = meta.grow(view::Live::Is(1.0)).gap(view::Live::Is(1.0))
+                  let _ = ai_label(meta, fn() -> String { r.action }, size=12.5, weight=500)
+                  let _ = ai_label(meta, fn() -> String { "\{r.tool_id} · \{r.scope_label}" }, size=11.5, weight=400, muted=true)
+                })
+                let _ = ai_icon_btn(rh, "trash", "Remove rule \{r.action}", fn() -> Unit { remove_rule(r.id) }, size=36.0, icon_size=14.0)
+              })
+            },
+          )
+        })
+        ai_hairline(card)
+        // Empty queue state
+        card.show(fn() -> Bool { queue.get().length() == 0 }, fn(empty : view::View) -> Unit {
+          let _ = empty.fills_across(view::Live::Is(true)).padding(view::Live::Is((24.0, 28.0, 24.0, 28.0))).gap(view::Live::Is(10.0))
+          let _ = empty.box(fn(row : view::View) -> Unit {
+            let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+            let _ = ai_icon(row, "shield-check", 18.0, fn() -> Int64 { arc_tokens::tokens(row).palette.success })
+            let _ = ai_label(row, fn() -> String { "All pending requests reviewed" }, size=15.0, weight=600)
+          })
+          let _ = ai_body(empty, fn() -> String { "\{log_list.get().length()} decisions recorded in the audit log below. Active rules continue approving matching calls automatically." }, size=13.0, muted=true)
+        })
+        // Focused request panel (stays full height; in-place cross-fade when advancing after approval)
+        card.show(fn() -> Bool { queue.get().length() > 0 }, fn(focus_host : view::View) -> Unit {
+          let _ = focus_host.fills_across(view::Live::Is(true))
+          let _ = focus_host.box(fn(focus_slot : view::View) -> Unit {
+            let _ = focus_slot.fills_across(view::Live::Is(true)).padding(view::Live::Is((24.0, 14.0, 24.0, 14.0))).gap(view::Live::Is(11.0))
+            let enter_p = motion::NodeWay::new(1.0)
+            focus_slot.reacts(fn() -> Bool { leaving_focus.get() is Some(_) }, fn(on : Bool) -> Unit {
+              if on {
+                enter_p.go_from(focus_slot, 0.0, 1.0, motion::tween(180.0, ease=ui::Ease::Out))
+              }
+            }, at_start=false)
+            let _ = focus_slot.alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(enter_p.shown(focus_slot)) }))
+            // Agent + model + age + risk
+            let _ = focus_slot.box(fn(meta : view::View) -> Unit {
+              let _ = meta.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(7.0))
+              meta.switch_by(fn() -> String {
+                match cur_req() { Some(r) => r.provider, None => "bot" }
+              }, fn(mk : view::View, prov : String) -> Unit {
+                let _ = ai_model_mark(mk, prov, size=14.0)
+              })
+              let _ = ai_label(meta, fn() -> String {
+                match cur_req() { Some(r) => r.agent_name, None => "" }
+              }, size=13.0, weight=500)
+              let _ = ai_label(meta, fn() -> String {
+                match cur_req() { Some(r) => "\{r.model} · \{r.age_label}", None => "" }
+              }, size=12.5, weight=400, muted=true)
+              ai_spacer(meta)
+              let _ = meta.box(fn(rk : view::View) -> Unit {
+                let _ = rk.row(view::Live::Is(true)).height(view::Live::Is(Some(24.0))).padding(view::Live::Is((8.0, 0.0, 9.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(5.0)).radius(view::Live::Is(999.0))
+                let risk_of = fn() -> String { match cur_req() { Some(r) => r.risk, None => "medium" } }
+                let ink_of = fn(v : view::View) -> Int64 {
+                  let p = arc_tokens::tokens(v).palette
+                  match risk_of() {
+                    "high" => p.danger
+                    "low" => p.success
+                    _ => p.warning
+                  }
+                }
+                let _ = rk.ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(ink_of(rk), 0.12) }))
+                .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::faded(ink_of(rk), 0.32)) }))
+                rk.switch_by(risk_of, fn(ic : view::View, rname : String) -> Unit {
+                  let (_, g, _) = appr_risk_meta(rname)
+                  let _ = ai_icon(ic, g, 12.5, fn() -> Int64 { ink_of(ic) })
+                })
+                let _ = ai_label(rk, fn() -> String {
+                  let (lbl, _, _) = appr_risk_meta(risk_of())
+                  "\{lbl} risk"
+                }, size=12.0, weight=500, ink=fn() -> Int64 { ink_of(rk) })
+              })
+              let _ = meta.box(fn(rp : view::View) -> Unit {
+                let _ = rp.padding(view::Live::Is((0.0, 0.0, 0.0, 0.0)))
+              })
+            })
+            // Tool mark + Title + Reason
+            let _ = focus_slot.box(fn(hero : view::View) -> Unit {
+              let _ = hero.fills_across(view::Live::Is(true)).gap(view::Live::Is(6.0))
+              let _ = hero.box(fn(trow : view::View) -> Unit {
+                let _ = trow.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0))
+                trow.switch_by(fn() -> String {
+                  match cur_req() { Some(r) => r.brand, None => "bot" }
+                }, fn(bm : view::View, b : String) -> Unit {
+                  let _ = ai_brand_mark(bm, b, size=18.0)
+                })
+                let _ = trow.box(fn(tw : view::View) -> Unit {
+                  let _ = tw.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words_runs(
+                    view::Live::By(fn() -> Array[text::Run] {
+                      ai_inline_runs(match cur_req() { Some(r) => r.title, None => "" }, keep_cite=false)
+                    }),
+                    look=view::WordsLook::of(14.0, weight=500, wrap=true),
+                  ).ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(tw).palette.foreground }))
+                })
+              })
+              let _ = ai_body(hero, fn() -> String {
+                match cur_req() { Some(r) => r.reason, None => "" }
+              }, size=13.5, secondary=true)
+            })
+            // Arguments well (editable in place)
+            let _ = focus_slot.box(fn(well : view::View) -> Unit {
+              let _ = well
+              .fills_across(view::Live::Is(true))
+              .padding(view::Live::Is((16.0, 10.0, 16.0, 10.0)))
+              .radius(view::Live::Is(12.0))
+              .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(well).palette.surface_muted }))
+              .gap(view::Live::Is(5.0))
+              well.each(
+                fn() -> Array[AiApprovalArg] { match cur_req() { Some(r) => r.args, None => [] } },
+                fn(a : AiApprovalArg) -> String {
+                  let rid = match signals::untracked(cur_req) { Some(r) => r.id, None => "" }
+                  "\{rid}:\{a.key}"
+                },
+                fn(rh : view::View, asig : signals::Signal[AiApprovalArg]) -> Unit {
+                  let a = asig.untracked()
+                  let req_id = match signals::untracked(cur_req) { Some(r) => r.id, None => "" }
+                  let k_full = "\{req_id}:\{a.key}"
+                  let _ = rh.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).min_height(view::Live::Is(Some(24.0))).gap(view::Live::Is(12.0))
+                  let _ = rh.box(fn(lb : view::View) -> Unit {
+                    let _ = lb.width(view::Live::Is(Some(78.0))).padding(view::Live::Is((0.0, 2.0, 0.0, 0.0))).shrink(view::Live::Is(0.0))
+                    let _ = ai_label(lb, fn() -> String { a.label }, size=12.5, weight=400, muted=true)
+                  })
+                  rh.show(fn() -> Bool { editing_key.get() != k_full }, fn(disp : view::View) -> Unit {
+                    let _ = disp.grow(view::Live::Is(1.0)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(8.0))
+                    let val_fn = fn() -> String { get_arg_val(req_id, a.key, a.value) }
+                    if a.editable {
+                      let _ = headless::button(disp, fn() -> String { "Edit \{a.label}" }, fn(_b : view::View) -> Unit {
+                        edit_draft.set(signals::untracked(val_fn))
+                        editing_key.set(k_full)
+                      }, fn(b : view::View, _hb : headless::Button) -> Unit {
+                        let _ = b.grow(view::Live::Is(1.0)).min_height(view::Live::Is(Some(24.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).radius(view::Live::Is(6.0))
+                        let _ = ai_body(b, val_fn, size=13.0, mono=a.mono)
+                        arc_parts::focus_outline(b, fn() -> Bool { arc_parts::focus_shown_in(b) }, fn() -> Double { 6.0 }, inset=true)
+                      })
+                    } else {
+                      let _ = ai_body(disp, val_fn, size=13.0, mono=a.mono)
+                    }
+                  })
+                  rh.show(fn() -> Bool { editing_key.get() == k_full }, fn(ed_box : view::View) -> Unit {
+                    let _ = ed_box.grow(view::Live::Is(1.0)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+                    let inp = arc_inputs::input_node(
+                      ed_box,
+                      fn() -> String { a.label },
+                      value=fn() -> String { edit_draft.get() },
+                      on_value_change=fn(s : String) -> Unit { edit_draft.set(s) },
+                      on_submit=fn(s : String) -> Unit {
+                        set_arg_val(req_id, a.key, s)
+                        editing_key.set("")
+                      },
+                      hide_label=true,
+                    )
+                    let _ = inp.on_key_first(fn(k : view::Key) -> Bool {
+                      if !signals::untracked(fn() -> Bool { arc_parts::focus_in(inp) }) {
+                        return false
+                      }
+                      if k.code == ui::key_escape {
+                        editing_key.set("")
+                        true
+                      } else {
+                        false
+                      }
+                    })
+                    let _ = arc_actions::button_node(ed_box, fn() -> String { "Save" }, fn() -> Unit {
+                      set_arg_val(req_id, a.key, signals::untracked(fn() -> String { edit_draft.get() }))
+                      editing_key.set("")
+                    }, size=arc_actions::ArcButtonSize::Sm)
+                  })
+                },
+              )
+            })
+            // Inline submission error + Retry banner (scoped strictly to the active request ID)
+            let is_submitting = fn() -> Bool { pending_req_id.get() != "" }
+            focus_slot.show(fn() -> Bool { cur_error_msg() != "" }, fn(eb : view::View) -> Unit {
+              let _ = eb.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((12.0, 9.0, 12.0, 9.0))).radius(view::Live::Is(10.0)).gap(view::Live::Is(8.0))
+              .ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(arc_tokens::tokens(eb).palette.danger, 0.1) }))
+              .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::faded(arc_tokens::tokens(eb).palette.danger, 0.35)) }))
+              let _ = ai_icon(eb, "alert-circle", 14.0, fn() -> Int64 { arc_tokens::tokens(eb).palette.danger })
+              let _ = ai_label(eb, cur_error_msg, size=12.5, weight=500, grow=true, max_lines=2, ink=fn() -> Int64 { arc_tokens::tokens(eb).palette.danger })
+              eb.show(fn() -> Bool { cur_attempt() is Some(_) }, fn(rb : view::View) -> Unit {
+                let _ = arc_actions::button_node(rb, fn() -> String { "Retry" }, fn() -> Unit {
+                  let req = match signals::untracked(cur_req) {
+                    Some(r) => r
+                    None => return
+                  }
+                  let att = match signals::untracked(fn() -> Option[FailedApprovalAttempt] { appr_attempt_for(failed_attempts.get(), req.id) }) {
+                    Some(a) => a
+                    None => return
+                  }
+                  let edits = signals::untracked(fn() -> Array[(String, String, String)] { edit_vals.get() })
+                  let (cur_args, _) = appr_compute_args(req, edits)
+                  if !appr_args_equal(cur_args, att.args_snapshot) {
+                    drop_attempt(req.id)
+                    local_err.set(Some((req.id, "Arguments changed. Review and decide again.")))
+                    return
+                  }
+                  decide(att.outcome, att.rule_scope, req.id)
+                }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Secondary }, size=arc_actions::ArcButtonSize::Sm, disabled=is_submitting)
+              })
+            })
+            // Action row: Deny | Always allow v | Approve [Enter] (cross-fades smoothly to status row on Approve)
+            let _ = focus_slot.box(fn(act_host : view::View) -> Unit {
+              let _ = act_host.fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(38.0)))
+              act_host.show(fn() -> Bool { approve_phase.get() != "" }, fn(st_row : view::View) -> Unit {
+                let st_seen = arc_parts::presence(st_row, enter=fn(_m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween_to(duration=160.0, ease=arc_tokens::ease_enter) }, exit_ms=140.0)
+                let is_ok = fn() -> Bool { approve_phase.get() == "approved" }
+                let _ = st_row
+                .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+                .row(view::Live::Is(true))
+                .fills_across(view::Live::Is(true))
+                .height(view::Live::Is(Some(38.0)))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .gap(view::Live::Is(8.0))
+                .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(st_seen()) }))
+                .says(view::Live::By(fn() -> Option[view::Said] {
+                  let msg = if is_ok() {
+                    "Approved · Simulated, nothing ran"
+                  } else {
+                    "Sending your approval to \{approve_agent.get()}"
+                  }
+                  Some(view::said(view::Role::Status, label=msg))
+                }))
+                st_row.switch_by(fn() -> String { if is_ok() { "approved" } else { "sending" } }, fn(ic : view::View, ph : String) -> Unit {
+                  let ic_seen = arc_parts::presence(ic, enter=fn(_m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween_to(duration=150.0, ease=arc_tokens::ease_enter) }, exit_ms=120.0)
+                  let _ = ic.alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(ic_seen()) }))
+                  if ph == "approved" {
+                    let _ = ai_icon(ic, "check-circle", 15.0, fn() -> Int64 { arc_tokens::tokens(ic).palette.success })
+                  } else {
+                    let _ = ai_icon(ic, "circle-dashed", 15.0, fn() -> Int64 { arc_tokens::tokens(ic).palette.accent })
+                  }
+                })
+                let _ = ai_label(st_row, fn() -> String {
+                  if is_ok() {
+                    "Approved"
+                  } else {
+                    "Sending your approval to \{approve_agent.get()}"
+                  }
+                }, size=13.0, weight=500, ink=fn() -> Int64 {
+                  let p = arc_tokens::tokens(st_row).palette
+                  if is_ok() { p.success } else { p.text_secondary }
+                })
+                st_row.show(is_ok, fn(sm : view::View) -> Unit {
+                  let sm_seen = arc_parts::presence(sm, enter=fn(_m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween_to(duration=160.0, ease=arc_tokens::ease_enter) }, exit_ms=120.0)
+                  let _ = sm.alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(sm_seen()) }))
+                  let _ = ai_label(sm, fn() -> String { "· Simulated, nothing ran" }, size=13.0, weight=400, muted=true)
+                })
+              }, leave=140.0)
+              act_host.show(fn() -> Bool { approve_phase.get() == "" }, fn(acts : view::View) -> Unit {
+                let acts_seen = arc_parts::presence(acts, enter=fn(_m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween_to(duration=160.0, ease=arc_tokens::ease_enter) }, exit_ms=140.0)
+                let _ = acts.row(view::Live::By(fn() -> Bool { !is_narrow() })).fills_across(view::Live::Is(true)).lines_up(view::Live::By(fn() -> Option[view::Along] { Some(if is_narrow() { view::Along::End } else { view::Along::Middle }) })).gap(view::Live::Is(10.0)).alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(acts_seen()) }))
+                let _ = headless::button(acts, fn() -> String { "Deny" }, fn(_b : view::View) -> Unit { decide("denied", "", "") }, fn(b : view::View, hb : headless::Button) -> Unit {
+                  let _ = b
+                  .row(view::Live::Is(true))
+                  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  .height(view::Live::Is(Some(36.0)))
+                  .padding(view::Live::Is((0.0, 0.0, 12.0, 0.0)))
+                  .radius(view::Live::Is(8.0))
+                  .shrink(view::Live::Is(0.0))
+                  .alpha(view::Live::By(fn() -> Double { if is_submitting() { 0.5 } else { 1.0 } }))
+                  let _ = ai_label(b, fn() -> String { "Deny" }, size=13.5, weight=500, ink=fn() -> Int64 {
+                    let p = arc_tokens::tokens(b).palette
+                    if hb.hovered() { p.foreground } else { p.text_secondary }
+                  })
+                  arc_parts::focus_outline(b, fn() -> Bool { arc_parts::focus_shown_in(b) }, fn() -> Double { 8.0 })
+                }, disabled=is_submitting)
+                let _ = acts.box(fn(sp : view::View) -> Unit {
+                  let _ = sp.grow(view::Live::By(fn() -> Double { if is_narrow() { 0.0 } else { 1.0 } }))
+                })
+                let _ = acts.box(fn(rw : view::View) -> Unit {
+                  let _ = rw.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0))
+                  let _ = arc_actions::dropdown_menu_node(
+                    rw,
+                    fn() -> String { "Always allow" },
+                    fn() -> Array[arc_actions::ArcMenuEntry] {
+                      let agent_nm = match cur_req() { Some(r) => r.agent_name, None => "this agent" }
+                      [
+                        arc_actions::menu_item("For \{agent_nm}", on_select=fn() -> Unit { decide("approved", "agent", "") }),
+                        arc_actions::menu_item("For all in \{workspace}", on_select=fn() -> Unit { decide("approved", "workspace", "") }),
+                      ]
+                    },
+                    variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Secondary },
+                    disabled=is_submitting,
+                  )
+                  let _ = headless::button(rw, fn() -> String { if is_submitting() { "Submitting..." } else { "Approve" } }, fn(_b : view::View) -> Unit { decide("approved", "", "") }, fn(b : view::View, hb : headless::Button) -> Unit {
+                    let _ = b
+                    .row(view::Live::Is(true))
+                    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                    .height(view::Live::Is(Some(38.0)))
+                    .padding(view::Live::Is((16.0, 0.0, 12.0, 0.0)))
+                    .gap(view::Live::Is(8.0))
+                    .radius(view::Live::Is(999.0))
+                    .shrink(view::Live::Is(0.0))
+                    .alpha(view::Live::By(fn() -> Double { if is_submitting() { 0.65 } else { 1.0 } }))
+                    .ground(view::Live::By(fn() -> Int64 {
+                      let p = arc_tokens::tokens(b).palette
+                      if hb.hovered() { arc_tokens::faded(p.accent, 0.88) } else { p.accent }
+                    }))
+                    let _ = ai_label(b, fn() -> String { if is_submitting() { "Submitting..." } else { "Approve" } }, size=13.5, weight=500, ink=fn() -> Int64 { arc_tokens::tokens(b).palette.accent_foreground })
+                    let _ = b.box(fn(kc : view::View) -> Unit {
+                      let _ = kc.padding(view::Live::Is((6.0, 2.0, 6.0, 2.0))).radius(view::Live::Is(5.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(arc_tokens::tokens(kc).palette.accent_foreground, 0.2) }))
+                      let _ = ai_label(kc, fn() -> String { "Enter" }, size=11.0, weight=500, ink=fn() -> Int64 { arc_tokens::tokens(kc).palette.accent_foreground })
+                    })
+                    arc_parts::focus_outline(b, fn() -> Bool { arc_parts::focus_shown_in(b) }, fn() -> Double { 999.0 })
+                  }, disabled=is_submitting)
+                })
+              }, leave=140.0)
+            })
+          })
+          // Outgoing focused request overlay for smooth in-place cross-fade (no height collapse)
+          focus_host.show(fn() -> Bool { leaving_focus.get() is Some(_) }, fn(ov : view::View) -> Unit {
+            let pair = match signals::untracked(fn() -> Option[(AiApprovalRequest, String)] { leaving_focus.get() }) {
+              Some(p) => p
+              None => return
+            }
+            let old_req = pair.0
+            let fade_out = motion::NodeWay::new(1.0)
+            fade_out.go(ov, 0.0, motion::tween(180.0, ease=ui::Ease::Out))
+            let _ = ov
+            .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+            .fills_across(view::Live::Is(true))
+            .padding(view::Live::Is((24.0, 14.0, 24.0, 14.0)))
+            .gap(view::Live::Is(11.0))
+            .points(view::Live::Is(false))
+            .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(fade_out.shown(ov)) }))
+            .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(ov).palette.surface }))
+            let _ = ov.box(fn(meta : view::View) -> Unit {
+              let _ = meta.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(7.0))
+              let _ = ai_model_mark(meta, old_req.provider, size=14.0)
+              let _ = ai_label(meta, fn() -> String { old_req.agent_name }, size=13.0, weight=500)
+              let _ = ai_label(meta, fn() -> String { "\{old_req.model} · \{old_req.age_label}" }, size=12.5, weight=400, muted=true)
+              ai_spacer(meta)
+              let (rlbl, ric, _) = appr_risk_meta(old_req.risk)
+              let rink = fn(v : view::View) -> Int64 {
+                let p = arc_tokens::tokens(v).palette
+                match old_req.risk {
+                  "high" => p.danger
+                  "low" => p.success
+                  _ => p.warning
+                }
+              }
+              let _ = meta.box(fn(rk : view::View) -> Unit {
+                let _ = rk.row(view::Live::Is(true)).height(view::Live::Is(Some(24.0))).padding(view::Live::Is((8.0, 0.0, 9.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(5.0)).radius(view::Live::Is(999.0))
+                .ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(rink(rk), 0.12) }))
+                .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::faded(rink(rk), 0.32)) }))
+                let _ = ai_icon(rk, ric, 12.5, fn() -> Int64 { rink(rk) })
+                let _ = ai_label(rk, fn() -> String { "\{rlbl} risk" }, size=12.0, weight=500, ink=fn() -> Int64 { rink(rk) })
+              })
+            })
+            let _ = ov.box(fn(hero : view::View) -> Unit {
+              let _ = hero.fills_across(view::Live::Is(true)).gap(view::Live::Is(6.0))
+              let _ = hero.box(fn(trow : view::View) -> Unit {
+                let _ = trow.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0))
+                let _ = ai_brand_mark(trow, old_req.brand, size=18.0)
+                let _ = trow.box(fn(tw : view::View) -> Unit {
+                  let _ = tw.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).words_runs(
+                    view::Live::Is(ai_inline_runs(old_req.title, keep_cite=false)),
+                    look=view::WordsLook::of(14.0, weight=500, wrap=true),
+                  ).ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(tw).palette.foreground }))
+                })
+              })
+              let _ = ai_body(hero, fn() -> String { old_req.reason }, size=13.5, secondary=true)
+            })
+            let _ = ov.box(fn(well : view::View) -> Unit {
+              let _ = well.fills_across(view::Live::Is(true)).padding(view::Live::Is((16.0, 10.0, 16.0, 10.0))).radius(view::Live::Is(12.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(well).palette.surface_muted })).gap(view::Live::Is(5.0))
+              for a in old_req.args {
+                let _ = well.box(fn(rh : view::View) -> Unit {
+                  let _ = rh.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).min_height(view::Live::Is(Some(24.0))).gap(view::Live::Is(12.0))
+                  let _ = rh.box(fn(lb : view::View) -> Unit {
+                    let _ = lb.width(view::Live::Is(Some(78.0))).padding(view::Live::Is((0.0, 2.0, 0.0, 0.0))).shrink(view::Live::Is(0.0))
+                    let _ = ai_label(lb, fn() -> String { a.label }, size=12.5, weight=400, muted=true)
+                  })
+                  let _ = ai_body(rh, fn() -> String { a.value }, size=13.0, mono=a.mono)
+                })
+              }
+            })
+            let _ = ov.box(fn(sr : view::View) -> Unit {
+              let _ = sr.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(38.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+              let _ = ai_icon(sr, "check-circle", 15.0, fn() -> Int64 { arc_tokens::tokens(sr).palette.success })
+              let _ = ai_label(sr, fn() -> String { "Approved" }, size=13.0, weight=500, ink=fn() -> Int64 { arc_tokens::tokens(sr).palette.success })
+              let _ = ai_label(sr, fn() -> String { "· Simulated, nothing ran" }, size=13.0, weight=400, muted=true)
+            })
+          })
+        })
+        // Queue rows (all non-focused requests, plus promoted row smoothly collapsing out)
+        card.show(fn() -> Bool { queue.get().length() > 1 || leaving_row.get() is Some(_) }, fn(qbox : view::View) -> Unit {
+          let _ = qbox.fills_across(view::Live::Is(true)).padding(view::Live::Is((24.0, 6.0, 24.0, 6.0))).gap(view::Live::Is(2.0))
+          qbox.show(fn() -> Bool { leaving_row.get() is Some(_) }, fn(lr_wrap : view::View) -> Unit {
+            let item = match signals::untracked(fn() -> Option[AiApprovalRequest] { leaving_row.get() }) {
+              Some(r) => r
+              None => return
+            }
+            let rp = motion::NodeWay::new(1.0)
+            rp.go(lr_wrap, 0.0, motion::tween(280.0, ease=ui::Ease::Out))
+            let _ = lr_wrap
+            .fills_across(view::Live::Is(true))
+            .clips(view::Live::Is(true))
+            .points(view::Live::Is(false))
+            .height(view::Live::By(fn() -> Option[Double] { Some(arc_parts::dmax(0.0, 42.0 * rp.shown(lr_wrap))) }))
+            .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(rp.shown(lr_wrap)) }))
+            let _ = lr_wrap.box(fn(b : view::View) -> Unit {
+              let _ = b.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(42.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0)).padding(view::Live::Is((4.0, 0.0, 4.0, 0.0)))
+              let _ = ai_model_mark(b, item.provider, size=14.0)
+              let _ = ai_brand_mark(b, item.brand, size=15.0)
+              let _ = ai_label(b, fn() -> String { item.summary }, size=13.5, weight=500, max_lines=1)
+              let _ = ai_label(b, fn() -> String { item.agent_name }, size=12.5, weight=400, muted=true, max_lines=1)
+              ai_spacer(b)
+              let (rlbl, ric, _rtone) = appr_risk_meta(item.risk)
+              let rink = fn(v : view::View) -> Int64 {
+                let p = arc_tokens::tokens(v).palette
+                match item.risk {
+                  "high" => p.danger
+                  "low" => p.success
+                  _ => p.warning
+                }
+              }
+              let _ = b.box(fn(rpill : view::View) -> Unit {
+                let _ = rpill.row(view::Live::Is(true)).height(view::Live::Is(Some(24.0))).padding(view::Live::Is((8.0, 0.0, 9.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0)).radius(view::Live::Is(999.0))
+                .ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(rink(rpill), 0.12) }))
+                .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::faded(rink(rpill), 0.32)) }))
+                let _ = ai_icon(rpill, ric, 12.0, fn() -> Int64 { rink(rpill) })
+                let _ = ai_label(rpill, fn() -> String { rlbl }, size=12.0, weight=500, ink=fn() -> Int64 { rink(rpill) })
+              })
+            })
+          })
+          qbox.each(
+            fn() -> Array[AiApprovalRequest] {
+              let q = queue.get()
+              let cur = if q.length() == 0 { -1 } else { ai_clamp_int(active_idx.get(), 0, q.length() - 1) }
+              let out : Array[AiApprovalRequest] = []
+              for i in 0..<q.length() {
+                if i != cur { out.push(q[i]) }
+              }
+              out
+            },
+            fn(r : AiApprovalRequest) -> String { r.id },
+            fn(rh : view::View, rsig : signals::Signal[AiApprovalRequest]) -> Unit {
+              let item = rsig.untracked()
+              let _ = headless::button(rh, fn() -> String { "\{item.agent_name}: \{item.summary}" }, fn(_b : view::View) -> Unit {
+                let q = signals::untracked(fn() -> Array[AiApprovalRequest] { queue.get() })
+                for i in 0..<q.length() {
+                  if q[i].id == item.id {
+                    active_idx.set(i)
+                    editing_key.set("")
+                    break
+                  }
+                }
+              }, fn(b : view::View, hb : headless::Button) -> Unit {
+                let _ = b
+                .row(view::Live::Is(true))
+                .fills_across(view::Live::Is(true))
+                .min_height(view::Live::Is(Some(42.0)))
+                .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                .gap(view::Live::Is(10.0))
+                .ground(view::Live::By(fn() -> Int64 {
+                  if hb.hovered() { arc_tokens::faded(arc_tokens::tokens(b).palette.surface_muted, 0.7) } else { 0L }
+                }))
+                .radius(view::Live::Is(8.0))
+                .padding(view::Live::Is((4.0, 0.0, 4.0, 0.0)))
+                let _ = ai_model_mark(b, item.provider, size=14.0)
+                let _ = ai_brand_mark(b, item.brand, size=15.0)
+                let _ = ai_label(b, fn() -> String { item.summary }, size=13.5, weight=500, max_lines=1)
+                let _ = ai_label(b, fn() -> String { item.agent_name }, size=12.5, weight=400, muted=true, max_lines=1)
+                ai_spacer(b)
+                let (rlbl, ric, _rtone) = appr_risk_meta(item.risk)
+                let rink = fn(v : view::View) -> Int64 {
+                  let p = arc_tokens::tokens(v).palette
+                  match item.risk {
+                    "high" => p.danger
+                    "low" => p.success
+                    _ => p.warning
+                  }
+                }
+                let _ = b.box(fn(rpill : view::View) -> Unit {
+                  let _ = rpill.row(view::Live::Is(true)).height(view::Live::Is(Some(24.0))).padding(view::Live::Is((8.0, 0.0, 9.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0)).radius(view::Live::Is(999.0))
+                  .ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(rink(rpill), 0.12) }))
+                  .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::faded(rink(rpill), 0.32)) }))
+                  let _ = ai_icon(rpill, ric, 12.0, fn() -> Int64 { rink(rpill) })
+                  let _ = ai_label(rpill, fn() -> String { rlbl }, size=12.0, weight=500, ink=fn() -> Int64 { rink(rpill) })
+                })
+                arc_parts::focus_outline(b, fn() -> Bool { arc_parts::focus_shown_in(b) }, fn() -> Double { 8.0 }, inset=true)
+              })
+            },
+          )
+        })
+        // Footer: Resolved toggle + keyboard shortcut caps
+        let _ = card.box(fn(foot : view::View) -> Unit {
+          let _ = foot.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((20.0, 10.0, 20.0, 12.0))).gap(view::Live::Is(10.0))
+          let _ = headless::button(foot, fn() -> String { "Resolved \{log_list.get().length()}" }, fn(_b : view::View) -> Unit {
+            resolved_open.set(!signals::untracked(fn() -> Bool { resolved_open.get() }))
+          }, fn(b : view::View, _hb : headless::Button) -> Unit {
+            let _ = b.row(view::Live::Is(true)).min_height(view::Live::Is(Some(36.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(7.0)).padding(view::Live::Is((4.0, 0.0, 8.0, 0.0))).radius(view::Live::Is(8.0))
+            b.switch_by(fn() -> String { if resolved_open.get() { "down" } else { "right" } }, fn(cv : view::View, d : String) -> Unit {
+              let _ = ai_icon(cv, if d == "down" { "chevron-down" } else { "chevron-right" }, 13.5, fn() -> Int64 { arc_tokens::tokens(cv).palette.text_muted })
+            })
+            let _ = ai_label(b, fn() -> String { "Resolved" }, size=13.0, weight=500, secondary=true)
+            let _ = ai_label(b, fn() -> String { "·" }, size=12.5, weight=400, muted=true)
+            let _ = ai_label(b, fn() -> String { log_list.get().length().to_string() }, size=12.5, weight=400, muted=true, tabular=true)
+            arc_parts::focus_outline(b, fn() -> Bool { arc_parts::focus_shown_in(b) }, fn() -> Double { 8.0 }, inset=true)
+          })
+          ai_spacer(foot)
+          foot.show(fn() -> Bool { !is_narrow() }, fn(hints : view::View) -> Unit {
+            let _ = hints.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0))
+            let _ = hints.box(fn(h1 : view::View) -> Unit {
+              let _ = h1.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0))
+              let _ = arc_data::kbd_node(h1, keys="j", size=arc_data::ArcKbdSize::Sm)
+              let _ = arc_data::kbd_node(h1, keys="k", size=arc_data::ArcKbdSize::Sm)
+              let _ = ai_label(h1, fn() -> String { "Move" }, size=11.5, weight=400, muted=true)
+            })
+            let _ = hints.box(fn(h2 : view::View) -> Unit {
+              let _ = h2.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0))
+              let _ = arc_data::kbd_node(h2, keys="a", size=arc_data::ArcKbdSize::Sm)
+              let _ = ai_label(h2, fn() -> String { "Approve" }, size=11.5, weight=400, muted=true)
+            })
+            let _ = hints.box(fn(h3 : view::View) -> Unit {
+              let _ = h3.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0))
+              let _ = arc_data::kbd_node(h3, keys="d", size=arc_data::ArcKbdSize::Sm)
+              let _ = ai_label(h3, fn() -> String { "Deny" }, size=11.5, weight=400, muted=true)
+            })
+          })
+        })
+        // Expandable Resolved audit log
+        card.show(fn() -> Bool { resolved_open.get() }, fn(log_box : view::View) -> Unit {
+          ai_hairline(log_box)
+          let _ = log_box.fills_across(view::Live::Is(true)).padding(view::Live::Is((24.0, 12.0, 24.0, 16.0))).gap(view::Live::Is(8.0))
+          log_box.each(fn() -> Array[AiResolvedApproval] { log_list.get() }, fn(x : AiResolvedApproval) -> String { x.id }, fn(rh : view::View, xsig : signals::Signal[AiResolvedApproval]) -> Unit {
+            let x = xsig.untracked()
+            let _ = rh.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+            let (ic, tone_name) = match x.outcome {
+              "denied" => ("x-circle", "danger")
+              "allowed" => ("shield-check", "accent")
+              _ => ("check-circle", "success")
+            }
+            let _ = ai_icon(rh, ic, 13.5, fn() -> Int64 {
+              let p = arc_tokens::tokens(rh).palette
+              match tone_name {
+                "danger" => p.danger
+                "accent" => p.info
+                _ => p.success
+              }
+            })
+            let _ = ai_label(rh, fn() -> String { x.summary }, size=12.5, weight=500, grow=true, max_lines=1)
+            let _ = ai_label(rh, fn() -> String { "\{x.decided_by} · \{x.when}" }, size=11.5, weight=400, muted=true)
+          })
+        })
+      })
+    })
+  })
+  // Guarded keyboard shortcuts:
+  // - Enter/a/d strictly require the approval card itself to hold focus (never Deny/Rules/Resolved/queue rows/inputs),
+  //   zero modifiers (blocking Ctrl/Cmd+A, Shift+A, etc.), and track held keys per-code until each key's `on_key_up`.
+  let _ = ui::on_key_up(root, fn(k : view::Key) -> Bool {
+    let next : Array[Int] = []
+    for code in held_action_keys.v {
+      if code != k.code { next.push(code) }
+    }
+    held_action_keys.v = next
+    false
+  })
+  let _ = root.on_key_first(fn(k : view::Key) -> Bool {
+    if !signals::untracked(fn() -> Bool { arc_parts::focus_in(root) }) {
+      return false
+    }
+    if signals::untracked(fn() -> Bool { editing_key.get() != "" || rules_open.get() || pending_req_id.get() != "" }) {
+      return false
+    }
+    let q_len = signals::untracked(fn() -> Int { queue.get().length() })
+    if q_len == 0 {
+      return false
+    }
+    if k.mods != 0 {
+      return false
+    }
+    let card_self_focused = match card_ref.v {
+      Some(c) => signals::untracked(fn() -> Bool { c.focused() })
+      None => false
+    }
+    let is_held = fn(code : Int) -> Bool {
+      for c in held_action_keys.v {
+        if c == code { return true }
+      }
+      false
+    }
+    if (k.code == 1000 + 106 || k.code == 1000 + 74) || k.code == ui::key_code_down {
+      let cur = signals::untracked(fn() -> Int { active_idx.get() })
+      active_idx.set((cur + 1) % q_len)
+      editing_key.set("")
+      true
+    } else if (k.code == 1000 + 107 || k.code == 1000 + 75) || k.code == ui::key_code_up {
+      let cur = signals::untracked(fn() -> Int { active_idx.get() })
+      active_idx.set((cur + q_len - 1) % q_len)
+      editing_key.set("")
+      true
+    } else if k.code == ui::key_enter || k.code == 1000 + 97 || k.code == 1000 + 65 {
+      if !card_self_focused {
+        return false
+      }
+      if is_held(k.code) {
+        return true
+      }
+      held_action_keys.v.push(k.code)
+      decide("approved", "", "")
+      true
+    } else if k.code == 1000 + 100 || k.code == 1000 + 68 {
+      if !card_self_focused {
+        return false
+      }
+      if is_held(k.code) {
+        return true
+      }
+      held_action_keys.v.push(k.code)
+      decide("denied", "", "")
+      true
+    } else {
+      false
+    }
+  })
+  root
+}
+
+pub fn AgentApprovals(
+  parent : view::View,
+  title~ : String = "Approvals",
+  reviewer~ : String = "Emma Collins",
+  workspace~ : String = "Northwind",
+  requests? : Array[AiApprovalRequest],
+  rules? : Array[AiApprovalRule],
+  resolved? : Array[AiResolvedApproval],
+  on_decision~ : (AiApprovalDecision) -> Unit = fn(_d : AiApprovalDecision) -> Unit { () },
+  on_submit? : (AiApprovalDecision, (Result[Unit, String]) -> Unit) -> Unit,
+  on_rule_change~ : (String, AiApprovalRule) -> Unit = fn(_kind : String, _r : AiApprovalRule) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  agent_approvals_node(parent, title=title, reviewer=reviewer, workspace=workspace, requests?=requests, rules?=rules, resolved?=resolved, on_decision=on_decision, on_submit?=on_submit, on_rule_change=on_rule_change, loc=loc)
+}

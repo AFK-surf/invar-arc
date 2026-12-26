@@ -1,12 +1,14 @@
 // Beeswarm: every item of a distribution as a dot, packed without overlap along one axis (linear or log), each dot
 // in its category's series hue, optionally split into rows by an attribute. Packing is deterministic: dots go in
 // value order, each at the nearest free offset from its row's centre line, the radius shrinking (down to 1.4 pt) until
-// the densest row fits its band. Switching the metric or the rows sends every dot to its new place in one morph; a
-// hidden category's dots shrink away and the rest re-pack. Drag across the plot (or Shift + ←/→) to brush a range:
+// the densest row fits its band. Switching the metric or the rows sends every dot to its new place on a spring of its
+// own, released left to right, so the swarm goes over as one wave; a hidden category's dots shrink away and the rest
+// re-pack. Drag across the plot (or Shift + ←/→) to brush a range:
 // dots outside it fade and the live line above the plot speaks for the brushed items. The pointer reads the nearest
 // dot within 24 pt; ←/→ walk the dots in value order, ↑/↓ the nearest dot in the row above or below, Home / End,
 // Escape clears the dot and the brush. Reduced motion places dots at once. Nothing reads the clock at rest.
 
+import "arc_data"
 import "arc_parts"
 import "arc_tokens"
 import "dmath"
@@ -136,6 +138,78 @@ pub fn swarm_pack(xs : Array[Double], r : Double) -> Array[Double] {
   ys
 }
 
+/// How long the wave takes to release the last dot, a dot's way (its spring's rate a millisecond), and the whole.
+let bs_wave : Double = 300.0
+
+let bs_rate : Double = 0.0187
+
+let bs_all : Double = 940.0
+
+/// The room a row's name keeps over its dots.
+let bs_name_h : Double = 22.0
+
+/// The plot's room left and right of its domain.
+let bs_inset : Double = 8.0
+
+/// One dot's way in x, y and size: from where it was, `v` fast, to where it goes, let go `wait` ms in.
+struct SwarmWay {
+  from : (Double, Double, Double)
+  v : (Double, Double, Double)
+  to : (Double, Double, Double)
+  wait : (Double, Double)
+}
+
+/// A spring that never overshoots, `t` ms after it was let go at `a` with the speed `v`: its place and speed.
+pub fn swarm_spring(a : Double, v : Double, b : Double, t : Double) -> (Double, Double) {
+  if t <= 0.0 {
+    return (a, v)
+  }
+  let c = a - b
+  let k = v + bs_rate * c
+  let e = dmath::exp(-bs_rate * t)
+  (b + (c + k * t) * e, (k - bs_rate * (c + k * t)) * e)
+}
+
+/// Where a dot is `t` ms into its way (a dot not let go yet stands), and how fast it goes.
+fn SwarmWay::at(self : SwarmWay, t : Double) -> ((Double, Double, Double), (Double, Double, Double)) {
+  if t >= bs_all {
+    return (self.to, (0.0, 0.0, 0.0))
+  }
+  let (x, vx) = swarm_spring(self.from.0, self.v.0, self.to.0, t - self.wait.0)
+  let (y, vy) = swarm_spring(self.from.1, self.v.1, self.to.1, t - self.wait.0)
+  let (k, vk) = swarm_spring(self.from.2, self.v.2, self.to.2, t - self.wait.1)
+  if t < self.wait.0 {
+    // (one caught on its way comes to rest where it is)
+    return ((self.from.0, self.from.1, k), (0.0, 0.0, vk))
+  }
+  ((x, y, k), (vx, vy, vk))
+}
+
+/// `lo` and `hi` of a log axis (powers of ten) taken out to the next 1, 2 or 5.
+pub fn swarm_log_domain(lo : Double, hi : Double) -> (Double, Double) {
+  let steps = [0.0, dmath::log10(2.0), dmath::log10(5.0), 1.0]
+  let fl = lo.floor()
+  let fh = hi.floor()
+  let mut a = fl
+  let mut b = fh + 1.0
+  for s in steps {
+    if fl + s <= lo + 1.0e-9 {
+      a = fl + s
+    }
+  }
+  for k in 0..<4 {
+    if fh + steps[3 - k] >= hi - 1.0e-9 {
+      b = fh + steps[3 - k]
+    }
+  }
+  if b <= a { (a, a + 1.0) } else { (a, b) }
+}
+
+/// How wide the rim round a dot of radius `r` is: finer as the dots get smaller.
+fn swarm_rim(r : Double) -> Double {
+  lerp(0.4, 1.25, arc_parts::clamp01((r - 1.9) / 1.7))
+}
+
 /// A beeswarm in `parent`.
 pub fn beeswarm_node(
   parent : view::View,
@@ -145,6 +219,7 @@ pub fn beeswarm_node(
   categories : () -> Array[ArcSwarmCategory],
   label : () -> String,
   group_by~ : () -> String = fn() -> String { "" },
+  group_order~ : Array[(String, Array[String])] = [],
   brush? : () -> Option[(Double, Double)],
   on_brush_change~ : (Option[(Double, Double)], Array[ArcSwarmItem]) -> Unit = fn(_r : Option[(Double, Double)], _s : Array[ArcSwarmItem]) -> Unit { () },
   hidden_categories? : () -> Array[String],
@@ -248,19 +323,53 @@ pub fn beeswarm_node(
   }
   figure(parent, label, line, gap=9.0, loc=loc, fn(fig : view::View) -> Unit {
     let p = fn() -> arc_tokens::ArcPalette { chart_pal(fig) }
+    let ordered_cats = fn() -> Array[ArcSwarmCategory] {
+      let cs = categories()
+      let items = data()
+      let mkey = if metrics.length() > 0 { metrics[0].key } else { "" }
+      if cs.length() <= 1 || items.length() == 0 || mkey == "" {
+        return cs
+      }
+      let mean_of = fn(key : String) -> Double {
+        let mut sum = 0.0
+        let mut n = 0
+        for it in items {
+          if it.category == key {
+            sum = sum + it.value(mkey)
+            n = n + 1
+          }
+        }
+        if n > 0 { sum / n.to_double() } else { 1.0e30 }
+      }
+      let idxs : Array[Int] = []
+      for i in 0..<cs.length() {
+        idxs.push(i)
+      }
+      headless_core::array_sort_by(idxs, fn(a : Int, b : Int) -> Int {
+        let ma = mean_of(cs[a].key)
+        let mb = mean_of(cs[b].key)
+        if ma < mb { -1 } else if ma > mb { 1 } else { a - b }
+      })
+      let out : Array[ArcSwarmCategory] = []
+      for i in idxs {
+        out.push(cs[i])
+      }
+      out
+    }
     let cat_ink = fn(key : String) -> Int64 {
-      for i, c in categories() {
+      for i, c in ordered_cats() {
         if c.key == key {
           return if c.color != 0L { c.color } else { series_ink(p(), i) }
         }
       }
       p().text_muted
     }
+    let lit_cat = signals::signal("")
     let _ = legend(
       fig,
       fn() -> Array[LegendItem] {
         let out : Array[LegendItem] = []
-        for c in categories() {
+        for c in ordered_cats() {
           let mut n = 0
           for it in data() {
             if it.category == c.key {
@@ -273,19 +382,22 @@ pub fn beeswarm_node(
       },
       fn(k : String) -> Bool { !hidden_now().contains(k) },
       toggle,
+      lit=fn(k : String) -> Unit { lit_cat.set(k) },
       swatch=ArcSwatch::Dot,
+      now_lit=fn() -> String { lit_cat.get() },
+      grounds=false,
     )
     let _ = fig.box(fn(ro : view::View) -> Unit {
       let _ = ro.height(view::Live::Is(Some(20.0)))
-      let _ = chart_words(ro, line, 13.0, fn() -> Int64 { p().text_secondary }, tabular=true)
+      let _ = arc_data::morph_words(ro, line, 13.0, fn() -> Int64 { p().text_secondary }, weight=400, tabular=true)
       live_region(ro, line)
     })
     let _ = fig.by_room(fn(plot : view::View, room : view::Room) -> Unit {
-      let axis_h = 30.0
-      let ph = height - axis_h
-      let _ = plot.height(view::Live::Is(Some(height)))
-      let w = fn() -> Double { arc_parts::dmax(room.width(), 1.0) }
-      // The x scale: linear or log10 over the data with a little room.
+      let axis_h = 28.0
+      let ph = height
+      let _ = plot.margin(view::Live::Is((0.0, 3.0, 0.0, 0.0))).height(view::Live::Is(Some(height + axis_h)))
+      let w = fn() -> Double { arc_parts::dmax(room.width().round(), 1.0) }
+      // The x scale: linear or log10 over the data, taken out to round numbers.
       let range = fn() -> (Double, Double) {
         let m = met()
         let mut lo = 0.0
@@ -304,23 +416,29 @@ pub fn beeswarm_node(
             seen = true
           }
         }
-        if hi <= lo {
-          (lo - 1.0, hi + 1.0)
-        } else {
-          let pad = (hi - lo) * 0.06
-          (lo - pad, hi + pad)
+        if m.log {
+          return swarm_log_domain(lo, hi)
         }
+        if hi <= lo {
+          return (lo - 1.0, hi + 1.0)
+        }
+        let ts = ticks_of(headless_core::LinearScale::new(lo, hi, 0.0, 1.0), count=5)
+        if ts.length() < 2 {
+          return (lo, hi)
+        }
+        let step = ts[1] - ts[0]
+        ((lo / step + 1.0e-9).floor() * step, (hi / step - 1.0e-9).ceil() * step)
       }
       let to_t = fn(v : Double) -> Double {
         if met().log { if v > 0.0 { dmath::log10(v) } else { range().0 } } else { v }
       }
       let x_of = fn(v : Double) -> Double {
         let (lo, hi) = range()
-        safe_div(to_t(v) - lo, hi - lo) * w()
+        bs_inset + safe_div(to_t(v) - lo, hi - lo) * (w() - 2.0 * bs_inset)
       }
       let v_of = fn(x : Double) -> Double {
         let (lo, hi) = range()
-        let t = lo + x / w() * (hi - lo)
+        let t = lo + arc_parts::clamp01((x - bs_inset) / arc_parts::dmax(w() - 2.0 * bs_inset, 1.0)) * (hi - lo)
         if met().log { dmath::pow(10.0, t) } else { t }
       }
       let rows = fn() -> Array[String] {
@@ -328,23 +446,43 @@ pub fn beeswarm_node(
         if g == "" {
           return [""]
         }
-        let out : Array[String] = []
+        let here : Array[String] = []
         for it in data() {
           let k = it.group(g)
+          if !here.contains(k) {
+            here.push(k)
+          }
+        }
+        let out : Array[String] = []
+        for o in group_order {
+          if o.0 == g {
+            for k in o.1 {
+              if here.contains(k) && !out.contains(k) {
+                out.push(k)
+              }
+            }
+          }
+        }
+        for k in here {
           if !out.contains(k) {
             out.push(k)
           }
         }
         out
       }
+      // The middle of row `k`'s dots of `n` rows, under the row's name where there are several.
+      let mid_of = fn(k : Int, n : Int) -> Double {
+        let band = ph / arc_parts::imax(1, n).to_double()
+        band * k.to_double() + (band + (if n > 1 { bs_name_h } else { 0.0 })) * 0.5
+      }
       // The packed layout: each item's (x, y, radius share 0 or 1), the radius.
-      let layout = fn() -> (Array[Double], Double) {
+      let packed = signals::computed_ref(fn(_was : Option[(Array[Double], Double)]) -> (Array[Double], Double) {
         let items = data()
         let h = hidden_now()
         let rs = rows()
-        let band = ph / arc_parts::imax(1, rs.length()).to_double()
+        let band = ph / arc_parts::imax(1, rs.length()).to_double() - (if rs.length() > 1 { bs_name_h } else { 0.0 })
         let g = group_by()
-        let mut r = arc_parts::clampd(w() / 138.0, 1.4, 3.6)
+        let mut r = arc_parts::clampd(w() / 128.0, 1.4, 4.0)
         let mut out : Array[Double] = []
         let mut tries = 0
         while tries < 12 {
@@ -363,7 +501,7 @@ pub fn beeswarm_node(
               }
             }
             let ys = swarm_pack(xs, r + 0.5)
-            let mid = band * (ri.to_double() + 0.5)
+            let mid = mid_of(ri, rs.length())
             for k, i in idx {
               out[3 * i] = xs[k]
               out[3 * i + 1] = mid + ys[k]
@@ -386,21 +524,92 @@ pub fn beeswarm_node(
                 }
                 k
               }
-              out[3 * i + 1] = band * (ri.to_double() + 0.5)
+              out[3 * i + 1] = mid_of(ri, rs.length())
             }
           }
           if fits || r <= 1.4 {
             break
           }
-          r = arc_parts::dmax(1.4, r * 0.85)
+          r = arc_parts::dmax(1.4, r * 0.88)
           tries = tries + 1
         }
         (out, r)
-      }
-      let shown = follow(plot, fn() -> Array[Double] { layout().0 })
-      let radius = fn() -> Double { layout().1 }
+      })
+      let layout = fn() -> (Array[Double], Double) { packed.get() }
+      // Each dot on its own way, all read off one clock.
+      let clock = motion::NodeWay::new(bs_all)
+      let ways : signals::Ref[Array[SwarmWay]] = ui::ref_new([])
+      let ids : signals::Ref[Array[String]] = ui::ref_new([])
+      let last_w = ui::ref_new(-1.0)
+      let turn = signals::signal(0)
+      plot.reacts_by(fn() -> Array[Double] { layout().0 }, fn(a : Array[Double], b : Array[Double]) -> Bool { same_doubles(a, b) }, fn(to : Array[Double]) -> Unit {
+        let items = signals::untracked(data)
+        let wide = signals::untracked(w)
+        let first = last_w.v < 0.0
+        let resized = !first && (last_w.v - wide).abs() > 0.01
+        let still = arc_parts::tokens_now(plot).motion.reduced || resized
+        last_w.v = wide
+        let t = signals::untracked(fn() -> Double { clock.shown(plot) })
+        let was = ids.v
+        let old = ways.v
+        let next : Array[SwarmWay] = []
+        let now_ids : Array[String] = []
+        let rn = signals::untracked(rows).length()
+        for i, it in items {
+          now_ids.push(it.id)
+          let goal = (to[3 * i], to[3 * i + 1], to[3 * i + 2])
+          // where it was, mostly at the same index
+          let mut k = -1
+          if i < was.length() && was[i] == it.id {
+            k = i
+          } else {
+            for j, id in was {
+              if id == it.id {
+                k = j
+                break
+              }
+            }
+          }
+          let (at, v) = if k >= 0 { old[k].at(t) } else {
+            // a new one grows out of the middle of its row
+            let band = ph / arc_parts::imax(1, rn).to_double()
+            ((goal.0, mid_of(clampi((goal.1 / band).floor().to_int(), rn), rn), 0.0), (0.0, 0.0, 0.0))
+          }
+          let wait = arc_parts::clamp01(goal.0 / wide) * bs_wave
+          next.push(SwarmWay::{ from: at, v, to: goal, wait: (wait, if k >= 0 { bs_wave * 0.5 } else { wait }) })
+        }
+        ways.v = next
+        ids.v = now_ids
+        if still || items.length() == 0 {
+          clock.put(bs_all)
+        } else {
+          clock.put(0.0)
+          clock.go(plot, bs_all, motion::tween(bs_all, ease=ui::Ease::Linear))
+        }
+        turn.set(turn.untracked() + 1)
+      })
+      let shown = signals::computed_ref(fn(_was : Option[Array[Double]]) -> Array[Double] {
+        let _ = turn.get()
+        let t = clock.shown(plot)
+        let out : Array[Double] = []
+        for q in ways.v {
+          let (spot, _v) = q.at(t)
+          let (x, y, k) = spot
+          out.push(x)
+          out.push(y)
+          out.push(arc_parts::clamp01(k))
+        }
+        out
+      })
+      let radius = glide(plot, fn() -> Double { layout().1 }, spec_of=fn(_m : arc_tokens::ArcMotion) -> motion::Spec { motion::motion_spring(0.33, threshold=0.001) })
+      // A new measure drops the range brushed in the old one.
+      plot.reacts(metric, fn(_m : String) -> Unit {
+        if signals::untracked(brush_now) is Some(_) {
+          set_brush(None)
+        }
+      }, at_start=false)
       let pick = fn(x : Double, y : Double) -> Int {
-        let pos = signals::untracked(fn() -> Array[Double] { shown.now(plot) })
+        let pos = signals::untracked(fn() -> Array[Double] { shown.get() })
         let mut best = -1
         let mut bd = 24.0 * 24.0
         for i in 0..<(pos.length() / 3) {
@@ -525,23 +734,6 @@ pub fn beeswarm_node(
         .lines(
           view::Live::By(fn() -> Array[paint::Line] {
             let out : Array[paint::Line] = []
-            let m = met()
-            let (lo, hi) = range()
-            let ticks = if m.log {
-              let t : Array[Double] = []
-              let mut e = lo.ceil()
-              while e <= hi {
-                t.push(dmath::pow(10.0, e))
-                e = e + 1.0
-              }
-              t
-            } else {
-              ticks_of(headless_core::LinearScale::new(lo, hi, 0.0, 1.0), count=5)
-            }
-            for t in ticks {
-              let x = x_of(t).round() + 0.5
-              out.push(paint::line([(x, 0.0), (x, ph)], width=1.0, color=p().border_subtle))
-            }
             let rs = rows()
             if rs.length() > 1 {
               for k in 1..<rs.length() {
@@ -566,21 +758,76 @@ pub fn beeswarm_node(
           }),
         )
       })
+      // The axis, under the dots.
+      let _ = layer(plot, fn(lb : view::View) -> Unit {
+        lb.each_of(
+          fn() -> Array[(String, Double, Int)] {
+            let m = met()
+            let (lo, hi) = range()
+            if data().length() == 0 {
+              return []
+            }
+            let ts : Array[Double] = []
+            if m.log {
+              let mut e = (lo - 1.0e-9).ceil()
+              while e <= hi + 1.0e-9 {
+                ts.push(dmath::pow(10.0, e))
+                e = e + 1.0
+              }
+            } else {
+              for t in ticks_of(headless_core::LinearScale::new(lo, hi, 0.0, 1.0), count=5) {
+                ts.push(t)
+              }
+            }
+            let out : Array[(String, Double, Int)] = []
+            for i, t in ts {
+              out.push((m.key, t, if ts.length() < 2 { 0 } else if i == 0 { -1 } else if i == ts.length() - 1 { 1 } else { 0 }))
+            }
+            out
+          },
+          fn(row : view::View, it : (String, Double, Int)) -> Unit {
+            // (the first word starts at its line and the last ends there, the others stand in the middle)
+            let (_key, t, end) = it
+            let here = draw_in(row, ms=140.0)
+            let _ = row.over(view::Live::Is(true)).points(view::Live::Is(false))
+            let _ = layer(row, fn(l : view::View) -> Unit {
+              let _ = l.lines(view::Live::By(fn() -> Array[paint::Line] {
+                let x = x_of(t).round() + 0.5
+                [paint::line([(x, 0.0), (x, ph)], width=1.0, color=with_alpha(p().border_subtle, here()))]
+              }))
+            })
+            let _ = words_at(row, fn() -> String { met().format_tick(t) }, fn() -> (Double, Double) { (x_of(t), ph + 13.0) }, ink=fn() -> Int64 { p().text_muted }, h=if end < 0 { ArcAnchor::Start } else if end > 0 { ArcAnchor::End } else { ArcAnchor::Middle }, alpha=here, tabular=true)
+          },
+        )
+      })
+      let shine = follow(plot, fn() -> Array[Double] {
+        let l = lit_cat.get()
+        map_d(categories(), fn(c : ArcSwarmCategory) -> Double { if l == "" || l == c.key { 1.0 } else { 0.15 } })
+      }, spec_of=fn(m : arc_tokens::ArcMotion) -> motion::Spec { arc_parts::eased(m, 140.0) })
       let _ = layer(plot, fn(dl : view::View) -> Unit {
         let _ = dl.shapes(
           view::Live::By(fn() -> Array[paint::Shape] {
-            let pos = shown.now(dl)
+            let pos = shown.get()
             let items = data()
             let r = radius()
             let a = rd.at()
+            let light = shine.now(dl)
+            let surface = p().surface
+            let cats = categories()
             let out : Array[paint::Shape] = []
             for i, it in items {
               if 3 * i + 2 < pos.length() {
                 let k = pos[3 * i + 2]
                 if k > 0.02 {
                   let ink = cat_ink(it.category)
-                  let al = if in_brush(it) { 1.0 } else { 0.2 }
-                  out.push(disc(pos[3 * i], pos[3 * i + 1], r * k, with_alpha(ink, al)))
+                  let mut al = if in_brush(it) { 1.0 } else { 0.15 }
+                  for c, one in cats {
+                    if one.key == it.category && c < light.length() {
+                      al = arc_parts::dmin(al, light[c])
+                    }
+                  }
+                  // (a rim of the surface keeps two passing dots apart)
+                  out.push(disc(pos[3 * i], pos[3 * i + 1], r * k, with_alpha(ink, al), edge=surface, edge_w=swarm_rim(r * k)))
                 }
               }
             }
@@ -592,7 +839,7 @@ pub fn beeswarm_node(
           }),
         )
       })
-      // Row labels and the axis ticks.
+      // The rows' names, with how many each holds.
       let _ = layer(plot, fn(lb : view::View) -> Unit {
         lb.each_of(
           fn() -> Array[(Int, String)] {
@@ -606,30 +853,21 @@ pub fn beeswarm_node(
             out
           },
           fn(row : view::View, it : (Int, String)) -> Unit {
-            let _ = words_at(row, fn() -> String { it.1 }, fn() -> (Double, Double) { (0.0, ph / rows().length().to_double() * it.0.to_double() + 10.0) }, ink=fn() -> Int64 { p().text_secondary })
-          },
-        )
-        lb.each_of(
-          fn() -> Array[Double] {
-            let m = met()
-            let (lo, hi) = range()
-            if data().length() == 0 {
-              return []
-            }
-            if m.log {
-              let t : Array[Double] = []
-              let mut e = lo.ceil()
-              while e <= hi {
-                t.push(dmath::pow(10.0, e))
-                e = e + 1.0
+            let here = draw_in(row, ms=140.0)
+            let count = fn() -> Int {
+              let g = group_by()
+              let h = hidden_now()
+              let mut n = 0
+              for q in data() {
+                if q.group(g) == it.1 && !h.contains(q.category) {
+                  n = n + 1
+                }
               }
-              t
-            } else {
-              ticks_of(headless_core::LinearScale::new(lo, hi, 0.0, 1.0), count=5)
+              n
             }
-          },
-          fn(row : view::View, t : Double) -> Unit {
-            let _ = words_at(row, fn() -> String { met().format_tick(t) }, fn() -> (Double, Double) { (x_of(t), ph + 14.0) }, ink=fn() -> Int64 { p().text_muted }, h=Middle, tabular=true)
+            let y = fn() -> Double { ph / arc_parts::imax(1, rows().length()).to_double() * it.0.to_double() + 9.5 }
+            let _ = words_at(row, fn() -> String { it.1 }, fn() -> (Double, Double) { (0.0, y()) }, ink=fn() -> Int64 { p().text_secondary }, alpha=here)
+            let _ = words_at(row, fn() -> String { count().to_string() }, fn() -> (Double, Double) { (arc_parts::text_w(it.1, 12.0, weight=400) + 6.0, y()) }, ink=fn() -> Int64 { p().text_muted }, alpha=here, tabular=true)
           },
         )
       })
@@ -663,15 +901,15 @@ pub fn beeswarm_node(
           match cur_item() {
             Some(it) => {
               let cur_m = met()
-              let mut w = arc_parts::text_w(it.label, 12.0, weight=400, tracking=0.0)
-              let hw = arc_parts::text_w(hero_text(), 15.0, weight=600, tracking=0.0)
+              let mut w = arc_parts::text_w(it.label, 12.0, weight=400)
+              let hw = arc_parts::text_w(hero_text(), 15.0, weight=600)
               if hw > w { w = hw }
-              let cw = 14.0 + arc_parts::text_w(cat_line_of(it), 12.0, weight=400, tracking=0.0)
+              let cw = 14.0 + arc_parts::text_w(cat_line_of(it), 12.0, weight=400)
               if cw > w { w = cw }
               for m in metrics {
                 if m.key != cur_m.key {
                   let rl = if m.tip_label != "" { m.tip_label } else { m.label }
-                  let rw = arc_parts::text_w(rl, 12.0, weight=400, tracking=0.0) + 16.0 + arc_parts::text_w(m.format(it.value(m.key)), 12.0, weight=500, tracking=0.0)
+                  let rw = arc_parts::text_w(rl, 12.0, weight=400) + 16.0 + arc_parts::text_w(m.format(it.value(m.key)), 12.0, weight=500)
                   if rw > w { w = rw }
                 }
               }
@@ -693,7 +931,7 @@ pub fn beeswarm_node(
         }
         let pos_of = fn() -> (Double, Double) {
           let a = rd.at()
-          let pos = shown.now(plot)
+          let pos = shown.get()
           if a < 0 || 3 * a + 1 >= pos.length() {
             return (0.0, 0.0)
           }
@@ -769,6 +1007,7 @@ pub fn Beeswarm(
   label_by? : () -> String,
   into group_by~ : view::Live[String] = .Is(""),
   group_by_by? : () -> String,
+  group_order~ : Array[(String, Array[String])] = [],
   brush_by? : () -> Option[(Double, Double)],
   on_brush_change~ : (Option[(Double, Double)], Array[ArcSwarmItem]) -> Unit = fn(_r : Option[(Double, Double)], _s : Array[ArcSwarmItem]) -> Unit { () },
   hidden_categories_by? : () -> Array[String],
@@ -787,6 +1026,7 @@ pub fn Beeswarm(
     arc_parts::live_getter(categories, categories_by),
     arc_parts::live_getter(label, label_by),
     group_by=arc_parts::live_getter(group_by, group_by_by),
+    group_order=group_order,
     brush?=brush_by,
     on_brush_change=on_brush_change,
     hidden_categories?=hidden_categories_by,

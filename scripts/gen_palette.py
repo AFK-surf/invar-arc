@@ -35,27 +35,24 @@ def _enc(v):
     return int(round(e * 255.0)) & 0xFF
 
 
+def _lab(l, c, h):
+    rad = math.radians(h)
+    return l, c * math.cos(rad), c * math.sin(rad)
+
+
+def _rgba(l, a, b, alpha=1.0):
+    # Clip only at final sRGB encoding, preserving in-range channels.
+    r, g, blue = _oklab_to_linear(l, a, b)
+    return (_enc(r) << 24) | (_enc(g) << 16) | (_enc(blue) << 8) | int(round(clamp(0.0, alpha, 1.0) * 255.0))
+
+
 def oklch(l, c, h, alpha=1.0):
-    """OKLCH -> 0xRRGGBBAA, reducing chroma until the colour fits sRGB."""
-    rad = math.radians(h)
-    ch = c
-    while ch > 0.0:
-        r, g, b = _oklab_to_linear(l, ch * math.cos(rad), ch * math.sin(rad))
-        if all(-0.0001 <= x <= 1.0001 for x in (r, g, b)):
-            break
-        ch -= 0.001
-    ch = max(ch, 0.0)
-    r, g, b = _oklab_to_linear(l, ch * math.cos(rad), ch * math.sin(rad))
-    a = int(round(min(1.0, max(0.0, alpha)) * 255.0))
-    return (_enc(r) << 24) | (_enc(g) << 16) | (_enc(b) << 8) | a
+    return _rgba(*_lab(l, c, h), alpha)
 
 
-def oklch_clipped(l, c, h):
-    """OKLCH -> 0xRRGGBBFF, each sRGB channel clipped where the colour falls outside sRGB (as a browser draws an
-    out-of-gamut relative colour; the reference's own hex fallbacks for the neutral series are exactly these)."""
-    rad = math.radians(h)
-    r, g, b = _oklab_to_linear(l, c * math.cos(rad), c * math.sin(rad))
-    return (_enc(r) << 24) | (_enc(g) << 16) | (_enc(b) << 8) | 0xFF
+def _wash(link, t, surface):
+    """CSS mixes the original OKLab coordinates before sRGB gamut clipping."""
+    return _rgba(*(x * t + y * (1.0 - t) for x, y in zip(_lab(*link), _lab(*surface))))
 
 
 def grey(l, alpha=1.0):
@@ -116,9 +113,11 @@ def clamp(lo, v, hi):
 
 ACCENTS = ["Neutral", "Violet", "Blue", "Green", "Amber", "Orange", "Coral", "Rose"]
 
-_LIGHT_SURFACE = grey(1.0)
+_LIGHT_SURFACE_LCH = (1.0, 0.0, 0.0)
+_LIGHT_SURFACE = oklch(*_LIGHT_SURFACE_LCH)
 _LIGHT_TEXT_SECONDARY = grey(0.44)
-_LIGHT_LINK_ACCENT = oklch(0.54, 0.20, 259)
+_LIGHT_LINK_LCH = (0.54, 0.20, 259)
+_LIGHT_LINK_ACCENT = oklch(*_LIGHT_LINK_LCH)
 _LIGHT_V2_GREEN = oklch(0.52, 0.165, 150)
 _LIGHT_V2_AMBER = oklch(0.57, 0.15, 68)
 _LIGHT_V2_RED = oklch(0.54, 0.21, 25)
@@ -130,8 +129,8 @@ LIGHT = dict(
     control_track=grey(0.91), control_track_hover=grey(0.88), control_thumb=grey(1.0),
     scrim=grey(0.12, 0.22),
     link_accent=_LIGHT_LINK_ACCENT,
-    accent_soft=color_mix_oklab(_LIGHT_LINK_ACCENT, 0.08, _LIGHT_SURFACE),
-    accent_soft_hover=color_mix_oklab(_LIGHT_LINK_ACCENT, 0.13, _LIGHT_SURFACE),
+    accent_soft=_wash(_LIGHT_LINK_LCH, 0.08, _LIGHT_SURFACE_LCH),
+    accent_soft_hover=_wash(_LIGHT_LINK_LCH, 0.13, _LIGHT_SURFACE_LCH),
     v2_green=_LIGHT_V2_GREEN, v2_amber=_LIGHT_V2_AMBER, v2_red=_LIGHT_V2_RED,
     v2_blue=_LIGHT_LINK_ACCENT, v2_neutral=_LIGHT_TEXT_SECONDARY,
     tone_teal=oklch(0.50, 0.095, 182), tone_sky=oklch(0.51, 0.11, 240), tone_orchid=oklch(0.52, 0.17, 322),
@@ -148,9 +147,11 @@ LIGHT = dict(
     arc_gradient_ink_to=oklch(0.50, 0.09, 55),
 )
 
-_DARK_SURFACE = oklch(0.195, 0.002, 286)
+_DARK_SURFACE_LCH = (0.195, 0.002, 286)
+_DARK_SURFACE = oklch(*_DARK_SURFACE_LCH)
 _DARK_TEXT_SECONDARY = grey(0.77)
-_DARK_LINK_ACCENT = oklch(0.72, 0.17, 257)
+_DARK_LINK_LCH = (0.72, 0.17, 257)
+_DARK_LINK_ACCENT = oklch(*_DARK_LINK_LCH)
 _DARK_V2_GREEN = oklch(0.78, 0.175, 150)
 _DARK_V2_AMBER = oklch(0.84, 0.16, 78)
 _DARK_V2_RED = oklch(0.72, 0.18, 23)
@@ -163,8 +164,8 @@ DARK = dict(
     control_track=grey(0.31), control_track_hover=grey(0.35), control_thumb=grey(0.97),
     scrim=grey(0.0, 0.5),
     link_accent=_DARK_LINK_ACCENT,
-    accent_soft=color_mix_oklab(_DARK_LINK_ACCENT, 0.14, _DARK_SURFACE),
-    accent_soft_hover=color_mix_oklab(_DARK_LINK_ACCENT, 0.20, _DARK_SURFACE),
+    accent_soft=_wash(_DARK_LINK_LCH, 0.14, _DARK_SURFACE_LCH),
+    accent_soft_hover=_wash(_DARK_LINK_LCH, 0.20, _DARK_SURFACE_LCH),
     v2_green=_DARK_V2_GREEN, v2_amber=_DARK_V2_AMBER, v2_red=_DARK_V2_RED,
     v2_blue=_DARK_LINK_ACCENT, v2_neutral=_DARK_TEXT_SECONDARY,
     tone_teal=oklch(0.79, 0.13, 182), tone_sky=oklch(0.79, 0.095, 236), tone_orchid=oklch(0.76, 0.15, 322),
@@ -235,16 +236,16 @@ def series(accent, dark):
     # The reference's `oklch(from var(--accent) ...)` rules, clipped to sRGB channel by channel as drawn there.
     if dark:
         return [
-            oklch_clipped(base_l, base_c, base_h),
-            oklch_clipped(clamp(0.485, base_l - 0.19, 0.665), 0.21, (base_h + 66) % 360),
-            oklch_clipped(clamp(0.485, base_l + 0.02, 0.665), 0.21, (base_h + 175) % 360),
-            oklch_clipped(clamp(0.485, base_l - 0.10, 0.665), 0.18, (base_h + 270) % 360),
+            oklch(base_l, base_c, base_h),
+            oklch(clamp(0.485, base_l - 0.19, 0.665), 0.21, (base_h + 66) % 360),
+            oklch(clamp(0.485, base_l + 0.02, 0.665), 0.21, (base_h + 175) % 360),
+            oklch(clamp(0.485, base_l - 0.10, 0.665), 0.18, (base_h + 270) % 360),
         ]
     return [
-        oklch_clipped(base_l, base_c, base_h),
-        oklch_clipped(clamp(0.45, base_l - 0.25, 0.76), 0.19, (base_h + 57) % 360),
-        oklch_clipped(clamp(0.45, base_l + 0.14, 0.76), 0.18, (base_h + 184) % 360),
-        oklch_clipped(clamp(0.45, base_l, 0.76), 0.21, (base_h + 292) % 360),
+        oklch(base_l, base_c, base_h),
+        oklch(clamp(0.45, base_l - 0.25, 0.76), 0.19, (base_h + 57) % 360),
+        oklch(clamp(0.45, base_l + 0.14, 0.76), 0.18, (base_h + 184) % 360),
+        oklch(clamp(0.45, base_l, 0.76), 0.21, (base_h + 292) % 360),
     ]
 
 

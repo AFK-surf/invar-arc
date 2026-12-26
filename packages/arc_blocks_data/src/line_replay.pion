@@ -1,0 +1,930 @@
+// LineReplay: time-replay launch day traffic chart with moving playhead, tip readout, baseline
+// comparison, scrubber with moment ticks, speed switch (0.5x/1x/2x/4x), animated playback clock,
+// and annotated key moments list.
+
+import "arc_actions"
+import "arc_charts"
+import "arc_parts"
+import "arc_pickers"
+import "arc_tokens"
+import "dmath"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// One sampled point on the launch day replay clock (minutes since midnight).
+#derive(Eq)
+pub struct ReplayPoint {
+  pub time : Int
+  pub value : Double
+  pub baseline : Double
+}
+
+/// One key annotated moment on the replay clock.
+#derive(Eq)
+pub struct ReplayMoment {
+  pub id : String
+  pub time : Int
+  pub title : String
+  pub detail : String
+  pub icon : String
+  pub is_incident : Bool
+}
+
+fn interp_launch_anchor(i : Int) -> Double {
+  let anchors : Array[(Int, Double)] = [
+    (0, 125.0), (36, 118.0), (60, 145.0), (71, 175.0),
+    (72, 180.0), (76, 860.0), (80, 1080.0), (84, 1061.0),
+    (90, 1015.0), (96, 1680.0), (102, 2157.0),
+    (110, 2320.0), (116, 2240.0),
+    (120, 4880.0), (125, 6041.0), (128, 5965.0),
+    (132, 5600.0), (136, 5120.0), (138, 4350.0), (140, 3994.0),
+    (146, 3920.0), (152, 3620.0), (156, 3520.0),
+    (160, 4560.0), (164, 5120.0), (168, 4990.0),
+    (176, 3650.0), (186, 2550.0), (200, 1780.0), (216, 1280.0), (232, 1040.0),
+    (240, 985.0), (244, 1480.0), (252, 1476.0),
+    (264, 1260.0), (276, 1010.0), (287, 749.0),
+  ]
+  for k in 0..<(anchors.length() - 1) {
+    let (i0, v0) = anchors[k]
+    let (i1, v1) = anchors[k + 1]
+    if i >= i0 && i <= i1 {
+      let t = if i1 == i0 { 0.0 } else { (i - i0).to_double() / (i1 - i0).to_double() }
+      return v0 + (v1 - v0) * t
+    }
+  }
+  749.0
+}
+
+fn is_launch_pin(i : Int) -> Bool {
+  i == 72 || i == 84 || i == 90 || i == 102 || i == 116 || i == 125 || i == 128 || i == 136 || i == 140 || i == 156 || i == 168 || i == 240 || i == 252 || i == 287
+}
+
+fn build_launch_points() -> Array[ReplayPoint] {
+  let out : Array[ReplayPoint] = []
+  // 5-minute intervals from 00:00 (0) to 23:55 (1435): 288 points
+  for i in 0..<288 {
+    let m = i * 5
+    let h = m.to_double() / 60.0
+    let base = 85.0 + 870.0 * dmath::exp(-((h - 12.6) * (h - 12.6)) / 15.5) + 120.0 * dmath::exp(-((h - 17.0) * (h - 17.0)) / 18.0)
+    let mut yv = interp_launch_anchor(i)
+    if !is_launch_pin(i) {
+      let amp = if i < 71 { 12.0 } else if i < 190 { 65.0 } else { 38.0 }
+      let noise = dmath::sin(i.to_double() * 0.83) * amp + dmath::cos(i.to_double() * 1.49) * (amp * 0.55)
+      yv = arc_parts::clampd(yv + noise, 60.0, 5980.0)
+    }
+    let bv = if i == 287 { 156.0 } else { arc_parts::dmax(60.0, base.round()) }
+    out.push(ReplayPoint::{ time: m, value: yv.round(), baseline: bv })
+  }
+  out
+}
+
+/// Default 6 launch day moments matching Live v2.
+pub fn default_replay_moments() -> Array[ReplayMoment] {
+  [
+    ReplayMoment::{ id: "post", time: 360, title: "Launch post published", detail: "Blog, X and LinkedIn at the same minute", icon: "rocket", is_incident: false },
+    ReplayMoment::{ id: "dir", time: 450, title: "Live on Product Hunt", detail: "Maker comment pinned by 7:34 am", icon: "box", is_incident: false },
+    ReplayMoment::{ id: "forum", time: 580, title: "Hacker News front page", detail: "Reached third place in 40 minutes", icon: "layers", is_incident: false },
+    ReplayMoment::{ id: "slow", time: 680, title: "Pages slowed under load", detail: "Load time hit 3.8 s until the cache scaled out", icon: "alert-triangle", is_incident: true },
+    ReplayMoment::{ id: "mail", time: 780, title: "Newsletter sent", detail: "48,200 subscribers, 41% opened in the first hour", icon: "mail", is_incident: false },
+    ReplayMoment::{ id: "top", time: 1200, title: "Product of the day", detail: "Top of Product Hunt with 1,184 upvotes", icon: "trophy", is_incident: false },
+  ]
+}
+
+fn point_at_idx(pts : Array[ReplayPoint], idx : Int) -> ReplayPoint {
+  if pts.length() == 0 {
+    return ReplayPoint::{ time: 0, value: 0.0, baseline: 0.0 }
+  }
+  pts[arc_charts::clampi(idx, pts.length())]
+}
+
+fn nearest_idx_for_time(pts : Array[ReplayPoint], target_t : Int) -> Int {
+  let n = pts.length()
+  if n == 0 { return 0 }
+  let mut best = 0
+  let mut best_d = (pts[0].time - target_t).abs()
+  for i in 1..<n {
+    let d = (pts[i].time - target_t).abs()
+    if d < best_d {
+      best_d = d
+      best = i
+    }
+  }
+  best
+}
+
+fn effect_text(pts : Array[ReplayPoint], m : ReplayMoment) -> String {
+  let n = pts.length()
+  if n == 0 { return "" }
+  let mut start_i = 0
+  for i in 0..<n {
+    if pts[i].time <= m.time { start_i = i }
+  }
+  let target_end = m.time + (if m.is_incident { 20 } else { 60 })
+  let mut end_i = start_i
+  for i in start_i..<n {
+    if pts[i].time <= target_end { end_i = i }
+  }
+  if end_i == start_i && start_i < n - 1 {
+    end_i = n - 1
+  }
+  let elapsed = pts[end_i].time - pts[start_i].time
+  let span_lbl = if elapsed <= 0 {
+    "at moment"
+  } else if elapsed == 60 {
+    "in the next hour"
+  } else {
+    "in " + elapsed.to_string() + " minutes"
+  }
+  let delta = pts[end_i].value - pts[start_i].value
+  if m.is_incident {
+    let pct = arc_charts::safe_div(delta, pts[start_i].value) * 100.0
+    fmt_pct_val(pct, decimals=0, signed=true) + " " + span_lbl
+  } else {
+    let pre = if delta >= 0.0 { "+" } else { minus_sign }
+    pre + fmt_int(iround(delta.abs())) + " " + span_lbl
+  }
+}
+
+/// Mount the LineReplay block in `parent`.
+pub fn line_replay_node(
+  parent : view::View,
+  data? : Array[ReplayPoint],
+  moments? : Array[ReplayMoment],
+  title~ : String = "Launch day",
+  description~ : String = "Visitors every five minutes \u{00B7} Sep 8, 2026 \u{00B7} Pacific time",
+  series_label~ : String = "Launch day",
+  baseline_label~ : String = "Typical Tuesday",
+  value_label~ : String = "On site",
+  format_time? : (Int) -> String,
+  format_tick? : (Int) -> String,
+  format_value? : (Double) -> String,
+  default_speed~ : String = "1",
+  default_position~ : String = "end",
+  duration~ : Double = 16.0,
+  auto_play~ : Bool = false,
+  on_moment_reached~ : (ReplayMoment) -> Unit = fn(_m : ReplayMoment) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let fmt_t = match format_time { Some(f) => f, None => fmt_clock_min }
+  let fmt_tk = match format_tick { Some(f) => f, None => fmt_hour_tick }
+  let fmt_v = match format_value { Some(f) => f, None => fn(v : Double) -> String { fmt_int(iround(v)) } }
+  let pts = match data {
+    Some(d) => d
+    None => build_launch_points()
+  }
+  let moms = match moments {
+    Some(m) => m
+    None => default_replay_moments()
+  }
+  let n = pts.length()
+  if n == 0 {
+    return surface_card(parent, pad=24.0, gap=12.0, radius=20.0, loc=loc, fn(card : view::View) -> Unit {
+      let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(card).palette }
+      let _ = card.fills_across(view::Live::Is(true))
+      let _ = stxt(card, title, 18.0, fn() -> Int64 { p().foreground }, weight=600)
+      let _ = stxt(card, "No replay samples recorded for this window yet.", 13.0, fn() -> Int64 { p().text_muted }, wrap=true)
+      let _ = stxt(card, moms.length().to_string() + " key moment markers configured.", 12.0, fn() -> Int64 { p().text_secondary }, tabular=true)
+    })
+  }
+  let max_idx = n - 1
+  let init_pos = if default_position == "start" || auto_play { 0 } else { max_idx }
+  let t_min = pts[0].time
+  let t_max = pts[max_idx].time
+  let t_span = arc_parts::dmax((t_max - t_min).to_double(), 1.0)
+  let time_frac = fn(t : Int) -> Double {
+    arc_parts::clamp01((t - t_min).to_double() / t_span)
+  }
+
+  let pos_idx : signals::Signal[Int] = signals::signal(init_pos)
+  let playing : signals::Signal[Bool] = signals::signal(false)
+  let speed : signals::Signal[String] = signals::signal(default_speed)
+  let last_reached : signals::Ref[Int] = ui::ref_new(-1)
+  let check_moment_reached = fn(prev_t : Int, cur_t : Int) -> Unit {
+    for i in 0..<moms.length() {
+      let mt = moms[i].time
+      if mt > prev_t && mt <= cur_t && i > last_reached.v {
+        last_reached.v = i
+        on_moment_reached(moms[i])
+      }
+    }
+  }
+
+  let mut max_y = 100.0
+  for pt in pts {
+    if pt.value > max_y { max_y = pt.value }
+    if pt.baseline > max_y { max_y = pt.baseline }
+  }
+  let y_step = if max_y <= 400.0 { 100.0 } else if max_y <= 1200.0 { 250.0 } else if max_y <= 4000.0 { 1000.0 } else { 2000.0 }
+  let y_max = ((max_y * 1.12) / y_step).ceil() * y_step
+  let y_ticks : Array[Double] = []
+  let mut tv = 0.0
+  while tv <= y_max + 0.01 {
+    y_ticks.push(tv)
+    tv = tv + y_step
+  }
+
+  let peak_up_to = fn(up : Int) -> (Double, Int) {
+    let mut pv = 0.0
+    let mut pm = pts[0].time
+    for i in 0..<(imin(imax(0, up), max_idx) + 1) {
+      if pts[i].value > pv {
+        pv = pts[i].value
+        pm = pts[i].time
+      }
+    }
+    (pv, pm)
+  }
+
+  let latest_moment_idx = fn(cur_time : Int) -> Int {
+    let mut last = -1
+    for i in 0..<moms.length() {
+      if moms[i].time <= cur_time { last = i }
+    }
+    last
+  }
+
+  let x_ticks : Array[Int] = []
+  if t_max - t_min >= 360 {
+    let first_hr = ((t_min + 179) / 180) * 180
+    let mut h = if first_hr <= t_min { first_hr + 180 } else { first_hr }
+    while h < t_max {
+      x_ticks.push(h)
+      h = h + 180
+    }
+  }
+  if x_ticks.length() == 0 {
+    x_ticks.push(t_min)
+    if t_max > t_min { x_ticks.push(t_max) }
+  }
+
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(root).palette }
+
+    // Single cancellable wall-clock playback timer mapped linearly onto [t_min, t_max] over `duration` seconds at 1x.
+    let dur_s = arc_parts::dmax(duration, 0.1)
+    let speed_mul = fn() -> Double {
+      match speed.untracked() {
+        "0.5" => 0.5
+        "2" => 2.0
+        "4" => 4.0
+        _ => 1.0
+      }
+    }
+    let cancel_tick : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let tick_fn : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let t_min_d = t_min.to_double()
+    let t_max_d = t_max.to_double()
+    let play_t : signals::Ref[Double] = ui::ref_new(point_at_idx(pts, pos_idx.untracked()).time.to_double())
+    let play_start_ms : signals::Ref[Double] = ui::ref_new(0.0)
+    let play_start_t : signals::Ref[Double] = ui::ref_new(play_t.v)
+    let settle_play_t = fn() -> Double {
+      if playing.untracked() && max_idx > 0 && t_max > t_min {
+        let elapsed_s = arc_parts::dmax(0.0, (root.cause_at() - play_start_ms.v) / 1000.0)
+        let cur_t = arc_parts::clampd(play_start_t.v + (elapsed_s * speed_mul() / dur_s) * t_span, t_min_d, t_max_d)
+        play_t.v = cur_t
+      }
+      play_t.v
+    }
+    let rebase_clock = fn(t : Double) -> Unit {
+      let ct = arc_parts::clampd(t, t_min_d, t_max_d)
+      play_t.v = ct
+      play_start_t.v = ct
+      play_start_ms.v = root.cause_at()
+    }
+    let stop_play = fn(settle : Bool) -> Unit {
+      if settle {
+        let _ = settle_play_t()
+      }
+      (cancel_tick.v)()
+      cancel_tick.v = fn() -> Unit { () }
+      playing.set(false)
+    }
+    let jump_to_idx = fn(idx : Int) -> Unit {
+      stop_play(false)
+      let prev_t = point_at_idx(pts, pos_idx.untracked()).time
+      pos_idx.set(idx)
+      let cur_t = point_at_idx(pts, idx).time
+      play_t.v = cur_t.to_double()
+      if cur_t < prev_t {
+        last_reached.v = latest_moment_idx(cur_t)
+      } else {
+        check_moment_reached(prev_t, cur_t)
+      }
+    }
+    let _ = root.owns(fn() -> Unit { (cancel_tick.v)() })
+
+    tick_fn.v = fn() -> Unit {
+      if !playing.untracked() {
+        return
+      }
+      if max_idx == 0 || t_max <= t_min {
+        let prev_t = point_at_idx(pts, pos_idx.untracked()).time
+        play_t.v = t_max_d
+        pos_idx.set(max_idx)
+        check_moment_reached(prev_t, t_max)
+        stop_play(false)
+        return
+      }
+      let prev_t = point_at_idx(pts, pos_idx.untracked()).time
+      let next_t = settle_play_t()
+      if next_t >= t_max_d {
+        play_t.v = t_max_d
+        pos_idx.set(max_idx)
+        check_moment_reached(prev_t, t_max)
+        stop_play(false)
+      } else {
+        let nidx = nearest_idx_for_time(pts, iround(next_t))
+        pos_idx.set(nidx)
+        check_moment_reached(prev_t, point_at_idx(pts, nidx).time)
+        cancel_tick.v = root.at_moment(root.cause_at() + 64.0, fn() -> Unit { (tick_fn.v)() })
+      }
+    }
+
+    let toggle_play = fn() -> Unit {
+      if playing.untracked() {
+        stop_play(true)
+        return
+      }
+      if max_idx == 0 {
+        return
+      }
+      // Reduced motion keeps manual playback running on the real-time clock (autoplay stays off; jumps are instant).
+      // Smooth 260ms rewind when restarting from the end before forward playback begins
+      (cancel_tick.v)()
+      if play_t.v >= t_max_d {
+        let start_idx = pos_idx.untracked()
+        if start_idx > 0 && !arc_parts::tokens_now(root).motion.reduced {
+          playing.set(true)
+          let rew_steps = 5
+          let step_ms = 52.0
+          let rew_tick : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+          let rew_i : signals::Ref[Int] = ui::ref_new(1)
+          rew_tick.v = fn() -> Unit {
+            if !playing.untracked() { return }
+            let k = rew_i.v
+            if k >= rew_steps {
+              pos_idx.set(0)
+              last_reached.v = -1
+              rebase_clock(t_min_d)
+              cancel_tick.v = root.at_moment(root.cause_at() + 64.0, fn() -> Unit { (tick_fn.v)() })
+            } else {
+              let frac = 1.0 - k.to_double() / rew_steps.to_double()
+              let ridx = arc_charts::clampi(iround(start_idx.to_double() * frac * frac), max_idx + 1)
+              pos_idx.set(ridx)
+              play_t.v = point_at_idx(pts, ridx).time.to_double()
+              rew_i.v = k + 1
+              cancel_tick.v = root.at_moment(root.cause_at() + step_ms, fn() -> Unit { (rew_tick.v)() })
+            }
+          }
+          cancel_tick.v = root.at_moment(root.cause_at() + step_ms, fn() -> Unit { (rew_tick.v)() })
+          return
+        }
+        pos_idx.set(0)
+        last_reached.v = -1
+        rebase_clock(t_min_d)
+      } else {
+        last_reached.v = latest_moment_idx(iround(play_t.v))
+        rebase_clock(play_t.v)
+      }
+      playing.set(true)
+      cancel_tick.v = root.at_moment(root.cause_at() + 64.0, fn() -> Unit { (tick_fn.v)() })
+    }
+    if auto_play && !arc_parts::tokens_now(root).motion.reduced && max_idx > 0 {
+      let _ = data_watch_in_view(root, 0.4, fn() -> Unit {
+        if !playing.untracked() && !arc_parts::tokens_now(root).motion.reduced {
+          last_reached.v = -1
+          rebase_clock(t_min_d)
+          playing.set(true)
+          cancel_tick.v = root.at_moment(root.cause_at() + 64.0, fn() -> Unit { (tick_fn.v)() })
+        }
+      })
+    }
+
+    let step_hour = fn(cur : Int, dir : Int) -> Int {
+      let target_t = point_at_idx(pts, cur).time + dir * 60
+      let cand = nearest_idx_for_time(pts, target_t)
+      if dir > 0 {
+        imin(max_idx, if cand > cur { cand } else { cur + 1 })
+      } else {
+        imax(0, if cand < cur { cand } else { cur - 1 })
+      }
+    }
+
+    let is_wide = fn() -> Bool {
+      match root.laid_size_told() {
+        Some((rw, _)) => rw >= 1000.0
+        None => false
+      }
+    }
+    let is_compact = fn() -> Bool {
+      match root.laid_size_told() {
+        Some((rw, _)) => rw < 560.0
+        None => false
+      }
+    }
+
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .row(view::Live::By(is_wide))
+    .gap(view::Live::Is(20.0))
+    .pad_all(20.0)
+    .radius(view::Live::Is(20.0))
+    .clips(view::Live::Is(true))
+    .ground(view::Live::By(fn() -> Int64 { p().surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) }))
+
+    // Main chart column
+    let _ = root.box(fn(left : view::View) -> Unit {
+      let _ = left
+      .fills_across(view::Live::By(fn() -> Bool { !is_wide() }))
+      .grow(view::Live::By(fn() -> Double { if is_wide() { 1.0 } else { 0.0 } }))
+      .basis(view::Live::By(fn() -> Option[Double] { if is_wide() { Some(0.0) } else { None } }))
+      .min_width(view::Live::Is(Some(0.0)))
+      .gap(view::Live::Is(16.0))
+
+      // Top title + legend
+      let _ = left.box(fn(hdr : view::View) -> Unit {
+        let _ = hdr.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(12.0))
+        let _ = hdr.box(fn(tl : view::View) -> Unit {
+          let _ = tl.grow(view::Live::Is(1.0)).gap(view::Live::Is(3.0))
+          let _ = stxt(tl, title, 15.0, fn() -> Int64 { p().foreground }, weight=500, tracking=-0.03)
+          let _ = stxt(tl, description, 12.0, fn() -> Int64 { p().text_muted })
+        })
+        let _ = hdr.box(fn(lg : view::View) -> Unit {
+          let _ = lg.row(view::Live::Is(true)).gap(view::Live::Is(14.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let _ = lg.box(fn(l1 : view::View) -> Unit {
+            let _ = l1.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            let _ = l1.box(fn(sw : view::View) -> Unit { let _ = sw.size(14.0, 2.0).ground(view::Live::By(fn() -> Int64 { p().series_1 })) })
+            let _ = stxt(l1, series_label, 12.0, fn() -> Int64 { p().text_secondary })
+          })
+          let _ = lg.box(fn(l2 : view::View) -> Unit {
+            let _ = l2.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            let _ = l2.box(fn(sw : view::View) -> Unit {
+              let _ = sw.size(14.0, 2.0).points(view::Live::Is(false)).shapes(view::Live::By(fn() -> Array[paint::Shape] {
+                [dash_shape([(0.0, 1.0), (14.0, 1.0)], 3.0, 2.5, stroke=p().text_muted, width=1.4)]
+              }))
+            })
+            let _ = stxt(l2, baseline_label, 12.0, fn() -> Int64 { p().text_muted })
+          })
+        })
+      })
+
+      // Live readout strip
+      let _ = left.box(fn(ro : view::View) -> Unit {
+        let _ = ro.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(32.0))
+        let cell = fn(lbl : String, val_fn : () -> String, is_accent : Bool) -> Unit {
+          let _ = ro.box(fn(c : view::View) -> Unit {
+            let _ = c.gap(view::Live::Is(2.0))
+            let _ = stxt(c, lbl, 12.0, fn() -> Int64 { p().text_secondary }, weight=500)
+            let _ = txt(c, val_fn, 14.0, fn() -> Int64 { if is_accent { p().series_1 } else { p().foreground } }, weight=500, tabular=true)
+          })
+        }
+        cell("Time", fn() -> String { fmt_t(point_at_idx(pts, pos_idx.get()).time) }, false)
+        cell(value_label, fn() -> String { fmt_v(point_at_idx(pts, pos_idx.get()).value) }, true)
+        cell("Versus " + arc_parts::lower_ascii(baseline_label), fn() -> String {
+          let pt = point_at_idx(pts, pos_idx.get())
+          arc_charts::fmt_fixed(arc_charts::safe_div(pt.value, pt.baseline), 1) + "\u{00D7}"
+        }, false)
+        cell("Peak so far", fn() -> String {
+          let (pv, pm) = peak_up_to(pos_idx.get())
+          fmt_v(pv) + " at " + fmt_t(pm)
+        }, false)
+      })
+
+      // Main replay chart (responsive width strictly inside card)
+      let ch = 400.0
+      let pad_l = 32.0
+      let pad_r = 24.0
+      let pad_t = 64.0
+      let pad_b = 30.0
+      let ph = ch - pad_t - pad_b
+      let y_of = fn(v : Double) -> Double { pad_t + (1.0 - arc_parts::clamp01(v / y_max)) * ph }
+
+      let _ = left.box(fn(plot : view::View) -> Unit {
+        let cw_now = fn() -> Double {
+          match plot.laid_size_told() {
+            Some((lw, _)) => arc_parts::dmax(lw, 220.0)
+            None => 640.0
+          }
+        }
+        let pw_now = fn() -> Double { arc_parts::dmax(cw_now() - pad_l - pad_r, 80.0) }
+        let x_of = fn(i : Int) -> Double { pad_l + time_frac(point_at_idx(pts, i).time) * pw_now() }
+        let _ = plot
+        .height(view::Live::Is(Some(ch)))
+        .fills_across(view::Live::Is(true))
+        .clips(view::Live::Is(true))
+        .on_drag(
+          fn(d : view::Drag) -> Unit {
+            if n < 2 { return }
+            let frac = arc_parts::clamp01((d.x - pad_l) / pw_now())
+            let target_t = t_min + iround(frac * t_span)
+            jump_to_idx(nearest_idx_for_time(pts, target_t))
+          },
+          captures=true,
+        )
+        .lines(view::Live::By(fn() -> Array[paint::Line] {
+          let pw = pw_now()
+          let ls : Array[paint::Line] = []
+          for t in y_ticks {
+            let y = y_of(t)
+            ls.push(seg_line(pad_l, y, pad_l + pw, y, color=p().border_subtle, width=1.0))
+          }
+          let cur_pt = point_at_idx(pts, pos_idx.get())
+          let mi = latest_moment_idx(cur_pt.time)
+          if mi >= 0 {
+            let mm = moms[mi]
+            let mx = pad_l + time_frac(mm.time) * pw
+            ls.push(seg_line(mx, 44.0, mx, pad_t + ph, color=p().border, width=1.0))
+          }
+          ls
+        }))
+        .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+          let out : Array[paint::Shape] = []
+          // Baseline dashed line
+          let bpts : Array[(Double, Double)] = []
+          for i in 0..<n { bpts.push((x_of(i), y_of(pts[i].baseline))) }
+          out.push(dash_shape(bpts, 3.0, 3.0, stroke=p().text_muted, width=1.2))
+          // Replayed area & line
+          let up = pos_idx.get()
+          if up >= 1 {
+            let lpts : Array[(Double, Double)] = []
+            let apts : Array[(Double, Double)] = []
+            for i in 0..<(up + 1) {
+              let x = x_of(i)
+              let y = y_of(pts[i].value)
+              lpts.push((x, y))
+              apts.push((x, y))
+            }
+            apts.push((x_of(up), pad_t + ph))
+            apts.push((x_of(0), pad_t + ph))
+            out.push(ring_shape(apts, fill=arc_charts::with_alpha(p().series_1, 0.12)))
+            out.push(open_shape(lpts, stroke=p().series_1, width=1.9))
+          }
+          // Passed moment markers positioned by actual timestamps (active moment is solid dark)
+          let cur_time = point_at_idx(pts, up).time
+          let act_mi = latest_moment_idx(cur_time)
+          for mi_k in 0..<moms.length() {
+            let mm = moms[mi_k]
+            if mm.time <= cur_time {
+              let idx_m = nearest_idx_for_time(pts, mm.time)
+              let cx = x_of(idx_m)
+              let cy = y_of(pts[idx_m].value)
+              if mi_k == act_mi {
+                out.push(arc_charts::disc(cx, cy, 4.5, if mm.is_incident { p().warning } else { p().foreground }, edge=p().surface, edge_w=1.4))
+              } else {
+                let col = if mm.is_incident { p().warning } else { p().foreground }
+                out.push(arc_charts::disc(cx, cy, 4.0, p().surface, edge=col, edge_w=1.8))
+              }
+            }
+          }
+          // Tip dot
+          let tx = x_of(up)
+          let ty = y_of(point_at_idx(pts, up).value)
+          out.push(arc_charts::disc(tx, ty, 4.5, p().series_1))
+          out
+        }))
+
+        // Y-axis tick labels
+        for t in y_ticks {
+          let lbl = if t == 0.0 {
+            "0"
+          } else if t >= 1000.0 && (t / 1000.0 - (t / 1000.0).round()).abs() < 0.01 {
+            iround(t / 1000.0).to_string() + "k"
+          } else {
+            fmt_int(iround(t))
+          }
+          let _ = plot.box(fn(yl : view::View) -> Unit {
+            let _ = place_fixed(yl, 2.0, y_of(t) - 7.0).points(view::Live::Is(false))
+            let _ = stxt(yl, lbl, 11.0, fn() -> Int64 { p().text_muted }, tabular=true)
+          })
+        }
+
+        // X-axis hour ticks derived from actual sample timestamps (responsive)
+        for mins in x_ticks {
+          let _ = plot.box(fn(xl : view::View) -> Unit {
+            let _ = place_xy(
+              xl,
+              fn() -> Double { arc_parts::clampd(pad_l + time_frac(mins) * pw_now() - 16.0, pad_l, cw_now() - 40.0) },
+              fn() -> Double { pad_t + ph + 10.0 },
+            )
+            .alpha(view::Live::By(fn() -> Double {
+              let tx = arc_parts::clampd(pad_l + time_frac(mins) * pw_now() - 16.0, pad_l, cw_now() - 40.0)
+              let px_pill = arc_parts::clampd(x_of(pos_idx.get()) - 32.0, pad_l, arc_parts::dmax(pad_l, cw_now() - 74.0))
+              if (tx - px_pill).abs() < 46.0 { 0.0 } else { 1.0 }
+            }))
+            .points(view::Live::Is(false))
+            let _ = stxt(xl, fmt_tk(mins), 11.0, fn() -> Int64 { p().text_muted }, tabular=true)
+          })
+        }
+
+        // Latest moment callout card in upper lane
+        let cur_t = fn() -> Int { point_at_idx(pts, pos_idx.get()).time }
+        let mi = fn() -> Int { latest_moment_idx(cur_t()) }
+        let _ = plot.show(fn() -> Bool { mi() >= 0 }, fn(call : view::View) -> Unit {
+          let _ = place_xy(
+            call,
+            fn() -> Double {
+              let i = mi()
+              if i < 0 { 0.0 } else {
+                let raw = pad_l + time_frac(moms[i].time) * pw_now() - 74.0
+                arc_parts::clampd(raw, pad_l, arc_parts::dmax(pad_l, cw_now() - 178.0))
+              }
+            },
+            fn() -> Double { 0.0 },
+          )
+          .padding(view::Live::Is((10.0, 6.0, 10.0, 6.0)))
+          .radius(view::Live::Is(8.0))
+          .ground(view::Live::By(fn() -> Int64 { p().surface }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) }))
+          .points(view::Live::Is(false))
+          .gap(view::Live::Is(1.0))
+          let _ = txt(call, fn() -> String { let i = mi(); if i >= 0 { moms[i].title } else { "" } }, 11.5, fn() -> Int64 { p().foreground }, weight=600)
+          let _ = txt(call, fn() -> String { let i = mi(); if i >= 0 { fmt_t(moms[i].time) } else { "" } }, 11.0, fn() -> Int64 { p().text_muted }, tabular=true)
+        })
+
+        // Tip value pill beside playhead
+        let _ = plot.box(fn(tip : view::View) -> Unit {
+          let _ = place_xy(
+            tip,
+            fn() -> Double { arc_parts::clampd(x_of(pos_idx.get()) - 48.0, pad_l, arc_parts::dmax(pad_l, cw_now() - 62.0)) },
+            fn() -> Double { arc_parts::clampd(y_of(point_at_idx(pts, pos_idx.get()).value) - 10.0, pad_t, pad_t + ph - 20.0) },
+          )
+          .padding(view::Live::Is((8.0, 2.0, 8.0, 2.0)))
+          .radius(view::Live::Is(999.0))
+          .ground(view::Live::By(fn() -> Int64 { p().surface }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) }))
+          .points(view::Live::Is(false))
+          let _ = txt(tip, fn() -> String { fmt_v(point_at_idx(pts, pos_idx.get()).value) }, 11.5, fn() -> Int64 { p().foreground }, weight=500, tabular=true)
+        })
+
+        // Active time pill along X-axis under playhead
+        let _ = plot.box(fn(t_pill : view::View) -> Unit {
+          let _ = place_xy(
+            t_pill,
+            fn() -> Double { arc_parts::clampd(x_of(pos_idx.get()) - 32.0, pad_l, arc_parts::dmax(pad_l, cw_now() - 74.0)) },
+            fn() -> Double { pad_t + ph + 5.0 },
+          )
+          .padding(view::Live::Is((8.0, 2.0, 8.0, 2.0)))
+          .radius(view::Live::Is(999.0))
+          .ground(view::Live::By(fn() -> Int64 { p().surface }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) }))
+          .points(view::Live::Is(false))
+          let _ = txt(t_pill, fn() -> String { fmt_t(point_at_idx(pts, pos_idx.get()).time) }, 11.5, fn() -> Int64 { p().foreground }, weight=500, tabular=true)
+        })
+      })
+
+      // Playback bar: Replay/Pause pill button + scrubber + speed control
+      let _ = left.box(fn(ctrl : view::View) -> Unit {
+        let _ = ctrl.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(16.0))
+        let _ = ctrl.box(fn(rbtn : view::View) -> Unit {
+          let _ = rbtn
+          .row(view::Live::Is(true))
+          .center()
+          .gap(view::Live::Is(7.0))
+          .height(view::Live::Is(Some(36.0)))
+          .padding(view::Live::Is((18.0, 0.0, 20.0, 0.0)))
+          .radius(view::Live::Is(999.0))
+          .ground(view::Live::By(fn() -> Int64 { p().series_1 }))
+          .focusable(view::Live::Is(true))
+          .says(view::Live::By(fn() -> Option[view::Said] {
+            Some(view::said(view::Role::Button, label=if playing.get() { "Pause" } else { "Replay" }))
+          }))
+          .presses(view::Live::Is(true))
+          .on_press(toggle_play)
+          let _ = data_icon(rbtn, "rotate-ccw", 14.0, fn() -> Int64 { p().accent_foreground }, width=1.9)
+          let _ = txt(rbtn, fn() -> String { if playing.get() { "Pause" } else { "Replay" } }, 13.0, fn() -> Int64 { p().accent_foreground }, weight=500)
+          arc_parts::focus_outline(rbtn, fn() -> Bool { rbtn.focus_shown() }, fn() -> Double { 999.0 })
+        })
+        let _ = ctrl.box(fn(scrub : view::View) -> Unit {
+          let pad_x = 8.0
+          let track_w = fn() -> Double {
+            let w = match scrub.laid_size_told() { Some((lw, _)) => lw, None => 480.0 }
+            arc_parts::dmax(w - pad_x * 2.0, 40.0)
+          }
+          let _ = scrub
+          .grow(view::Live::Is(1.0))
+          .min_width(view::Live::Is(Some(120.0)))
+          .height(view::Live::Is(Some(32.0)))
+          .focusable(view::Live::Is(true))
+          .presses(view::Live::Is(true))
+          .on_press(fn() -> Unit { let _ = scrub.ask_focus(visible=true) })
+          .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Slider, label={
+            let pt = point_at_idx(pts, pos_idx.get())
+            fmt_clock_min(pt.time) + ", " + fmt_int(iround(pt.value)) + " on site"
+          })) }))
+          .on_key(fn(k : view::Key) -> Bool {
+            if !arc_parts::focus_in(scrub) {
+              return false
+            }
+            let cur = pos_idx.untracked()
+            let shift = (k.mods & ui::mod_shift_key) != 0
+            if k.code == ui::key_code_left {
+              jump_to_idx(if shift { step_hour(cur, -1) } else { imax(0, cur - 1) }); true
+            } else if k.code == ui::key_code_right {
+              jump_to_idx(if shift { step_hour(cur, 1) } else { imin(max_idx, cur + 1) }); true
+            } else if k.code == ui::key_code_page_down {
+              jump_to_idx(step_hour(cur, -1)); true
+            } else if k.code == ui::key_code_page_up {
+              jump_to_idx(step_hour(cur, 1)); true
+            } else if k.code == ui::key_code_home {
+              jump_to_idx(0); true
+            } else if k.code == ui::key_code_end {
+              jump_to_idx(max_idx); true
+            } else if k.code == ui::key_space || k.code == ui::key_enter || k.code == 1000 + 'k'.to_int() || k.code == 1000 + 'K'.to_int() {
+              toggle_play()
+              true
+            } else {
+              false
+            }
+          })
+          .on_drag(
+            fn(d : view::Drag) -> Unit {
+              let _ = scrub.ask_focus(visible=true)
+              let frac = arc_parts::clamp01((d.x - pad_x) / track_w())
+              let target_t = t_min + iround(frac * t_span)
+              jump_to_idx(nearest_idx_for_time(pts, target_t))
+            },
+            captures=true,
+          )
+          .lines(view::Live::By(fn() -> Array[paint::Line] {
+            let tw = track_w()
+            let cur_frac = time_frac(point_at_idx(pts, pos_idx.get()).time)
+            let ls : Array[paint::Line] = [
+              seg_line(pad_x, 16.0, pad_x + tw, 16.0, color=p().border, width=3.0),
+              seg_line(pad_x, 16.0, pad_x + tw * cur_frac, 16.0, color=p().series_1, width=3.0),
+            ]
+            for mm in moms {
+              let mx = pad_x + time_frac(mm.time) * tw
+              ls.push(seg_line(mx, 10.0, mx, 22.0, color=if mm.is_incident { p().warning } else { p().foreground }, width=1.5))
+            }
+            ls
+          }))
+          .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+            let tw = track_w()
+            let tx = pad_x + tw * time_frac(point_at_idx(pts, pos_idx.get()).time)
+            [arc_charts::disc(tx, 16.0, 6.0, p().surface, edge=p().series_1, edge_w=2.0)]
+          }))
+        })
+        let _ = arc_pickers::segmented_control_node(
+          ctrl,
+          [
+            arc_pickers::ArcSegment::new("0.5", "0.5\u{00D7}"),
+            arc_pickers::ArcSegment::new("1", "1\u{00D7}"),
+            arc_pickers::ArcSegment::new("2", "2\u{00D7}"),
+            arc_pickers::ArcSegment::new("4", "4\u{00D7}"),
+          ],
+          value=fn() -> String { speed.get() },
+          on_value_change=fn(v : String) -> Unit {
+            if playing.untracked() {
+              let cur_t = settle_play_t()
+              speed.set(v)
+              rebase_clock(cur_t)
+            } else {
+              speed.set(v)
+            }
+          },
+          label=fn() -> String { "Playback speed" },
+        )
+      })
+    })
+
+    // Divider between chart and Key moments (vertical >= 1000pt, horizontal below)
+    let _ = root.show(is_wide, fn(vd : view::View) -> Unit {
+      let _ = vhairline(vd, 500.0)
+    })
+    let _ = root.show(fn() -> Bool { !is_wide() }, fn(hd : view::View) -> Unit {
+      let _ = hairline(hd)
+    })
+
+    // Key moments list: 1-column sidebar >= 1000pt, 2-column grid 560..999pt, 1-column < 560pt
+    let _ = root.box(fn(side : view::View) -> Unit {
+      let _ = side
+      .width(view::Live::By(fn() -> Option[Double] { if is_wide() { Some(276.0) } else { None } }))
+      .fills_across(view::Live::By(fn() -> Bool { !is_wide() }))
+      .shrink(view::Live::Is(0.0))
+      .gap(view::Live::Is(8.0))
+      let _ = stxt(side, "Key moments", 13.0, fn() -> Int64 { p().foreground }, weight=500)
+      let render_moment = fn(host : view::View, i : Int, half_grow : Bool) -> Unit {
+        let mm = moms[i]
+        let _ = host.box(fn(row : view::View) -> Unit {
+          let cur_t = fn() -> Int { point_at_idx(pts, pos_idx.get()).time }
+          let reached = fn() -> Bool { cur_t() >= mm.time }
+          let is_cur = fn() -> Bool { latest_moment_idx(cur_t()) == i }
+          let _ = row
+          .row(view::Live::Is(true))
+          .fills_across(view::Live::By(fn() -> Bool { !half_grow }))
+          .grow(view::Live::Is(if half_grow { 1.0 } else { 0.0 }))
+          .basis(view::Live::Is(if half_grow { Some(0.0) } else { None }))
+          .min_width(view::Live::Is(Some(0.0)))
+          .lines_up(view::Live::Is(Some(view::Along::Start)))
+          .gap(view::Live::Is(10.0))
+          .padding(view::Live::Is((10.0, 11.0, 12.0, 11.0)))
+          .radius(view::Live::Is(12.0))
+          .alpha(view::Live::By(fn() -> Double { if reached() { 1.0 } else { 0.42 } }))
+          .ground(view::Live::By(fn() -> Int64 { if is_cur() { arc_charts::with_alpha(p().series_1, 0.08) } else { p().surface } }))
+          .focusable(view::Live::Is(true))
+          .presses(view::Live::Is(true)).on_press(fn() -> Unit {
+            let target = nearest_idx_for_time(pts, mm.time)
+            let target_t = arc_parts::clampd(mm.time.to_double(), t_min_d, t_max_d)
+            pos_idx.set(target)
+            last_reached.v = i
+            on_moment_reached(mm)
+            if playing.untracked() {
+              (cancel_tick.v)()
+              if target_t >= t_max_d {
+                play_t.v = t_max_d
+                stop_play(false)
+              } else {
+                rebase_clock(target_t)
+                cancel_tick.v = root.at_moment(root.cause_at() + 64.0, fn() -> Unit { (tick_fn.v)() })
+              }
+            } else {
+              play_t.v = point_at_idx(pts, target).time.to_double()
+            }
+          })
+          let _ = data_icon(row, mm.icon, 15.0, fn() -> Int64 { if mm.is_incident { p().warning } else if is_cur() { p().series_1 } else { p().text_secondary } }, width=1.8)
+          let _ = row.box(fn(txt_col : view::View) -> Unit {
+            let _ = txt_col.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+            let _ = txt_col.box(fn(tr : view::View) -> Unit {
+              let _ = tr.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0))
+              let _ = stxt(tr, mm.title, 13.0, fn() -> Int64 { p().foreground }, weight=500, grow=true)
+              let _ = stxt(tr, fmt_clock_min(mm.time), 12.0, fn() -> Int64 { p().text_muted }, tabular=true)
+            })
+            let _ = stxt(txt_col, mm.detail, 12.0, fn() -> Int64 { p().text_muted }, wrap=true)
+            let _ = txt_col.show(reached, fn(ef : view::View) -> Unit {
+              let _ = stxt(ef, effect_text(pts, mm), 12.0, fn() -> Int64 { if mm.is_incident { p().warning } else { p().foreground } }, weight=400)
+            })
+          })
+        })
+      }
+      side.switch_by(fn() -> Bool { !is_wide() && !is_compact() }, fn(box : view::View, two_col : Bool) -> Unit {
+        let _ = box.fills_across(view::Live::Is(true)).gap(view::Live::Is(6.0))
+        if two_col {
+          let n_rows = (moms.length() + 1) / 2
+          for ri in 0..<n_rows {
+            let _ = box.box(fn(mr : view::View) -> Unit {
+              let _ = mr.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(10.0)).lines_up(view::Live::Is(Some(view::Along::Start)))
+              let i0 = ri * 2
+              if i0 < moms.length() {
+                render_moment(mr, i0, true)
+              }
+              let i1 = i0 + 1
+              if i1 < moms.length() {
+                render_moment(mr, i1, true)
+              } else {
+                let _ = mr.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))) })
+              }
+            })
+          }
+        } else {
+          for i in 0..<moms.length() {
+            render_moment(box, i, false)
+          }
+        }
+      })
+    })
+  })
+}
+
+/// JSX tag wrapper for `line_replay_node`.
+pub fn LineReplay(
+  parent : view::View,
+  data? : Array[ReplayPoint],
+  moments? : Array[ReplayMoment],
+  title~ : String = "Launch day",
+  description~ : String = "Visitors every five minutes \u{00B7} Sep 8, 2026 \u{00B7} Pacific time",
+  series_label~ : String = "Launch day",
+  baseline_label~ : String = "Typical Tuesday",
+  value_label~ : String = "On site",
+  format_time? : (Int) -> String,
+  format_tick? : (Int) -> String,
+  format_value? : (Double) -> String,
+  default_speed~ : String = "1",
+  default_position~ : String = "end",
+  duration~ : Double = 16.0,
+  auto_play~ : Bool = false,
+  on_moment_reached~ : (ReplayMoment) -> Unit = fn(_m : ReplayMoment) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  line_replay_node(
+    parent,
+    data?=data,
+    moments?=moments,
+    title=title,
+    description=description,
+    series_label=series_label,
+    baseline_label=baseline_label,
+    value_label=value_label,
+    format_time?=format_time,
+    format_tick?=format_tick,
+    format_value?=format_value,
+    default_speed=default_speed,
+    default_position=default_position,
+    duration=duration,
+    auto_play=auto_play,
+    on_moment_reached=on_moment_reached,
+    loc=loc,
+  )
+}

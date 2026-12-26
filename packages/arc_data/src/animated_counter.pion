@@ -1,11 +1,12 @@
-// Animated counter: an odometer-style number whose characters roll to each new value (`motion::rolling_slots_node`),
-// turning the way the whole number moved; a new digit column slides in as the count of digits changes. `animate_on_view`
-// rolls every digit up from zero once it is first drawn. A small label can sit above it. Read as one piece of text with
+// Animated counter: an odometer-style number whose digits are wheels rolling to each new value, turning the
+// way the whole number moved (9 to 0 the next step up); columns slide in or out as their count changes.
+// `animate_on_view` rolls every digit up from zero once it is first drawn. A small label can sit above it. Read as one piece of text with
 // the full formatted number (the rolling digits are decorative); it does not announce changes. Reduced motion swaps
 // the digits in place. Formatting is en-US: grouped thousands, fixed `decimals`, a true minus sign.
 
 import "arc_parts"
 import "arc_tokens"
+import "hostapi"
 import "motion"
 import "signals"
 import "ui"
@@ -41,9 +42,59 @@ fn counter_glyphs(s : String) -> Array[(Int, String)] {
   out
 }
 
+/// The columns of `s` (its `prefix` and `suffix` whole, those not told taken as what stands before the first and after
+/// the last digit), each by the place it keeps as the number grows or shrinks: a
+/// digit or a comma by how far it stands from the decimal point.
+fn counter_columns(s : String, prefix : String, suffix : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let mut from = prefix.length()
+  let mut to = s.length() - suffix.length()
+  let digit_at = fn(i : Int) -> Bool { s.code_unit_at(i) >= 0x30 && s.code_unit_at(i) <= 0x39 }
+  let mut first = from
+  while first < to && !digit_at(first) { first = first + 1 }
+  if first < to {
+    // (a true minus is a column of its own)
+    if from == 0 && s.code_unit_at(0) != 0xE2 && s.code_unit_at(0) != 0x2D { from = first }
+    if suffix == "" {
+      while !digit_at(to - 1) { to = to - 1 }
+    }
+  }
+  let mut point = to
+  for i in from..<to {
+    if s.code_unit_at(i) == 0x2E { point = i }
+  }
+  if from > 0 { out.push(("prefix", s.view(0, from).to_string())) }
+  let mut i = from
+  while i < to {
+    // (the true minus takes three)
+    let end = if s.code_unit_at(i) < 0x80 { i + 1 } else if i + 3 < to { i + 3 } else { to }
+    out.push((if i == from && end > i + 1 { "minus" } else { "\{point - i}" }, s.view(i, end).to_string()))
+    i = end
+  }
+  if to < s.length() { out.push(("suffix", s.view(to, s.length()).to_string())) }
+  out
+}
+
+fn counter_digit(s : String) -> Option[Int] {
+  if s.length() != 1 { return None }
+  let c = s.code_unit_at(0)
+  if c >= 0x30 && c <= 0x39 { Some(c - 0x30) } else { None }
+}
+
+/// Where a wheel standing for `at` (its digit, whole turns counted) stops for `digit`, turning only up or only down.
+fn wheel_stop(at : Int, digit : Int, up : Bool) -> Int {
+  let now = ((at % 10) + 10) % 10
+  if up { at + (digit - now + 10) % 10 } else { at - (now - digit + 10) % 10 }
+}
+
 /// An animated counter in `parent` showing `value` (`prefix` / `suffix` round it, `decimals` fraction digits),
-/// `label` above it where not empty; `size` / `weight` the number's type (the tokens' 3xl, 500 by default);
-/// `animate_on_view`: rolls up from zero as it is first drawn.
+/// `label` above it where not empty; `size` / `weight` the number's type (without a size the tokens' 3xl in the display
+/// face, set close on a line its own height; 500);
+/// `animate_on_view`: rolls up from zero as it is first drawn; `roll` how long a turn seems to take, in seconds;
+/// `tracking` the points between its figures (the text's own, or the display face's); `slides`: each figure runs straight through the digits between its old and
+/// its new one in about that many seconds, cut at its line, and a column comes and goes at once; `even=false` sets each
+/// figure as wide as it is drawn, its column turning to the new one's width with it; `held` keeps its figures within its
+/// own line as they turn, for one standing close over another; `sheds`: a column no longer needed is gone at once.
 pub fn animated_counter_node(
   parent : view::View,
   value : () -> Double,
@@ -54,47 +105,46 @@ pub fn animated_counter_node(
   animate_on_view~ : Bool = false,
   size? : Double,
   weight~ : Int = 500,
+  roll~ : Double = 0.29,
   ink? : () -> Int64,
+  tracking? : Double,
+  slides~ : Double = 0.0,
+  even~ : Bool = true,
+  held~ : Bool = false,
+  sheds~ : Bool = false,
+  text_by? : () -> String,
+  display~ : Bool = size is None,
   loc~ : String = "",
 ) -> view::View {
+  let strip = slides > 0.0
   parent.box(loc=loc, fn(root : view::View) -> Unit {
     let ts = match size {
       Some(s) => s
       None => arc_parts::tokens_now(root).scale.text_3xl
     }
     let lh = (ts * 1.15).round()
-    // What is shown: the value, or zero until the first frame where it rolls up from zero.
+    let tracking = tracking.unwrap_or(if !display { arc_parts::text_tracking } else { ts * arc_parts::tokens_now(root).scale.tracking_display })
+    // What is shown: the value, or its digits all at zero until the first frame, where they roll up.
     let started = signals::signal(!animate_on_view)
     if animate_on_view {
       let _ = root.at_moment(root.cause_at() + 16.0, fn() -> Unit { started.set(true) })
     }
-    let shown = fn() -> Double { if started.get() { value() } else { 0.0 } }
-    let rolled = motion::NodeWay::new(signals::untracked(shown))
-    let last = ui::ref_new(signals::untracked(shown))
-    let dir = ui::ref_new(1.0)
-    root.reacts(
-      shown,
-      fn(now : Double) -> Unit {
-        dir.v = dir_of(last.v, now)
-        let from_zero = animate_on_view && last.v == 0.0 && now != 0.0
-        last.v = now
-        let m = arc_parts::tokens_now(root).motion
-        if m.reduced {
-          rolled.put(now)
-        } else {
-          let ms = if from_zero { 360.0 } else { 260.0 }
-          rolled.go(root, now, motion::tween(ms, ease=ui::Ease::Out))
-        }
-      },
-      at_start=false,
-    )
-    let text = fn() -> String { counter_text(rolled.shown(root), prefix=prefix, suffix=suffix, decimals=decimals) }
+    let last = ui::ref_new(signals::untracked(value))
+    let up = ui::ref_new(true)
+    root.reacts(value, fn(now : Double) -> Unit {
+      up.v = now >= last.v
+      last.v = now
+    }, at_start=false)
+    let text = match text_by {
+      Some(f) => f
+      None => fn() -> String { counter_text(value(), prefix=prefix, suffix=suffix, decimals=decimals) }
+    }
     let _ = root
     .shrink(view::Live::Is(0.0))
     .says(
       view::Live::By(fn() -> Option[view::Said] {
         let l = label()
-        let full = counter_text(value(), prefix=prefix, suffix=suffix, decimals=decimals)
+        let full = text()
         Some(view::said(view::Role::Text, label=if l == "" { full } else { l + " " + full }))
       }),
     )
@@ -103,39 +153,120 @@ pub fn animated_counter_node(
       let _ = arc_parts::label_text(lv, label, arc_parts::tokens_now(lv).scale.text_xs, ink_muted(lv), weight=400)
     })
     let _ = root.box(fn(num : view::View) -> Unit {
-      let _ = num
-      .row(view::Live::Is(true))
-      .lines_up(view::Live::Is(Some(view::Along::Middle)))
-      .points(view::Live::Is(false))
-      .shrink(view::Live::Is(0.0))
-      .clips(view::Live::Is(true))
-      .height(view::Live::Is(Some(lh + 8.0)))
-      .margin(view::Live::Is((0.0, -4.0, 0.0, -4.0)))
-      let look = view::WordsLook::of(ts, weight=weight, line=lh, wrap=false, tabular=Some(true))
+      if display {
+        // The line is as high as the type; the wheels' room stands past it.
+        let spare = (lh - ts) * 0.5
+        let _ = arc_parts::display(num).margin(view::Live::Is((0.0, -spare - 1.5, 0.0, 1.5 - spare)))
+      }
+      // A column shows a little past its line, and fades there; a held one fades between its line's edge and its figures.
+      let own = ts * 1.21
+      let (past, soft) = if strip { ((own - lh) * 0.5, 0.0) } else if held { (0.0, (lh - ts * 0.74) * 0.5) } else { (ts * 0.16, ts * 0.24) }
+      // The face's own line, taller than the wheel's step: a shorter one would set the digits low.
+      let top = past + (lh - own) * 0.5
+      let _ = num.row(view::Live::Is(true)).points(view::Live::Is(false)).shrink(view::Live::Is(0.0)).height(view::Live::Is(Some(lh)))
+      let step = if strip { own } else { ts }
+      let spec = fn(m : arc_tokens::ArcMotion, visual : Double) -> motion::Spec { counter_roll(m, if strip { slides } else { visual }) }
+      let look = view::WordsLook::of(ts, weight=weight, line=own, wrap=false, tabular=Some(even), tracking=view::Spacing::Points(tracking))
       let ink_fn = match ink {
         Some(f) => f
         None => ink_fg(num)
       }
-      num.each(fn() -> Array[(Int, String)] { counter_glyphs(text()) }, fn(x : (Int, String)) -> Int { x.0 }, fn(cell : view::View, g : signals::Signal[(Int, String)]) -> Unit {
-        let kick = motion::NodeWay::new(0.0)
-        cell.reacts(fn() -> String { g.get().1 }, fn(_s : String) -> Unit {
-          if !arc_parts::tokens_now(cell).motion.reduced {
-            let dur = 170.0 + (g.untracked().0 % 5).to_double() * 28.0
-            kick.go_from(cell, dir.v * lh * 0.14, 0.0, motion::tween(dur, ease=ui::Ease::Out))
+      let made = ui::ref_new(false)
+      // (told as a transition, where it takes its time to go: a column no longer needed would be gone at once)
+      let columns = signals::signal(signals::untracked(fn() -> Array[(String, String)] { counter_columns(text(), prefix, suffix) }))
+      num.reacts(text, fn(s : String) -> Unit {
+        let next = counter_columns(s, prefix, suffix)
+        if strip || sheds { columns.set(next) } else { view::transition(fn() -> Unit { columns.set(next) }, within=num) }
+      }, at_start=false)
+      num.each(fn() -> Array[(String, String)] { columns.get() }, fn(x : (String, String)) -> String { x.0 }, fn(col : view::View, g : signals::Signal[(String, String)]) -> Unit {
+        // A column that comes or goes with the count of digits opens and closes across its width.
+        let wide = motion::NodeWay::new(if made.v && !strip { 0.0 } else { 1.0 })
+        if made.v && !strip { wide.go(col, 1.0, counter_roll(arc_parts::tokens_now(col).motion, roll)) }
+        // (its own going alone: where the whole counter leaves, it goes as it stands)
+        let key = g.untracked().0
+        let dropped = fn() -> Bool {
+          for x in columns.get() {
+            if x.0 == key { return false }
           }
+          true
+        }
+        col.reacts(dropped, fn(gone : Bool) -> Unit {
+          wide.go(col, if gone { 0.0 } else { 1.0 }, counter_roll(arc_parts::tokens_now(col).motion, roll))
         }, at_start=false)
-        let _ = cell
+        let digit = fn() -> Int { counter_digit(g.get().1).unwrap_or(0) }
+        let turns = counter_digit(g.untracked().1) is Some(_)
+        // The wheel: which digit stands in the window, and how far on its way to the next.
+        let wheel = motion::NodeWay::new(if started.untracked() { signals::untracked(digit).to_double() } else { 0.0 })
+        col.reacts(fn() -> Int { if started.get() { digit() } else { 0 } }, fn(d : Int) -> Unit {
+          let stop = (if strip { d } else { wheel_stop(wheel.target().round().to_int(), d, up.v) }).to_double()
+          let m = arc_parts::tokens_now(col).motion
+          if m.reduced { wheel.put(stop) } else { wheel.go(col, stop, spec(m, if animate_on_view { 0.8 } else { roll })) }
+        }, at_start=false)
+        // Figures each as wide as drawn: the column takes the new one's width as its wheel turns.
+        let girth = motion::NodeWay::new(if even { 0.0 } else { counter_figure_w(col, g.untracked().1, ts, weight, tracking, false) })
+        if !even {
+          col.reacts(fn() -> String { g.get().1 }, fn(c : String) -> Unit {
+            girth.go(col, counter_figure_w(col, c, ts, weight, tracking, false), spec(arc_parts::tokens_now(col).motion, roll))
+          }, at_start=false)
+        }
+        let at = fn() -> (Int, Double) {
+          let p = wheel.shown(col)
+          let near = p.round()
+          if (p - near).abs() < 0.002 { (near.to_int(), 0.0) } else { (p.floor().to_int(), p - p.floor()) }
+        }
+        let _ = col
         .shrink(view::Live::Is(0.0))
-        .height(view::Live::Is(Some(lh + 8.0)))
-        .center()
-        .offset(view::Live::By(fn() -> (Double, Double) {
-          if arc_tokens::tokens(cell).motion.reduced { (0.0, 0.0) } else { (0.0, kick.shown(cell)) }
+        .lines_up(view::Live::Is(Some(view::Along::Start)))
+        .height(view::Live::Is(Some(lh + past * 2.0)))
+        .margin(view::Live::Is((0.0, -past, 0.0, -past)))
+        .padding(view::Live::Is((0.0, top, 0.0, 0.0)))
+        .width(view::Live::By(fn() -> Option[Double] {
+          let k = arc_parts::clamp01(wide.shown(col))
+          // Measured, not asked of the layout: in a column still shut what it holds is laid out as nothing.
+          let whole = if even { counter_figure_w(col, if turns { "0" } else { g.get().1 }, ts, weight, tracking, true) } else { girth.shown(col) }
+          if k >= 0.999 && even { None } else { Some(k * whole) }
         }))
-        .words(view::Live::By(fn() -> String { g.get().1 }), look=look)
-        .ink(view::Live::By(ink_fn))
-      })
+        .clips(view::Live::By(fn() -> Bool { turns || wide.shown(col) < 0.999 }))
+        .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(wide.shown(col)) }))
+        if turns && !strip { let _ = col.fades(view::Live::Is((0.0, soft, 0.0, soft))) }
+        let glyph = fn(next : Bool) -> view::View {
+          col.box(fn(v : view::View) -> Unit {
+            let shown = fn() -> String {
+              if !turns { return g.get().1 }
+              let (d, part) = at()
+              if next && part == 0.0 { "" } else { "\{(((d + (if next { 1 } else { 0 })) % 10) + 10) % 10}" }
+            }
+            let off = fn() -> Double { if !turns { 0.0 } else if next { 1.0 - at().1 } else { -at().1 } }
+            let _ = v
+            .shrink(view::Live::Is(0.0))
+            .offset(view::Live::By(fn() -> (Double, Double) { (0.0, off() * step) }))
+            .alpha(view::Live::By(fn() -> Double { if strip { 1.0 } else { arc_parts::clamp01(1.0 - off() * off()) } }))
+            .words(view::Live::By(shown), look=look)
+            .ink(view::Live::By(ink_fn))
+            // As wide as it is, however narrow its column still stands: held to that, it would be drawn as dots.
+            let _ = v.width(view::Live::By(fn() -> Option[Double] {
+              if even && wide.shown(col) >= 0.999 { None } else { Some(counter_figure_w(col, shown(), ts, weight, tracking, even) + 0.5) }
+            }))
+            if next { let _ = v.over(view::Live::Is(true), edges=(Some(0.0), Some(top), None, None)) }
+          })
+        }
+        let _ = glyph(false)
+        if turns { let _ = glyph(true) }
+      }, leave=if strip || sheds { 0.0 } else { 600.0 })
+      made.v = true
     })
   })
+}
+
+/// How wide a counter's figure is in the face `v`'s words are set in.
+fn counter_figure_w(v : view::View, s : String, size : Double, weight : Int, tracking : Double, even : Bool) -> Double {
+  let face = match v.words_face_now() { Some(f) => hostapi::style_face(f); None => 0 }
+  ui::measure_text_width(s, size, weight=weight, tracking=tracking, style_bits=if even { face | hostapi::style_tabular } else { face })
+}
+
+/// The spring a counter's wheels and columns turn on.
+fn counter_roll(m : arc_tokens::ArcMotion, visual : Double) -> motion::Spec {
+  if m.reduced { m.snappy } else { motion::motion_spring(visual, threshold=0.001) }
 }
 
 /// `<AnimatedCounter label="Raised" value={12840.0} prefix="$" animate_on_view />`

@@ -1,0 +1,641 @@
+// Inbox triage screen: a support team's shared inbox. Conversations by queue, label or teammate in a list that several
+// can be ticked in, the one shown in full with a box to answer in, and beside it the customer it is with.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+/// What a thing done takes back when it is undone.
+struct InboxWas {
+  list : Array[TriageConversation]
+  refunded : Array[String]
+  current : String
+}
+
+/// What the parts of the screen share.
+struct InboxDesk {
+  viewer : String
+  workspace : String
+  agents : Array[TriageAgent]
+  customers : Array[TriageCustomer]
+  tags : Array[TriageTag]
+  list : signals::Signal[Array[TriageConversation]]
+  /// "support", or "sales": the team's other inbox, where nothing is yet.
+  place : signals::Signal[String]
+  /// "inbox", "mine", "unassigned", "snoozed", "resolved", a label as "tag Bug" or a teammate as "who Jordan Reyes".
+  shelf : signals::Signal[String]
+  /// The conversation shown, or "".
+  current : signals::Signal[String]
+  /// "all", "unread" or "due".
+  only : signals::Signal[String]
+  /// "newest", "waiting" or "due".
+  order : signals::Signal[String]
+  query : signals::Signal[String]
+  ticked : signals::Signal[Array[String]]
+  /// Whether the conversation is shown where there is room for it or the list alone.
+  reading : signals::Signal[Bool]
+  labels_open : signals::Signal[Bool]
+  team_open : signals::Signal[Bool]
+  panel : signals::Signal[Bool]
+  rail : signals::Signal[Bool]
+  keys_open : signals::Signal[Bool]
+  away : signals::Signal[Bool]
+  /// Kept for each conversation: whether a reply or a note is written, and for each of the two what is in it.
+  modes : signals::Signal[Array[(String, String)]]
+  drafts : signals::Signal[Array[(String, String)]]
+  field : ui::Field
+  search : ui::Field
+  /// The customers whose double charge was given back.
+  refunded : signals::Signal[Array[String]]
+  copied : signals::Signal[String]
+  copies : signals::Ref[Int]
+  /// What was just done, and what takes it back.
+  toast : signals::Signal[String]
+  toasts : signals::Ref[Int]
+  was : signals::Ref[Option[InboxWas]]
+  counter : signals::Ref[Int]
+  issues : signals::Ref[Int]
+  /// Where what turns fades. What stands round it changes at once.
+  spots : signals::Ref[Array[view::View]]
+  /// Whether what is shown next fades in.
+  fades : signals::Ref[Bool]
+  /// Whether the conversation shown next does: one that takes the place of what left the list is there at once.
+  page_fades : signals::Ref[Bool]
+  root : signals::Ref[Option[view::View]]
+  wide : signals::Signal[Double]
+  on_change : (Array[TriageConversation]) -> Unit
+}
+
+fn InboxDesk::find(self : InboxDesk, id : String) -> Option[TriageConversation] {
+  for c in self.list.get() { if c.id == id { return Some(c) } }
+  None
+}
+
+fn InboxDesk::here(self : InboxDesk) -> Option[TriageConversation] { self.find(self.current.get()) }
+
+/// The conversation shown as it is now, unfollowed.
+fn InboxDesk::known(self : InboxDesk) -> Option[TriageConversation] { signals::untracked(fn() -> Option[TriageConversation] { self.here() }) }
+
+fn InboxDesk::customer(self : InboxDesk, name : String) -> TriageCustomer {
+  for c in self.customers { if c.name == name { return c } }
+  TriageCustomer::{ name: name, email: "", company: "", plan: "", local_time: "", city: "", since: "", mrr: "", last_invoice: "", next_invoice: "", duplicate: "", duplicate_on: "", past: [] }
+}
+
+/// A teammate as the buttons call them.
+fn InboxDesk::called(self : InboxDesk, name : String) -> String { if name == self.viewer { "You" } else { sup_first(name) } }
+
+fn InboxDesk::on_shelf(self : InboxDesk, shelf : String, c : TriageConversation) -> Bool {
+  if shelf.starts_with("tag ") { return c.status == "open" && str_list_has(c.tags, shelf.slice(4, shelf.length())) }
+  if shelf.starts_with("who ") { return c.status == "open" && c.assignee == shelf.slice(4, shelf.length()) }
+  match shelf {
+    "snoozed" | "resolved" => c.status == shelf
+    "mine" => c.status == "open" && c.assignee == self.viewer
+    "unassigned" => c.status == "open" && c.assignee == ""
+    _ => c.status == "open"
+  }
+}
+
+/// How many the queue has: all, those not read or those to be answered within half an hour.
+fn InboxDesk::count(self : InboxDesk, shelf : String, only~ : String = "all") -> Int {
+  let mut n = 0
+  for c in self.list.get() { if self.on_shelf(shelf, c) && ib_kept(only, c) { n = n + 1 } }
+  n
+}
+
+fn ib_kept(only : String, c : TriageConversation) -> Bool {
+  match only {
+    "unread" => c.unread
+    "due" => match c.due { Some(m) => m <= 30; None => false }
+    _ => true
+  }
+}
+
+/// What the list shows, in its order.
+fn InboxDesk::shown(self : InboxDesk) -> Array[TriageConversation] {
+  let shelf = self.shelf.get()
+  let only = self.only.get()
+  let q = trim_s(self.query.get())
+  let order = self.order.get()
+  let out : Array[TriageConversation] = []
+  for c in self.list.get() {
+    if !self.on_shelf(shelf, c) || !ib_kept(only, c) { continue }
+    if q != "" && !ci_has(c.customer, q) && !ci_has(self.customer(c.customer).company, q) && !ci_has(c.ticket, q) && !ci_has(c.subject, q) { continue }
+    if order == "waiting" { out.insert(0, c); continue }
+    let mut at = out.length()
+    if order == "due" { while at > 0 && ib_pressing(out[at - 1]) > ib_pressing(c) { at = at - 1 } }
+    out.insert(at, c)
+  }
+  out
+}
+
+/// Minutes left to answer in. One nobody has to answer comes after all others.
+fn ib_pressing(c : TriageConversation) -> Int { match c.due { Some(m) => m; None => 1000000 } }
+
+fn InboxDesk::ids_now(self : InboxDesk) -> Array[String] {
+  let out : Array[String] = []
+  for c in signals::untracked(fn() -> Array[TriageConversation] { self.shown() }) { out.push(c.id) }
+  out
+}
+
+/// Where the conversation shown is in the list, from 0, or -1.
+fn InboxDesk::place_of(self : InboxDesk) -> Int {
+  let id = self.current.get()
+  for i, c in self.shown() { if c.id == id { return i } }
+  -1
+}
+
+fn InboxDesk::set_list(self : InboxDesk, next : Array[TriageConversation]) -> Unit {
+  self.list.set(next)
+  (self.on_change)(next)
+}
+
+fn InboxDesk::change(self : InboxDesk, ids : Array[String], how : (TriageConversation) -> TriageConversation) -> Unit {
+  let next : Array[TriageConversation] = []
+  for c in self.list.untracked() { next.push(if str_list_has(ids, c.id) { how(c) } else { c }) }
+  self.set_list(next)
+}
+
+fn InboxDesk::spot(self : InboxDesk, v : view::View) -> Unit {
+  let live = [v]
+  for x in self.spots.v { if x.alive() { live.push(x) } }
+  self.spots.v = live
+}
+
+/// Tells a change as a transition of what turns: outside one, what goes is gone at once.
+fn InboxDesk::turns(self : InboxDesk, change : () -> Unit, page~ : Bool = true) -> Unit {
+  self.fades.v = true
+  self.page_fades.v = page
+  let mut tell = change
+  for spot in self.spots.v {
+    let inner = tell
+    tell = fn() -> Unit { view::transition(inner, within=spot) }
+  }
+  tell()
+}
+
+/// Does something that can be undone and says so. What leaves the list by it gives its place to the one after it.
+/// Done `at_once`, nothing it changes is on a way.
+fn InboxDesk::act(self : InboxDesk, said : String, change : () -> Unit, at_once~ : Bool = false) -> Unit {
+  let was = InboxWas::{ list: self.list.untracked(), refunded: self.refunded.untracked(), current: self.current.untracked() }
+  let before = self.ids_now()
+  let whole = fn() -> Unit {
+    change()
+    let after = self.ids_now()
+    if !str_list_has(after, was.current) && str_list_has(before, was.current) {
+      let mut at = 0
+      while before[at] != was.current { at = at + 1 }
+      self.shows(if after.length() == 0 { "" } else { after[clamp_idx(at, after.length())] })
+    }
+  }
+  if at_once { self.fades.v = false; self.page_fades.v = false; whole() } else { self.turns(whole, page=false) }
+  self.was.v = Some(was)
+  self.say(said)
+}
+
+fn InboxDesk::say(self : InboxDesk, said : String) -> Unit {
+  self.toasts.v += 1
+  let turn = self.toasts.v
+  match self.root.v {
+    Some(root) => {
+      view::transition(fn() -> Unit { self.toast.set(said) }, within=root)
+      let _ = root.at_moment(root.cause_at() + 5000.0, fn() -> Unit { if self.toasts.v == turn { view::transition(fn() -> Unit { self.toast.set("") }, within=root) } })
+    }
+    None => ()
+  }
+}
+
+fn InboxDesk::undo(self : InboxDesk) -> Unit {
+  let was = match self.was.v { Some(w) => w; None => return }
+  self.was.v = None
+  self.toasts.v += 1
+  self.turns(fn() -> Unit {
+    self.set_list(was.list)
+    self.refunded.set(was.refunded)
+    self.shows(was.current)
+  })
+  match self.root.v { Some(root) => view::transition(fn() -> Unit { self.toast.set("") }, within=root); None => () }
+}
+
+/// Brings a conversation up with what was being written there. It stays unread until it is opened by hand.
+fn InboxDesk::shows(self : InboxDesk, id : String) -> Unit {
+  if self.current.untracked() == id { return }
+  self.current.set(id)
+  self.field.set(draft_get_u(self.drafts, self.key_now()))
+  if id == "" { self.reading.set(false) }
+}
+
+/// Opens a conversation, which marks it read.
+fn InboxDesk::open(self : InboxDesk, id : String, fades~ : Bool = true) -> Unit {
+  let change = fn() -> Unit {
+    self.shows(id)
+    self.reading.set(true)
+    match self.known() { Some(c) if c.unread => self.change([id], fn(x : TriageConversation) -> TriageConversation { { ..x, unread: false } }); _ => () }
+  }
+  if fades { self.turns(change) } else { self.fades.v = false; self.page_fades.v = false; change() }
+}
+
+/// Goes to the one before or after in the list.
+fn InboxDesk::step(self : InboxDesk, by : Int, fades~ : Bool = false) -> Unit {
+  let ids = self.ids_now()
+  if ids.length() == 0 { return }
+  let at = signals::untracked(fn() -> Int { self.place_of() }) + by
+  if at < 0 || at >= ids.length() { return }
+  self.open(ids[at], fades=fades)
+}
+
+/// Turns to a queue: the conversation shown stays if it is in it, else the first there is shown.
+fn InboxDesk::go(self : InboxDesk, change : () -> Unit) -> Unit {
+  self.turns(fn() -> Unit {
+    change()
+    self.ticked.set([])
+    let ids = self.ids_now()
+    if !str_list_has(ids, self.current.untracked()) { self.shows(if ids.length() == 0 { "" } else { ids[0] }) }
+  })
+}
+
+fn InboxDesk::go_shelf(self : InboxDesk, shelf : String) -> Unit {
+  self.go(fn() -> Unit { self.shelf.set(shelf); self.reading.set(false) })
+}
+
+fn InboxDesk::look_for(self : InboxDesk, text : String) -> Unit {
+  self.query.set(text)
+  let ids = self.ids_now()
+  self.fades.v = false
+  self.page_fades.v = false
+  if !str_list_has(ids, self.current.untracked()) { self.shows(if ids.length() == 0 { "" } else { ids[0] }) }
+}
+
+/// Another conversation with the same customer, in the queue that has it.
+fn InboxDesk::open_other(self : InboxDesk, id : String) -> Unit {
+  let c = match signals::untracked(fn() -> Option[TriageConversation] { self.find(id) }) { Some(c) => c; None => return }
+  if !str_list_has(self.ids_now(), id) {
+    self.search.set("")
+    self.go(fn() -> Unit { self.query.set(""); self.only.set("all"); self.shelf.set(if c.status == "open" { "inbox" } else { c.status }) })
+  }
+  self.open(id)
+}
+
+/// Which ones a key or a button of the list's head acts on: those ticked, else the one shown.
+fn InboxDesk::meant(self : InboxDesk) -> Array[String] {
+  let some = self.ticked.untracked()
+  if some.length() > 0 { return some }
+  let id = self.current.untracked()
+  if id == "" { [] } else { [id] }
+}
+
+/// What was done, of one conversation by its subject or of several by their number.
+fn InboxDesk::told(self : InboxDesk, did : String, ids : Array[String], rest~ : String = "") -> String {
+  if ids.length() > 1 { return "\{did} \{ids.length()} conversations\{rest}" }
+  match signals::untracked(fn() -> Option[TriageConversation] { self.find(ids[0]) }) { Some(c) => "\{did} \u{201C}\{c.subject}\u{201D}\{rest}"; None => "" }
+}
+
+fn InboxDesk::fresh_id(self : InboxDesk) -> String {
+  let ids : Array[String] = []
+  for c in self.list.untracked() { for m in c.messages { ids.push(m.id) } }
+  alloc_unique_id(self.counter, "im", ids)
+}
+
+fn InboxDesk::with(self : InboxDesk, c : TriageConversation, kind : String, text : String) -> TriageConversation {
+  let all = c.messages.copy()
+  all.push(ib_msg(self.fresh_id(), kind, if kind == "event" { "" } else { self.viewer }, "Just now", text))
+  { ..c, messages: all }
+}
+
+fn InboxDesk::resolve(self : InboxDesk, ids : Array[String]) -> Unit {
+  if ids.length() == 0 { return }
+  self.act(self.told("Resolved", ids), fn() -> Unit {
+    self.change(ids, fn(c : TriageConversation) -> TriageConversation { { ..c, status: "resolved", until: "", unread: false, due: None } })
+    self.ticked.set([])
+  })
+}
+
+fn InboxDesk::reopen(self : InboxDesk, ids : Array[String]) -> Unit {
+  if ids.length() == 0 { return }
+  self.act(self.told("Reopened", ids), fn() -> Unit {
+    self.change(ids, fn(c : TriageConversation) -> TriageConversation { { ..c, status: "open", until: "" } })
+    self.ticked.set([])
+  })
+}
+
+/// Resolves, or opens again where the one shown is not open.
+fn InboxDesk::settle(self : InboxDesk, ids : Array[String]) -> Unit {
+  let open = match self.known() { Some(c) => c.status == "open"; None => true }
+  if open { self.resolve(ids) } else { self.reopen(ids) }
+}
+
+fn InboxDesk::snooze(self : InboxDesk, ids : Array[String], until : String) -> Unit {
+  if ids.length() == 0 { return }
+  self.act(self.told("Snoozed", ids, rest=" until \{until}"), fn() -> Unit {
+    // The one put away last is the first there.
+    let first : Array[TriageConversation] = []
+    let rest : Array[TriageConversation] = []
+    for c in self.list.untracked() { if str_list_has(ids, c.id) { first.push({ ..c, status: "snoozed", until: until, unread: false }) } else { rest.push(c) } }
+    for c in rest { first.push(c) }
+    self.set_list(first)
+    self.ticked.set([])
+  })
+}
+
+fn InboxDesk::assign(self : InboxDesk, ids : Array[String], name : String) -> Unit {
+  if ids.length() == 0 { return }
+  if ids.length() == 1 && (match signals::untracked(fn() -> Option[TriageConversation] { self.find(ids[0]) }) { Some(c) => c.assignee == name; None => true }) { return }
+  let said = if name == "" { self.told("Unassigned", ids) } else { self.told("Assigned", ids, rest=" to \{if name == self.viewer { "you" } else { name }}") }
+  self.act(said, fn() -> Unit {
+    self.change(ids, fn(c : TriageConversation) -> TriageConversation { if c.assignee == name { c } else { { ..self.with(c, "event", if name == "" { "Unassigned" } else { "Assigned to \{name}" }), assignee: name } } })
+    self.ticked.set([])
+  })
+}
+
+/// Changes the conversation shown.
+fn InboxDesk::alter(self : InboxDesk, said : String, how : (TriageConversation) -> TriageConversation, at_once~ : Bool = false) -> Unit {
+  let id = self.current.untracked()
+  if id != "" { self.act(said, fn() -> Unit { self.change([id], how) }, at_once=at_once) }
+}
+
+fn InboxDesk::link(self : InboxDesk) -> Unit {
+  self.issues.v += 1
+  let code = "fieldnote/app#\{self.issues.v}"
+  self.alter("Created \{code}", fn(c : TriageConversation) -> TriageConversation { { ..self.with(c, "event", "Linked \{code}"), issue: Some(TriageIssue::{ code: code, title: c.subject, state: "Open" }) } })
+}
+
+fn InboxDesk::refund(self : InboxDesk, who : TriageCustomer) -> Unit {
+  self.act("Refund issued (simulated)", fn() -> Unit {
+    self.refunded.set(ib_plus(self.refunded.untracked(), who.name))
+    self.change([self.current.untracked()], fn(c : TriageConversation) -> TriageConversation { self.with(c, "event", "Refunded \{who.duplicate} in Stripe") })
+  })
+}
+
+fn InboxDesk::mode(self : InboxDesk) -> String { or_s(draft_get(self.modes, self.current.get()), "reply") }
+
+/// What the draft of the conversation shown is kept under.
+fn InboxDesk::key(self : InboxDesk) -> String { "\{self.current.get()}#\{self.mode()}" }
+
+fn InboxDesk::key_now(self : InboxDesk) -> String { signals::untracked(fn() -> String { self.key() }) }
+
+fn InboxDesk::write_as(self : InboxDesk, mode : String) -> Unit {
+  if self.current.untracked() == "" { return }
+  self.turns(fn() -> Unit { draft_set(self.modes, self.current.untracked(), mode) })
+  self.field.set(draft_get_u(self.drafts, self.key_now()))
+  self.field.focus()
+}
+
+/// Whether there is something to send.
+fn InboxDesk::ready(self : InboxDesk) -> Bool { self.current.get() != "" && trim_s(draft_get(self.drafts, self.key())) != "" }
+
+fn InboxDesk::send(self : InboxDesk) -> Unit {
+  let c = match self.known() { Some(c) => c; None => return }
+  if !signals::untracked(fn() -> Bool { self.ready() }) { return }
+  let key = self.key_now()
+  let text = trim_s(draft_get_u(self.drafts, key))
+  let note = signals::untracked(fn() -> String { self.mode() }) == "note"
+  self.act(if note { "Note added" } else { "Reply sent to \{sup_first(c.customer)}" }, fn() -> Unit {
+    self.change([c.id], fn(x : TriageConversation) -> TriageConversation {
+      if note { self.with(x, "note", text) } else { { ..self.with(x, "agent", text), due: None, age: "Now", unread: false } }
+    })
+  })
+  draft_set(self.drafts, key, "")
+  self.field.set("")
+}
+
+/// Copies something and has its button say so for a while.
+fn InboxDesk::copy(self : InboxDesk, v : view::View, what : String) -> Unit {
+  ui::clipboard_set_then(what, fn(ok : Bool) -> Unit {
+    if !ok { return }
+    self.copied.set(what)
+    self.copies.v += 1
+    let turn = self.copies.v
+    let _ = arc_parts::top_host(v).at_moment(v.cause_at() + 1600.0, fn() -> Unit { if self.copies.v == turn { self.copied.set("") } })
+  })
+}
+
+/// Whether there is room for the list or the conversation alone.
+fn InboxDesk::single(self : InboxDesk) -> Bool { self.wide.get() <= 680.0 }
+
+fn InboxDesk::list_width(self : InboxDesk) -> Double { if self.single() { self.wide.get() } else { arc_parts::dmin(360.0, arc_parts::dmax(320.0, self.wide.get() * 0.43)) } }
+
+fn InboxDesk::page_width(self : InboxDesk) -> Double { if self.single() { self.wide.get() } else { self.wide.get() - self.list_width() } }
+
+fn InboxDesk::main(self : InboxDesk, main : view::View) -> Unit {
+  let _ = main.reacts(fn() -> Double { match main.laid_size_told() { Some((w, _)) => w; None => 0.0 } }, fn(w : Double) -> Unit { if w > 0.0 { self.wide.set(w - 2.0) } })
+  // The card's edge takes no room of its own.
+  let _ = main.pad_all(1.0)
+  let _ = main.pick(fn() -> String { self.place.get() }, fn(all : view::View, place : String) -> Unit {
+    let _ = all.fill().min_width(Some(0.0)).min_height(Some(0.0))
+    if place == "sales" { self.nothing_sold(all); return }
+    let _ = all.row(true)
+    let _ = all.box(fn(side : view::View) -> Unit {
+      let _ = side.width(view::Live::By(fn() -> Option[Double] { Some(self.list_width()) })).fills_across(true).shrink(0.0).min_height(Some(0.0)).laid_nowhere(view::Live::By(fn() -> Bool { self.single() && self.reading.get() }))
+      .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Region, label="\{self.shelf_name()} conversations")) }))
+      self.list_side(side)
+      let _ = side.show(fn() -> Bool { !self.single() }, fn(rule : view::View) -> Unit {
+        let _ = rule.over(true).over_at((None, Some(0.0), Some(0.0), Some(0.0))).width(Some(1.0)).points(false).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(rule).palette.border_subtle }))
+      })
+    })
+    let _ = all.box(fn(page : view::View) -> Unit {
+      let _ = page.grow(1.0).shrink(1.0).fills_across(true).min_width(Some(0.0)).min_height(Some(0.0)).laid_nowhere(view::Live::By(fn() -> Bool { self.single() && !self.reading.get() }))
+      .says(Some(view::said(view::Role::Region, label="Conversation")))
+      self.page_side(page)
+    })
+  }, at_once=true)
+  self.said_so(main)
+}
+
+fn InboxDesk::shelf_name(self : InboxDesk) -> String {
+  let shelf = self.shelf.get()
+  match shelf {
+    "inbox" => "Inbox"
+    "mine" => "Assigned to me"
+    "unassigned" => "Unassigned"
+    "snoozed" => "Snoozed"
+    "resolved" => "Resolved"
+    _ => shelf.slice(4, shelf.length())
+  }
+}
+
+fn InboxDesk::nothing_sold(self : InboxDesk, all : view::View) -> Unit {
+  let _ = all.box(fn(head : view::View) -> Unit {
+    let _ = head.row(true).fills_across(true).height(Some(52.0)).padding((20.0, 0.0, 20.0, 0.0)).lines_up(Some(view::Along::Middle))
+    let _ = s_text(head, fn() -> String { "Inbox" }, weight=500, line=18.85)
+  })
+  hline(all)
+  let _ = all.box(fn(room : view::View) -> Unit {
+    let _ = room.grow(1.0).fills_across(true).center()
+    ib_empty(room, fn() -> String { "" }, fn() -> String { "No sales conversations yet" }, "Connect a sales inbox and new leads show up here.", action="Back to support", act=fn() -> Unit { self.place.set("support") })
+  })
+}
+
+/// What stands where there is nothing: a mark, what is not there, what to do, and a button that does it.
+fn ib_empty(parent : view::View, icon : () -> String, title : () -> String, hint : String, action~ : String = "", act~ : () -> Unit = fn() -> Unit { () }) -> Unit {
+  let _ = parent.box(fn(col : view::View) -> Unit {
+    let _ = col.lines_up(Some(view::Along::Middle)).padding((16.0, 0.0, 16.0, 0.0)).max_width(view::Live::Is(Some(380.0)))
+    if signals::untracked(icon) != "" { let _ = s_icon(col, signals::untracked(icon), 20.0, muted_ink(col)).margin((0.0, 0.0, 0.0, 4.0)) }
+    let _ = s_text(col, title, weight=500, line=18.85, cut=true)
+    let _ = s_text(col, fn() -> String { hint }, line=18.85, cut=true, ink=muted_ink(col)).margin((0.0, 4.0, 0.0, 0.0))
+    if action != "" { let _ = s_btn(col, fn() -> String { action }, act, radius=13.0).margin((0.0, 14.0, 0.0, -2.0)) }
+  })
+}
+
+/// What was just done, over the list's foot, with a way to undo it.
+fn InboxDesk::said_so(self : InboxDesk, main : view::View) -> Unit {
+  let _ = main.show(fn() -> Bool { self.toast.get() != "" }, fn(room : view::View) -> Unit {
+    let kept = signals::signal(self.toast.untracked())
+    room.reacts(fn() -> String { self.toast.get() }, fn(s : String) -> Unit { if s != "" { kept.set(s) } }, at_start=false)
+    let shade = arc_parts::presence(room, enter=screen_fade, exit_ms=140.0)
+    let up = arc_parts::follows(room, fn() -> Bool { room.leaving() }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+    let rise = motion::NodeWay::new(if arc_parts::tokens_now(room).motion.reduced { 0.0 } else { 12.0 })
+    rise.go(room, 0.0, arc_parts::tokens_now(room).motion.snappy)
+    let _ = room.over(true).points(false).lines_up(Some(view::Along::Middle)).group_alpha(view::Live::By(shade))
+    .over_at(view::Live::By(fn() -> (Option[Double], Option[Double], Option[Double], Option[Double]) { (Some(0.0), None, None, Some(if self.single() && self.reading.get() { 190.0 } else { 13.0 })) }))
+    .width(view::Live::By(fn() -> Option[Double] { Some(self.list_width()) }))
+    .offset(view::Live::By(fn() -> (Double, Double) { (0.0, rise.shown(room) + 4.0 * up()) }))
+    let _ = room.box(fn(bar : view::View) -> Unit {
+      let _ = bar.row(true).points(true).height(Some(40.0)).max_width(view::Live::By(fn() -> Option[Double] { Some(self.list_width() - 25.0) })).padding((14.0, 0.0, 4.0, 0.0)).gap(4.0).lines_up(Some(view::Along::Middle)).radius(12.0)
+      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(bar).palette.foreground }))
+      .shadow_outside(true).shadow((5.0, 2.0, 0x00000029L))
+      let fits = fn() -> Double { arc_parts::dmin(self.list_width() - 107.0, arc_parts::text_w(kept.get(), 12.0, weight=400, tracking=-0.065).ceil()) }
+      let wide = arc_parts::springs_to(bar, fits)
+      let _ = bar.box(fn(slot : view::View) -> Unit {
+        let _ = slot.width(view::Live::By(fn() -> Option[Double] { Some(wide()) })).shrink(0.0).clips(true)
+        let _ = s_text(slot, fn() -> String { kept.get() }, size=12.0, line=17.4, cut=true, ink=fn() -> Int64 { arc_tokens::tokens(bar).palette.background }).width(view::Live::By(fn() -> Option[Double] { Some(fits()) }))
+      })
+      let _ = headless::button(bar, fn() -> String { "Undo" }, fn(_b : view::View) -> Unit { self.undo() }, fn(hit : view::View, hb : headless::Button) -> Unit {
+        let _ = hit.height(Some(36.0)).center().shrink(0.0)
+        let _ = hit.box(fn(face : view::View) -> Unit {
+          let _ = face.height(Some(32.0)).center().padding((13.0, 0.0, 13.0, 0.0)).radius(13.0).points(false)
+          .ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(arc_tokens::tokens(face).palette.background, if hb.hovered() { 0.16 } else { 0.0 }) }))
+          arc_parts::focus_outline(face, fn() -> Bool { arc_parts::focus_shown_in(hit) }, fn() -> Double { 13.0 }, inset=true)
+          let _ = s_text(face, fn() -> String { "Undo" }, tracking=0.0, line=18.85, ink=fn() -> Int64 { arc_tokens::faded(arc_tokens::tokens(face).palette.background, 0.72) })
+        })
+      })
+    })
+  }, leave=140.0)
+  s_live(main, fn() -> String { self.toast.get() })
+}
+
+fn InboxDesk::key_pressed(self : InboxDesk, k : view::Key, root : view::View) -> Bool {
+  if self.place.untracked() == "sales" || self.keys_open.untracked() { return false }
+  let writing = ui::focused_editor_in_node(root)
+  if k.code == ui::key_escape && k.mods == 0 {
+    if writing {
+      if self.query.untracked() != "" && self.search.focused() { self.search.set(""); self.look_for("") }
+      self.field.let_go()
+      self.search.let_go()
+      return true
+    }
+    if self.ticked.untracked().length() > 0 { self.ticked.set([]); return true }
+    if signals::untracked(fn() -> Bool { self.single() && self.reading.get() }) { self.reading.set(false); return true }
+    if self.query.untracked() != "" { self.search.set(""); self.look_for(""); return true }
+    if self.panel.untracked() { self.panel.set(false); return true }
+    return false
+  }
+  if writing { return false }
+  // "?" is told as itself or as the key it is on with Shift.
+  if (k.mods == 0 || k.mods == ui::mod_shift_key) && (k.code == ui::key_of_char('?') || (k.code == ui::key_of_char('/') && k.mods != 0)) { self.show_keys(); return true }
+  if k.mods != 0 { return false }
+  if k.code == ui::key_of_char('/') { self.reading.set(false); self.search.focus(); return true }
+  if k.code == ui::key_of_char('j') || k.code == ui::key_code_down { self.step(1); return true }
+  if k.code == ui::key_of_char('k') || k.code == ui::key_code_up { self.step(-1); return true }
+  let id = self.current.untracked()
+  if id == "" { return false }
+  if k.code == ui::key_of_char('x') { self.ticked.set(toggle_str_id(self.ticked.untracked(), id)); return true }
+  if k.code == ui::key_of_char('e') { self.settle(self.meant()); return true }
+  if k.code == ui::key_of_char('h') { self.snooze(self.meant(), ib_tomorrow); return true }
+  if k.code == ui::key_of_char('a') { self.assign(self.meant(), self.viewer); return true }
+  if k.code == ui::key_of_char('r') { self.reading.set(true); self.write_as("reply"); return true }
+  if k.code == ui::key_of_char('n') { self.reading.set(true); self.write_as("note"); return true }
+  false
+}
+
+fn InboxDesk::show_keys(self : InboxDesk) -> Unit { view::transition(fn() -> Unit { self.keys_open.set(true) }) }
+
+let ib_tomorrow : String = "Fri 9:00 AM"
+
+/// Build the full Inbox triage screen from `conversations`. What else is left out shows an example team's. `customers`
+/// are who the panel tells about, by the name their conversations have; `tags` are also the labels beside the list.
+pub fn inbox_triage_node(
+  parent : view::View,
+  conversations : Array[TriageConversation],
+  customers? : Array[TriageCustomer],
+  agents? : Array[TriageAgent],
+  tags? : Array[TriageTag],
+  current_agent~ : String = "Hannah Walsh",
+  workspace~ : String = "Fieldnote support",
+  on_conversations_change~ : (Array[TriageConversation]) -> Unit = fn(_xs : Array[TriageConversation]) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let mut first = ""
+  for c in conversations { if c.status == "open" && first == "" { first = c.id } }
+  let g = InboxDesk::{
+    viewer: current_agent, workspace: workspace,
+    agents: match agents { Some(xs) => xs; None => default_triage_agents() }, customers: match customers { Some(xs) => xs; None => default_triage_customers() }, tags: match tags { Some(xs) => xs; None => default_triage_tags() },
+    list: project_wide(signals::signal(conversations)), place: project_wide(signals::signal("support")), shelf: project_wide(signals::signal("inbox")), current: project_wide(signals::signal(first)),
+    only: project_wide(signals::signal("all")), order: project_wide(signals::signal("newest")), query: project_wide(signals::signal("")), ticked: project_wide(signals::signal([])),
+    reading: project_wide(signals::signal(false)), labels_open: project_wide(signals::signal(true)), team_open: project_wide(signals::signal(false)), panel: project_wide(signals::signal(false)), rail: project_wide(signals::signal(false)),
+    keys_open: project_wide(signals::signal(false)), away: project_wide(signals::signal(false)), modes: project_wide(signals::signal([])), drafts: project_wide(signals::signal([])),
+    field: ui::Field::new(), search: ui::Field::new(), refunded: project_wide(signals::signal([])), copied: project_wide(signals::signal("")), copies: ui::ref_new(0),
+    toast: project_wide(signals::signal("")), toasts: ui::ref_new(0), was: ui::ref_new(None), counter: ui::ref_new(100), issues: ui::ref_new(2360),
+    spots: ui::ref_new([]), fades: ui::ref_new(false), page_fades: ui::ref_new(false), root: ui::ref_new(None), wide: project_wide(signals::signal(1182.0)), on_change: on_conversations_change,
+  }
+  let sales = fn() -> Bool { g.place.get() == "sales" }
+  parent.box(loc=loc, fn(host : view::View) -> Unit {
+    let _ = host.fill().min_width(Some(0.0)).min_height(Some(0.0))
+    g.root.v = Some(host)
+    let _ = screen_shell(
+      host,
+      workspace=fn() -> String { if sales() { "Fieldnote sales" } else { workspace } },
+      mark_kind="fieldnote",
+      mark_of=fn(name : String) -> String { if name == workspace { "fieldnote" } else { "fieldnote-sales" } },
+      header_height=0.0,
+      page_title=fn() -> String { if sales() { "Fieldnote sales" } else { workspace } },
+      workspace_items=[(workspace, "Business plan, \{g.agents.length()} agents"), ("Fieldnote sales", "Starter plan, 2 agents")],
+      workspace_active=fn() -> String { if sales() { "Fieldnote sales" } else { workspace } },
+      on_workspace_select=fn(name : String) -> Unit { g.place.set(if name == workspace { "support" } else { "sales" }) },
+      account_name=g.viewer,
+      account_email="Support lead",
+      account_menu=fn(menu : view::View, close : () -> Unit) -> Unit { g.account_menu(menu, close) },
+      account_width=256.0,
+      sidebar_rail_sig=g.rail,
+      panel_open=g.panel,
+      panel_card=true,
+      panel_bare=true,
+      panel_btn=false,
+      panel_on=fn() -> Bool { !sales() && g.here() is Some(_) },
+      panel_width=320.0,
+      panel_title=fn() -> String { "Customer" },
+      aria_label="Inbox triage",
+      on_key_screen=fn(k : view::Key, root : view::View) -> Bool { g.key_pressed(k, root) },
+      sidebar_body=fn(inner : view::View, rail : () -> Bool) -> Unit { g.sidebar(inner, rail) },
+      sidebar_footer=fn(sb : view::View, rail : () -> Bool) -> Unit { g.at_work(sb, rail) },
+      main_body=fn(main : view::View) -> Unit { g.main(main); g.keys_dialog(main) },
+      panel_body=fn(panel : view::View) -> Unit { g.panel_body(panel) },
+    )
+  })
+}
+
+/// `<InboxTriage />`
+pub fn InboxTriage(
+  parent : view::View,
+  conversations? : Array[TriageConversation],
+  conversations_by? : () -> Array[TriageConversation],
+  customers? : Array[TriageCustomer],
+  agents? : Array[TriageAgent],
+  tags? : Array[TriageTag],
+  current_agent~ : String = "Hannah Walsh",
+  workspace~ : String = "Fieldnote support",
+  on_conversations_change~ : (Array[TriageConversation]) -> Unit = fn(_xs : Array[TriageConversation]) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let given = match conversations_by { Some(f) => signals::untracked(f); None => match conversations { Some(xs) => xs; None => default_triage_conversations() } }
+  inbox_triage_node(parent, given, customers?=customers, agents?=agents, tags?=tags, current_agent=current_agent, workspace=workspace, on_conversations_change=on_conversations_change, loc=loc)
+}
+
+fn ib_plus(xs : Array[String], x : String) -> Array[String] {
+  let out : Array[String] = []
+  for y in xs { out.push(y) }
+  out.push(x)
+  out
+}

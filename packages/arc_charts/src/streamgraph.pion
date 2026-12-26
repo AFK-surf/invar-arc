@@ -1,7 +1,7 @@
 // Streamgraph: how a mix changes over time. Layers stack on a wiggle baseline (minimising every layer's slope),
 // a centred silhouette or a flat zero line; the first series runs through the middle and the rest alternate above
 // and below it. Layers are smooth, separated by a 2 pt surface gap and named in place at their thickest stretch
-// where the words fit. Pointing at a layer (or the keyboard: ←/→ through time, ↑/↓ through the stack) isolates it:
+// where it is thick enough. Pointing at a layer (or the keyboard: ←/→ through time, ↑/↓ through the stack) isolates it:
 // the others fade, a crosshair marks the point and the tooltip reads every layer there with the isolated one lit.
 // Legend toggles hide a layer: it thins to nothing and the rest reflow. Points share the line chart's datum
 // (`ArcLineDatum`). The stream swells out of a hairline the first time; new data blends every layer. Reduced motion
@@ -166,577 +166,81 @@ pub fn stream_stack(values : Array[Array[Double]], m : Int, offset : ArcStreamOf
 
 let sg_axis_h : Double = 26.0
 
+/// How many points every layer is drawn through, whatever the data's length: two ranges of different lengths blend
+/// into each other point by point.
+let sg_grid : Int = 161
+
+/// Room above and below the stream.
+let sg_pad : Double = 10.0
+
+/// How thick a layer must be to carry its name, and how far a name keeps from the plot's edges.
+let sg_name_h : Double = 20.4
+
+let sg_name_inset : Double = 6.0
+
 fn sg_ink(p : arc_tokens::ArcPalette, s : ArcStreamSeries, i : Int) -> Int64 {
   if s.color != 0L {
     s.color
   } else if i < 4 {
     series_ink(p, i)
   } else {
-    // the layers past the four hues: light neutral steps, the later the lighter
-    mix(p.border_strong, p.surface, arc_parts::dmin(0.7, 0.35 * (i - 4).to_double()))
+    // the layers past the four hues: neutral steps, the later the lighter
+    neutral_ink(p, arc_parts::dmax(0.1, 0.3 - 0.12 * (i - 4).to_double()))
   }
 }
 
-/// Computes the streamgraph tooltip top-left coordinate inside a plot (`w` by `height`), keeping a vertical inset
-/// `pad` when there is room so tall tooltips never clamp flush to the top border.
-pub fn stream_tooltip_pos(
-  x : Double,
-  tw : Double,
-  th : Double,
-  w : Double,
-  height : Double,
-  gap~ : Double = 14.0,
-  pad~ : Double = 12.0,
-) -> (Double, Double) {
-  let tx = if x <= w * 0.55 && tw <= w - x - 4.0 {
-    arc_parts::clampd(x + gap, 0.0, arc_parts::dmax(0.0, w - tw))
-  } else if x + gap + tw <= w {
-    x + gap
+/// `values` (evenly spread points) through a smooth line, read at `n` evenly spread places.
+pub fn stream_even(values : Array[Double], n : Int) -> Array[Double] {
+  let m = values.length()
+  if m < 3 {
+    return resample(values, n)
+  }
+  let per = 8
+  let pts : Array[(Double, Double)] = []
+  for i, v in values {
+    pts.push((i.to_double(), v))
+  }
+  let ys : Array[Double] = []
+  for q in monotone(pts, per=per) {
+    ys.push(q.1)
+  }
+  resample(ys, n)
+}
+
+/// Where a layer's name goes: the place among `thick` (its thickness at evenly spread points over `w`) where it is
+/// thickest and a name `name_w` wide has room, clear of `taken` (a test of a place by its x). It keeps the place it
+/// `held` (the start, before it has been anywhere; -1: none) until another is a fifth thicker, so it does not hop about
+/// while the stream moves. -1: nowhere. A place by an edge is the layer's own: the name beside it starts at the edge.
+pub fn stream_name_x(thick : Array[Double], w : Double, name_w : Double, held : Double, points~ : Int = 0, taken~ : (Double) -> Bool = fn(_x : Double) -> Bool { false }) -> Double {
+  let lo = name_w * 0.5 + sg_name_inset
+  let hi = w - lo
+  let n = thick.length()
+  if n < 2 || hi < lo {
+    return -1.0
+  }
+  let at = fn(x : Double) -> Double {
+    let f = x / w * (n - 1).to_double()
+    let k = clampi(f.floor().to_int(), n - 1)
+    lerp(thick[k], thick[k + 1], f - k.to_double())
+  }
+  let mut best = -1.0
+  let mut best_t = 0.0
+  // (over the data's own points, `points` of them, or every place of `thick`; a name that would run past an edge
+  // stands beside it)
+  let m = if points > 1 { points } else { n }
+  for i in 0..<m {
+    let x = w * i.to_double() / (m - 1).to_double()
+    let t = at(x)
+    if t > best_t && !taken(x) {
+      best = x
+      best_t = t
+    }
+  }
+  if held >= 0.0 && held <= w && !taken(held) && at(held) * 1.2 >= best_t {
+    held
   } else {
-    arc_parts::dmax(0.0, x - gap - tw)
+    best
   }
-  let max_ty = arc_parts::dmax(0.0, height - th)
-  let inset = arc_parts::dmin(pad, max_ty * 0.5)
-  let ty = arc_parts::clampd(height * 0.42 - th - gap, inset, arc_parts::dmax(inset, max_ty - inset))
-  (tx, ty)
-}
-
-/// Solves collision-free direct label placements for all visible series on `shapes`.
-/// When `preferred_xs` carries a target-state anchor `(has_anchor, target_x)` for series `li`, any feasible point
-/// at `target_x` (or within a small local neighborhood) receives a stability bonus and is retained ahead of pruning
-/// so transitioning bands do not jump between distant peaks.
-pub fn stream_solve_labels(
-  shapes : Array[(Array[(Double, Double)], Array[(Double, Double)])],
-  m : Int,
-  w : Double,
-  labels : Array[String],
-  keys : Array[String],
-  hidden : Array[String],
-  preferred_xs : Array[(Bool, Double)],
-  box_h~ : Double = 12.0,
-  edge_pad~ : Double = 5.5,
-  label_widths~ : Array[Double] = [],
-) -> Array[(Bool, Double, Double, Double)] {
-  let ns = labels.length()
-  let out : Array[(Bool, Double, Double, Double)] = []
-  for _i in 0..<ns {
-    out.push((false, 0.0, 0.0, 0.0))
-  }
-  if m < 2 || w < 240.0 || shapes.length() < ns {
-    return out
-  }
-  let sample_poly = fn(poly : Array[(Double, Double)], px : Double) -> Double {
-    let plen = poly.length()
-    if plen == 0 {
-      return 0.0
-    }
-    if px <= poly[0].0 {
-      return poly[0].1
-    }
-    if px >= poly[plen - 1].0 {
-      return poly[plen - 1].1
-    }
-    let mut lo = 0
-    let mut hi = plen - 1
-    while lo + 1 < hi {
-      let mid = (lo + hi) / 2
-      if poly[mid].0 <= px {
-        lo = mid
-      } else {
-        hi = mid
-      }
-    }
-    let x0 = poly[lo].0
-    let x1 = poly[hi].0
-    if x1 <= x0 + 1.0e-6 {
-      poly[lo].1
-    } else {
-      lerp(poly[lo].1, poly[hi].1, (px - x0) / (x1 - x0))
-    }
-  }
-  let eval_box = fn(cx : Double, li : Int, bw : Double) -> (Double, Double, Double, Double, Double, Double, Double, Double) {
-    if li < 0 || li >= shapes.length() {
-      return (0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0e9)
-    }
-    let top_poly = shapes[li].0
-    let bot_poly = shapes[li].1
-    let lhalf = bw * 0.5
-    let x0 = cx - lhalf
-    let x1 = cx + lhalf
-    let tc = sample_poly(top_poly, cx)
-    let bc = sample_poly(bot_poly, cx)
-    let mut u_max = -1.0e9
-    let mut l_min = 1.0e9
-    let mut sum_h = 0.0
-    let mut sum_mid = 0.0
-    let mut sum_cov = 0.0
-    let mut max_ov = 0.0
-    let mut sum_w = 0.0
-    let samples = 16
-    // Include interior spline vertices so sharp peaks/troughs inside [x0, x1] are never skipped.
-    let pts_x : Array[Double] = []
-    for s in 0..=samples {
-      pts_x.push(lerp(x0, x1, s.to_double() / samples.to_double()))
-    }
-    for v in top_poly {
-      if v.0 > x0 + 1.0e-4 && v.0 < x1 - 1.0e-4 {
-        pts_x.push(v.0)
-      }
-    }
-    for v in bot_poly {
-      if v.0 > x0 + 1.0e-4 && v.0 < x1 - 1.0e-4 {
-        pts_x.push(v.0)
-      }
-    }
-    headless_core::array_sort_by(pts_x, fn(a : Double, b : Double) -> Int {
-      if a < b { -1 } else if a > b { 1 } else { 0 }
-    })
-    let eval_x : Array[Double] = []
-    for px in pts_x {
-      if eval_x.length() == 0 || px > eval_x[eval_x.length() - 1] + 1.0e-4 {
-        eval_x.push(px)
-      }
-    }
-    let eval_w : Array[Double] = []
-    let ne = eval_x.length()
-    for ei in 0..<ne {
-      let wl = if ei > 0 { 0.5 * (eval_x[ei] - eval_x[ei - 1]) } else { 0.0 }
-      let wr = if ei + 1 < ne { 0.5 * (eval_x[ei + 1] - eval_x[ei]) } else { 0.0 }
-      eval_w.push(wl + wr)
-    }
-    let mut best_y = (tc + bc) * 0.5
-    for ei in 0..<ne {
-      let px = eval_x[ei]
-      let ty = sample_poly(top_poly, px)
-      let by = sample_poly(bot_poly, px)
-      if ty > u_max {
-        u_max = ty
-      }
-      if by < l_min {
-        l_min = by
-      }
-      let wt = eval_w[ei]
-      sum_h = sum_h + (by - ty) * wt
-      sum_mid = sum_mid + (ty + by) * 0.5 * wt
-      sum_w = sum_w + wt
-    }
-    let clr = l_min - u_max
-    if clr >= box_h {
-      // Keep wide bands anchored on their pointwise midline at cx; in narrower bands (th < 4*box_h),
-      // blend smoothly toward the span's safe-corridor midpoint (C0 continuous at clr == box_h).
-      let half_h = box_h * 0.5
-      let tc_mid = (tc + bc) * 0.5
-      let avg_mid = if sum_w > 0.0 { sum_mid / sum_w } else { tc_mid }
-      let safe_mid = arc_parts::dmax(u_max + half_h, arc_parts::dmin(l_min - half_h, avg_mid))
-      let th = bc - tc
-      let blend = arc_parts::clamp01((box_h * 4.0 - th) / (box_h * 2.0))
-      best_y = lerp(tc_mid, safe_mid, blend)
-      let box_top = best_y - half_h
-      let box_bot = best_y + half_h
-      let mut cov_int = 0.0
-      let mut ov_mx = 0.0
-      for ei in 0..<ne {
-        let px = eval_x[ei]
-        let ty = sample_poly(top_poly, px)
-        let by = sample_poly(bot_poly, px)
-        let wt = eval_w[ei]
-        let cov_lo = if box_top > ty { box_top } else { ty }
-        let cov_hi = if box_bot < by { box_bot } else { by }
-        cov_int = cov_int + arc_parts::dmax(0.0, cov_hi - cov_lo) * wt
-        let ov = arc_parts::dmax(0.0, ty - box_top) + arc_parts::dmax(0.0, box_bot - by)
-        if ov > ov_mx {
-          ov_mx = ov
-        }
-      }
-      sum_cov = cov_int
-      max_ov = ov_mx
-    } else {
-      // Slide vertical centre gently near the span's average midline so a local pinch does not pull text off-centre.
-      let mid_y = if sum_w > 0.0 { sum_mid / sum_w } else { (tc + bc) * 0.5 }
-      let mut best_score_y = -1.0e18
-      let pad_y = arc_parts::dmin(box_h * 0.25, (bc - tc).abs() * 0.25)
-      let y_lo = arc_parts::dmin(arc_parts::dmin(tc, bc) + pad_y, mid_y)
-      let y_hi = arc_parts::dmax(arc_parts::dmax(tc, bc) - pad_y, mid_y)
-      for ys in 0..=4 {
-        let cy_try = lerp(y_lo, y_hi, ys.to_double() / 4.0)
-        let box_top = cy_try - box_h * 0.5
-        let box_bot = cy_try + box_h * 0.5
-        let mut cov_int = 0.0
-        let mut ov_mx = 0.0
-        for ei in 0..<ne {
-          let px = eval_x[ei]
-          let ty = sample_poly(top_poly, px)
-          let by = sample_poly(bot_poly, px)
-          let wt = eval_w[ei]
-          let cov_lo = if box_top > ty { box_top } else { ty }
-          let cov_hi = if box_bot < by { box_bot } else { by }
-          cov_int = cov_int + arc_parts::dmax(0.0, cov_hi - cov_lo) * wt
-          let ov = arc_parts::dmax(0.0, ty - box_top) + arc_parts::dmax(0.0, box_bot - by)
-          if ov > ov_mx {
-            ov_mx = ov
-          }
-        }
-        let max_cov_int = arc_parts::dmax(1.0, sum_w * box_h)
-        let sc_y = cov_int / max_cov_int * 100.0 - ov_mx * 0.8 - (cy_try - mid_y).abs() * 6.0
-        if sc_y > best_score_y {
-          best_score_y = sc_y
-          sum_cov = cov_int
-          max_ov = ov_mx
-          best_y = cy_try
-        }
-      }
-    }
-    let avg_h = if sum_w > 0.0 { sum_h / sum_w } else { 0.0 }
-    let cov_ratio = if sum_w > 0.0 { sum_cov / (sum_w * box_h) } else { 0.0 }
-    (u_max, l_min, clr, best_y, bc - tc, avg_h, cov_ratio, max_ov)
-  }
-  let vis_idx : Array[Int] = []
-  let vis_bw : Array[Double] = []
-  let vis_cands : Array[Array[(Double, Double, Double, Double)]] = []
-  for li in 0..<ns {
-    if hidden.contains(keys[li]) {
-      continue
-    }
-    let ltw = if li < label_widths.length() {
-      label_widths[li]
-    } else {
-      arc_parts::text_w(labels[li], 12.0, weight=500, tracking=0.0)
-    }
-    let bw = ltw
-    let lhalf = bw * 0.5
-    let lmin = lhalf + edge_pad
-    let lmax = w - lhalf - edge_pad
-    if lmin > lmax || ltw <= 0.0 {
-      continue
-    }
-    // Gather true discrete data-column thickness peaks and boundary anchors before clamping.
-    let top_p = shapes[li].0
-    let bot_p = shapes[li].1
-    let col_xs : Array[Double] = []
-    let col_ths : Array[Double] = []
-    for j in 0..<m {
-      let vi = j * 6
-      if vi < top_p.length() && vi < bot_p.length() {
-        col_xs.push(top_p[vi].0)
-        col_ths.push(bot_p[vi].1 - top_p[vi].1)
-      }
-    }
-    let n_cols = col_xs.length()
-    // Build sorted, deduplicated evaluation x-coordinates (grid + endpoints + clamped column peaks).
-    let raw_xs : Array[Double] = [lmin, lmax]
-    let mut xv = lmin
-    while xv <= lmax + 0.01 {
-      raw_xs.push(arc_parts::dmin(xv, lmax))
-      xv = xv + 4.0
-    }
-    for j in 0..<n_cols {
-      let th_j = col_ths[j]
-      let th_l = if j > 0 { col_ths[j - 1] } else { -1.0 }
-      let th_r = if j + 1 < n_cols { col_ths[j + 1] } else { -1.0 }
-      let is_edge = j == 0 || j == n_cols - 1
-      let is_peak = th_j >= th_l && th_j >= th_r && (th_j > th_l || th_j > th_r)
-      if is_edge || is_peak {
-        raw_xs.push(arc_parts::clampd(col_xs[j], lmin, lmax))
-      }
-    }
-    headless_core::array_sort_by(raw_xs, fn(a : Double, b : Double) -> Int {
-      if a < b { -1 } else if a > b { 1 } else { 0 }
-    })
-    let xs : Array[Double] = []
-    let cys : Array[Double] = []
-    let clrs : Array[Double] = []
-    let avgs : Array[Double] = []
-    let cths : Array[Double] = []
-    let covs : Array[Double] = []
-    let ovs : Array[Double] = []
-    for rx in raw_xs {
-      if xs.length() == 0 || rx > xs[xs.length() - 1] + 0.5 {
-        let (_u, _l, clr, cy, cth, avg_h, cov_ratio, max_ov) = eval_box(rx, li, bw)
-        xs.push(rx)
-        cys.push(cy)
-        clrs.push(clr)
-        avgs.push(avg_h)
-        cths.push(cth)
-        covs.push(cov_ratio)
-        ovs.push(max_ov)
-      }
-    }
-    let cands : Array[(Double, Double, Double, Double)] = []
-    let has_anchor = li < preferred_xs.length() && preferred_xs[li].0
-    let mut anchor_cand : Option[(Double, Double, Double, Double)] = None
-    if has_anchor {
-      let tx = arc_parts::clampd(preferred_xs[li].1, lmin, lmax)
-      let mut best_a_sc = -1.0e18
-      let mut best_a : Option[(Double, Double, Double, Double)] = None
-      let mut best_f_sc = -1.0e18
-      let mut best_f : Option[(Double, Double, Double, Double)] = None
-      for dx in [0.0, -4.0, 4.0, -8.0, 8.0, -12.0, 12.0] {
-        let px = arc_parts::clampd(tx + dx, lmin, lmax)
-        let (_u, _l, clr, cy, cth, avg_h, cov_ratio, max_ov) = eval_box(px, li, bw)
-        let dist = (px - tx).abs()
-        let feas_here = clr >= box_h || (avg_h >= 18.0 && cov_ratio >= 0.85)
-        if feas_here {
-          let vis_th = arc_parts::dmax(avg_h, 20.0)
-          let sc = 400.0 + cth * 2.0 + cov_ratio * 12.0 - dist * 2.5
-          if sc > best_a_sc {
-            best_a_sc = sc
-            best_a = Some((px, cy, vis_th, sc))
-          }
-        } else if avg_h >= 18.0 && cov_ratio >= 0.65 {
-          let sc = 260.0 + cov_ratio * 60.0 - max_ov * 0.8 + cth * 1.0 - dist * 2.5
-          if sc > best_f_sc {
-            best_f_sc = sc
-            best_f = Some((px, cy, arc_parts::dmax(avg_h, 20.0), sc))
-          }
-        }
-      }
-      anchor_cand = match best_a {
-        Some(a) => Some(a)
-        None => best_f
-      }
-    }
-    // A candidate is feasible when the whole ink box clears the band, or covers >=92% of a tall band.
-    let is_feas = fn(idx : Int) -> Bool {
-      clrs[idx] >= box_h || (avgs[idx] >= 20.0 && covs[idx] >= 0.92)
-    }
-    let mut any_feas = false
-    for idx in 0..<xs.length() {
-      if is_feas(idx) {
-        any_feas = true
-      }
-    }
-    if any_feas {
-      // Add local peaks and midpoints per spatially contiguous feasible stretch, weighted by physical length.
-      let mut peak_col_i = -1
-      let mut peak_col_th = -1.0
-      let mut idx = 0
-      while idx < xs.length() {
-        if is_feas(idx) {
-          let start = idx
-          let mut peak_i = idx
-          while idx < xs.length() && is_feas(idx) {
-            if cths[idx] > cths[peak_i] || (cths[idx] == cths[peak_i] && clrs[idx] > clrs[peak_i]) {
-              peak_i = idx
-            }
-            if cths[idx] > peak_col_th {
-              peak_col_th = cths[idx]
-              peak_col_i = idx
-            }
-            idx = idx + 1
-          }
-          let end_i = idx - 1
-          let mid_i = (start + end_i) / 2
-          let phys_len = arc_parts::dmax(0.0, xs[end_i] - xs[start])
-          let vis_th = fn(k : Int) -> Double { if clrs[k] >= box_h { arc_parts::dmax(avgs[k], 20.0) } else { avgs[k] } }
-          let score_peak = cths[peak_i] * 3.0 + covs[peak_i] * 12.0 + clrs[peak_i] * 0.25 + phys_len * 0.015
-          cands.push((xs[peak_i], cys[peak_i], vis_th(peak_i), score_peak))
-          if mid_i != peak_i {
-            let score_mid = cths[mid_i] * 2.4 + covs[mid_i] * 12.0 + clrs[mid_i] * 0.25 + phys_len * 0.015 - (xs[mid_i] - xs[peak_i]).abs() * 0.02
-            cands.push((xs[mid_i], cys[mid_i], vis_th(mid_i), score_mid))
-          }
-        } else {
-          idx = idx + 1
-        }
-      }
-      // Independently score discrete column peaks & edges using their raw (unclamped) anchor thickness.
-      for j in 0..<n_cols {
-        let th_j = col_ths[j]
-        let th_l = if j > 0 { col_ths[j - 1] } else { -1.0 }
-        let th_r = if j + 1 < n_cols { col_ths[j + 1] } else { -1.0 }
-        let is_edge = j == 0 || j == n_cols - 1
-        let is_peak = th_j >= th_l && th_j >= th_r && (th_j > th_l || th_j > th_r)
-        if is_edge || is_peak {
-          let cx = arc_parts::clampd(col_xs[j], lmin, lmax)
-          let (_u, _l, clr, cy, _cth, avg_h, cov_ratio, _max_ov) = eval_box(cx, li, bw)
-          if clr >= box_h || (avg_h >= 20.0 && cov_ratio >= 0.92) {
-            let vis_th = if clr >= box_h { arc_parts::dmax(avg_h, 20.0) } else { avg_h }
-            let sc = th_j * 4.5 + cov_ratio * 10.0 + clr * 0.20 - (cx - col_xs[j]).abs() * 0.01
-            cands.push((cx, cy, vis_th, sc))
-          }
-        }
-      }
-      // Always retain feasible left and right boundary candidates independently for the joint search.
-      if xs.length() > 0 && is_feas(0) {
-        let vis0 = if clrs[0] >= box_h { arc_parts::dmax(avgs[0], 20.0) } else { avgs[0] }
-        cands.push((xs[0], cys[0], vis0, cths[0] * 3.2 + covs[0] * 10.0 + clrs[0] * 0.25))
-      }
-      let last_i = xs.length() - 1
-      if last_i > 0 && is_feas(last_i) {
-        let vis1 = if clrs[last_i] >= box_h { arc_parts::dmax(avgs[last_i], 20.0) } else { avgs[last_i] }
-        cands.push((xs[last_i], cys[last_i], vis1, cths[last_i] * 3.2 + covs[last_i] * 10.0 + clrs[last_i] * 0.25))
-      }
-      if peak_col_i >= 0 {
-        let visp = if clrs[peak_col_i] >= box_h { arc_parts::dmax(avgs[peak_col_i], 20.0) } else { avgs[peak_col_i] }
-        cands.push((xs[peak_col_i], cys[peak_col_i], visp, peak_col_th * 3.4 + covs[peak_col_i] * 12.0 + clrs[peak_col_i] * 0.25))
-      }
-      // Also sample spaced feasible points as collision-escape alternatives.
-      for step_k in 0..<xs.length() {
-        if is_feas(step_k) && step_k % 5 == 0 {
-          let visk = if clrs[step_k] >= box_h { arc_parts::dmax(avgs[step_k], 20.0) } else { avgs[step_k] }
-          let edge_clr = arc_parts::dmin(xs[step_k] - lmin, lmax - xs[step_k])
-          let sc = cths[step_k] * 2.6 + covs[step_k] * 10.0 + clrs[step_k] * 0.2 + arc_parts::dmin(edge_clr, 40.0) * 0.04
-          cands.push((xs[step_k], cys[step_k], visk, sc))
-        }
-      }
-    } else {
-      let mut has_vis = false
-      for idx in 0..<xs.length() {
-        if avgs[idx] >= 20.0 {
-          has_vis = true
-        }
-      }
-      for idx in 0..<xs.length() {
-        if has_vis && avgs[idx] < 20.0 {
-          continue
-        }
-        let sc = covs[idx] * 100.0 - ovs[idx] * 1.5 + clrs[idx] * 0.8 + cths[idx] * 0.5
-        cands.push((xs[idx], cys[idx], avgs[idx], sc))
-      }
-    }
-    // Keep top 12 distinct candidates (spaced >= 12pt apart where possible), always retaining a valid target anchor first.
-    headless_core::array_sort_by(cands, fn(a : (Double, Double, Double, Double), b : (Double, Double, Double, Double)) -> Int {
-      if a.3 > b.3 { -1 } else if a.3 < b.3 { 1 } else if a.0 < b.0 { -1 } else if a.0 > b.0 { 1 } else { 0 }
-    })
-    let pruned : Array[(Double, Double, Double, Double)] = []
-    match anchor_cand {
-      Some(a) => pruned.push(a)
-      None => ()
-    }
-    for c in cands {
-      let mut close = false
-      for q in pruned {
-        if (c.0 - q.0).abs() < 12.0 {
-          close = true
-        }
-      }
-      if !close {
-        pruned.push(c)
-        if pruned.length() >= 12 {
-          break
-        }
-      }
-    }
-    if pruned.length() > 0 {
-      vis_idx.push(li)
-      vis_bw.push(bw)
-      vis_cands.push(pruned)
-    }
-  }
-  // Jointly pick the maximum collision-free subset across all visible series (maximising count, then score).
-  let nv = vis_idx.length()
-  let cur_pick : Array[Int] = []
-  let best_pick : Array[Int] = []
-  for _k in 0..<nv {
-    cur_pick.push(-1)
-    best_pick.push(-1)
-  }
-  let mut best_count = 0
-  let mut best_total = -1.0e18
-  let collides = fn(a_x : Double, a_y : Double, a_w : Double, b_x : Double, b_y : Double, b_w : Double) -> Bool {
-    (a_x - b_x).abs() < (a_w + b_w) * 0.5 + 2.0 && (a_y - b_y).abs() < box_h + 2.0
-  }
-  // Order by fewest candidates, widest box, then stable series key for order-independent tie-breaking.
-  let ord : Array[Int] = []
-  for k in 0..<nv {
-    ord.push(k)
-  }
-  headless_core::array_sort_by(ord, fn(a : Int, b : Int) -> Int {
-    let la = vis_cands[a].length()
-    let lb = vis_cands[b].length()
-    if la < lb {
-      -1
-    } else if la > lb {
-      1
-    } else if vis_bw[a] > vis_bw[b] {
-      -1
-    } else if vis_bw[a] < vis_bw[b] {
-      1
-    } else {
-      let na = keys[vis_idx[a]]
-      let nb = keys[vis_idx[b]]
-      if na < nb { -1 } else if na > nb { 1 } else { 0 }
-    }
-  })
-  // Iterative DFS tracking best collision-free subset (ci == cs.length() tries skipping label vi).
-  let stk_d : Array[Int] = [0]
-  let stk_ci : Array[Int] = [0]
-  let stk_sc : Array[Double] = [0.0]
-  let stk_cnt : Array[Int] = [0]
-  let mut visits = 0
-  if nv > 0 {
-    while stk_d.length() > 0 && visits < 4000 {
-      let top_i = stk_d.length() - 1
-      let depth = stk_d[top_i]
-      let ci = stk_ci[top_i]
-      let sum_sc = stk_sc[top_i]
-      let cur_cnt = stk_cnt[top_i]
-      if depth == nv {
-        let _ = stk_d.pop()
-        let _ = stk_ci.pop()
-        let _ = stk_sc.pop()
-        let _ = stk_cnt.pop()
-        if cur_cnt > best_count || (cur_cnt == best_count && sum_sc > best_total) {
-          best_count = cur_cnt
-          best_total = sum_sc
-          for k in 0..<nv {
-            best_pick[k] = cur_pick[k]
-          }
-        }
-        continue
-      }
-      let vi = ord[depth]
-      let cs = vis_cands[vi]
-      if ci > cs.length() {
-        let _ = stk_d.pop()
-        let _ = stk_ci.pop()
-        let _ = stk_sc.pop()
-        let _ = stk_cnt.pop()
-        continue
-      }
-      stk_ci[top_i] = ci + 1
-      visits = visits + 1
-      if ci == cs.length() {
-        // Only branch into skipping if remaining labels can still match or beat best_count.
-        if cur_cnt + (nv - depth - 1) >= best_count {
-          cur_pick[vi] = -1
-          stk_d.push(depth + 1)
-          stk_ci.push(0)
-          stk_sc.push(sum_sc)
-          stk_cnt.push(cur_cnt)
-        }
-      } else {
-        let cand = cs[ci]
-        let bw_v = vis_bw[vi]
-        let mut hit = false
-        for d in 0..<depth {
-          let vj = ord[d]
-          let pj = cur_pick[vj]
-          if pj >= 0 {
-            let other = vis_cands[vj][pj]
-            if collides(cand.0, cand.1, bw_v, other.0, other.1, vis_bw[vj]) {
-              hit = true
-              break
-            }
-          }
-        }
-        if !hit {
-          cur_pick[vi] = ci
-          stk_d.push(depth + 1)
-          stk_ci.push(0)
-          stk_sc.push(sum_sc + cand.3)
-          stk_cnt.push(cur_cnt + 1)
-        }
-      }
-    }
-  }
-  for vi in 0..<nv {
-    let pick_i = best_pick[vi]
-    if pick_i >= 0 {
-      let chosen = vis_cands[vi][pick_i]
-      out[vis_idx[vi]] = (true, chosen.0, chosen.1, chosen.2)
-    }
-  }
-  out
 }
 
 /// A streamgraph in `parent`.
@@ -773,6 +277,8 @@ pub fn streamgraph_node(
     }
   }
   let lit_layer : signals::Signal[String] = signals::signal("")
+  // the layer in front (pointed at in the plot or in the legend), "" for none
+  let shown_layer : signals::Signal[String] = signals::signal("")
   let toggle = fn(k : String) -> Unit {
     let cur = signals::untracked(hidden_now)
     let next : Array[String] = []
@@ -827,6 +333,7 @@ pub fn streamgraph_node(
         toggle,
         lit=fn(k : String) -> Unit { lit_layer.set(k) },
         swatch=ArcSwatch::Square,
+        now_lit=fn() -> String { shown_layer.get() },
       )
     }
     let _ = fig.box(fn(plot : view::View) -> Unit {
@@ -840,21 +347,25 @@ pub fn streamgraph_node(
         let d = data()
         let out : Array[Double] = []
         for s in series() {
+          let row : Array[Double] = []
           for pt in d {
-            out.push(arc_parts::dmax(0.0, pt.value(s.key)))
+            row.push(arc_parts::dmax(0.0, pt.value(s.key)))
+          }
+          for v in stream_even(row, sg_grid) {
+            out.push(v)
           }
         }
         out
       }
       let vals = follow(plot, raw)
       let swell = draw_in(plot, ms=900.0)
-      // (bottoms, tops) per series index (not stacking order), and the extent.
-      let stack = fn() -> (Array[Double], Array[Double], Double, Double) {
-        let ss = series()
-        let m = n()
+      // (bottoms, tops) per series index (not stacking order) at each grid point, and the extent.
+      let stacked = signals::computed_ref(fn(_was : Option[(Array[Double], Array[Double], Double, Double)]) -> (Array[Double], Array[Double], Double, Double) {
+        let ns = series().length()
+        let m = sg_grid
         let v = vals.now(plot)
         let f = vis.now(plot)
-        let order = stream_order(ss.length())
+        let order = stream_order(ns)
         let rows : Array[Array[Double]] = []
         for oi in order {
           let row : Array[Double] = []
@@ -866,28 +377,21 @@ pub fn streamgraph_node(
           rows.push(row)
         }
         let (b, t) = stream_stack(rows, m, offset)
-        let bottoms : Array[Double] = []
-        let tops : Array[Double] = []
-        for _i in 0..<(ss.length() * m) {
-          bottoms.push(0.0)
-          tops.push(0.0)
-        }
+        let bottoms : Array[Double] = Array::make(ns * m, 0.0)
+        let tops : Array[Double] = Array::make(ns * m, 0.0)
         let mut lo = 0.0
         let mut hi = 0.0
         for r, oi in order {
           for j in 0..<m {
             bottoms[oi * m + j] = b[r * m + j]
             tops[oi * m + j] = t[r * m + j]
-            if b[r * m + j] < lo {
-              lo = b[r * m + j]
-            }
-            if t[r * m + j] > hi {
-              hi = t[r * m + j]
-            }
+            lo = arc_parts::dmin(lo, b[r * m + j])
+            hi = arc_parts::dmax(hi, t[r * m + j])
           }
         }
         (bottoms, tops, lo, hi)
-      }
+      })
+      let stack = fn() -> (Array[Double], Array[Double], Double, Double) { stacked.get() }
       let x_of = fn(j : Int, w : Double) -> Double {
         let m = n()
         if m <= 1 { w * 0.5 } else { w * j.to_double() / (m - 1).to_double() }
@@ -895,9 +399,9 @@ pub fn streamgraph_node(
       // Where values go on screen: the stream fills the height with a little room, swelling from its middle.
       let y_map = fn(lo : Double, hi : Double) -> (Double) -> Double {
         let span = arc_parts::dmax(hi - lo, 0.000001)
-        let k = (height - 20.0) / span * swell()
+        let k = (height - 2.0 * sg_pad) / span * swell()
         let mid = (lo + hi) * 0.5
-        fn(v : Double) -> Double { height * 0.5 - 2.5 - (v - mid) * k }
+        fn(v : Double) -> Double { height * 0.5 - (v - mid) * k }
       }
       let pick = fn(x : Double, y : Double) -> Int {
         let (w, _h) = plot.laid_size()
@@ -910,9 +414,10 @@ pub fn streamgraph_node(
         let ym = signals::untracked(fn() -> (Double) -> Double { y_map(lo, hi) })
         let ns = signals::untracked(series).length()
         let mut layer_at = -1
+        let g = clampi((x / w * (sg_grid - 1).to_double()).round().to_int(), sg_grid)
         for i in 0..<ns {
-          let y0 = ym(b[i * m + j])
-          let y1 = ym(t[i * m + j])
+          let y0 = ym(b[i * sg_grid + g])
+          let y1 = ym(t[i * sg_grid + g])
           if y <= y0 && y >= y1 {
             layer_at = i
           }
@@ -977,6 +482,7 @@ pub fn streamgraph_node(
           }
           view::said(view::Role::Group, label=label(), value=value)
         },
+        radius=9.0,
       )
       rd_ref.v = Some(rd)
       let active_layer = fn() -> Int {
@@ -1001,26 +507,27 @@ pub fn streamgraph_node(
         let ss = signals::untracked(series)
         on_active_change(r.0, if r.1 >= 0 && r.1 < ss.length() { ss[r.1].key } else { "" })
       }, at_start=false)
-      let _ = plot.height(view::Live::Is(Some(height + sg_axis_h))).min_width(view::Live::Is(Some(0.0)))
+      plot.reacts(active_layer, fn(i : Int) -> Unit {
+        let ss = signals::untracked(series)
+        shown_layer.set(if i >= 0 && i < ss.length() { ss[i].key } else { "" })
+      })
+      let _ = plot.margin(view::Live::Is((0.0, 1.0, 0.0, 0.0))).height(view::Live::Is(Some(height + sg_axis_h))).min_width(view::Live::Is(Some(0.0)))
       let _ = plot.by_room(fn(inner : view::View, room : view::Room) -> Unit {
         let _ = inner.height(view::Live::Is(Some(height + sg_axis_h)))
-        // Each layer's outline (top left to right, bottom back), smoothed.
-        let shapes_of = fn(w : Double) -> Array[(Array[(Double, Double)], Array[(Double, Double)])] {
-          let (b, t, lo, hi) = stack()
-          let ym = y_map(lo, hi)
-          let m = n()
-          let out : Array[(Array[(Double, Double)], Array[(Double, Double)])] = []
+        // How high the pointer is, to 2 pt (asked of `inner`: `plot`'s own question is the reader's).
+        let pointed_y = fn() -> Double {
+          inner.pointer_piece(fn(_x : Double, y : Double) -> Int { clampi((y * 0.5).round().to_int(), height.to_int()) }).to_double() * 2.0
+        }
+        let gx = fn(j : Int, w : Double) -> Double { w * j.to_double() / (sg_grid - 1).to_double() }
+        // How far each layer is in front (1), as it is (0) or stepped back (-1).
+        let stood = follow(inner, fn() -> Array[Double] {
+          let a = active_layer()
+          let out : Array[Double] = []
           for i in 0..<series().length() {
-            let top : Array[(Double, Double)] = []
-            let bot : Array[(Double, Double)] = []
-            for j in 0..<m {
-              top.push((x_of(j, w), ym(t[i * m + j])))
-              bot.push((x_of(j, w), ym(b[i * m + j])))
-            }
-            out.push((monotone(top, per=6), monotone(bot, per=6)))
+            out.push(if a < 0 { 0.0 } else if a == i { 1.0 } else { -1.0 })
           }
           out
-        }
+        }, spec_of=fn(m : arc_tokens::ArcMotion) -> motion::Spec { arc_parts::eased(m, 140.0) })
         let _ = layer(inner, fn(ly : view::View) -> Unit {
           let _ = ly.shapes(
             view::Live::By(fn() -> Array[paint::Shape] {
@@ -1029,25 +536,23 @@ pub fn streamgraph_node(
               if n() < 1 {
                 return out
               }
-              let a = active_layer()
-              let ss = series()
+              let (b, t, lo, hi) = stack()
+              let ym = y_map(lo, hi)
+              let st = stood.now(inner)
               let surface = p().surface
-              for i, pair in shapes_of(w) {
-                let (top, bot) = pair
-                if i < ss.length() {
-                  let base = sg_ink(p(), ss[i], i)
-                  let ink = if ss[i].color != 0L {
-                    if a == i { base } else { arc_tokens::mix(base, 0.82, surface) }
-                  } else if i >= 4 {
-                    let n_base = series_ink(p(), i)
-                    let n_w = if i % 2 == 0 { 0.50 } else { 0.72 }
-                    arc_tokens::mix(n_base, if a == i { 1.0 } else { n_w }, surface)
-                  } else {
-                    series_mix_oklab(p(), i, if a == i { 1.0 } else { 0.82 }, surface)
-                  }
-                  let alpha = if a < 0 || a == i { 1.0 } else { 0.34 }
-                  out.push(paint::shape_of([band_between(top, bot)], fill=with_alpha(ink, alpha), stroke=surface, width=2.0))
+              for i, s in series() {
+                let k = if i < st.length() { arc_parts::clampd(st[i], -1.0, 1.0) } else { 0.0 }
+                let deep = 0.82 + 0.18 * arc_parts::dmax(0.0, k)
+                let ink = if s.color == 0L && i < 4 { series_mix_oklab(p(), i, deep, surface) } else { mix_oklab(sg_ink(p(), s, i), deep, surface) }
+                let alpha = 1.0 - 0.66 * arc_parts::dmax(0.0, -k)
+                let top : Array[(Double, Double)] = []
+                let bot : Array[(Double, Double)] = []
+                for j in 0..<sg_grid {
+                  let x = gx(j, w)
+                  top.push((x, ym(t[i * sg_grid + j])))
+                  bot.push((x, ym(b[i * sg_grid + j])))
                 }
+                out.push(paint::shape_of([band_between(top, bot)], fill=with_alpha(ink, alpha), stroke=surface, width=2.0))
               }
               out
             }),
@@ -1071,130 +576,86 @@ pub fn streamgraph_node(
           prev_j.v = j
         }, at_start=false)
         let at_x = fn() -> Double { at_x_way.shown(inner) }
+        let cross = arc_parts::eases_to(inner, fn() -> Bool { reading().0 >= 0 }, ms=140.0)
         let _ = layer(inner, fn(c : view::View) -> Unit {
           let _ = c.lines(
             view::Live::By(fn() -> Array[paint::Line] {
-              let (j, _l) = reading()
-              if j < 0 {
+              let k = arc_parts::clamp01(cross())
+              if k <= 0.0 {
                 []
               } else {
-                let x = at_x().round() + 0.5
-                [paint::line([(x, 0.0), (x, height)], width=1.0, color=p().foreground)]
+                let x = at_x()
+                [paint::line([(x, 0.0), (x, height)], width=1.0, color=with_alpha(p().foreground, 0.5 * k))]
               }
             }),
           )
         })
-        // Direct labels at each layer's thickest stretch, where they fit, anchored stably to the target layout across transitions.
+        // Each layer named in place at its thickest stretch.
         if direct_labels {
-          let target_cache : signals::Ref[(Double, Int, Array[String], Array[String], Array[String], Array[Double], Array[(Bool, Double)], Int)] = ui::ref_new((-1.0, -1, [], [], [], [], [], 0))
-          let same_strs = fn(a : Array[String], b : Array[String]) -> Bool {
-            if a.length() != b.length() {
-              return false
-            }
-            for k in 0..<a.length() {
-              if a[k] != b[k] {
-                return false
-              }
-            }
-            true
+          let held : signals::Ref[Array[Double]] = ui::ref_new([])
+          let name_of = fn(i : Int) -> String {
+            let ss = series()
+            if i < ss.length() { ss[i].label } else { "" }
           }
-          let same_nums = fn(a : Array[Double], b : Array[Double]) -> Bool {
-            if a.length() != b.length() {
-              return false
-            }
-            for k in 0..<a.length() {
-              if (a[k] - b[k]).abs() > 1.0e-6 {
-                return false
-              }
-            }
-            true
-          }
-          let target_anchors = fn(w : Double, m : Int, labels : Array[String], keys : Array[String], h_all : Array[String]) -> (Array[(Bool, Double)], Int) {
-            let rv = raw()
-            let c = target_cache.v
-            if (c.0 - w).abs() < 0.01 && c.1 == m && same_strs(c.2, keys) && same_strs(c.3, labels) && same_strs(c.4, h_all) && same_nums(c.5, rv) {
-              return (c.6, c.7)
-            }
-            let ns = keys.length()
-            let order = stream_order(ns)
-            let rows : Array[Array[Double]] = []
-            for oi in order {
-              let row : Array[Double] = []
-              let fv = if h_all.contains(keys[oi]) { 0.0 } else { 1.0 }
-              for j in 0..<m {
-                let idx = oi * m + j
-                row.push(if idx < rv.length() { rv[idx] * fv } else { 0.0 })
-              }
-              rows.push(row)
-            }
-            let (bt, tt) = stream_stack(rows, m, offset)
-            let bottoms : Array[Double] = []
-            let tops : Array[Double] = []
-            for _k in 0..<(ns * m) {
-              bottoms.push(0.0)
-              tops.push(0.0)
-            }
-            let mut lo = 0.0
-            let mut hi = 0.0
-            for r, oi in order {
-              for j in 0..<m {
-                bottoms[oi * m + j] = bt[r * m + j]
-                tops[oi * m + j] = tt[r * m + j]
-                if bt[r * m + j] < lo {
-                  lo = bt[r * m + j]
-                }
-                if tt[r * m + j] > hi {
-                  hi = tt[r * m + j]
-                }
-              }
-            }
-            let span = arc_parts::dmax(hi - lo, 0.000001)
-            let k_y = (height - 20.0) / span
-            let mid_y = (lo + hi) * 0.5
-            let ym_t = fn(v : Double) -> Double { height * 0.5 - 2.5 - (v - mid_y) * k_y }
-            let t_shapes : Array[(Array[(Double, Double)], Array[(Double, Double)])] = []
-            for li in 0..<ns {
-              let tp : Array[(Double, Double)] = []
-              let bp : Array[(Double, Double)] = []
-              for j in 0..<m {
-                tp.push((x_of(j, w), ym_t(tops[li * m + j])))
-                bp.push((x_of(j, w), ym_t(bottoms[li * m + j])))
-              }
-              t_shapes.push((monotone(tp, per=6), monotone(bp, per=6)))
-            }
-            let solved_t = stream_solve_labels(t_shapes, m, w, labels, keys, h_all, [])
-            let anchors : Array[(Bool, Double)] = []
-            for item in solved_t {
-              anchors.push((item.0, item.1))
-            }
-            let next_ver = c.7 + 1
-            target_cache.v = (w, m, keys, labels, h_all, rv, anchors, next_ver)
-            (anchors, next_ver)
-          }
-          let cur_cache : signals::Ref[(Double, Int, Array[String], Array[String], Array[String], Array[Double], Array[Double], Double, Int, Array[(Bool, Double, Double, Double)])] = ui::ref_new((-1.0, -1, [], [], [], [], [], -1.0, -1, []))
-          let solved_now = fn() -> Array[(Bool, Double, Double, Double)] {
-            let ss_all = series()
-            let labels : Array[String] = []
-            let keys : Array[String] = []
-            for s in ss_all {
-              labels.push(s.label)
-              keys.push(s.key)
-            }
-            let h_all = hidden_now()
-            let m = n()
+          // (x, middle, shown) of each name, a line in one place never on another's
+          let spots = signals::computed_ref(fn(_was : Option[Array[(Double, Double, Bool)]]) -> Array[(Double, Double, Bool)] {
+            let ss = series()
             let w = room.width()
-            let vv = vals.now(plot)
-            let fv = vis.now(plot)
-            let sw = swell()
-            let (anchors, tver) = target_anchors(w, m, labels, keys, h_all)
-            let cc = cur_cache.v
-            if (cc.0 - w).abs() < 0.01 && cc.1 == m && same_strs(cc.2, keys) && same_strs(cc.3, labels) && same_strs(cc.4, h_all) && same_nums(cc.5, vv) && same_nums(cc.6, fv) && (cc.7 - sw).abs() < 1.0e-6 && cc.8 == tver {
-              return cc.9
+            let (b, t, lo, hi) = stack()
+            let ym = y_map(lo, hi)
+            let h = hidden_now()
+            let out : Array[(Double, Double, Bool)] = []
+            let boxes : Array[(Double, Double, Double)] = []
+            while held.v.length() < ss.length() {
+              held.v.push(0.0)
             }
-            let res = stream_solve_labels(shapes_of(w), m, w, labels, keys, h_all, anchors)
-            cur_cache.v = (w, m, keys, labels, h_all, vv, fv, sw, tver, res)
-            res
-          }
+            for i, s in ss {
+              let mids : Array[Double] = []
+              let thick : Array[Double] = []
+              for j in 0..<sg_grid {
+                let y0 = ym(b[i * sg_grid + j])
+                let y1 = ym(t[i * sg_grid + j])
+                mids.push((y0 + y1) * 0.5)
+                thick.push(y0 - y1)
+              }
+              let read = fn(row : Array[Double], x : Double) -> Double {
+                let f = x / arc_parts::dmax(w, 1.0) * (sg_grid - 1).to_double()
+                let k = clampi(f.floor().to_int(), sg_grid - 1)
+                lerp(row[k], row[k + 1], f - k.to_double())
+              }
+              let nw = arc_parts::text_w(s.label, 12.0, weight=500)
+              // (the name's middle for a layer's place, and how high the layer is where the name meets it)
+              let half = nw * 0.5 + sg_name_inset
+              let mid_x = fn(at : Double) -> Double { arc_parts::clampd(at, half, w - half) }
+              let mid_y = fn(at : Double) -> Double { read(mids, arc_parts::clampd(at, sg_name_inset, w - sg_name_inset)) }
+              let place = if n() == 0 || s.label == "" || w < 240.0 {
+                -1.0
+              } else {
+                stream_name_x(thick, w, nw, held.v[i], points=n(), taken=fn(at : Double) -> Bool {
+                  let x = mid_x(at)
+                  let y = mid_y(at)
+                  for q in boxes {
+                    if (q.0 - x).abs() < (q.2 + nw) * 0.5 + 4.0 && (q.1 - y).abs() < 17.0 {
+                      return true
+                    }
+                  }
+                  false
+                })
+              }
+              if place < 0.0 {
+                out.push((0.0, 0.0, false))
+                continue
+              }
+              let (x, y) = (mid_x(place), mid_y(place))
+              let shown = !h.contains(s.key) && read(thick, place) >= sg_name_h
+              held.v[i] = place
+              if shown {
+                boxes.push((x, y, nw))
+              }
+              out.push((x, y, shown))
+            }
+            out
+          })
           let _ = layer(inner, fn(dl : view::View) -> Unit {
             dl.each_of(
               fn() -> Array[Int] {
@@ -1205,64 +666,52 @@ pub fn streamgraph_node(
                 out
               },
               fn(row : view::View, i : Int) -> Unit {
-                let name = fn() -> String {
-                  let ss = series()
-                  if i < ss.length() { ss[i].label } else { "" }
+                let spot = fn() -> (Double, Double, Bool) {
+                  let all = spots.get()
+                  if i < all.length() { all[i] } else { (0.0, 0.0, false) }
                 }
-                let key_of = fn() -> String {
-                  let ss = series()
-                  if i < ss.length() { ss[i].key } else { "" }
-                }
-                let prev_spot : signals::Ref[(Bool, Double, Double)] = ui::ref_new((false, 0.0, 0.0))
-                let spot = fn() -> (Double, Double, Double, Int) {
-                  let is_hidden = hidden_now().contains(key_of())
-                  if is_hidden {
-                    return if prev_spot.v.0 { (prev_spot.v.1, prev_spot.v.2, 0.0, -1) } else { (0.0, 0.0, 0.0, -1) }
+                let way = motion::NodeWay::new(0.0)
+                let seen = fn() -> Double { arc_parts::clamp01(way.shown(row)) }
+                let was_x = ui::ref_new(-1.0)
+                row.reacts(fn() -> (Bool, Double) {
+                  let a = active_layer()
+                  (spot().2 && (a < 0 || a == i), spot().0)
+                }, fn(next : (Bool, Double)) -> Unit {
+                  let m = arc_parts::tokens_now(row).motion
+                  // (a name that finds a better place shows up there, it does not leap)
+                  if (next.1 - was_x.v).abs() > 2.0 {
+                    way.put(0.0)
                   }
-                  let all = solved_now()
-                  if i < all.length() && all[i].0 {
-                    let chosen = all[i]
-                    prev_spot.v = (true, chosen.1, chosen.2)
-                    (chosen.1, chosen.2, chosen.3, (chosen.1 / 4.0).round().to_int())
+                  was_x.v = next.1
+                  if m.reduced {
+                    way.put(if next.0 { 1.0 } else { 0.0 })
                   } else {
-                    (0.0, 0.0, 0.0, -1)
+                    way.go(row, if next.0 { 1.0 } else { 0.0 }, arc_parts::eased(m, 140.0))
                   }
-                }
-                row.switch_by(
-                  fn() -> Int { spot().3 },
-                  fn(slot : view::View, j : Int) -> Unit {
-                    if j < 0 {
-                      return
-                    }
-                    let lbl = words_at(
-                      slot,
-                      name,
-                      fn() -> (Double, Double) {
-                        let (x, y, _t, _j) = spot()
-                        (x, y)
-                      },
-                      size=12.0,
-                      weight=500,
-                      ink=fn() -> Int64 { p().foreground },
-                      h=Middle,
-                      alpha=fn() -> Double {
-                        let (_x, _y, th, _j) = spot()
-                        let a = active_layer()
-                        if th < 20.0 || room.width() < 240.0 || a >= 0 && a != i { 0.0 } else { 1.0 }
-                      },
-                    )
-                    let _ = lbl.words_halo(view::Live::By(fn() -> (Double, Int64) { (2.5, p().surface) }))
+                })
+                let _ = words_at(
+                  row,
+                  // (none while it is not seen: it may come back in another place)
+                  fn() -> String { if seen() <= 0.0 { "" } else { name_of(i) } },
+                  fn() -> (Double, Double) {
+                    let (x, y, _on) = spot()
+                    (x, y - 1.5)
                   },
-                  leave=0.0,
-                )
+                  size=12.0,
+                  weight=500,
+                  ink=fn() -> Int64 { p().foreground },
+                  h=Middle,
+                  alpha=seen,
+                ).words_edge(view::Live::By(fn() -> (Double, Int64) { (1.5, with_alpha(p().surface, 0.85)) }))
               },
             )
           })
         }
-        // The time axis.
+        // The time axis: a week still marked keeps its name's place, the others' names go at once and the new ones fade in.
         let _ = layer(inner, fn(ax : view::View) -> Unit {
-          ax.each_of(
-            fn() -> Array[(Int, String)] {
+          come_and_go(
+            ax,
+            fn() -> Array[(Int, String, String)] {
               let d = data()
               let marked : Array[Int] = []
               for i, pt in d {
@@ -1271,28 +720,33 @@ pub fn streamgraph_node(
                 }
               }
               let keep = thin_labels(marked.length(), room.width(), 72.0)
-              let out : Array[(Int, String)] = []
+              let out : Array[(Int, String, String)] = []
               for j, i in marked {
                 if keep[j] {
-                  out.push((i, d[i].axis_label))
+                  out.push((i, d[i].axis_label, d[i].label))
                 }
               }
               out
             },
-            fn(row : view::View, it : (Int, String)) -> Unit {
-              let (i, text) = it
+            fn(x : (Int, String, String)) -> String { if x.2 == "" { "\{x.0}" } else { x.2 } },
+            fn(row : view::View, it : signals::Signal[(Int, String, String)], here : () -> Double) -> Unit {
               let _ = words_at(
                 row,
-                fn() -> String { text },
+                fn() -> String { it.get().1 },
                 fn() -> (Double, Double) {
+                  let (i, text, _week) = it.get()
                   let w = room.width()
-                  let tw = arc_parts::text_w(text, 12.0, weight=400, tracking=0.0)
-                  (arc_parts::clampd(x_of(i, w), tw * 0.5, w - tw * 0.5), height + 9.0)
+                  let tw = arc_parts::text_w(text, 12.0, weight=400)
+                  // (a name slides from its start at the first point to its end at the last)
+                  let m = n()
+                  (tw * 0.5 + (w - tw) * (if m <= 1 { 0.5 } else { i.to_double() / (m - 1).to_double() }), height + 12.5)
                 },
                 ink=fn() -> Int64 { p().text_muted },
                 h=Middle,
+                alpha=here,
               )
             },
+            out_ms=0.0,
           )
         })
         plot_message(inner, fn() -> Bool { n() == 0 }, fn() -> String { empty_label })
@@ -1333,9 +787,19 @@ pub fn streamgraph_node(
             }
             let w = room.width()
             let x = x_of(j, w)
-            stream_tooltip_pos(x, tw, th, w, height, gap=14.0, pad=12.0)
+            let y = if rd.by_pointer() { pointed_y() } else { height * 0.5 }
+            let left = if x + 14.0 + tw <= w + 2.0 { x + 14.0 } else { x - 14.0 - tw }
+            (arc_parts::clampd(left, 0.0, arc_parts::dmax(0.0, w - tw)), arc_parts::clampd(y - th * 0.5, 0.0, arc_parts::dmax(0.0, height - th)))
           },
           dim_inactive=true,
+          dim=0.5,
+          even_names=true,
+          pad_x=13.0,
+          value_gap=14.0,
+          title_gap=3.4,
+          row_h=22.84,
+          drop=1.0,
+          dash_h=2.5,
         )
       })
     })

@@ -2,6 +2,7 @@
 """Whole-preview parity: each component's live preview against its Invar audit frame, and the frames themselves where a
 wave builds them from the reference's scenes. Standard library only.
 
+  python3 scripts/parity_px.py block <slug> <light|dark> --ref <captures> [--renderer <arc_shots>] (Pillow)
   python3 scripts/parity_px.py --wave <w2a|w3a|w3b|w6a|w6b|w7b|w7c2> --cand <arc_shots out> [--ref <captures>] [--out <dir>]
                                [--only <slug> | --slugs a,b] [--themes light,dark] [--json <file>] [--search 48]
   python3 scripts/parity_px.py frames --wave w4b [--ref <captures>] [--out <file.pion>]
@@ -94,6 +95,31 @@ WAVES = {
         "toggle-group", "billing-toggle", "accordion", "breadcrumb", "tree-view", "dialog", "toast", "model-card",
         "upgrade-prompt", "dot-matrix-loader", "kbd", "shortcut-recorder", "orbit-menu", "theme-switch",
     ]),
+    "v2-blocks": ("content", [
+        "account-health", "activity-feed", "activity-terrain", "agent-approvals", "agent-orchestrator",
+        "agent-routines", "agent-run", "agent-tasks", "ai-answer", "ai-chat", "ai-composer", "ai-feature-launch",
+        "ai-inline-edit", "ai-insight-card", "ai-search-bar", "ai-side-panel", "api-keys", "billing-overview",
+        "budget-variance", "call-insights", "cancel-flow", "checkout-live", "checkout-summary",
+        "choropleth-explorer", "code-review", "cohort-retention", "command-palette", "comparison-table",
+        "connected-scatter", "contact-section", "crm-contacts", "cta-section", "customer-galaxy",
+        "delivery-tracker", "docs-sidebar", "docs-site", "document-extract", "domain-verify", "empty-states",
+        "env-variables", "eval-suite", "exploded-view", "faq-section", "feature-voting", "feedback-board",
+        "gantt-timeline", "glass-split-signin", "goal-tracker", "help-center", "horizon-chart", "import-wizard",
+        "inbox-sidebar", "inbox-triage", "invite-people", "invoice-studio", "journey-flow", "kanban-board",
+        "knowledge-base", "kpi-drilldown", "layout-morph", "lead-scoring", "line-replay", "login-centered",
+        "login-split", "logo-field", "logo-marquee", "magic-link", "manifesto-scroll", "market-terminal",
+        "mcp-servers", "metric-explorer", "metrics-dashboard", "model-arena", "model-picker", "month-calendar",
+        "mrr-waterfall", "multi-step-form", "notification-center", "notification-preferences", "offices-map",
+        "onboarding-illustration", "onboarding-survey", "onboarding-tour", "otp-input", "page-header",
+        "pivot-builder", "plan-comparison", "pricing-calculator", "product-listing", "profile-page",
+        "project-board", "prompt-studio", "release-readiness", "revenue-explorer", "revenue-globe",
+        "roles-permissions", "seat-manager", "seat-map", "security-settings", "selection-toolbar",
+        "semantic-zoom", "settings-command", "sidebar-rail", "signup-form", "site-footer", "small-multiples",
+        "smart-scheduler", "spend-alert", "stats-band", "support-conversation", "support-widget",
+        "team-directory", "team-members", "team-showcase", "testimonial-stage", "turntable-viewer",
+        "two-factor-setup", "uptime-status", "usage-billing", "usage-forecast", "wallet-card", "webhook-tester",
+        "webhooks", "week-calendar", "workspace-sidebar",
+    ]),
 }
 
 # Slugs compared in several states: each state's reference is the capture_uiarc_ref.mjs cell of the whole preview
@@ -105,6 +131,9 @@ PX_CASES = {
     "glass-magnifier": ["rest", "hover_settled"],
     "agent-console": ["rest", "stopped", "expanded"],
 }
+_V2_STATIC_BLOCKS = {"call-insights", "domain-verify", "manifesto-scroll", "otp-input", "stats-band"}
+for _s in WAVES["v2-blocks"][1]:
+    PX_CASES[_s] = ["rest"] if _s in _V2_STATIC_BLOCKS else ["rest", "act1_mid", "act1_settled"]
 
 INSET = 24  # pixels kept off the preview frame's edge when looking for content
 
@@ -272,6 +301,11 @@ def run_content(a, slugs):
             for theme in a.themes.split(","):
                 ref = resolve_content_ref(a.ref, slug, theme, a.accent, case)
                 cand = os.path.join(a.cand, f"px-{name}-{theme}.png")
+                if not os.path.exists(cand):
+                    alt_case = case or "rest"
+                    alt_cand = os.path.join(a.cand, f"v2-{slug}-{theme}-{alt_case}.png")
+                    if os.path.exists(alt_cand):
+                        cand = alt_cand
                 if not os.path.exists(ref) or not os.path.exists(cand):
                     kind = "reference" if not os.path.exists(ref) else "candidate"
                     msg = f"{name} {theme}: missing {kind} ({ref if kind == 'reference' else cand})"
@@ -708,8 +742,263 @@ def frames_main(argv):
 # ---------------------------------------------------------------- the command
 
 
+
+
+
+def block_main(argv):
+    """Compare native-scale block frames. Keep one alignment for the entire action."""
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    ap = argparse.ArgumentParser(prog="parity_px.py block")
+    ap.add_argument("slug")
+    ap.add_argument("theme", choices=("light", "dark"))
+    ap.add_argument("--ref", type=Path, required=True, help="directory with the original 2x captures, or their parent")
+    ap.add_argument("--out", type=Path, default=Path("shots/parity"))
+    ap.add_argument("--cand", type=Path, help="compare an existing arc_shots output directory without rendering")
+    ap.add_argument("--renderer", help="prebuilt arc_shots executable (defaults to pionc run)")
+    a = ap.parse_args(argv)
+    try:
+        from PIL import Image, ImageChops, ImageStat
+    except ImportError:
+        ap.error("block comparisons require Pillow")
+    if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", a.slug):
+        ap.error("expected a block slug")
+    try:
+        fonts = reference_faces(os.environ.get("ARC_FONT_DIR"))
+    except (OSError, ValueError) as err:
+        ap.error(str(err))
+    name = f"{a.slug}-{a.theme}"
+    keys = ["rest", "act1_mid", "act1_settled"]
+    matches = list(a.ref.rglob(f"{name}-meta.json"))
+    if len(matches) != 1:
+        ap.error(f"expected a single reference in {a.ref} for {name}, got {len(matches)}")
+    meta = json.loads(matches[0].read_text())
+    if meta.get("scale") != 2 or meta.get("status") != "OK":
+        ap.error("invalid reference status or scale")
+    size = tuple(2 * meta["clipBox"][d] for d in ("width", "height"))
+    a.out.mkdir(parents=True, exist_ok=True)
+    out = Path(tempfile.mkdtemp(prefix=name + "-", dir=a.out)).resolve()
+    cand = a.cand or out
+    if not a.cand:
+        env = dict(os.environ, ARC_FONT_DIR=str(Path(os.environ["ARC_FONT_DIR"]).resolve()),
+                   ARC_SHOTS_SET="v2-blocks", ARC_SHOTS_ONLY=a.slug,
+                   ARC_SHOTS_V2_THEME=a.theme, ARC_SHOTS_OUT=str(out), ARC_SHOTS_V2_STILL="",
+                   ARC_SHOTS_PARITY="", ARC_SHOTS_V2_FRAME="60", ARC_SHOTS_V2_MID_FRAME="68",
+                   ARC_SHOTS_V2_DYN_FRAME="90", ARC_SHOTS_V2_HEIGHT=str(meta["clipBox"]["height"]))
+        cmd = [str(Path(a.renderer).resolve())] if a.renderer else [env.get("PIONC", "pionc"), "run", "packages/arc_shots"]
+        subprocess.run(cmd, check=True, env=env, cwd=ROOT, stdout=sys.stderr)
+
+    def read(path, bg=None):
+        with Image.open(path) as im:
+            if im.size != size:
+                ap.error(f"{path}: expected {size} at 2x, got {im.size}")
+            if im.mode == "RGBA":
+                canvas = Image.new("RGB", size, bg or (255, 255, 255))
+                canvas.paste(im, mask=im.getchannel("A"))
+                return canvas
+            return im.convert("RGB")
+
+    refs = [read(matches[0].parent / f"{name}-{key}.png") for key in keys]
+    ground = refs[0].getpixel((1, 1))
+    paths = [cand / f"v2-{name}-{key}.png" for key in keys]
+    if not all(p.is_file() for p in paths):
+        ap.error("missing candidate frames: " + ", ".join(str(p) for p in paths if not p.is_file()))
+    raw = [read(p, ground) for p in paths]
+    w, h = size
+
+    def shift(im, x, y):
+        canvas = Image.new("RGB", size, ground)
+        canvas.paste(im, (x, y))
+        return canvas
+
+    def score(dx, dy):
+        diff = ImageChops.difference(refs[0], shift(raw[0], dx, dy))
+        return sum(ImageStat.Stat(diff).sum), abs(dx) + abs(dy)
+
+    # Same +/- 2pt registration window as the batch comparison. Never fit motion separately.
+    dx, dy = min(((x, y) for y in range(-4, 5) for x in range(-4, 5)), key=lambda xy: score(*xy))
+    frames = [shift(im, dx, dy) for im in raw]
+
+    def delta(left, right):
+        r, g, b = ImageChops.difference(left, right).split()
+        return ImageChops.lighter(ImageChops.lighter(r, g), b)
+
+    def change(row):
+        return [delta(row[0], frame).getextrema()[1] for frame in row[1:]]
+
+    results = {}
+    for key, ref, frame in zip(keys, refs, frames):
+        heat = delta(ref, frame)
+        results[key] = round(100 * sum(heat.histogram()[25:]) / (w * h), 4)
+        if key == "rest":
+            dim = ref.point(lambda v: v * 90 // 255)
+            red = Image.new("RGB", size, (255, 0, 0))
+            heatmap = Image.composite(red, dim, heat.point(lambda v: min(255, v * 4) if v > 2 else 0))
+            triple = Image.new("RGB", (3 * w, h))
+            for col, image in enumerate((ref, frame, heatmap)):
+                triple.paste(image, (col * w, 0))
+            triple.save(out / f"pair-{name}.png")
+    strip = Image.new("RGB", (3 * w, 2 * h))
+    for y, row in enumerate((refs, frames)):
+        for x, image in enumerate(row):
+            strip.paste(image, (x * w, y * h))
+    strip.save(out / f"filmstrip-{name}.png")
+    warnings = []
+    if a.cand:
+        warnings.append("External frames: verify renderer font hashes independently")
+    if a.slug == "lead-scoring":
+        warnings.append("Inspect the lower edge for page content outside the preview")
+    for side, row in (("reference", refs), ("candidate", raw)):
+        mid, end = change(row)
+        if not end:
+            warnings.append(f"{side}: 动态证据无效 (" + ("identical endpoints despite intermediate change" if mid else "all frames identical") + ")")
+    result = dict(slug=a.slug, theme=a.theme, scale=2, size=size, locked_offset=[dx, dy],
+                  diff24_pct=results, ref_delta=change(refs), cand_delta=change(raw),
+                  warnings=warnings, output=str(out), font_sha256=fonts,
+                  reference_dir=str(matches[0].resolve().parent), candidate_dir=str(cand.resolve()))
+    report = json.dumps(result, indent=2, ensure_ascii=False)
+    (out / "metrics.json").write_text(report + "\n")
+    print(report)
+    return 0
+
+
+# Static Google Fonts files and their SIL Open Font License texts.
+FONT_FILES = {
+    "Inter-OFL.txt": (
+        "https://cdn.jsdelivr.net/gh/google/fonts@main/ofl/inter/OFL.txt",
+        "5b9321a4298cfeb6b34354164a1c3afc3db114569984c502b9b35d988fd58c57",
+    ),
+    "Inter-400.ttf": (
+        "https://fonts.gstatic.com/s/inter/v21/UcCO3FwrK3iLTeHuS_nVMrMxCp50SjIw2boKoduKmMEVuLyfMZg.ttf",
+        "1b08e7fc267a5c7e1d614100f604b83e7e8a0be241f0f288faa2b3ac93a683ba",
+    ),
+    "Inter-500.ttf": (
+        "https://fonts.gstatic.com/s/inter/v21/UcCO3FwrK3iLTeHuS_nVMrMxCp50SjIw2boKoduKmMEVuI6fMZg.ttf",
+        "8c883f63b2c4157d997319f2c8bc6995ed4357ef371940d31ca159004a4aae63",
+    ),
+    "Inter-600.ttf": (
+        "https://fonts.gstatic.com/s/inter/v21/UcCO3FwrK3iLTeHuS_nVMrMxCp50SjIw2boKoduKmMEVuGKYMZg.ttf",
+        "e7a1aaf7eda9f2fad4131725fa556265ec75ca7b2d756260173a040363e8d4f7",
+    ),
+    "Inter-700.ttf": (
+        "https://fonts.gstatic.com/s/inter/v21/UcCO3FwrK3iLTeHuS_nVMrMxCp50SjIw2boKoduKmMEVuFuYMZg.ttf",
+        "b37284b5701b6b168dfc770aa1a4ac492106422fd3ba76bc7641e37434e8019c",
+    ),
+    "Geist-OFL.txt": (
+        "https://cdn.jsdelivr.net/gh/google/fonts@main/ofl/geist/OFL.txt",
+        "1781d2806a07d91c4edf4740b88449fab7d0eadad53f7c351b94cd4d4eb8c00f",
+    ),
+    "Geist-400.ttf": (
+        "https://fonts.gstatic.com/s/geist/v5/gyBhhwUxId8gMGYQMKR3pzfaWI_RnOM4nQ.ttf",
+        "ccce59465ae5c61930ada5453834f60500fbd95084d85db63e0e65fad0125455",
+    ),
+    "Geist-500.ttf": (
+        "https://fonts.gstatic.com/s/geist/v5/gyBhhwUxId8gMGYQMKR3pzfaWI_RruM4nQ.ttf",
+        "a8eefb873ba9c9020665f8a98302697ce1f3b79ab2deef6ee508c0ca6a82e876",
+    ),
+    "Geist-600.ttf": (
+        "https://fonts.gstatic.com/s/geist/v5/gyBhhwUxId8gMGYQMKR3pzfaWI_RQuQ4nQ.ttf",
+        "7171f481b121803d007f5c6c76cd9988c0d41cce4202db9a18dff9945505d36d",
+    ),
+    "Geist-700.ttf": (
+        "https://fonts.gstatic.com/s/geist/v5/gyBhhwUxId8gMGYQMKR3pzfaWI_Re-Q4nQ.ttf",
+        "1a9874b3be0fc168692a3d2327bccb4d28835653d3b91537a755296a467a83e3",
+    ),
+}
+
+
+def reference_faces(directory):
+    """Check the family and weight inside each static TrueType file, not just its name."""
+    import hashlib
+    import struct
+    from pathlib import Path
+
+    if not directory:
+        raise ValueError("set ARC_FONT_DIR to the directory containing Inter and Geist (400/500/600/700)")
+    hashes = {}
+    for weight in (400, 500, 600, 700):
+        path = Path(directory) / f"Inter-{weight}.ttf"
+        data = path.read_bytes()
+        try:
+            if data[:4] != b"\x00\x01\x00\x00":
+                raise ValueError(f"{path}: expected a TrueType file")
+            tables = {}
+            for i in range(struct.unpack_from(">H", data, 4)[0]):
+                tag, _, offset, size = struct.unpack_from(">4sIII", data, 12 + 16 * i)
+                tables[tag] = data[offset:offset + size]
+            # The Apple UI font slot activates cv11 when available, even if
+            # this file maps U+0061 to a double-storey glyph by default.
+            if b"GSUB" in tables:
+                gsub = tables[b"GSUB"]
+                features = struct.unpack_from(">H", gsub, 6)[0]
+                count = struct.unpack_from(">H", gsub, features)[0]
+                for i in range(count):
+                    tag, _ = struct.unpack_from(">4sH", gsub, features + 2 + i * 6)
+                    if tag == b"cv11":
+                        raise ValueError(f"{path}: cv11 changes the UI glyph for a. Use static web Inter without cv11.")
+            names = tables[b"name"]
+            _, count, start = struct.unpack_from(">HHH", names)
+            families = set()
+            for i in range(count):
+                platform, _, _, key, size, offset = struct.unpack_from(">6H", names, 6 + i * 12)
+                if platform in (0, 3) and key in (1, 16):
+                    families.add(names[start + offset:start + offset + size].decode("utf-16-be"))
+            if "Inter" not in families or struct.unpack_from(">H", tables[b"OS/2"], 4)[0] != weight:
+                raise ValueError(f"{path}: expected Inter weight {weight}")
+        except (KeyError, struct.error, UnicodeError) as err:
+            raise ValueError(f"{path}: invalid font tables") from err
+        hashes[path.name] = hashlib.sha256(data).hexdigest()
+        if hashes[path.name] != FONT_FILES[path.name][1]:
+            raise ValueError(f"{path}: unexpected Inter file")
+        path = Path(directory) / f"Geist-{weight}.ttf"
+        hashes[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        if hashes[path.name] != FONT_FILES[path.name][1]:
+            raise ValueError(f"{path}: unexpected Geist file")
+    return hashes
+
+
+def fonts_main(argv):
+    import hashlib
+    import tempfile
+    from pathlib import Path
+    from urllib.request import urlopen
+
+    ap = argparse.ArgumentParser(prog="parity_px.py fonts")
+    ap.add_argument("--download", action="store_true", help="fetch missing files into ARC_FONT_DIR")
+    args = ap.parse_args(argv)
+    if not os.environ.get("ARC_FONT_DIR"):
+        ap.error("set ARC_FONT_DIR to a dedicated font directory")
+    folder = Path(os.environ["ARC_FONT_DIR"])
+    try:
+        if args.download:
+            folder.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=folder) as temp:
+                for name, (url, digest) in FONT_FILES.items():
+                    target = folder / name
+                    if target.exists():
+                        if hashlib.sha256(target.read_bytes()).hexdigest() != digest:
+                            ap.error(f"{target}: unexpected file, use an empty directory")
+                        continue
+                    with urlopen(url, timeout=30) as response:
+                        data = response.read()
+                    if hashlib.sha256(data).hexdigest() != digest:
+                        ap.error(f"{name}: download checksum mismatch")
+                    staged = Path(temp) / name
+                    staged.write_bytes(data)
+                    staged.replace(target)
+        print(json.dumps(reference_faces(folder), indent=2))
+    except (ValueError, OSError) as exc:
+        ap.error(str(exc))
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "block":
+        return block_main(argv[1:])
+    if argv and argv[0] == "fonts":
+        return fonts_main(argv[1:])
     if argv and argv[0] == "frames":
         return frames_main(argv[1:])
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])

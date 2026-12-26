@@ -1,112 +1,79 @@
-# Wave 6A parity: the AI components
+# Wave 6A parity: the 22 Arc v2 AI components
 
-Overview: [`shots/w6a-light.png`](../../shots/w6a-light.png), [`shots/w6a-dark.png`](../../shots/w6a-dark.png) (all 30
-components at rest with the twins' words and states, five columns, each under its slug). The reference | Invar Arc |
-heat-map sheets of the audit below are several MB each and are not committed: draw them again with the commands under
-Method.
+Overview: [`shots/w6a-light.png`](../../shots/w6a-light.png), [`shots/w6a-dark.png`](../../shots/w6a-dark.png) (all 22
+Arc v2 AI components at rest, default `.Blue` accent, 2× scale). All metrics below were rendered from commit
+`1f111eb78fbba63b976cbcccc637bfc9cf31cb64` (`1f111eb`), where every AI component is routed single-source through `arc_showcase::preview_for_slug(slug)`.
+
+> **Catalogue note:** Eight v1-only slugs from the earlier 30-component Wave 6A sheet (`reasoning-block`, `ghost-text`,
+> `speech-player`, `meeting-summary`, `reply-draft`, `agent-handoff`, `smart-form-fill`, and `tldr-toggle`) are no
+> longer part of the Arc v2 222-component catalogue (`catalog/components.json`) and are not rendered by `v2-components-all`.
 
 ## Method
 
-Reference: the live preview of `https://uiarc.dev/components/<slug>` for each of the 30 slugs, captured whole at 2×,
-light and dark, neutral accent (`scripts/uiarc_cases.mjs`, one `rest` case per slug, taken after the demo's own
-opening: 1.8 s, 1 s for `connector-setup`, 9 s for `ask-your-data` so the chart is drawn, 30 s for `agent-timeline` so
-the run has finished).
+- **Reference:** Live `https://uiarc.dev/components/<slug>` v2 `.Blue` captures (light and dark, 2×) under
+  `components/<slug>/<theme>/rest.png`.
+- **Invar:** `ARC_SHOTS_SET=v2-components-all` ([`packages/arc_shots/src/v2_components_all.pion`](../../packages/arc_shots/src/v2_components_all.pion))
+  renders each component from `arc_showcase::preview_for_slug(slug)` at the exact reference canvas dimensions with
+  `.Blue` accent at 2× native scale (Metal on macOS).
+- **Compare (`1f111eb`):** Whole-canvas half-size grayscale `|diff| > 24/255` alongside non-background
+  `content_diff24` (half-size RGB `|diff| > 24` inside union non-background bbox (`bg_tol=6`, `blank_pct=0.3%` with
+  tiny-icon exemption `ref_ink < 2.0% && cand_ink >= 0.2%`)). All 22/22 AI component pairs are exact pixel-dimension
+  matches with **0 blank renders**.
 
-```sh
-node scripts/capture_uiarc_ref.mjs --slug <slug> --cell 627.5x<preview height>
-ARC_SHOTS_SET=w6a-px ARC_SHOTS_OUT=<dir> $PIONC run packages/arc_shots      # the twins, in Inter (the reference face)
-python3 scripts/parity_px.py --wave w6a --cand <dir> [--only <slug>]  # aligned triples and a summary
-python3 scripts/pixel_compare.py --ref <ref>/<slug>/light-neutral/rest.png --cand <dir>/px-<slug>-light.png --out-sbs <slug>.png
-```
+## Metrics (`1f111eb`, 22 Arc v2 AI components, `.Blue`)
 
-Ours: each component alone in a frame the size of the reference preview (muted ground, hairline, 20 pt corners),
-placed where the demo places it, with the demo's words (`packages/arc_shots/src/w6a_px.pion`). The demos' own switches
-(scenario tabs, Replay) are not drawn: the sheets compare the component. Demos that play a sequence are taken at the
-same point of it (a frame chosen per slug in `w6a_px_frame`, the drive script in `w6a_px_script`).
+| Component | Light `diff24` (`content`) | Dark `diff24` (`content`) |
+| --- | ---: | ---: |
+| `agent-status` | **0.71%** (0.73%) | **0.69%** (0.71%) |
+| `tool-call` | **1.82%** (1.83%) | **1.73%** (1.75%) |
+| `agent-plan` | **7.20%** (7.30%) | **7.06%** (7.14%) |
+| `agent-timeline` | **6.21%** (6.84%) | **4.91%** (6.32%) |
+| `context-window` | **7.24%** (8.37%) | **6.80%** (7.72%) |
+| `source-cards` | **7.89%** (7.90%) | **7.59%** (7.61%) |
+| `model-card` | **7.23%** (7.52%) | **7.25%** (7.54%) |
+| `ai-workflow` | **7.48%** (7.76%) | **7.20%** (7.75%) |
+| `code-suggestion` | **11.01%** (16.64%) | **8.71%** (10.40%) |
+| `response-feedback` | **4.33%** (4.33%) | **4.29%** (4.29%) |
+| `generation-stats` | **1.73%** (1.78%) | **1.66%** (1.72%) |
+| `dictation-button` | **1.82%** (1.85%) | **1.77%** (1.82%) |
+| `image-generation` | **3.36%** (3.63%) | **2.93%** (3.57%) |
+| `pii-redaction` | **6.56%** (6.65%) | **6.57%** (6.66%) |
+| `provider-keys` | **3.91%** (4.20%) | **3.73%** (3.89%) |
+| `llm-cost-calculator` | **8.46%** (8.87%) | **8.31%** (8.88%) |
+| `ai-translate` | **5.75%** (5.81%) | **5.63%** (5.70%) |
+| `connector-setup` | **4.79%** (4.92%) | **4.53%** (4.71%) |
+| `enrich-column` | **5.69%** (5.76%) | **5.54%** (5.61%) |
+| `ticket-router` | **5.20%** (5.26%) | **5.01%** (5.08%) |
+| `ask-your-data` | **3.58%** (3.63%) | **3.39%** (3.47%) |
+| `agent-cursor` | **11.31%** (11.89%) | **10.83%** (11.27%) |
 
-Every component was read against its sheet, light and dark, and every miss outside the words and the marks was fixed
-in the component (height, padding, radius, edge, ground, type size and weight, line height, gaps, icon size, the
-reserved rooms of counters): the per-component fixes are listed below.
+See [`docs/parity/v2-components.md`](v2-components.md) for the full 222/222 light and dark `.Blue` summary statistics.
 
-## Metrics
+## Highlights
 
-Share of pixels differing (strict > 2 / 255, loose > 16 / 255) and RMSE over RGB, whole reference frame:
-
-| Component | light (strict / loose) | dark (strict / loose) | RMSE light / dark |
-| --- | --- | --- | --- |
-| `agent-status` | 2.97 % / 0.78 % | 2.93 % / 0.77 % | 11.4 / 9.8 |
-| `tool-call` | 5.21 % / 2.63 % | 7.32 % / 2.95 % | 25.0 / 22.6 |
-| `agent-plan` | 5.07 % / 4.12 % | 5.04 % / 4.07 % | 28.9 / 25.7 |
-| `agent-timeline` | 9.54 % / 6.29 % | 9.58 % / 6.58 % | 32.4 / 28.0 |
-| `context-window` | 15.15 % / 7.15 % | 19.31 % / 7.50 % | 39.8 / 36.0 |
-| `reasoning-block` | 1.69 % / 0.61 % | 1.65 % / 0.59 % | 7.5 / 6.5 |
-| `source-cards` | 12.62 % / 7.12 % | 29.50 % / 8.30 % | 44.3 / 44.5 |
-| `model-card` | 12.43 % / 5.95 % | 12.38 % / 5.90 % | 36.0 / 31.4 |
-| `ai-workflow` | 12.36 % / 9.06 % | 12.16 % / 8.86 % | 41.6 / 37.1 |
-| `code-suggestion` | 13.10 % / 7.53 % | 34.09 % / 10.30 % | 33.9 / 31.7 |
-| `ghost-text` | 12.77 % / 1.83 % | 12.67 % / 1.71 % | 18.9 / 17.0 |
-| `response-feedback` | 20.59 % / 7.76 % | 20.61 % / 7.76 % | 50.0 / 44.8 |
-| `generation-stats` | 2.14 % / 1.37 % | 2.12 % / 1.36 % | 15.9 / 14.1 |
-| `dictation-button` | 5.75 % / 2.28 % | 5.90 % / 2.25 % | 22.9 / 20.2 |
-| `speech-player` | 11.37 % / 6.86 % | 11.32 % / 6.83 % | 33.0 / 30.6 |
-| `meeting-summary` | 13.34 % / 8.44 % | 13.30 % / 8.41 % | 50.1 / 44.7 |
-| `reply-draft` | 24.80 % / 7.61 % | 24.46 % / 7.01 % | 43.5 / 38.8 |
-| `image-generation` | 54.60 % / 21.06 % | 55.72 % / 20.85 % | 49.3 / 42.9 |
-| `agent-handoff` | 13.08 % / 9.10 % | 13.06 % / 9.04 % | 44.1 / 39.2 |
-| `pii-redaction` | 29.26 % / 5.57 % | 29.28 % / 5.57 % | 35.5 / 31.9 |
-| `provider-keys` | 8.14 % / 3.84 % | 8.11 % / 3.77 % | 24.3 / 21.8 |
-| `llm-cost-calculator` | 18.39 % / 6.48 % | 18.35 % / 6.58 % | 35.1 / 31.9 |
-| `ai-translate` | 8.00 % / 6.62 % | 7.96 % / 6.56 % | 42.2 / 38.1 |
-| `tldr-toggle` | 12.75 % / 10.90 % | 12.73 % / 10.82 % | 57.9 / 51.7 |
-| `connector-setup` | 6.48 % / 4.84 % | 8.29 % / 4.71 % | 28.0 / 25.0 |
-| `smart-form-fill` | 25.82 % / 6.46 % | 25.75 % / 6.02 % | 32.5 / 29.2 |
-| `enrich-column` | 12.59 % / 5.27 % | 12.45 % / 5.25 % | 36.3 / 32.3 |
-| `ticket-router` | 9.39 % / 6.08 % | 9.93 % / 5.71 % | 35.6 / 31.5 |
-| `ask-your-data` | 9.85 % / 6.42 % | 14.07 % / 7.08 % | 30.4 / 27.1 |
-| `agent-cursor` | 19.23 % / 10.90 % | 18.71 % / 10.99 % | 46.9 / 41.9 |
-
-Median loose share: 6.4 % light, 6.6 % dark.
-
-What is left in every row is, first, the words' own advances (Core Text against Chrome setting the same Inter files:
-a line of body text is about 2 to 3 % narrower here, so a wrapped paragraph can break a word earlier or later and
-everything under it moves by a line), then the kept differences below. The highest rows are the ones where a demo's
-state is a moment of a simulation (`image-generation`'s procedural picture, `agent-cursor`'s cursors, `ticket-router`'s
-ticket in hand) or where the reference draws brand marks and photographs.
-
-## Fixed (were misses against the sheets)
-
-| Component | What was off | Now |
-| --- | --- | --- |
-| `tldr-toggle` | body 15.5 pt / 1.6, header 6 pt short, the length slider without its stops, a footer in the full text | body 14 pt / 22 pt lines, 12 pt between paragraphs; the header's source / title / meta / controls on the reference's lines; stop dots on the track; the "written by" footer only once there is a summary |
-| `connector-setup` | Connect drawn as an outline chip, rows 60 pt, the search field 16 pt round | Connect in the filled grey of the reference, 62 pt rows (58 while syncing, with the 2 pt progress line 44 pt in), a 40 pt capsule search field; the sync count in the room of its total |
-| `smart-form-fill` | the pasted text at 15 pt, 4 pt low; source highlights all grey | 14 pt on 22 pt lines; review sources in the warning tint, confident ones in grey; the form 11 pt between rows |
-| `enrich-column` | Stop sized to its label (the bar shifted when it became Re-run column), 46 pt rows, the value's link 20 pt further right | one width for every face of the bar's button, 44 pt rows plus the hairline, the row's run control always laid out (drawn on hover or focus) so the link sits where the reference's does |
-| `ticket-router` | header 62 pt, the ticket card 185 pt tall, lane rows 52 pt apart; the second ticket assigned round robin from the lane's last assignee | header 46 pt, the ticket in a fixed 90 pt room and its labels in a fixed 48 pt one (170 pt in all), lane rows 56 pt apart; round robin from the lane's first assignee, as the reference assigns |
-| `ask-your-data` | the plot 26 pt wider than its room, labels under the axis 15 pt low, the switch beside the title on a 521 pt card | the plot inside the stage's padding, x labels 12 pt under the baseline, the narrow layout below 540 pt of card (520 of content) with the switch full width over the legend |
-| `agent-cursor` | body 15 pt (a line too many), 12 pt under each heading | body 16 pt on 24 pt lines, a paragraph straight under its heading, 12 between paragraphs, 20 above a heading |
-| dark grounds, last round (strict share before → after) | `ticket-router`'s ticket card on the surface and its lanes on the muted ground; `code-suggestion`'s editor and `ask-your-data`'s field on the surface; `connector-setup`'s open row fully muted | the reference's grounds: the raised surface for the ticket, the muted ground mixed 62 % into the surface for the lanes, the page background for the editor and the field, the muted ground mixed 72 % for the open row, 60 % for the SQL well (dark strict: `ticket-router` 58.98 → 9.93 %, `code-suggestion` 55.83 → 34.09 %, `connector-setup` 13.76 → 8.29 %, `ask-your-data` 18.30 → 14.07 %) |
-| `source-cards` (twin) | the sources drawn on the frame's ground without the demo's answer card | the demo's answer card: the question over the sources, the answer's code and citations in chips (light strict 45.25 → 12.62 %, dark 59.37 → 29.50 %) |
-| `model-card` | a benchmark bar's fill had no height of its own (a hairline under a column track) | the fill 6 pt, as the track |
-| `context-window`, `model-card`, `tool-call`, `code-suggestion` and the rest | (earlier rounds) paddings, radii, type and row heights read off each sheet | as the sheets show; what stayed is listed under kept differences |
+- **`ai-workflow`**: Uses v2 defaults (`title="Support triage"`, `description="On new email"`, `auto_play=false`), soft
+  accent `Urgent` branch pill, hover-only `×`, and `"5 steps, test runs are simulated"` footer (`7.48%` L / `7.20%` D).
+- **`image-generation`**: Uses v2 resting empty dotted canvas (`auto_generate=false`) with `[Villa] [Drive] [Island]`
+  prompts and soft accent active chips (`3.36%` L / `2.93%` D).
+- **`connector-setup`**: Resting `2 of 8 connected` state without forced syncing callback, soft accent count pill, and
+  62 pt rows (`4.79%` L / `4.53%` D).
+- **`ask-your-data`**: Persistent `Generated SQL` bar, `9 pt` send radius, and vertical `↳` suggestion rows
+  (`3.58%` L / `3.39%` D).
+- **`tool-call`**, **`provider-keys`**, **`pii-redaction`**, **`generation-stats`**, **`dictation-button`**: Single-source
+  showcase previews render at `1.66%–6.57%` matching live v2 `.Blue` captures.
 
 ## Kept differences
 
-| Component | Difference | Size | Why it stays |
-| --- | --- | --- | --- |
-| all | brand and product marks (Gmail, Slack, GitHub, Stripe, the model makers' marks, …) drawn as generic glyphs or letter discs | the marks' own pixels | no brand artwork in this repository; the tags take any glyph or ink |
-| all | model and assistant names in the twins and samples are fictional ("Atlas 5", "Nimbus 6", "Orbit 4") | the words' advances | no real model names in this public repository |
-| all | sample e-mail addresses on `example.com` | the words' advances | the hygiene gate (reserved example domains only) |
-| all | avatars are letter discs, not gradient portraits | 14 to 28 pt discs | no photographs |
-| `tool-call`, `source-cards`, `context-window`, `smart-form-fill`, `enrich-column`, `ticket-router`, `ask-your-data`, `agent-cursor` | controls and inner boxes in a card's corner moved or re-rounded to satisfy Invar's concentric-corner audit (e.g. `enrich-column`'s and `ticket-router`'s header buttons at 15 pt in with 9 pt corners, the reference's capsules at 8 to 12 pt in; `smart-form-fill`'s well 22 pt round and its Save 24 pt in; `agent-cursor`'s header 62 pt) | 2 to 8 pt | the shared craft gate holds every Arc component to concentric corners |
-| `connector-setup`, `enrich-column`, `agent-cursor` | marks beside two lines sit on the first line, not centred on both | ≈ 9 pt up | Invar's first-line audit |
-| several | icon-only buttons have a 36 pt target where the reference has 28 to 32 | the target only (the drawn button keeps its size) | Arc's 36 pt minimum target |
-| `ghost-text` | Tab cannot accept the suggestion: the pinned Invar revision moves focus on Tab before a field's key handlers run; Right at the end of the text accepts it all (and Cmd+Right a word, Escape dismisses) | behaviour | needs an Invar change upstream; the hint names the key that works |
-| `ai-workflow` | a rail builder (steps on one hairline rail, a test run gliding down it) as the published specification describes, not a node graph with curved edges as the brief described | layout | the specification wins over the brief |
-| `image-generation` | the forming picture is a procedural landscape, not a photograph | the picture | no photographs |
-| `smart-form-fill`, `ticket-router`, `enrich-column`, `agent-cursor`, `ask-your-data`, `tldr-toggle`, `connector-setup` | the demos are simulations; the twins catch the same moment, but timings and streaming offsets differ by a few frames | a word or a bar | the components' own stand-ins play the samples, on their own timers |
-| `source-cards`, `tool-call` (dark) | the dark references caught a later moment of the demo (the whole answer streamed; the tool calls under the chat's question), so the dark rows compare two moments | up to a few lines of text | the capture's timing, not the component |
-| `code-suggestion`, `ask-your-data`, `context-window` (dark) | the dark series and diff tints are 4 to 5 levels off the reference's | 4 to 5 / 255 | the shared palette (`arc_tokens`), not this wave's to change |
-| `agent-cursor` | the cursors travel in a straight eased line, not a quadratic arc; the teammate's cursor does not drift while idle | the cursor's path | keeps the idle card free of per-frame work |
-| `ask-your-data` | the database mark is a generic database glyph | 16 pt | no brand artwork |
-| `model-card` (twin) | the benchmark scores are sample values (80.9 / 76.3 / 72.0 % on SWE-bench) where the reference demo shows 0.0 % for every model | three bars | the overview shows the bars filled |
-| `smart-form-fill` | the email placeholder reads `name@example.com` | a word | the hygiene gate |
+| Component | Difference | Why it stays |
+| --- | --- | --- |
+| all | Brand and product marks (Gmail, Slack, GitHub, Stripe, model makers) use generic glyphs or letter discs | No third-party brand artwork bundled |
+| all | Model and assistant names are fictional (`Atlas 5`, `Nimbus 6`, `Orbit 4`, `Delta 4`) | Public-repository hygiene |
+| all | Sample email addresses and consoles use RFC 2606 reserved domains (`example.com`, `.example`) | Public-repository hygiene |
+| all | People avatars use procedural Catmull-Rom portrait spheres via `arc_parts::portrait_avatar` (fitted colour grids from `avatar_gen.pion`, clipped under a shared glass layer; distinct from the 37 bundled Apache-2.0 WebP photos in `assets/photos/NOTICE.md`) | Procedural glass portraits avoid bundling personal headshots |
+| `tool-call`, `source-cards`, `context-window`, `enrich-column`, `ticket-router`, `ask-your-data`, `agent-cursor` | Card-corner controls and inner boxes follow Invar's concentric-corner and first-line alignment rules | Shared UI craft gate |
+| several | Icon-only buttons keep a 36 pt minimum hit target where the reference draws 28–32 pt | Arc's minimum target size |
+| `ai-workflow` | Uses a vertical rail builder matching the specification rather than curved node-graph edges | Specification wins over the initial brief |
+| `agent-cursor` | Cursors move on straight eased paths without continuous idle drift; simulation offset differs slightly at frame 20 | Keeps idle cards free of per-frame work |
+| `connector-setup`, `enrich-column`, `ticket-router`, `ask-your-data` | Simulated runs advance on deterministic local timers that differ by a few frames from live browser captures | Component stand-in timing |
+| `code-suggestion` | Live reference capture is caught mid-generation (`Reading fetch-invoice.ts`, `+0 -0`, `Stop` button); candidate renders the settled suggestion state with `arc_tokens` syntax/diff tints | Phase mismatch in reference capture |
+| `model-card` | Benchmark bars display sample scores (`80.9% / 76.3% / 72.0%` on SWE-bench) | Shows filled benchmark bars at rest |

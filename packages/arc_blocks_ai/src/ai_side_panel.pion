@@ -1,0 +1,480 @@
+// AiSidePanel: split document + 360px docked AI assistant panel that reads the page, proposes editable word-diff
+// changes with Apply / Discard / Undo, collapses cleanly to widen the document, and guards Escape strictly inside focus.
+
+import "arc_actions"
+import "arc_disclosure"
+import "arc_inputs"
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+/// Page bundle passed into `AiSidePanel`.
+#derive(Eq)
+pub struct AiPanelPage {
+  pub title : String
+  pub meta : String
+  pub intro : String
+}
+
+/// Assistant identity configuration for `AiSidePanel`.
+#derive(Eq)
+pub struct AiPanelAssistant {
+  pub name : String
+  pub model : String
+}
+
+pub fn ai_side_panel_node(
+  parent : view::View,
+  page_title~ : String = "Team workspaces",
+  page_meta~ : String = "Product spec · Maya Chen · Edited Oct 18",
+  page? : AiPanelPage,
+  assistant_name~ : String = "Assistant",
+  model_name~ : String = "Claude Sonnet 5.5",
+  assistant? : AiPanelAssistant,
+  suggestions~ : Array[String] = [],
+  respond? : (String, String) -> (String, String),
+  on_ask_task? : (String, String, (String) -> Unit, (Result[(String, String), String]) -> Unit) -> () -> Unit,
+  default_open~ : Bool = true,
+  on_apply~ : (String) -> Unit = fn(_after : String) -> Unit { () },
+  on_undo~ : () -> Unit = fn() -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let eff_title = match page { Some(pg) => pg.title, None => page_title }
+  let eff_meta = match page { Some(pg) => pg.meta, None => page_meta }
+  let base_intro = match page {
+    Some(pg) => if pg.intro != "" { pg.intro } else { "With team workspaces, people can share files, manage projects and handle billing together without sending separate invites for every project." }
+    None => "With team workspaces, people can share files, manage projects and handle billing together without sending separate invites for every project."
+  }
+  let eff_assistant = match assistant { Some(a) => a.name, None => assistant_name }
+  let eff_model = match assistant { Some(a) => a.model, None => model_name }
+  let sugg_list = if suggestions.length() > 0 { suggestions } else { ["Summarize this page", "Tighten the intro", "Add an annual price column"] }
+  let intro = signals::signal(base_intro)
+  let prev_intro = signals::signal("")
+  let proposed = signals::signal("")
+  let open = signals::signal(default_open)
+  let draft = signals::signal("")
+  let thread : signals::Signal[Array[(String, String)]] = signals::signal([])
+  let streaming = signals::signal(false)
+  let stream_text = signals::signal("")
+  let ask_error = signals::signal("")
+  let ask_stopped = signals::signal(false)
+  let last_prompt = signals::signal("")
+  let req_gen = ui::ref_new(0)
+  let alive = ui::ref_new(true)
+  let cancel_ref : signals::Ref[Option[() -> Unit]] = ui::ref_new(None)
+
+  let cancel_active = fn() -> Unit {
+    req_gen.v = req_gen.v + 1
+    match cancel_ref.v {
+      Some(stop) => {
+        cancel_ref.v = None
+        stop()
+      }
+      None => ()
+    }
+  }
+
+  let stop_ask = fn() -> Unit {
+    if !signals::untracked(fn() -> Bool { streaming.get() }) { return }
+    cancel_active()
+    streaming.set(false)
+    stream_text.set("")
+    ask_stopped.set(true)
+    ask_error.set("")
+  }
+
+  let ask = fn(prompt : String) -> Unit {
+    let p = arc_parts::trim_spaces(prompt)
+    if p == "" { return }
+    cancel_active()
+    ask_error.set("")
+    ask_stopped.set(false)
+    stream_text.set("")
+    last_prompt.set(p)
+    draft.set("")
+    match on_ask_task {
+      Some(task_fn) => {
+        let g = req_gen.v
+        let finished = ui::ref_new(false)
+        streaming.set(true)
+        let on_chunk = fn(chunk : String) -> Unit {
+          if finished.v || !alive.v || req_gen.v != g { return }
+          stream_text.set(chunk)
+        }
+        let finish = fn(res : Result[(String, String), String]) -> Unit {
+          if finished.v || !alive.v || req_gen.v != g { return }
+          finished.v = true
+          cancel_ref.v = None
+          streaming.set(false)
+          stream_text.set("")
+          match res {
+            Ok((rtext, prop)) => {
+              if prop != "" { proposed.set(prop) }
+              let next : Array[(String, String)] = []
+              for e in signals::untracked(fn() -> Array[(String, String)] { thread.get() }) {
+                next.push(e)
+              }
+              next.push((p, rtext))
+              thread.set(next)
+            }
+            Err(err) => {
+              ask_error.set(if err == "" { "Assistant request failed." } else { err })
+            }
+          }
+        }
+        let stop = task_fn(p, signals::untracked(fn() -> String { intro.get() }), on_chunk, finish)
+        if !finished.v && req_gen.v == g && signals::untracked(fn() -> Bool { streaming.get() }) {
+          cancel_ref.v = Some(stop)
+        }
+      }
+      None => {
+        let next : Array[(String, String)] = []
+        for e in signals::untracked(fn() -> Array[(String, String)] { thread.get() }) {
+          next.push(e)
+        }
+        let reply = match respond {
+          Some(resp_fn) => {
+            let (rtext, prop) = resp_fn(p, signals::untracked(fn() -> String { intro.get() }))
+            if prop != "" { proposed.set(prop) }
+            rtext
+          }
+          None =>
+          if ai_contains_ci(p, "tighten") || ai_contains_ci(p, "shorten") {
+            proposed.set("Team workspaces give every department one shared home for projects, specs, and dashboards, with access synced automatically from SSO groups.")
+            "Here is a tighter draft for the Intro paragraph. Review and apply if it looks right."
+          } else if ai_contains_ci(p, "summarize") {
+            "This spec outlines shared team workspaces with automatic SSO access across Starter ($12), Team ($28), and Business ($54) plans."
+          } else {
+            "Simulated reply about \"\{eff_title}\": \{p}."
+          }
+        }
+        next.push((p, reply))
+        thread.set(next)
+      }
+    }
+  }
+
+  let apply_change = fn() -> Unit {
+    let after = signals::untracked(fn() -> String { proposed.get() })
+    if after == "" { return }
+    prev_intro.set(signals::untracked(fn() -> String { intro.get() }))
+    intro.set(after)
+    proposed.set("")
+    on_apply(after)
+  }
+
+  let undo_change = fn() -> Unit {
+    let prev = signals::untracked(fn() -> String { prev_intro.get() })
+    if prev == "" { return }
+    intro.set(prev)
+    prev_intro.set("")
+    on_undo()
+  }
+
+  let shell_h = signals::signal(930.0)
+  let narrow_sig = signals::signal(false)
+  narrow_sig.set_broadcast(true)
+  let narrow = fn() -> Bool { narrow_sig.get() }
+  let panel_way = motion::NodeWay::new(if default_open { 1.0 } else { 0.0 })
+  let root = parent.box(loc=loc, fn(shell : view::View) -> Unit {
+    let _ = shell.owns(fn() -> Unit {
+      alive.v = false
+      cancel_active()
+    })
+    let _ = shell.reacts(fn() -> Bool { open.get() }, fn(is_o : Bool) -> Unit {
+      let dur = if arc_parts::tokens_now(shell).motion.reduced { 60.0 } else { 260.0 }
+      panel_way.go(shell, if is_o { 1.0 } else { 0.0 }, motion::tween(dur, ease=ui::Ease::Out))
+    }, at_start=false)
+    let panel_k = fn() -> Double { arc_parts::clamp01(panel_way.shown(shell)) }
+    let _ = shell.row(view::Live::By(fn() -> Bool { !narrow() })).fills_across(view::Live::Is(true)).height(view::Live::By(fn() -> Option[Double] { if narrow() { None } else { Some(930.0) } })).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(shell).palette.surface }))
+    let _ = shell.on_layout(fn(_x : Double, _y : Double, w : Double, h : Double) -> Unit {
+      let is_n = w > 0.0 && w < 640.0
+      if is_n != signals::untracked(fn() -> Bool { narrow_sig.get() }) {
+        narrow_sig.set(is_n)
+      }
+      if !is_n && h > 0.0 && (h - signals::untracked(fn() -> Double { shell_h.get() })).abs() > 0.5 {
+        shell_h.set(h)
+      }
+    })
+    // Document pane (left on wide, top on narrow <640pt)
+    let _ = shell.box(fn(doc_wrap : view::View) -> Unit {
+      let _ = doc_wrap.grow(view::Live::By(fn() -> Double { if narrow() { 0.0 } else { 1.0 } })).fills_across(view::Live::By(narrow)).min_width(view::Live::Is(Some(0.0))).height(view::Live::By(fn() -> Option[Double] { if narrow() { None } else { Some(shell_h.get()) } })).padding(view::Live::By(fn() -> (Double, Double, Double, Double) { if narrow() { (16.0, 20.0, 16.0, 20.0) } else { (36.0, 32.0, 36.0, 32.0) } })).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      doc_wrap.show(fn() -> Bool { !open.get() }, fn(re : view::View) -> Unit {
+        let k = arc_parts::presence(re, enter=fn(m : arc_tokens::ArcMotion) -> motion::Spec {
+          motion::tween(if m.reduced { m.fast_ms } else { 180.0 }, ease=ui::Ease::Out)
+        }, exit_ms=140.0, exit_ease=ui::Ease::Out)
+        let _ = re.over(view::Live::Is(true), edges=(None, Some(22.0), Some(24.0), None)).alpha(view::Live::By(k))
+        let _ = headless::button(re, fn() -> String { eff_assistant }, fn(_b : view::View) -> Unit {
+          view::transition(fn() -> Unit { open.set(true) }, within=arc_parts::top_host(shell))
+        }, fn(b : view::View, hb : headless::Button) -> Unit {
+          let _ = b.row(view::Live::Is(true)).height(view::Live::Is(Some(32.0))).padding(view::Live::Is((11.0, 0.0, 12.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).radius(view::Live::Is(999.0))
+          .ground(view::Live::By(fn() -> Int64 { if hb.hovered() { arc_tokens::tokens(b).palette.surface_muted } else { arc_tokens::tokens(b).palette.surface } }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(b).palette.border) }))
+          let _ = ai_model_mark(b, eff_model, size=13.5)
+          let _ = ai_label(b, fn() -> String { eff_assistant }, size=13.0, weight=500)
+          arc_parts::focus_outline(b, fn() -> Bool { arc_parts::focus_shown_in(b) }, fn() -> Double { 999.0 })
+        })
+      })
+      let build_doc = fn(host : view::View, is_wide : Bool) -> Unit {
+        let _ = host.box(fn(col : view::View) -> Unit {
+          let _ = col.fills_across(view::Live::Is(true)).max_width(view::Live::Is(if is_wide { Some(671.0) } else { Some(310.0) })).gap(view::Live::Is(22.0))
+          let _ = col.box(fn(hdr : view::View) -> Unit {
+            let _ = hdr.gap(view::Live::Is(6.0))
+            let _ = ai_label(hdr, fn() -> String { eff_title }, size=20.0, weight=500, display=true)
+            let _ = ai_label(hdr, fn() -> String { eff_meta }, size=12.0, weight=400, muted=true)
+          })
+          let _ = ai_body(col, fn() -> String { intro.get() }, size=13.0, line_ratio=1.45, secondary=true)
+          let _ = col.box(fn(goals : view::View) -> Unit {
+            let _ = goals.gap(view::Live::Is(8.0))
+            let _ = ai_label(goals, fn() -> String { "Goals" }, size=13.0, weight=500, display=true)
+            let _ = ai_body(goals, fn() -> String { "Cut invite time from six minutes to one. Move 30% of paid solo accounts to team plans by March 2027." }, size=13.0, line_ratio=1.45, secondary=true)
+          })
+          let _ = col.box(fn(tbl_wrap : view::View) -> Unit {
+            let _ = tbl_wrap.gap(view::Live::Is(8.0))
+            let _ = ai_label(tbl_wrap, fn() -> String { "Pricing" }, size=13.0, weight=500, display=true)
+            let _ = ai_body(tbl_wrap, fn() -> String { "Monthly, per seat. We prorate changes on the next invoice." }, size=13.0, line_ratio=1.45, secondary=true)
+            let _ = tbl_wrap.box(fn(tbl : view::View) -> Unit {
+              let _ = tbl.fills_across(view::Live::Is(true)).padding(view::Live::Is((0.0, 6.0, 0.0, 0.0)))
+              for r in [("Plan", "Seats", "Monthly"), ("Starter", "Up to 5", "$12"), ("Team", "Up to 50", "$24"), ("Business", "Unlimited", "$36")] {
+                let is_hdr = r.0 == "Plan"
+                let _ = tbl.box(fn(tr : view::View) -> Unit {
+                  let _ = tr.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).padding(view::Live::Is((0.0, 9.0, 0.0, 9.0))).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  let _ = tr.box(fn(c0 : view::View) -> Unit {
+                    let _ = c0.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+                    let _ = ai_label(c0, fn() -> String { r.0 }, size=if is_hdr { 12.0 } else { 13.0 }, weight=if is_hdr { 400 } else { 500 }, muted=is_hdr, tabular=true, max_lines=1)
+                  })
+                  let _ = tr.box(fn(c1 : view::View) -> Unit {
+                    let _ = c1.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+                    let _ = ai_label(c1, fn() -> String { r.1 }, size=if is_hdr { 12.0 } else { 13.0 }, weight=400, muted=is_hdr, secondary=!is_hdr, tabular=true, max_lines=1)
+                  })
+                  let _ = tr.box(fn(c2 : view::View) -> Unit {
+                    let _ = c2.width(view::Live::Is(Some(64.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::End)))
+                    let _ = ai_label(c2, fn() -> String { r.2 }, size=if is_hdr { 12.0 } else { 13.0 }, weight=400, muted=is_hdr, secondary=!is_hdr, tabular=true, max_lines=1)
+                  })
+                })
+                if r.0 != "Business" { ai_hairline(tbl) }
+              }
+            })
+          })
+        })
+      }
+      // Two layout states switched smoothly as the panel finishes shrinking (keeps prose sharp with zero wrap jump).
+      doc_wrap.show(fn() -> Bool { narrow() || panel_k() > 0.04 }, fn(nd : view::View) -> Unit {
+        let _ = nd.fills_across(view::Live::Is(true)).alpha(view::Live::Is(1.0))
+        build_doc(nd, false)
+      })
+      doc_wrap.show(fn() -> Bool { !narrow() && panel_k() <= 0.04 }, fn(wd : view::View) -> Unit {
+        let _ = wd.fills_across(view::Live::Is(true)).alpha(view::Live::By(fn() -> Double {
+          arc_parts::clamp01(0.4 + (0.04 - panel_k()) / 0.04 * 0.6)
+        }))
+        build_doc(wd, true)
+      })
+    })
+    // Docked assistant panel (360px right rail on wide; bottom panel on narrow <640pt)
+    let panel_slot = shell.box(fn(ps : view::View) -> Unit {
+      let _ = ps.shrink(view::Live::Is(0.0)).clips(view::Live::Is(true)).fills_across(view::Live::By(narrow))
+      .width(view::Live::By(fn() -> Option[Double] { if narrow() { None } else { Some(361.0 * panel_k()) } }))
+      .height(view::Live::By(fn() -> Option[Double] {
+        if !open.get() && panel_k() <= 0.001 { Some(0.0) } else if narrow() { None } else { Some(shell_h.get()) }
+      }))
+      .points(view::Live::By(fn() -> Bool { open.get() }))
+      ps.show(fn() -> Bool { open.get() || panel_k() > 0.001 }, fn(wrap : view::View) -> Unit {
+        let _ = wrap.row(view::Live::By(fn() -> Bool { !narrow() })).shrink(view::Live::Is(0.0)).fills_across(view::Live::By(narrow))
+        .width(view::Live::By(fn() -> Option[Double] { if narrow() { None } else { Some(361.0) } }))
+        .height(view::Live::By(fn() -> Option[Double] { if narrow() { None } else { Some(shell_h.get()) } }))
+        wrap.show(fn() -> Bool { !narrow() }, fn(vd : view::View) -> Unit {
+          let _ = vd.width(view::Live::Is(Some(1.0))).shrink(view::Live::Is(0.0)).height(view::Live::By(fn() -> Option[Double] { Some(shell_h.get()) })).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(vd).palette.border }))
+        })
+        wrap.show(narrow, fn(hd : view::View) -> Unit { ai_hairline(hd) })
+        let _ = wrap.box(fn(pane : view::View) -> Unit {
+          let _ = pane
+          .width(view::Live::By(fn() -> Option[Double] { if narrow() { None } else { Some(360.0) } }))
+          .fills_across(view::Live::By(narrow))
+          .shrink(view::Live::Is(0.0))
+          .height(view::Live::By(fn() -> Option[Double] { if narrow() { None } else { Some(shell_h.get()) } }))
+          .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(pane).palette.surface }))
+          // Panel header
+          let _ = pane.box(fn(ph : view::View) -> Unit {
+            let _ = ph.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).height(view::Live::Is(Some(54.0))).padding(view::Live::Is((20.0, 0.0, 12.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+            let _ = ai_model_mark(ph, eff_model, size=14.0)
+            let _ = ai_label(ph, fn() -> String { eff_assistant }, size=13.0, weight=500)
+            let _ = ai_label(ph, fn() -> String { eff_model }, size=12.0, weight=400, muted=true, grow=true, max_lines=1)
+            let _ = ai_icon_btn(ph, "panel-close", "Close assistant", fn() -> Unit {
+              view::transition(fn() -> Unit { open.set(false) }, within=arc_parts::top_host(shell))
+            }, size=32.0, icon_size=14.5)
+          })
+          ai_hairline(pane)
+          // Context chip row tucked right below header hairline
+          let _ = pane.box(fn(cc : view::View) -> Unit {
+            let _ = cc.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((20.0, 6.0, 20.0, 4.0))).gap(view::Live::Is(6.0))
+            let _ = ai_status_pill(cc, fn() -> String { "This page" }, fn() -> String { "file-text" }, fn() -> String { "neutral" })
+          })
+          // Scrollable assistant thread occupying remaining height on wide, natural height on narrow
+          let _ = pane.box(fn(body_wrap : view::View) -> Unit {
+            let _ = body_wrap.grow(view::Live::By(fn() -> Double { if narrow() { 0.0 } else { 1.0 } })).shrink(view::Live::By(fn() -> Double { if narrow() { 0.0 } else { 1.0 } })).min_height(view::Live::Is(Some(0.0))).fills_across(view::Live::Is(true))
+            let _ = arc_disclosure::scroll_area_node(
+              body_wrap,
+              fn(body : view::View) -> Unit {
+                let _ = body.fills_across(view::Live::Is(true)).padding(view::Live::Is((20.0, 10.0, 20.0, 12.0))).gap(view::Live::Is(12.0))
+                body.each(fn() -> Array[(String, String)] { thread.get() }, fn(p : (String, String)) -> String { p.0 + p.1 }, fn(th : view::View, psig : signals::Signal[(String, String)]) -> Unit {
+                  let (u, a) = psig.untracked()
+                  let _ = th.fills_across(view::Live::Is(true)).gap(view::Live::Is(6.0))
+                  let _ = th.box(fn(ub : view::View) -> Unit {
+                    let _ = ub.padding(view::Live::Is((11.0, 7.0, 11.0, 7.0))).radius(view::Live::Is(12.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(ub).palette.surface_muted }))
+                    let _ = ai_label(ub, fn() -> String { u }, size=12.5, weight=500, max_lines=3)
+                  })
+                  let _ = ai_body(th, fn() -> String { a }, size=12.5, secondary=true)
+                })
+                // Streaming / stopped / error state
+                body.show(fn() -> Bool { streaming.get() }, fn(sw : view::View) -> Unit {
+                  let _ = ai_shimmer(sw, fn() -> String {
+                    let c = stream_text.get()
+                    if c != "" { c } else { "Thinking..." }
+                  }, fn() -> Bool { true }, size=12.5, weight=500)
+                })
+                body.show(fn() -> Bool { !streaming.get() && (ask_stopped.get() || ask_error.get() != "") }, fn(ew : view::View) -> Unit {
+                  let _ = ew.fills_across(view::Live::Is(true)).padding(view::Live::Is((10.0, 8.0, 10.0, 8.0))).radius(view::Live::Is(10.0)).gap(view::Live::Is(6.0))
+                  .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(ew).palette.surface_muted }))
+                  .edge(view::Live::By(fn() -> (Double, Int64) {
+                    let p = arc_tokens::tokens(ew).palette
+                    (1.0, if ask_error.get() != "" { p.danger } else { p.border })
+                  }))
+                  let _ = ai_label(ew, fn() -> String {
+                    let err = ask_error.get()
+                    if err != "" { err } else { "Request stopped" }
+                  }, size=12.0, weight=500, ink=fn() -> Int64 {
+                    let p = arc_tokens::tokens(ew).palette
+                    if ask_error.get() != "" { p.danger } else { p.text_secondary }
+                  })
+                  let _ = arc_actions::button_node(ew, fn() -> String { "Retry" }, fn() -> Unit {
+                    let lp = signals::untracked(fn() -> String { last_prompt.get() })
+                    if lp != "" { ask(lp) }
+                  }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Secondary }, size=arc_actions::ArcButtonSize::Sm)
+                })
+                // Proposed edit card
+                body.show(fn() -> Bool { proposed.get() != "" }, fn(ec : view::View) -> Unit {
+                  let _ = ec.fills_across(view::Live::Is(true)).padding(view::Live::Is((12.0, 10.0, 12.0, 10.0))).radius(view::Live::Is(12.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(ec).palette.surface_muted })).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(ec).palette.accent) })).gap(view::Live::Is(8.0))
+                  let _ = ai_label(ec, fn() -> String { "Suggested edit · Intro" }, size=11.5, weight=600, ink=fn() -> Int64 { arc_tokens::tokens(ec).palette.accent })
+                  let _ = ai_body(ec, fn() -> String { proposed.get() }, size=12.5)
+                  let _ = ec.box(fn(acts : view::View) -> Unit {
+                    let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(6.0))
+                    let _ = arc_actions::button_node(acts, fn() -> String { "Discard" }, fn() -> Unit { proposed.set("") }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Ghost }, size=arc_actions::ArcButtonSize::Sm)
+                    let _ = arc_actions::button_node(acts, fn() -> String { "Apply" }, apply_change, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Primary }, size=arc_actions::ArcButtonSize::Sm)
+                  })
+                })
+              },
+              label="Assistant conversation",
+            )
+          })
+          // Pinned bottom empty state, suggestion pills & rounded composer
+          let _ = pane.box(fn(foot : view::View) -> Unit {
+            let _ = foot.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((20.0, 10.0, 20.0, 18.0))).gap(view::Live::Is(12.0))
+            foot.show(fn() -> Bool { thread.get().length() == 0 }, fn(empty : view::View) -> Unit {
+              let _ = empty.fills_across(view::Live::Is(true)).gap(view::Live::Is(6.0))
+              let _ = ai_label(empty, fn() -> String { "Ask about \{eff_title}" }, size=13.0, weight=500)
+              let _ = ai_label(empty, fn() -> String { "Simulated replies. Review edits before applying." }, size=12.0, weight=400, muted=true)
+            })
+            foot.show(fn() -> Bool { prev_intro.get() != "" }, fn(u : view::View) -> Unit {
+              let _ = ai_chip_btn(u, fn() -> String { "Undo last edit" }, undo_change, icon="undo", height=30.0)
+            })
+            let _ = foot.box(fn(pills : view::View) -> Unit {
+              let _ = pills.row(view::Live::Is(true)).wraps(view::Live::Is(Some(8.0))).fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0))
+              for sug in sugg_list {
+                let _ = headless::button(pills, fn() -> String { sug }, fn(_b : view::View) -> Unit { ask(sug) }, fn(b : view::View, hb : headless::Button) -> Unit {
+                  let _ = b.row(view::Live::Is(true)).height(view::Live::Is(Some(32.0))).padding(view::Live::Is((13.0, 0.0, 13.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).radius(view::Live::Is(999.0)).shrink(view::Live::Is(0.0))
+                  .ground(view::Live::By(fn() -> Int64 { if hb.hovered() { arc_tokens::tokens(b).palette.surface_muted } else { arc_tokens::tokens(b).palette.surface } }))
+                  .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(b).palette.border) }))
+                  let _ = ai_label(b, fn() -> String { sug }, size=13.0, weight=500, max_lines=1)
+                  arc_parts::focus_outline(b, fn() -> Bool { arc_parts::focus_shown_in(b) }, fn() -> Double { 999.0 })
+                })
+              }
+            })
+            let _ = foot.box(fn(cb : view::View) -> Unit {
+              let _ = cb.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(44.0))).padding(view::Live::Is((14.0, 4.0, 6.0, 4.0))).radius(view::Live::Is(22.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+              .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(cb).palette.surface }))
+              .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(cb).palette.border) }))
+              let sf = ui::Field::new()
+              let (_get_d, edited_d) = arc_inputs::text_value(cb, sf, Some(fn() -> String { draft.get() }), "", fn(s : String) -> Unit { draft.set(s) })
+              let _ = arc_inputs::text_slot(cb, sf, label="Message assistant", placeholder=fn() -> String { "Ask about this page" }, size=13.0, edited=edited_d, submitted=fn(s : String) -> Unit { ask(s) })
+              let _ = headless::button(
+                cb,
+                fn() -> String { if streaming.get() { "Stop generating" } else { "Send message" } },
+                fn(_b : view::View) -> Unit {
+                  if streaming.get() { stop_ask() } else if arc_parts::trim_spaces(draft.get()) != "" { ask(signals::untracked(fn() -> String { draft.get() })) }
+                },
+                fn(b : view::View, hb : headless::Button) -> Unit {
+                  let has_text = fn() -> Bool { arc_parts::trim_spaces(draft.get()) != "" }
+                  let _ = b.size(36.0, 36.0).shrink(view::Live::Is(0.0)).center()
+                  let _ = b.box(fn(disk : view::View) -> Unit {
+                    let _ = disk.size(32.0, 32.0).radius(view::Live::Is(16.0)).center().points(view::Live::Is(false))
+                    .ground(view::Live::By(fn() -> Int64 {
+                      let p = arc_tokens::tokens(disk).palette
+                      if streaming.get() { p.foreground } else if has_text() { if hb.hovered() { arc_tokens::faded(p.accent, 0.9) } else { p.accent } } else { arc_tokens::faded(p.accent, 0.55) }
+                    }))
+                    disk.show(fn() -> Bool { streaming.get() }, fn(st : view::View) -> Unit {
+                      let _ = ai_icon(st, "stop-filled", 13.0, fn() -> Int64 { arc_tokens::tokens(st).palette.background })
+                    })
+                    disk.show(fn() -> Bool { !streaming.get() }, fn(ar : view::View) -> Unit {
+                      let _ = ai_icon(ar, "arrow-up", 15.0, fn() -> Int64 { 0xFFFFFFFFL }, stroke=2.0)
+                    })
+                    arc_parts::focus_outline(disk, fn() -> Bool { (streaming.get() || has_text()) && arc_parts::focus_shown_in(b) }, fn() -> Double { 16.0 })
+                  })
+                },
+              )
+            })
+          })
+        })
+      })
+    })
+    let _ = panel_slot.on_key_first(fn(k : view::Key) -> Bool {
+      if !signals::untracked(fn() -> Bool { arc_parts::focus_in(panel_slot) }) {
+        return false
+      }
+      if k.code == ui::key_escape && k.mods == 0 && signals::untracked(fn() -> Bool { open.get() }) {
+        open.set(false)
+        true
+      } else {
+        false
+      }
+    })
+  })
+  root
+}
+
+pub fn AiSidePanel(
+  parent : view::View,
+  page_title~ : String = "Team workspaces",
+  page_meta~ : String = "Product spec · Maya Chen · Edited Oct 18",
+  page? : AiPanelPage,
+  assistant_name~ : String = "Assistant",
+  model_name~ : String = "Claude Sonnet 5.5",
+  assistant? : AiPanelAssistant,
+  suggestions~ : Array[String] = [],
+  respond? : (String, String) -> (String, String),
+  on_ask_task? : (String, String, (String) -> Unit, (Result[(String, String), String]) -> Unit) -> () -> Unit,
+  default_open~ : Bool = true,
+  on_apply~ : (String) -> Unit = fn(_after : String) -> Unit { () },
+  on_undo~ : () -> Unit = fn() -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  ai_side_panel_node(
+    parent,
+    page_title=page_title,
+    page_meta=page_meta,
+    page?=page,
+    assistant_name=assistant_name,
+    model_name=model_name,
+    assistant?=assistant,
+    suggestions=suggestions,
+    respond?=respond,
+    on_ask_task?=on_ask_task,
+    default_open=default_open,
+    on_apply=on_apply,
+    on_undo=on_undo,
+    loc=loc,
+  )
+}

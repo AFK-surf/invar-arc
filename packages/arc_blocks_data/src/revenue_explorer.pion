@@ -1,0 +1,757 @@
+// RevenueExplorer: monthly SaaS revenue explorer with New + Expansion stacked above $0 and Churn
+// below $0, range buttons (3M / 6M / 12M / All), Compare periods switch, clickable series legend
+// toggles, dynamically computed KPIs (MRR, Net new/mo, Churn rate), and draggable overview brush.
+
+import "arc_charts"
+import "arc_parts"
+import "arc_pickers"
+import "arc_tokens"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// One monthly SaaS revenue flow record.
+#derive(Eq)
+pub struct RevenueMonth {
+  pub label : String
+  pub new_mrr : Double
+  pub expansion : Double
+  pub churn : Double
+  pub mrr_end : Double
+}
+
+/// Default 24 months (Sep 2024 – Aug 2026) reconciling ending MRR.
+pub fn default_revenue_months() -> Array[RevenueMonth] {
+  let labels = [
+    "Sep '24", "Oct '24", "Nov '24", "Dec '24", "2025", "Feb '25", "Mar '25", "Apr '25",
+    "May '25", "Jun '25", "Jul '25", "Aug '25", "Sep", "Oct", "Nov", "Dec",
+    "2026", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug",
+  ]
+  let news = [
+    36.2, 40.0, 41.0, 34.0, 44.0, 48.0, 49.0, 52.0,
+    54.0, 56.0, 57.0, 59.0, 63.0, 60.0, 58.0, 47.0,
+    65.0, 67.0, 70.0, 69.0, 70.0, 71.0, 66.0, 62.8,
+  ]
+  let exps = [
+    19.0, 20.0, 21.0, 20.0, 22.0, 23.0, 24.0, 26.0,
+    26.0, 27.0, 28.0, 29.0, 28.0, 33.0, 35.0, 34.0,
+    35.0, 33.0, 34.0, 34.0, 32.0, 33.0, 31.0, 34.0,
+  ]
+  let churns = [
+    23.0, 24.0, 25.0, 26.0, 27.0, 26.0, 28.0, 29.0,
+    29.0, 30.0, 31.0, 30.0, 30.0, 31.0, 31.0, 30.0,
+    32.0, 31.0, 37.0, 38.0, 37.0, 35.0, 37.0, 36.0,
+  ]
+  let out : Array[RevenueMonth] = []
+  let mut mrr = 1270.3
+  for i in 0..<24 {
+    let n = news[i]
+    let e = exps[i]
+    let c = churns[i]
+    mrr = mrr + n + e - c
+    out.push(RevenueMonth::{ label: labels[i], new_mrr: n * 1000.0, expansion: e * 1000.0, churn: c * 1000.0, mrr_end: mrr * 1000.0 })
+  }
+  out
+}
+
+/// Compute MRR end, average net new per month, and monthly churn rate % over `[lo, hi]`.
+pub fn revenue_window_stats(data : Array[RevenueMonth], lo : Int, hi : Int) -> (Double, Double, Double) {
+  let n = data.length()
+  if n == 0 { return (0.0, 0.0, 0.0) }
+  let a = arc_charts::clampi(lo, n)
+  let b = arc_charts::clampi(hi, n)
+  let s = if a < b { a } else { b }
+  let e = if a < b { b } else { a }
+  let count = (e - s + 1).to_double()
+  let mut net_sum = 0.0
+  let mut churn_sum = 0.0
+  let mut mrr_sum = 0.0
+  for i in s..<(e + 1) {
+    let m = data[i]
+    net_sum = net_sum + (m.new_mrr + m.expansion - m.churn)
+    churn_sum = churn_sum + m.churn
+    mrr_sum = mrr_sum + m.mrr_end
+  }
+  (data[e].mrr_end, net_sum / count, arc_charts::safe_div(churn_sum, mrr_sum) * 100.0)
+}
+
+/// Mount the RevenueExplorer block in `parent`.
+pub fn revenue_explorer_node(
+  parent : view::View,
+  months? : Array[RevenueMonth],
+  loc~ : String = "",
+) -> view::View {
+  let data = match months {
+    Some(m) => m
+    None => default_revenue_months()
+  }
+  let n = data.length()
+  if n == 0 {
+    return surface_card(parent, pad=24.0, gap=12.0, radius=20.0, loc=loc, fn(card : view::View) -> Unit {
+      let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(card).palette }
+      let _ = card.fills_across(view::Live::Is(true))
+      let _ = stxt(card, "Recurring revenue", 16.0, fn() -> Int64 { p().foreground }, weight=600)
+      let _ = stxt(card, "No monthly revenue history recorded yet.", 13.0, fn() -> Int64 { p().text_muted }, wrap=true)
+    })
+  }
+  let win_lo : signals::Signal[Int] = signals::signal(imax(0, n - 12))
+  let win_hi : signals::Signal[Int] = signals::signal(n - 1)
+  let cursor_idx : signals::Signal[Int] = signals::signal(-1)
+  let range_key : signals::Signal[String] = signals::signal("12m")
+  let show_new : signals::Signal[Bool] = signals::signal(true)
+  let show_exp : signals::Signal[Bool] = signals::signal(true)
+  let show_churn : signals::Signal[Bool] = signals::signal(true)
+  let compare_on : signals::Signal[Bool] = signals::signal(false)
+
+  let apply_range = fn(k : String) -> Unit {
+    range_key.set(k)
+    let len = match k {
+      "3m" => 3
+      "6m" => 6
+      "12m" => 12
+      _ => n
+    }
+    win_hi.set(n - 1)
+    win_lo.set(imax(0, n - len))
+    cursor_idx.set(-1)
+  }
+
+  let prior_range = fn(lo : Int, hi : Int) -> Option[(Int, Int)] {
+    if lo <= 0 { return None }
+    let span = imax(1, hi - lo + 1)
+    let pe = lo - 1
+    let ps = imax(0, pe - span + 1)
+    Some((ps, pe))
+  }
+  let prior_stats = fn(lo : Int, hi : Int) -> Option[(Double, Double, Double)] {
+    match prior_range(lo, hi) {
+      Some((ps, pe)) => Some(revenue_window_stats(data, ps, pe))
+      None => None
+    }
+  }
+
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(root).palette }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .gap(view::Live::Is(14.0))
+    .pad_all(20.0)
+    .radius(view::Live::Is(20.0))
+    .ground(view::Live::By(fn() -> Int64 { p().surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) }))
+
+    let fmt_month_year = fn(idx : Int) -> String {
+      let lbl = data[arc_charts::clampi(idx, n)].label
+      if lbl.contains("'") || lbl == "2025" || lbl == "2026" { lbl }
+      else if idx <= 15 { lbl + " 2025" }
+      else { lbl + " 2026" }
+    }
+    let _ = block_header(
+      root,
+      "Recurring revenue",
+      fn() -> String {
+        let lo = win_lo.get()
+        let hi = win_hi.get()
+        let hi_s = fmt_month_year(hi)
+        let lo_lbl = data[lo].label
+        if lo > 15 && hi > 15 { lo_lbl + " " + en_dash + " " + hi_s }
+        else { fmt_month_year(lo) + " " + en_dash + " " + hi_s }
+      },
+      fn(right : view::View) -> Unit {
+        let _ = arc_pickers::segmented_control_node(
+          right,
+          [
+            arc_pickers::ArcSegment::new("3m", "3M"),
+            arc_pickers::ArcSegment::new("6m", "6M"),
+            arc_pickers::ArcSegment::new("12m", "12M"),
+            arc_pickers::ArcSegment::new("all", "All"),
+          ],
+          value=fn() -> String { range_key.get() },
+          on_value_change=apply_range,
+          label=fn() -> String { "Date range" },
+        )
+      },
+    )
+
+    // KPI row (rebuilt together via one switch_by to keep win_lo/win_hi fan-out well under 64)
+    let _ = root.box(fn(kwrap : view::View) -> Unit {
+      let _ = kwrap.fills_across(view::Live::Is(true))
+      kwrap.switch_by(fn() -> String { win_lo.get().to_string() + ":" + win_hi.get().to_string() }, fn(krow : view::View, _key : String) -> Unit {
+        let lo = win_lo.untracked()
+        let hi = win_hi.untracked()
+        let (m, nn, ch) = revenue_window_stats(data, lo, hi)
+        let base_idx = imax(0, lo - 1)
+        let base_m = data[base_idx].mrr_end
+        let m_delta = arc_charts::safe_div(m - base_m, base_m) * 100.0
+        let span_n = hi - lo + 1
+        let vs_prior = if lo <= 0 {
+          "no prior period"
+        } else if span_n == 12 {
+          "vs previous 12 months"
+        } else {
+          "vs previous period"
+        }
+        let pr = prior_stats(lo, hi)
+        let nn_opt : Option[Double] = match pr {
+          Some((_, pnn, _)) => Some(arc_charts::safe_div(nn - pnn, pnn.abs()) * 100.0)
+          None => None
+        }
+        let ch_opt : Option[Double] = match pr {
+          Some((_, _, pch)) => Some(ch - pch)
+          None => None
+        }
+        let _ = krow.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(20.0))
+        let kpi = fn(lbl : String, val_s : String, delta_opt : Option[Double], delta_s : String, sub_s : String, good_when_up : Bool, stack_sub : Bool) -> Unit {
+          let _ = krow.box(fn(k : view::View) -> Unit {
+            let _ = k.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(3.0))
+            let _ = stxt(k, lbl, 13.0, fn() -> Int64 { p().text_secondary }, weight=500)
+            let _ = stxt(k, val_s, 20.0, fn() -> Int64 { p().foreground }, weight=500, tabular=true, tracking=-0.025)
+            let delta_col = fn() -> Int64 {
+              match delta_opt {
+                Some(d) =>
+                if d.abs() <= 0.0001 {
+                  p().text_muted
+                } else if (good_when_up && d > 0.0) || (!good_when_up && d < 0.0) {
+                  p().success
+                } else {
+                  p().danger
+                }
+                None => p().text_muted
+              }
+            }
+            let _ = k.box(fn(dr : view::View) -> Unit {
+              let _ = dr.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0))
+              match delta_opt {
+                Some(d) =>
+                if d > 0.0001 {
+                  let _ = data_icon(dr, "arrow-up-right", 12.0, delta_col, width=1.9)
+                } else if d < -0.0001 {
+                  let _ = data_icon(dr, "arrow-down-right", 12.0, delta_col, width=1.9)
+                }
+                None => ()
+              }
+              let _ = stxt(dr, delta_s, 12.0, delta_col, weight=500, tabular=true)
+              if !stack_sub {
+                let _ = stxt(dr, sub_s, 12.0, fn() -> Int64 { p().text_muted })
+              }
+            })
+            if stack_sub {
+              let _ = stxt(k, sub_s, 12.0, fn() -> Int64 { p().text_muted })
+            }
+          })
+        }
+        kpi(
+          "MRR",
+          fmt_money_compact(m),
+          Some(m_delta),
+          fmt_pct_val(m_delta, decimals=1, signed=true),
+          "since " + (if base_idx == 11 { "Aug 2025" } else { fmt_month_year(base_idx) }),
+          true,
+          false,
+        )
+        let _ = vhairline(krow, 74.0)
+        kpi(
+          "Net new per month",
+          fmt_money_compact(nn),
+          nn_opt,
+          match nn_opt { Some(d) => fmt_pct_val(d, decimals=1, signed=true), None => "—" },
+          vs_prior,
+          true,
+          true,
+        )
+        let _ = vhairline(krow, 74.0)
+        kpi(
+          "Churn rate",
+          fmt_pct_val(ch, decimals=2),
+          ch_opt,
+          match ch_opt { Some(d) => fmt_pts(d, decimals=2, signed=true), None => "—" },
+          vs_prior,
+          false,
+          true,
+        )
+      })
+    })
+
+    // Legend toggles + Compare switch
+    let _ = root.box(fn(lbar : view::View) -> Unit {
+      let _ = lbar.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0))
+      let toggle_pill = fn(label : String, active : signals::Signal[Bool], swatch : () -> Int64) -> Unit {
+        let _ = lbar.box(fn(pill : view::View) -> Unit {
+          let _ = pill
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(6.0))
+          .padding(view::Live::Is((12.0, 6.0, 14.0, 6.0)))
+          .radius(view::Live::Is(999.0))
+          .ground(view::Live::By(fn() -> Int64 { if active.get() { p().surface } else { p().surface_muted } }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, if active.get() { p().border } else { p().border_subtle }) }))
+          .focusable(view::Live::Is(true))
+          .presses(view::Live::Is(true)).on_press(fn() -> Unit { active.set(!active.get()) })
+          let _ = pill.box(fn(dot : view::View) -> Unit {
+            let _ = dot.size(9.0, 9.0).radius(view::Live::Is(999.0)).ground(view::Live::By(fn() -> Int64 {
+              if active.get() { swatch() } else { p().text_muted }
+            }))
+          })
+          let _ = stxt(pill, label, 13.0, fn() -> Int64 { if active.get() { p().foreground } else { p().text_muted } }, weight=400)
+        })
+      }
+      toggle_pill("New", show_new, fn() -> Int64 { p().series_1 })
+      toggle_pill("Expansion", show_exp, fn() -> Int64 { arc_charts::mix(p().surface, p().series_1, 0.46) })
+      toggle_pill("Churn", show_churn, fn() -> Int64 { p().danger })
+      let _ = lbar.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+      let _ = arc_pickers::switch_node(
+        lbar,
+        label=fn() -> String { "Compare periods" },
+        checked=fn() -> Bool { compare_on.get() },
+        on_checked_change=fn(v : Bool) -> Unit { compare_on.set(v) },
+      )
+    })
+
+    // Stacked area chart (responsive width strictly inside card)
+    let cw = 640.0
+    let ch = 251.0
+    let pad_l = 58.0
+    let pad_r = 16.0
+    let pad_t = 12.0
+    let pad_b = 26.0
+    let ph = ch - pad_t - pad_b
+    let y_min = -42000.0
+    let y_max = 112000.0
+    let y_of = fn(v : Double) -> Double {
+      pad_t + (1.0 - arc_parts::clamp01((v - y_min) / (y_max - y_min))) * ph
+    }
+    // Shared animated window signals driving BOTH the main chart X-zoom and overview brush frame
+    let w_spec = fn(_m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween(320.0, ease=ui::Ease::Out) }
+    let lo_x_s = arc_charts::glide(root, fn() -> Double { win_lo.get().to_double() }, spec_of=w_spec)
+    let hi_x_s = arc_charts::glide(root, fn() -> Double { win_hi.get().to_double() }, spec_of=w_spec)
+
+    let _ = root.box(fn(plot : view::View) -> Unit {
+      let plot_w = fn() -> Double { match plot.laid_size_told() { Some((lw, _)) => arc_parts::dmax(lw, 220.0), None => cw } }
+      let pw_now = fn() -> Double { arc_parts::dmax(plot_w() - pad_l - pad_r, 80.0) }
+      let pick_month = fn(px : Double, py : Double) -> Int {
+        let lo = win_lo.untracked()
+        let hi = win_hi.untracked()
+        let len = hi - lo + 1
+        if len <= 0 { return -1 }
+        if px < pad_l || px > pad_l + pw_now() || py < pad_t || py > pad_t + ph { return -1 }
+        let frac = arc_parts::clamp01((px - pad_l) / pw_now())
+        lo + arc_charts::clampi(iround(frac * (len - 1).to_double()), len)
+      }
+      let _ = plot.reacts(fn() -> Int { plot.pointer_piece(pick_month) }, fn(m_i : Int) -> Unit {
+        cursor_idx.set(m_i)
+      })
+      let _ = plot
+      .height(view::Live::Is(Some(ch)))
+      .fills_across(view::Live::Is(true))
+      .clips(view::Live::Is(true))
+      .focusable(view::Live::Is(true))
+      .says(view::Live::By(fn() -> Option[view::Said] {
+        let ci = cursor_idx.get()
+        let label = if ci >= 0 && ci < n {
+          "Revenue chart cursor, " + data[ci].label + ", New " + fmt_money_compact(data[ci].new_mrr) + ", Churn " + fmt_money_compact(data[ci].churn)
+        } else {
+          "Revenue chart, " + data[win_lo.get()].label + " to " + data[win_hi.get()].label
+        }
+        Some(view::said(view::Role::Group, label=label))
+      }))
+      .on_key(fn(k : view::Key) -> Bool {
+        if !arc_parts::focus_in(plot) {
+          return false
+        }
+        let lo = win_lo.untracked()
+        let hi = win_hi.untracked()
+        let cur = cursor_idx.untracked()
+        if k.code == ui::key_code_left {
+          let next = if cur < lo || cur > hi { hi } else { imax(lo, cur - 1) }
+          cursor_idx.set(next)
+          true
+        } else if k.code == ui::key_code_right {
+          let next = if cur < lo || cur > hi { lo } else { imin(hi, cur + 1) }
+          cursor_idx.set(next)
+          true
+        } else if k.code == ui::key_code_home {
+          cursor_idx.set(lo)
+          true
+        } else if k.code == ui::key_code_end {
+          cursor_idx.set(hi)
+          true
+        } else if k.code == ui::key_escape {
+          cursor_idx.set(-1)
+          true
+        } else {
+          false
+        }
+      })
+      .lines(view::Live::By(fn() -> Array[paint::Line] {
+        let out : Array[paint::Line] = []
+        let pw_c = pw_now()
+        for t in [-25000.0, 0.0, 25000.0, 50000.0, 75000.0, 100000.0] {
+          let y = y_of(t)
+          out.push(seg_line(pad_l, y, pad_l + pw_c, y, color=if t == 0.0 { p().border } else { p().border_subtle }, width=1.0))
+        }
+        let ci = cursor_idx.get()
+        let lo_f = lo_x_s()
+        let hi_f = hi_x_s()
+        let span = arc_parts::dmax(1.0, hi_f - lo_f)
+        if ci >= win_lo.get() && ci <= win_hi.get() {
+          let cx = pad_l + (ci.to_double() - lo_f) / span * pw_c
+          out.push(seg_line(cx, pad_t, cx, pad_t + ph, color=p().foreground, width=1.0))
+        }
+        out
+      }))
+      // Clipped inner plot region so zoomed series never bleed across the Y-axis ticks or card edge
+      let _ = plot.box(fn(plot_area : view::View) -> Unit {
+        let _ = place_fixed(plot_area, pad_l, 0.0)
+        .width(view::Live::By(fn() -> Option[Double] { Some(pw_now()) }))
+        .height(view::Live::Is(Some(ch)))
+        .clips(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+          if n < 2 { return [] }
+          let pw_c = pw_now()
+          let lo_f = lo_x_s()
+          let hi_f = hi_x_s()
+          let span = arc_parts::dmax(1.0, hi_f - lo_f)
+          let x_of = fn(i : Int) -> Double { (i.to_double() - lo_f) / span * pw_c }
+          let y0 = y_of(0.0)
+          let shapes : Array[paint::Shape] = []
+          // Expansion band above New (smooth curves)
+          if show_exp.get() {
+            let top_raw : Array[(Double, Double)] = []
+            let bot_raw : Array[(Double, Double)] = []
+            for i in 0..<n {
+              let m = data[i]
+              let b_val = if show_new.get() { m.new_mrr } else { 0.0 }
+              top_raw.push((x_of(i), y_of(b_val + m.expansion)))
+              bot_raw.push((x_of(i), y_of(b_val)))
+            }
+            let top = arc_charts::smooth_through(top_raw, per=6)
+            let bot = arc_charts::smooth_through(bot_raw, per=6)
+            let ring : Array[(Double, Double)] = []
+            for pt in top { ring.push(pt) }
+            for i in 0..<bot.length() { ring.push(bot[bot.length() - 1 - i]) }
+            shapes.push(ring_shape(ring, fill=arc_charts::with_alpha(p().series_1, 0.10)))
+            shapes.push(open_shape(top, stroke=arc_charts::mix(p().surface, p().series_1, 0.52), width=1.6))
+          }
+          // New band above 0 (smooth curves)
+          if show_new.get() {
+            let top_raw : Array[(Double, Double)] = []
+            for i in 0..<n {
+              let m = data[i]
+              top_raw.push((x_of(i), y_of(m.new_mrr)))
+            }
+            let top = arc_charts::smooth_through(top_raw, per=6)
+            let area : Array[(Double, Double)] = []
+            for pt in top { area.push(pt) }
+            area.push((top[top.length() - 1].0, y0))
+            area.push((top[0].0, y0))
+            shapes.push(ring_shape(area, fill=arc_charts::with_alpha(p().series_1, 0.18)))
+            shapes.push(open_shape(top, stroke=p().series_1, width=2.0))
+          }
+          // Churn band below 0 (smooth curves)
+          if show_churn.get() {
+            let line_raw : Array[(Double, Double)] = []
+            for i in 0..<n {
+              let m = data[i]
+              line_raw.push((x_of(i), y_of(-m.churn)))
+            }
+            let line = arc_charts::smooth_through(line_raw, per=6)
+            let area : Array[(Double, Double)] = []
+            for pt in line { area.push(pt) }
+            area.push((line[line.length() - 1].0, y0))
+            area.push((line[0].0, y0))
+            shapes.push(ring_shape(area, fill=arc_charts::with_alpha(p().danger, 0.13)))
+            shapes.push(open_shape(line, stroke=p().danger, width=1.8))
+          }
+          let lo = win_lo.get()
+          let hi = win_hi.get()
+          let len = hi - lo + 1
+          // Optional comparison dashed line matching the active prior period window (omit missing history)
+          if compare_on.get() {
+            match prior_range(lo, hi) {
+              Some((ps, pe)) => {
+                let cpts : Array[(Double, Double)] = []
+                for pi in ps..<(pe + 1) {
+                  let k = len - 1 - (pe - pi)
+                  if k >= 0 && k < len {
+                    let m = data[pi]
+                    cpts.push((x_of(lo + k), y_of(m.new_mrr + m.expansion)))
+                  }
+                }
+                if cpts.length() >= 2 {
+                  shapes.push(dash_shape(cpts, 4.0, 4.0, stroke=p().text_muted, width=1.3))
+                } else if cpts.length() == 1 {
+                  shapes.push(arc_charts::disc(cpts[0].0, cpts[0].1, 2.5, p().text_muted))
+                }
+              }
+              None => ()
+            }
+          }
+          // Single-point cursor markers
+          let ci = cursor_idx.get()
+          if ci >= lo && ci <= hi {
+            let cx = x_of(ci)
+            let m = data[ci]
+            if show_new.get() {
+              shapes.push(arc_charts::disc(cx, y_of(m.new_mrr), 4.0, p().foreground, edge=p().surface, edge_w=1.5))
+            }
+            if show_churn.get() {
+              shapes.push(arc_charts::disc(cx, y_of(-m.churn), 4.0, p().danger, edge=p().surface, edge_w=1.5))
+            }
+          }
+          shapes
+        }))
+      })
+
+      // Cursor readout badge
+      let _ = plot.show(fn() -> Bool {
+        let ci = cursor_idx.get()
+        ci >= win_lo.get() && ci <= win_hi.get() && ci < n
+      }, fn(badge : view::View) -> Unit {
+        let _ = place_xy(
+          badge,
+          fn() -> Double {
+            let ci = cursor_idx.get()
+            let lo = win_lo.get()
+            let hi = win_hi.get()
+            let len = hi - lo + 1
+            let x = if len <= 1 { pad_l } else { pad_l + (ci - lo).to_double() / (len - 1).to_double() * pw_now() }
+            arc_parts::clampd(x + 10.0, pad_l, plot_w() - 188.0)
+          },
+          fn() -> Double { pad_t + 4.0 },
+        )
+        .padding(view::Live::Is((8.0, 5.0, 10.0, 5.0)))
+        .radius(view::Live::Is(8.0))
+        .ground(view::Live::By(fn() -> Int64 { p().surface_raised }))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) }))
+        .points(view::Live::Is(false))
+        .gap(view::Live::Is(2.0))
+        let _ = txt(badge, fn() -> String {
+          let ci = arc_charts::clampi(cursor_idx.get(), n)
+          data[ci].label
+        }, 11.5, fn() -> Int64 { p().foreground }, weight=600)
+        let _ = txt(badge, fn() -> String {
+          let ci = arc_charts::clampi(cursor_idx.get(), n)
+          let m = data[ci]
+          "New " + fmt_money_compact(m.new_mrr) + "  Exp " + fmt_money_compact(m.expansion)
+        }, 11.0, fn() -> Int64 { p().text_secondary }, tabular=true)
+        let _ = txt(badge, fn() -> String {
+          let ci = arc_charts::clampi(cursor_idx.get(), n)
+          "Churn " + minus_sign + fmt_money_compact(data[ci].churn)
+        }, 11.0, fn() -> Int64 { p().danger }, tabular=true)
+      })
+
+      // Solid Y-axis gutter mask + tick labels (masks smooth_through spline bleed left of pad_l during zoom)
+      let _ = plot.box(fn(ymask : view::View) -> Unit {
+        let _ = place_fixed(ymask, 0.0, 0.0)
+        .size(pad_l, ch)
+        .ground(view::Live::By(fn() -> Int64 { p().surface }))
+        .points(view::Live::Is(false))
+        for t in [-25000.0, 0.0, 25000.0, 50000.0, 75000.0, 100000.0] {
+          let lbl = if t == 0.0 {
+            "$0"
+          } else if t < 0.0 {
+            minus_sign + "$" + iround((-t) / 1000.0).to_string() + "k"
+          } else {
+            "$" + iround(t / 1000.0).to_string() + "k"
+          }
+          let _ = ymask.box(fn(yl : view::View) -> Unit {
+            let _ = place_fixed(yl, 0.0, y_of(t) - 7.0).width(view::Live::Is(Some(pad_l - 8.0))).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End)).points(view::Live::Is(false))
+            let _ = stxt(yl, lbl, 11.0, fn() -> Int64 { p().text_muted }, tabular=true)
+          })
+        }
+      })
+
+      // X-axis labels animated with the exact same lo_x_s/hi_x_s window as the curves
+      for ti in 0..<24 {
+        let _ = plot.box(fn(xl : view::View) -> Unit {
+          let _ = place_xy(
+            xl,
+            fn() -> Double {
+              let lo_f = lo_x_s()
+              let hi_f = hi_x_s()
+              let span = arc_parts::dmax(1.0, hi_f - lo_f)
+              pad_l + (ti.to_double() - lo_f) / span * pw_now() - 16.0
+            },
+            fn() -> Double { pad_t + ph + 8.0 },
+          )
+          .alpha(view::Live::By(fn() -> Double {
+            let lo_f = lo_x_s()
+            let hi_f = hi_x_s()
+            if ti.to_double() >= lo_f - 0.15 && ti.to_double() <= hi_f + 0.15 && ti < n { 1.0 } else { 0.0 }
+          }))
+          .points(view::Live::Is(false))
+          let _ = stxt(xl, if ti < n { data[ti].label } else { "" }, 11.0, fn() -> Int64 { p().text_muted })
+        })
+      }
+    })
+
+    // Overview brush strip with independent left/right resize handles and middle pan bar
+    let bw = 640.0
+    let bh = 54.0
+    let _ = root.box(fn(brush_wrap : view::View) -> Unit {
+      let _ = brush_wrap.fills_across(view::Live::Is(true)).gap(view::Live::Is(4.0))
+      let _ = brush_wrap.box(fn(brush : view::View) -> Unit {
+        let brush_w = fn() -> Double { match brush.laid_size_told() { Some((lw, _)) => arc_parts::dmax(lw, 220.0), None => bw } }
+        let bpw_now = fn() -> Double { arc_parts::dmax(brush_w() - pad_l - pad_r, 80.0) }
+        let bx_of = fn(i : Int) -> Double {
+          if n <= 1 { pad_l } else { pad_l + i.to_double() / (n - 1).to_double() * bpw_now() }
+        }
+        let bx_f = fn(f : Double) -> Double {
+          if n <= 1 { pad_l } else { pad_l + f / (n - 1).to_double() * bpw_now() }
+        }
+        let drag_mode : signals::Ref[Int] = ui::ref_new(0)
+        let _ = brush
+        .height(view::Live::Is(Some(bh)))
+        .fills_across(view::Live::Is(true))
+        .clips(view::Live::Is(true))
+        .focusable(view::Live::Is(true))
+        .says(view::Live::By(fn() -> Option[view::Said] {
+          Some(view::said(view::Role::Group, label="Date brush window " + data[win_lo.get()].label + " to " + data[win_hi.get()].label))
+        }))
+        .on_key(fn(k : view::Key) -> Bool {
+          if !arc_parts::focus_in(brush) {
+            return false
+          }
+          let lo = win_lo.untracked()
+          let hi = win_hi.untracked()
+          let step = if (k.mods & ui::mod_shift_key) != 0 { 3 } else { 1 }
+          if k.code == ui::key_code_left {
+            let d = imin(step, lo)
+            if d > 0 { win_lo.set(lo - d); win_hi.set(hi - d); range_key.set("custom") }
+            true
+          } else if k.code == ui::key_code_right {
+            let d = imin(step, (n - 1) - hi)
+            if d > 0 { win_lo.set(lo + d); win_hi.set(hi + d); range_key.set("custom") }
+            true
+          } else if k.code == ui::key_code_home {
+            let span = hi - lo; win_lo.set(0); win_hi.set(imin(n - 1, span)); range_key.set("custom"); true
+          } else if k.code == ui::key_code_end {
+            let span = hi - lo; win_hi.set(n - 1); win_lo.set(imax(0, n - 1 - span)); range_key.set("custom"); true
+          } else {
+            false
+          }
+        })
+        .on_drag(
+          fn(d : view::Drag) -> Unit {
+            if n <= 1 { return }
+            let lo = win_lo.untracked()
+            let hi = win_hi.untracked()
+            let x0 = bx_of(lo)
+            let x1 = bx_of(hi)
+            let mut is_move_or_down = false
+            match d.kind {
+              view::DragIs::Down => {
+                is_move_or_down = true
+                drag_mode.v = if (d.x - x0).abs() <= 16.0 {
+                  1
+                } else if (d.x - x1).abs() <= 16.0 {
+                  2
+                } else {
+                  0
+                }
+              }
+              view::DragIs::Moved => { is_move_or_down = true }
+              _ => ()
+            }
+            if !is_move_or_down { return }
+            let frac = arc_parts::clamp01((d.x - pad_l) / bpw_now())
+            let idx = iround(frac * (n - 1).to_double())
+            if drag_mode.v == 1 {
+              win_lo.set(arc_charts::clampi(idx, imax(1, hi)))
+            } else if drag_mode.v == 2 {
+              win_hi.set(imax(lo + 1, arc_charts::clampi(idx, n)))
+            } else {
+              let span = imax(1, hi - lo)
+              let nlo = arc_charts::clampi(idx - span / 2, imax(1, n - span))
+              win_lo.set(nlo)
+              win_hi.set(imin(n - 1, nlo + span))
+            }
+            range_key.set("custom")
+          },
+          captures=true,
+        )
+        .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+          let by = fn(v : Double) -> Double { 6.0 + (1.0 - arc_parts::clamp01((v + 55000.0) / 180000.0)) * (bh - 14.0) }
+          let pts : Array[(Double, Double)] = []
+          let cpts : Array[(Double, Double)] = []
+          for i in 0..<n {
+            pts.push((bx_of(i), by(data[i].new_mrr + data[i].expansion)))
+            cpts.push((bx_of(i), by(-data[i].churn)))
+          }
+          let x0 = bx_f(lo_x_s())
+          let x1 = bx_f(hi_x_s())
+          [
+            open_shape(pts, stroke=arc_charts::with_alpha(p().text_muted, 0.45), width=1.2),
+            open_shape(cpts, stroke=arc_charts::with_alpha(p().text_muted, 0.35), width=1.1),
+            ring_shape([(x0, 2.0), (x1, 2.0), (x1, bh - 4.0), (x0, bh - 4.0)], fill=arc_charts::with_alpha(p().foreground, 0.08), stroke=arc_charts::with_alpha(p().series_1, 0.50), width=1.2),
+          ]
+        }))
+        .rects(view::Live::By(fn() -> Array[paint::Rect] {
+          let x0 = bx_f(lo_x_s())
+          let x1 = bx_f(hi_x_s())
+          [
+            paint::rect(x0 - 4.0, 11.0, 8.0, bh - 24.0, color=p().series_1, corners=(2.5, 2.5, 2.5, 2.5)),
+            paint::rect(x0 - 3.0, 12.0, 6.0, bh - 26.0, color=p().surface, corners=(2.0, 2.0, 2.0, 2.0)),
+            paint::rect(x1 - 4.0, 11.0, 8.0, bh - 24.0, color=p().series_1, corners=(2.5, 2.5, 2.5, 2.5)),
+            paint::rect(x1 - 3.0, 12.0, 6.0, bh - 26.0, color=p().surface, corners=(2.0, 2.0, 2.0, 2.0)),
+          ]
+        }))
+        // Focusable independent start & end brush handle controls
+        let _ = brush.box(fn(lh : view::View) -> Unit {
+          let _ = place_xy(lh, fn() -> Double { bx_of(win_lo.get()) - 10.0 }, fn() -> Double { 6.0 })
+          .size(20.0, bh - 12.0)
+          .radius(view::Live::Is(4.0))
+          .focusable(view::Live::Is(true), keys=0)
+          .presses(view::Live::Is(true))
+          .on_press(fn() -> Unit { let _ = lh.ask_focus(visible=true) })
+          .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Slider, label="Range start " + data[win_lo.get()].label)) }))
+          .on_key(fn(k : view::Key) -> Bool {
+            if !lh.focused() { return false }
+            let lo = win_lo.untracked()
+            let hi = win_hi.untracked()
+            let step = if (k.mods & ui::mod_shift_key) != 0 { 3 } else { 1 }
+            if k.code == ui::key_code_left && lo > 0 { win_lo.set(imax(0, lo - step)); range_key.set("custom"); true }
+            else if k.code == ui::key_code_right && lo < hi - 1 { win_lo.set(imin(hi - 1, lo + step)); range_key.set("custom"); true }
+            else { false }
+          })
+          arc_parts::focus_outline(lh, fn() -> Bool { lh.focus_shown() }, fn() -> Double { 4.0 })
+        })
+        let _ = brush.box(fn(rh : view::View) -> Unit {
+          let _ = place_xy(rh, fn() -> Double { bx_of(win_hi.get()) - 10.0 }, fn() -> Double { 6.0 })
+          .size(20.0, bh - 12.0)
+          .radius(view::Live::Is(4.0))
+          .focusable(view::Live::Is(true), keys=0)
+          .presses(view::Live::Is(true))
+          .on_press(fn() -> Unit { let _ = rh.ask_focus(visible=true) })
+          .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Slider, label="Range end " + data[win_hi.get()].label)) }))
+          .on_key(fn(k : view::Key) -> Bool {
+            if !rh.focused() { return false }
+            let lo = win_lo.untracked()
+            let hi = win_hi.untracked()
+            let step = if (k.mods & ui::mod_shift_key) != 0 { 3 } else { 1 }
+            if k.code == ui::key_code_left && hi > lo + 1 { win_hi.set(imax(lo + 1, hi - step)); range_key.set("custom"); true }
+            else if k.code == ui::key_code_right && hi < n - 1 { win_hi.set(imin(n - 1, hi + step)); range_key.set("custom"); true }
+            else { false }
+          })
+          arc_parts::focus_outline(rh, fn() -> Bool { rh.focus_shown() }, fn() -> Double { 4.0 })
+        })
+      })
+      let _ = brush_wrap.box(fn(ylbl : view::View) -> Unit {
+        let _ = ylbl.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).padding(view::Live::Is((pad_l, 0.0, pad_r, 0.0)))
+        let _ = ylbl.box(fn(s1 : view::View) -> Unit { let _ = s1.grow(view::Live::Is(1.0)) })
+        let _ = stxt(ylbl, "2025", 10.5, fn() -> Int64 { p().text_muted }, tabular=true)
+        let _ = ylbl.box(fn(s2 : view::View) -> Unit { let _ = s2.grow(view::Live::Is(2.0)) })
+        let _ = stxt(ylbl, "2026", 10.5, fn() -> Int64 { p().text_muted }, tabular=true)
+        let _ = ylbl.box(fn(s3 : view::View) -> Unit { let _ = s3.grow(view::Live::Is(1.0)) })
+      })
+    })
+  })
+}
+
+/// JSX tag wrapper for `revenue_explorer_node`.
+pub fn RevenueExplorer(parent : view::View, months? : Array[RevenueMonth], loc~ : String = "") -> view::View {
+  revenue_explorer_node(parent, months?=months, loc=loc)
+}

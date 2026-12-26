@@ -1,0 +1,825 @@
+// AiAnswer: article-style single cited AI answer page with slim top bar, foldable Thought row, stacked source marks
+// expanding into source cards, structured answer body with interactive [n] citations, action bar (copy, regenerate,
+// rating, share, version switcher, model usage), related questions, and docked follow-up composer.
+
+import "arc_actions"
+import "arc_inputs"
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+/// One cited source shown in `AiAnswer`.
+#derive(Eq)
+pub struct AiAnswerSource {
+  pub id : String
+  pub title : String
+  pub site : String
+  pub domain : String
+  pub brand : String
+  pub snippet : String
+}
+
+/// Structured content block in an answer.
+#derive(Eq)
+pub struct AiAnswerBlock {
+  pub kind : String // "paragraph" | "heading" | "bullet"
+  pub text : String
+  pub cite : Int // 0 = none, 1..n = source index
+}
+
+fn ans_sample_sources() -> Array[AiAnswerSource] {
+  [
+    AiAnswerSource::{ id: "s1", title: "Passkey form autofill", site: "web.dev", domain: "web.dev", brand: "webdev", snippet: "Conditional UI lets browsers suggest passkeys inside standard username inputs." },
+    AiAnswerSource::{ id: "s2", title: "Web Authentication API", site: "MDN", domain: "developer.mozilla.org", brand: "mdn", snippet: "navigator.credentials.get() supports silent mediation checks." },
+    AiAnswerSource::{ id: "s3", title: "Adopt passkeys on Apple platforms", site: "Apple", domain: "developer.apple.com", brand: "apple", snippet: "Offer password fallback while accounts enroll synced passkeys." },
+    AiAnswerSource::{ id: "s4", title: "Passkeys rollout guide", site: "GitHub", domain: "github.blog", brand: "github", snippet: "Measured 94% sign-in success across accounts that kept SSO fallback." },
+    AiAnswerSource::{ id: "s5", title: "Supporting passkeys gradually", site: "web.dev", domain: "web.dev", brand: "webdev", snippet: "Keep passwords enabled while users adopt passkeys at their own pace." },
+    AiAnswerSource::{ id: "s6", title: "Passkey enrollment prompts", site: "MDN", domain: "developer.mozilla.org", brand: "mdn", snippet: "Prompt for passkey creation immediately after a successful sign-in." },
+    AiAnswerSource::{ id: "s7", title: "Cross-device recovery", site: "Apple", domain: "developer.apple.com", brand: "apple", snippet: "Verify a second synced device or backup key before retiring passwords." },
+    AiAnswerSource::{ id: "s8", title: "WebAuthn deployment checklist", site: "GitHub", domain: "github.blog", brand: "github", snippet: "Monitor conditional UI uptake and fallback sign-in counts per release." },
+  ]
+}
+
+fn ans_sample_blocks() -> Array[AiAnswerBlock] {
+  [
+    AiAnswerBlock::{ kind: "paragraph", text: "Keep passwords available while people try passkeys.", cite: 5 },
+    AiAnswerBlock::{ kind: "bullet", text: "**Invite** people to create a passkey after signing in.", cite: 6 },
+    AiAnswerBlock::{ kind: "bullet", text: "**Offer autofill** alongside saved passwords.", cite: 1 },
+    AiAnswerBlock::{ kind: "bullet", text: "**Test recovery** on a second device before retiring passwords.", cite: 4 },
+  ]
+}
+
+/// One saved answer snapshot (independent per turn and per regenerated version).
+#derive(Eq)
+pub struct AiAnswerVersion {
+  pub question : String
+  pub blocks : Array[AiAnswerBlock]
+  pub sources : Array[AiAnswerSource]
+  pub reasoning : String
+  pub thought_seconds : Int
+  pub tokens_used : Int
+  pub elapsed_seconds : Double
+}
+
+/// One conversation turn holding multiple independent answer versions.
+#derive(Eq)
+pub struct AiAnswerTurn {
+  pub question : String
+  pub versions : Array[AiAnswerVersion]
+  pub active_v : Int
+}
+
+fn ans_build_follow_version(q : String, ver_num : Int) -> AiAnswerVersion {
+  let l = arc_parts::lower_ascii(q)
+  let topic = if l.contains("recovery") || l.contains("lost") {
+    "recovery"
+  } else if l.contains("2fa") || l.contains("security key") {
+    "2fa"
+  } else if l.contains("metric") || l.contains("funnel") {
+    "metrics"
+  } else {
+    "general"
+  }
+  let v_tag = if ver_num > 1 { " (revision v\{ver_num})" } else { "" }
+  let srcs : Array[AiAnswerSource] = match topic {
+    "recovery" => [
+      AiAnswerSource::{ id: "rec-1", title: "Account recovery playbook", site: "FIDO", domain: "fidoalliance.org", brand: "github", snippet: "Keep at least two independent recovery paths active before passwordless enforcement." },
+      AiAnswerSource::{ id: "rec-2", title: "Backup codes and device loss", site: "OWASP", domain: "owasp.org", brand: "mdn", snippet: "Single-use recovery codes should rotate on redemption and alert account owners." },
+    ]
+    "2fa" => [
+      AiAnswerSource::{ id: "tfa-1", title: "Migrating hardware keys", site: "MDN", domain: "developer.mozilla.org", brand: "mdn", snippet: "Enroll existing roaming keys as multi-factor passkeys without invalidating sessions." },
+      AiAnswerSource::{ id: "tfa-2", title: "Device-bound credentials", site: "Apple", domain: "developer.apple.com", brand: "apple", snippet: "Label roaming security keys separately from synced platform passkeys." },
+    ]
+    _ => [
+      AiAnswerSource::{ id: "gen-1", title: "Passkey rollout metrics", site: "web.dev", domain: "web.dev", brand: "webdev", snippet: "Track enrollment rate, conditional UI conversion, and fallback frequency." },
+      AiAnswerSource::{ id: "gen-2", title: "Gradual auth migration", site: "GitHub", domain: "github.blog", brand: "github", snippet: "Require steady recovery completion before disabling legacy factors." },
+    ]
+  }
+  let blocks : Array[AiAnswerBlock] = match topic {
+    "recovery" => [
+      AiAnswerBlock::{ kind: "paragraph", text: "For lost devices on \"\{q}\"\{v_tag}, retain verified email magic links plus one-time backup codes until every active user holds two independent passkeys.", cite: 0 },
+      AiAnswerBlock::{ kind: "bullet", text: "**Backup codes**: issue 10 single-use codes and prompt regeneration once 3 remain.", cite: 2 },
+      AiAnswerBlock::{ kind: "bullet", text: "**Cooldown alerts**: notify existing sessions whenever a recovery reset starts.", cite: 1 },
+    ]
+    "2fa" => [
+      AiAnswerBlock::{ kind: "paragraph", text: "Keep existing hardware security keys enrolled as valid WebAuthn credentials while labelling them separately from synced passkeys\{v_tag}.", cite: 0 },
+      AiAnswerBlock::{ kind: "bullet", text: "**Dual enrollment**: let users verify with a roaming key and add a synced passkey in one flow.", cite: 1 },
+      AiAnswerBlock::{ kind: "bullet", text: "**Explicit labels**: show device origin and last-used date to simplify revocation.", cite: 2 },
+    ]
+    _ => [
+      AiAnswerBlock::{ kind: "paragraph", text: "Regarding \"\{q}\"\{v_tag}: track passkey sign-in success, recovery fallback completion, and cross-device failure rate per browser before removing passwords.", cite: 0 },
+      AiAnswerBlock::{ kind: "bullet", text: "**Primary KPI**: share of returning logins satisfied via conditional autofill.", cite: 1 },
+      AiAnswerBlock::{ kind: "bullet", text: "**Guardrail**: keep password reset tickets below baseline across two release cycles.", cite: 2 },
+    ]
+  }
+  AiAnswerVersion::{
+    question: q,
+    blocks,
+    sources: srcs,
+    reasoning: "Synthesized answer for \"\{q}\"\{v_tag} across \{srcs.length()} domain sources.",
+    thought_seconds: 3 + ver_num,
+    tokens_used: 88 + ver_num * 17,
+    elapsed_seconds: 4.2 + ver_num.to_double() * 0.9,
+  }
+}
+
+/// Usage readout bundle for `AiAnswer`.
+#derive(Eq)
+pub struct AiAnswerUsage {
+  pub tokens : Int
+  pub thought_seconds : Int
+  pub seconds : Double
+}
+
+pub fn ai_answer_node(
+  parent : view::View,
+  question~ : String = "How do we roll out passkeys without locking anyone out?",
+  title~ : String = "Passkeys",
+  model~ : String = "Claude Opus 5.5",
+  models~ : Array[String] = [],
+  provider~ : String = "anthropic",
+  sources~ : Array[AiAnswerSource] = [],
+  blocks~ : Array[AiAnswerBlock] = [],
+  answer~ : Array[AiAnswerBlock] = [],
+  reasoning~ : String = "Checked WebAuthn conditional mediation guidance, account recovery failure modes, and progressive enforcement patterns.",
+  thought_seconds~ : Int = 9,
+  tokens_used~ : Int = 101,
+  elapsed_seconds~ : Double = 10.1,
+  usage? : AiAnswerUsage,
+  follow_ups~ : Array[String] = [],
+  suggestions~ : Array[String] = [],
+  respond? : (String, Int) -> AiAnswerVersion,
+  on_ask_task? : (String, (String) -> Unit, (Result[AiAnswerVersion, String]) -> Unit) -> () -> Unit,
+  on_regenerate_task? : (String, Int, (String) -> Unit, (Result[AiAnswerVersion, String]) -> Unit) -> () -> Unit,
+  on_new_thread~ : () -> Unit = fn() -> Unit { () },
+  on_feedback~ : (String) -> Unit = fn(_v : String) -> Unit { () },
+  on_follow_up~ : (String) -> Unit = fn(_q : String) -> Unit { () },
+  on_share~ : () -> Unit = fn() -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let src_list = if sources.length() > 0 { sources } else { ans_sample_sources() }
+  let body_blocks = if answer.length() > 0 { answer } else if blocks.length() > 0 { blocks } else { ans_sample_blocks() }
+  let eff_thought_s = match usage { Some(u) => u.thought_seconds, None => thought_seconds }
+  let eff_tokens = match usage { Some(u) => u.tokens, None => tokens_used }
+  let eff_elapsed = match usage { Some(u) => u.seconds, None => elapsed_seconds }
+  let samples =
+  [
+    "How should account recovery work once passwords are optional?",
+    "What should we measure before each rollout stage?",
+    "How do people sign in on a device without their passkey?",
+  ]
+  let related = if follow_ups.length() > 0 { follow_ups } else { samples }
+  let empty_questions : Array[String] = if suggestions.length() > 0 {
+    suggestions
+  } else if respond is Some(_) || on_ask_task is Some(_) {
+    []
+  } else {
+    ["How do we roll out passkeys without locking anyone out?", samples[0], samples[1], samples[2]]
+  }
+  let init_ver = AiAnswerVersion::{
+    question,
+    blocks: body_blocks,
+    sources: src_list,
+    reasoning,
+    thought_seconds: eff_thought_s,
+    tokens_used: eff_tokens,
+    elapsed_seconds: eff_elapsed,
+  }
+  let turns : signals::Signal[Array[AiAnswerTurn]] = signals::signal([
+    AiAnswerTurn::{ question, versions: [init_ver], active_v: 0 },
+  ])
+  let turn_idx = signals::signal(0)
+  let thought_open = signals::signal(false)
+  let sources_open = signals::signal(false)
+  let lit_cite = signals::signal(0)
+  let feedback = signals::signal("")
+  let draft = signals::signal("")
+  let status_note = signals::signal("")
+  let cur_model = signals::signal(model)
+  let share_copied = signals::signal(false)
+  let answer_copied = signals::signal(false)
+  let streaming = signals::signal(false)
+  let stream_text = signals::signal("")
+  let stream_error = signals::signal("")
+  let stream_stopped = signals::signal(false)
+  let pending_q = signals::signal("")
+  let pending_mode = signals::signal("ask") // "ask" | "regen"
+  let req_gen = ui::ref_new(0)
+  let alive = ui::ref_new(true)
+  let cancel_ref : signals::Ref[Option[() -> Unit]] = ui::ref_new(None)
+
+  let cancel_active = fn() -> Unit {
+    req_gen.v = req_gen.v + 1
+    match cancel_ref.v {
+      Some(stop) => {
+        cancel_ref.v = None
+        stop()
+      }
+      None => ()
+    }
+  }
+
+  let stop_stream = fn() -> Unit {
+    if !signals::untracked(fn() -> Bool { streaming.get() }) {
+      return
+    }
+    cancel_active()
+    streaming.set(false)
+    stream_stopped.set(true)
+    stream_error.set("")
+    status_note.set("Answer stopped")
+  }
+
+  let cur_turn = fn() -> AiAnswerTurn {
+    let ts = turns.get()
+    if ts.length() == 0 {
+      return AiAnswerTurn::{ question, versions: [init_ver], active_v: 0 }
+    }
+    ts[ai_clamp_int(turn_idx.get(), 0, ts.length() - 1)]
+  }
+  let cur_ver = fn() -> AiAnswerVersion {
+    let t = cur_turn()
+    if t.versions.length() == 0 {
+      return init_ver
+    }
+    t.versions[ai_clamp_int(t.active_v, 0, t.versions.length() - 1)]
+  }
+
+  let df = ui::Field::new()
+  let regen_turn = ui::ref_new(0)
+  let start_new_thread = fn() -> Unit {
+    cancel_active()
+    turns.set([])
+    turn_idx.set(0)
+    thought_open.set(false)
+    sources_open.set(false)
+    lit_cite.set(0)
+    feedback.set("")
+    draft.set("")
+    share_copied.set(false)
+    streaming.set(false)
+    stream_text.set("")
+    stream_error.set("")
+    stream_stopped.set(false)
+    pending_q.set("")
+    status_note.set("New thread")
+    df.focus()
+    on_new_thread()
+  }
+
+  let append_turn = fn(q : String, ver : AiAnswerVersion) -> Unit {
+    let cur = signals::untracked(fn() -> Array[AiAnswerTurn] { turns.get() })
+    let next : Array[AiAnswerTurn] = []
+    for t in cur { next.push(t) }
+    next.push(AiAnswerTurn::{ question: q, versions: [ver], active_v: 0 })
+    turns.set(next)
+    turn_idx.set(next.length() - 1)
+    lit_cite.set(0)
+    feedback.set("")
+    status_note.set("Answer ready")
+  }
+
+  let append_regen_ver = fn(ti : Int, ver : AiAnswerVersion) -> Unit {
+    let cur = signals::untracked(fn() -> Array[AiAnswerTurn] { turns.get() })
+    if cur.length() == 0 { return }
+    let t = cur[ti]
+    let vs : Array[AiAnswerVersion] = []
+    for v in t.versions { vs.push(v) }
+    vs.push(ver)
+    let next_t = AiAnswerTurn::{ ..t, versions: vs, active_v: vs.length() - 1 }
+    let next : Array[AiAnswerTurn] = []
+    for i in 0..<cur.length() { next.push(if i == ti { next_t } else { cur[i] }) }
+    turns.set(next)
+    lit_cite.set(0)
+    status_note.set("Generated version \{vs.length()}")
+  }
+
+  let submit_follow = fn(q : String) -> Unit {
+    let trimmed = arc_parts::trim_spaces(q)
+    if trimmed == "" { return }
+    cancel_active()
+    on_follow_up(trimmed)
+    draft.set("")
+    stream_error.set("")
+    stream_stopped.set(false)
+    stream_text.set("")
+    pending_q.set(trimmed)
+    pending_mode.set("ask")
+    match on_ask_task {
+      Some(task_fn) => {
+        let g = req_gen.v
+        let finished = ui::ref_new(false)
+        streaming.set(true)
+        status_note.set("Thinking...")
+        let on_chunk = fn(chunk : String) -> Unit {
+          if finished.v || !alive.v || req_gen.v != g { return }
+          stream_text.set(chunk)
+          status_note.set("Writing the answer")
+        }
+        let finish = fn(res : Result[AiAnswerVersion, String]) -> Unit {
+          if finished.v || !alive.v || req_gen.v != g { return }
+          finished.v = true
+          cancel_ref.v = None
+          streaming.set(false)
+          stream_text.set("")
+          match res {
+            Ok(ver) => {
+              stream_error.set("")
+              stream_stopped.set(false)
+              append_turn(trimmed, ver)
+            }
+            Err(msg) => {
+              stream_error.set(if msg == "" { "Could not generate an answer." } else { msg })
+              status_note.set("Answer failed")
+            }
+          }
+        }
+        let stop = task_fn(trimmed, on_chunk, finish)
+        if !finished.v && req_gen.v == g && signals::untracked(fn() -> Bool { streaming.get() }) {
+          cancel_ref.v = Some(stop)
+        }
+      }
+      None => {
+        let next_ver = match respond {
+          Some(rf) => rf(trimmed, 1)
+          None => ans_build_follow_version(trimmed, 1)
+        }
+        append_turn(trimmed, next_ver)
+        status_note.set("Follow-up sent (simulated)")
+      }
+    }
+  }
+
+  let regenerate = fn(ti : Int) -> Unit {
+    regen_turn.v = ti
+    let cur = signals::untracked(fn() -> Array[AiAnswerTurn] { turns.get() })
+    if cur.length() == 0 { return }
+    let t = cur[ti]
+    let next_v_num = t.versions.length() + 1
+    cancel_active()
+    stream_error.set("")
+    stream_stopped.set(false)
+    stream_text.set("")
+    pending_q.set(t.question)
+    pending_mode.set("regen")
+    match on_regenerate_task {
+      Some(task_fn) => {
+        let g = req_gen.v
+        let finished = ui::ref_new(false)
+        streaming.set(true)
+        status_note.set("Regenerating...")
+        let on_chunk = fn(chunk : String) -> Unit {
+          if finished.v || !alive.v || req_gen.v != g { return }
+          stream_text.set(chunk)
+        }
+        let finish = fn(res : Result[AiAnswerVersion, String]) -> Unit {
+          if finished.v || !alive.v || req_gen.v != g { return }
+          finished.v = true
+          cancel_ref.v = None
+          streaming.set(false)
+          stream_text.set("")
+          match res {
+            Ok(ver) => {
+              stream_error.set("")
+              stream_stopped.set(false)
+              append_regen_ver(ti, ver)
+            }
+            Err(msg) => {
+              stream_error.set(if msg == "" { "Could not regenerate the answer." } else { msg })
+              status_note.set("Regenerate failed")
+            }
+          }
+        }
+        let stop = task_fn(t.question, next_v_num, on_chunk, finish)
+        if !finished.v && req_gen.v == g && signals::untracked(fn() -> Bool { streaming.get() }) {
+          cancel_ref.v = Some(stop)
+        }
+      }
+      None => {
+        let gen_ver = match respond {
+          Some(rf) => rf(t.question, next_v_num)
+          None => ans_build_follow_version(t.question, next_v_num)
+        }
+        append_regen_ver(ti, gen_ver)
+      }
+    }
+  }
+
+  let retry_stream = fn() -> Unit {
+    let mode = signals::untracked(fn() -> String { pending_mode.get() })
+    if mode == "regen" {
+      regenerate(regen_turn.v)
+    } else {
+      let q = signals::untracked(fn() -> String { pending_q.get() })
+      if q != "" {
+        submit_follow(q)
+      }
+    }
+  }
+
+  let switch_version = fn(delta : Int) -> Unit {
+    let cur = signals::untracked(fn() -> Array[AiAnswerTurn] { turns.get() })
+    if cur.length() == 0 { return }
+    let ti = ai_clamp_int(signals::untracked(fn() -> Int { turn_idx.get() }), 0, cur.length() - 1)
+    let t = cur[ti]
+    if t.versions.length() <= 1 { return }
+    let nv = ai_clamp_int(t.active_v + delta, 0, t.versions.length() - 1)
+    let next : Array[AiAnswerTurn] = []
+    for i in 0..<cur.length() {
+      next.push(if i == ti { AiAnswerTurn::{ ..t, active_v: nv } } else { cur[i] })
+    }
+    turns.set(next)
+    lit_cite.set(0)
+  }
+
+  let root = parent.box(loc=loc, fn(page : view::View) -> Unit {
+    let _ = page.owns(fn() -> Unit {
+      alive.v = false
+      cancel_active()
+    })
+    let _ = page.fills_across(view::Live::Is(true)).grow(view::Live::Is(1.0)).min_height(view::Live::Is(Some(800.0))).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(page).palette.background }))
+    // Slim top bar
+    let _ = page.box(fn(top : view::View) -> Unit {
+      let _ = top.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(54.0))).padding(view::Live::Is((24.0, 0.0, 24.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0))
+      let _ = ai_icon_btn(top, "compose", "New thread", start_new_thread, size=28.0, icon_size=14.5)
+      let _ = ai_label(top, fn() -> String { if turns.get().length() == 0 { "New thread" } else { title } }, size=13.5, weight=500)
+      ai_spacer(top)
+      if models.length() > 0 {
+        let _ = arc_actions::dropdown_menu_node(top, fn() -> String { cur_model.get() }, fn() -> Array[arc_actions::ArcMenuEntry] {
+          let entries : Array[arc_actions::ArcMenuEntry] = []
+          for mn in models {
+            entries.push(arc_actions::menu_item(mn, on_select=fn() -> Unit { cur_model.set(mn) }))
+          }
+          entries
+        }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Ghost })
+      }
+      let _ = arc_actions::button_node(top, fn() -> String { if share_copied.get() { "Copied link" } else { "Share" } }, fn() -> Unit {
+        let link = "https://example.com/answers/\{arc_parts::lower_ascii(title)}"
+        hostapi::clip_set_text(link, "Share link")
+        on_share()
+        share_copied.set(true)
+        status_note.set("Share link copied")
+      }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Secondary }, size=arc_actions::ArcButtonSize::Sm)
+    })
+    ai_hairline(page)
+    // Centered reading column (704px max)
+    let _ = page.box(fn(scroll_wrap : view::View) -> Unit {
+      let _ = scroll_wrap.grow(view::Live::Is(1.0)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((24.0, 28.0, 24.0, 20.0)))
+      let _ = scroll_wrap.box(fn(col : view::View) -> Unit {
+        let _ = col.fills_across(view::Live::Is(true)).max_width(view::Live::Is(Some(704.0))).gap(view::Live::Is(16.0))
+        // Streaming / stopped / error feedback strip
+        col.show(fn() -> Bool { streaming.get() || stream_stopped.get() || stream_error.get() != "" }, fn(st : view::View) -> Unit {
+          let _ = st.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((14.0, 10.0, 12.0, 10.0))).radius(view::Live::Is(12.0)).gap(view::Live::Is(10.0))
+          .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(st).palette.surface_muted }))
+          .edge(view::Live::By(fn() -> (Double, Int64) {
+            let p = arc_tokens::tokens(st).palette
+            (1.0, if stream_error.get() != "" { p.danger } else { p.border })
+          }))
+          st.switch_by(fn() -> Bool { streaming.get() }, fn(sw : view::View, is_s : Bool) -> Unit {
+            if is_s {
+              let _ = ai_shimmer(sw, fn() -> String {
+                let c = stream_text.get()
+                if c != "" { c } else { "Thinking..." }
+              }, fn() -> Bool { true }, size=13.0, weight=500)
+            } else {
+              let _ = ai_label(sw, fn() -> String {
+                let err = stream_error.get()
+                if err != "" { err } else { "Answer stopped" }
+              }, size=13.0, weight=500, ink=fn() -> Int64 {
+                let p = arc_tokens::tokens(sw).palette
+                if stream_error.get() != "" { p.danger } else { p.text_secondary }
+              })
+            }
+          })
+          ai_spacer(st)
+          st.show(fn() -> Bool { streaming.get() }, fn(sb : view::View) -> Unit {
+            let _ = arc_actions::button_node(sb, fn() -> String { "Stop" }, stop_stream, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Secondary }, size=arc_actions::ArcButtonSize::Sm)
+          })
+          st.show(fn() -> Bool { !streaming.get() && (stream_stopped.get() || stream_error.get() != "") }, fn(rb : view::View) -> Unit {
+            let _ = arc_actions::button_node(rb, fn() -> String { "Retry" }, retry_stream, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Primary }, size=arc_actions::ArcButtonSize::Sm)
+          })
+        })
+        // Empty state after clicking "New thread"
+        col.show(fn() -> Bool { turns.get().length() == 0 }, fn(em : view::View) -> Unit {
+          let _ = em.fills_across(view::Live::Is(true)).padding(view::Live::Is((0.0, 28.0, 0.0, 12.0))).gap(view::Live::Is(14.0))
+          let _ = ai_label(em, fn() -> String { "Ask a question" }, size=24.0, weight=600)
+          let _ = ai_body(em, fn() -> String { "Get a cited answer with sources, follow-up suggestions, and version history." }, size=14.0, secondary=true)
+          let _ = em.box(fn(slist : view::View) -> Unit {
+            let _ = slist.fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0))
+            for rq in empty_questions {
+              let _ = headless::button(slist, fn() -> String { rq }, fn(_b : view::View) -> Unit { submit_follow(rq) }, fn(b : view::View, hb : headless::Button) -> Unit {
+                let _ = b.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(40.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((14.0, 0.0, 12.0, 0.0))).radius(view::Live::Is(10.0)).gap(view::Live::Is(8.0))
+                .ground(view::Live::By(fn() -> Int64 {
+                  let p = arc_tokens::tokens(b).palette
+                  if hb.hovered() { p.surface_muted } else { p.surface }
+                }))
+                .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(b).palette.border) }))
+                let _ = ai_label(b, fn() -> String { rq }, size=13.5, weight=500, grow=true, max_lines=1)
+                let _ = ai_icon(b, "arrow-right", 13.5, fn() -> Int64 { arc_tokens::tokens(b).palette.text_muted })
+                arc_parts::focus_outline(b, fn() -> Bool { arc_parts::focus_shown_in(b) }, fn() -> Double { 10.0 }, inset=true)
+              })
+            }
+          })
+        })
+        col.show(fn() -> Bool { turns.get().length() > 0 }, fn(active_col : view::View) -> Unit {
+          let _ = active_col.fills_across(view::Live::Is(true)).gap(view::Live::Is(16.0))
+          let col = active_col
+          // Turn selector when multiple turns exist
+          col.show(fn() -> Bool { turns.get().length() > 1 }, fn(tsw : view::View) -> Unit {
+            let _ = tsw.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+            let _ = ai_icon_btn(tsw, "chevron-left", "Previous turn", fn() -> Unit {
+              let cur_i = signals::untracked(fn() -> Int { turn_idx.get() })
+              if cur_i > 0 { turn_idx.set(cur_i - 1); lit_cite.set(0) }
+            }, size=28.0, icon_size=13.0, disabled=fn() -> Bool { turn_idx.get() <= 0 })
+            let _ = ai_label(tsw, fn() -> String { "Turn \{turn_idx.get() + 1} of \{turns.get().length()}" }, size=12.0, weight=500, muted=true, tabular=true)
+            let _ = ai_icon_btn(tsw, "chevron-right", "Next turn", fn() -> Unit {
+              let cur_i = signals::untracked(fn() -> Int { turn_idx.get() })
+              let n = signals::untracked(fn() -> Array[AiAnswerTurn] { turns.get() }).length()
+              if cur_i + 1 < n { turn_idx.set(cur_i + 1); lit_cite.set(0) }
+            }, size=28.0, icon_size=13.0, disabled=fn() -> Bool { turn_idx.get() + 1 >= turns.get().length() })
+          })
+          // Question heading
+          let _ = ai_body(col, fn() -> String { cur_ver().question }, size=15.0, weight=500, line_ratio=1.3)
+          // Thought + Sources toggles (stacked on two lines matching ref)
+          let _ = col.box(fn(meta : view::View) -> Unit {
+            let _ = meta.fills_across(view::Live::Is(true)).gap(view::Live::Is(2.0))
+            let _ = headless::button(meta, fn() -> String { "Thought for \{cur_ver().thought_seconds}s" }, fn(_b : view::View) -> Unit {
+              thought_open.set(!signals::untracked(fn() -> Bool { thought_open.get() }))
+            }, fn(b : view::View, _hb : headless::Button) -> Unit {
+              let _ = b.row(view::Live::Is(true)).min_height(view::Live::Is(Some(28.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).radius(view::Live::Is(6.0))
+              .says(view::Live::By(fn() -> Option[view::Said] {
+                Some(view::said(view::Role::Button, label="Thought for \{cur_ver().thought_seconds}s", expanded=thought_open.get()))
+              }))
+              let _ = ai_icon(b, "sparkles", 13.5, fn() -> Int64 { arc_tokens::tokens(b).palette.text_muted })
+              let _ = ai_label(b, fn() -> String { "Thought for \{cur_ver().thought_seconds}s" }, size=13.0, weight=500, secondary=true)
+              b.switch_by(fn() -> Bool { thought_open.get() }, fn(ic : view::View, is_o : Bool) -> Unit { let _ = ai_icon(ic, if is_o { "chevron-down" } else { "chevron-right" }, 12.5, fn() -> Int64 { arc_tokens::tokens(ic).palette.text_muted }) })
+              arc_parts::focus_outline(b, fn() -> Bool { arc_parts::focus_shown_in(b) }, fn() -> Double { 6.0 }, inset=true)
+            })
+            let _ = headless::button(meta, fn() -> String { "\{cur_ver().sources.length()} sources" }, fn(_b : view::View) -> Unit {
+              sources_open.set(!signals::untracked(fn() -> Bool { sources_open.get() }))
+            }, fn(b : view::View, _hb : headless::Button) -> Unit {
+              let _ = b.row(view::Live::Is(true)).min_height(view::Live::Is(Some(28.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(7.0)).radius(view::Live::Is(6.0))
+              .says(view::Live::By(fn() -> Option[view::Said] {
+                Some(view::said(view::Role::Button, label="\{cur_ver().sources.length()} sources", expanded=sources_open.get()))
+              }))
+              b.switch_by(fn() -> String { "\{turn_idx.get()}:\{cur_turn().active_v}" }, fn(stack : view::View, _k : String) -> Unit {
+                let _ = stack.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(2.0))
+                let sl = signals::untracked(cur_ver).sources
+                let lim = if sl.length() < 4 { sl.length() } else { 4 }
+                for si in 0..<lim {
+                  let _ = ai_brand_mark(stack, sl[si].brand, size=14.0)
+                }
+              })
+              let _ = ai_label(b, fn() -> String { "\{cur_ver().sources.length()} sources" }, size=13.0, weight=500, secondary=true)
+              b.switch_by(fn() -> Bool { sources_open.get() }, fn(ic : view::View, is_o : Bool) -> Unit { let _ = ai_icon(ic, if is_o { "chevron-down" } else { "chevron-right" }, 12.5, fn() -> Int64 { arc_tokens::tokens(ic).palette.text_muted }) })
+              arc_parts::focus_outline(b, fn() -> Bool { arc_parts::focus_shown_in(b) }, fn() -> Double { 6.0 }, inset=true)
+            })
+          })
+          col.show(fn() -> Bool { thought_open.get() }, fn(tb : view::View) -> Unit {
+            let _ = tb.fills_across(view::Live::Is(true)).padding(view::Live::Is((14.0, 10.0, 14.0, 10.0))).radius(view::Live::Is(10.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(tb).palette.surface_muted }))
+            let _ = ai_body(tb, fn() -> String { cur_ver().reasoning }, size=12.5, secondary=true)
+          })
+          col.show(fn() -> Bool { sources_open.get() }, fn(sb : view::View) -> Unit {
+            sb.switch_by(fn() -> String { "\{turn_idx.get()}:\{cur_turn().active_v}" }, fn(sr : view::View, _k : String) -> Unit {
+              let _ = sr.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0))
+              let slist = signals::untracked(cur_ver).sources
+              for i in 0..<slist.length() {
+                let s = slist[i]
+                let is_lit = fn() -> Bool { lit_cite.get() == i + 1 }
+                let _ = sr.box(fn(sc : view::View) -> Unit {
+                  let _ = sc.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((10.0, 9.0, 10.0, 9.0))).radius(view::Live::Is(10.0))
+                  .ground(view::Live::By(fn() -> Int64 {
+                    let p = arc_tokens::tokens(sc).palette
+                    if is_lit() { p.accent_subtle } else { p.surface }
+                  }))
+                  .edge(view::Live::By(fn() -> (Double, Int64) {
+                    let p = arc_tokens::tokens(sc).palette
+                    (1.0, if is_lit() { p.accent } else { p.border })
+                  }))
+                  .gap(view::Live::Is(3.0))
+                  let _ = sc.box(fn(hd : view::View) -> Unit {
+                    let _ = hd.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(5.0))
+                    let _ = ai_brand_mark(hd, s.brand, size=12.5)
+                    let _ = ai_label(hd, fn() -> String { s.site }, size=11.0, weight=500, muted=true)
+                  })
+                  let _ = ai_label(sc, fn() -> String { s.title }, size=12.0, weight=600, max_lines=1)
+                })
+              }
+            })
+          })
+          // Answer body (rebuilt cleanly per turn & version)
+          col.switch_by(fn() -> String { "\{turn_idx.get()}:\{cur_turn().active_v}" }, fn(ab : view::View, _k : String) -> Unit {
+            let v = signals::untracked(cur_ver)
+            let _ = ab.fills_across(view::Live::Is(true)).gap(view::Live::Is(11.0))
+            for blk in v.blocks {
+              if blk.kind == "heading" {
+                let _ = ai_label(ab, fn() -> String { blk.text }, size=16.0, weight=600)
+              } else if blk.kind == "bullet" {
+                let is_lit = fn() -> Bool { blk.cite > 0 && lit_cite.get() == blk.cite }
+                let _ = ab.box(fn(brow : view::View) -> Unit {
+                  let _ = brow.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(10.0)).padding(view::Live::Is((6.0, 3.0, 6.0, 3.0))).radius(view::Live::Is(7.0))
+                  .ground(view::Live::By(fn() -> Int64 {
+                    if is_lit() { arc_tokens::faded(arc_tokens::tokens(brow).palette.accent, 0.1) } else { 0L }
+                  }))
+                  let _ = brow.box(fn(dot : view::View) -> Unit {
+                    let _ = dot.size(5.0, 5.0).margin(view::Live::Is((2.0, 9.0, 0.0, 0.0))).radius(view::Live::Is(2.5)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(dot).palette.text_muted })).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+                  })
+                  let _ = brow.box(fn(tw : view::View) -> Unit {
+                    let _ = tw.grow(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                    let _ = ai_rich_text(tw, fn() -> String { blk.text }, size=14.5, keep_cite=false)
+                  })
+                  if blk.cite > 0 && blk.cite <= v.sources.length() {
+                    let s = v.sources[blk.cite - 1]
+                    let _ = ai_cite_chip(brow, blk.cite, s.title, fn() -> Bool { lit_cite.get() == blk.cite }, fn() -> Unit {
+                      let cur = signals::untracked(fn() -> Int { lit_cite.get() })
+                      lit_cite.set(if cur == blk.cite { 0 } else { blk.cite })
+                      sources_open.set(true)
+                    }, on_hover=fn(h : Bool) -> Unit {
+                      if h { lit_cite.set(blk.cite) } else if signals::untracked(fn() -> Int { lit_cite.get() }) == blk.cite { lit_cite.set(0) }
+                    }, blue=true)
+                  }
+                })
+              } else {
+                let _ = ab.box(fn(prow : view::View) -> Unit {
+                  let _ = prow.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+                  let _ = ai_rich_text(prow, fn() -> String { blk.text }, size=14.5, keep_cite=false)
+                  if blk.cite > 0 && blk.cite <= v.sources.length() {
+                    let s = v.sources[blk.cite - 1]
+                    let _ = ai_cite_chip(prow, blk.cite, s.title, fn() -> Bool { lit_cite.get() == blk.cite }, fn() -> Unit {
+                      let cur = signals::untracked(fn() -> Int { lit_cite.get() })
+                      lit_cite.set(if cur == blk.cite { 0 } else { blk.cite })
+                      sources_open.set(true)
+                    }, on_hover=fn(h : Bool) -> Unit {
+                      if h { lit_cite.set(blk.cite) } else if signals::untracked(fn() -> Int { lit_cite.get() }) == blk.cite { lit_cite.set(0) }
+                    }, blue=true)
+                  }
+                })
+              }
+            }
+          })
+          // Action bar
+          let _ = col.box(fn(abar : view::View) -> Unit {
+            let _ = abar.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0))
+            let _ = headless::button(abar, fn() -> String { if answer_copied.get() { "Copied answer" } else { "Copy answer" } }, fn(_b : view::View) -> Unit {
+              let mut s = ""
+              for b in signals::untracked(cur_ver).blocks { s = s + b.text + "\n" }
+              hostapi::clip_set_text(s, "Answer")
+              answer_copied.set(true)
+            }, fn(b : view::View, hb : headless::Button) -> Unit {
+              let is_cp = fn() -> Bool { answer_copied.get() }
+              let _ = b.size(34.0, 34.0).center().radius(view::Live::Is(8.0))
+              .ground(view::Live::By(fn() -> Int64 {
+                let p = arc_tokens::tokens(b).palette
+                if is_cp() || hb.hovered() { p.surface_muted } else { 0L }
+              }))
+              b.switch_by(is_cp, fn(ic : view::View, ok : Bool) -> Unit {
+                let _ = ai_icon(ic, if ok { "check" } else { "copy" }, 14.5, fn() -> Int64 {
+                  let p = arc_tokens::tokens(ic).palette
+                  if ok { p.accent } else { p.text_secondary }
+                })
+              })
+              arc_parts::focus_outline(b, fn() -> Bool { arc_parts::focus_shown_in(b) }, fn() -> Double { 8.0 }, inset=true)
+            })
+            let _ = ai_icon_btn(abar, "refresh", "Regenerate answer", fn() -> Unit { regenerate(turn_idx.untracked()) }, size=34.0, icon_size=14.5)
+            let _ = ai_icon_btn(abar, "thumbs-up", "Good response", fn() -> Unit {
+              let next = if signals::untracked(fn() -> String { feedback.get() }) == "up" { "" } else { "up" }
+              feedback.set(next)
+              on_feedback(next)
+            }, size=34.0, icon_size=14.5, active=fn() -> Bool { feedback.get() == "up" })
+            let _ = ai_icon_btn(abar, "thumbs-down", "Bad response", fn() -> Unit {
+              let next = if signals::untracked(fn() -> String { feedback.get() }) == "down" { "" } else { "down" }
+              feedback.set(next)
+              on_feedback(next)
+            }, size=34.0, icon_size=14.5, active=fn() -> Bool { feedback.get() == "down" })
+            let _ = ai_icon_btn(abar, "link", "Copy answer link", fn() -> Unit {
+              let link = "https://example.com/answers/\{arc_parts::lower_ascii(title)}"
+              hostapi::clip_set_text(link, "Answer link")
+              on_share()
+              share_copied.set(true)
+            }, size=34.0, icon_size=14.5)
+            abar.show(fn() -> Bool { cur_turn().versions.length() > 1 }, fn(vsw : view::View) -> Unit {
+              let _ = vsw.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(2.0))
+              let _ = ai_icon_btn(vsw, "chevron-left", "Previous version", fn() -> Unit { switch_version(-1) }, size=26.0, icon_size=12.0, disabled=fn() -> Bool { cur_turn().active_v <= 0 })
+              let _ = ai_label(vsw, fn() -> String { "v\{cur_turn().active_v + 1}/\{cur_turn().versions.length()}" }, size=12.0, weight=500, muted=true, tabular=true)
+              let _ = ai_icon_btn(vsw, "chevron-right", "Next version", fn() -> Unit { switch_version(1) }, size=26.0, icon_size=12.0, disabled=fn() -> Bool { cur_turn().active_v + 1 >= cur_turn().versions.length() })
+            })
+            ai_spacer(abar)
+            let _ = ai_model_mark(abar, provider, size=13.5)
+            let _ = ai_label(abar, fn() -> String { "\{cur_model.get()} · \{ai_fmt_int(cur_ver().tokens_used)} tokens · \{ai_fmt_elapsed(cur_ver().elapsed_seconds)}" }, size=12.0, weight=400, muted=true, tabular=true)
+          })
+          ai_hairline(col)
+          // Related questions
+          let _ = col.box(fn(rel : view::View) -> Unit {
+            let _ = rel.fills_across(view::Live::Is(true)).gap(view::Live::Is(4.0))
+            let _ = ai_label(rel, fn() -> String { "Related" }, size=12.0, weight=600, muted=true)
+            for rq in related {
+              let _ = headless::button(rel, fn() -> String { rq }, fn(_b : view::View) -> Unit { submit_follow(rq) }, fn(b : view::View, hb : headless::Button) -> Unit {
+                let _ = b.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(36.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).padding(view::Live::Is((6.0, 0.0, 6.0, 0.0))).radius(view::Live::Is(8.0))
+                .ground(view::Live::By(fn() -> Int64 {
+                  if hb.hovered() { arc_tokens::tokens(b).palette.surface_muted } else { 0L }
+                }))
+                let _ = ai_label(b, fn() -> String { rq }, size=13.5, weight=500, grow=true, max_lines=1)
+                let _ = ai_icon(b, "arrow-right", 13.5, fn() -> Int64 { arc_tokens::tokens(b).palette.text_muted })
+                arc_parts::focus_outline(b, fn() -> Bool { arc_parts::focus_shown_in(b) }, fn() -> Double { 8.0 }, inset=true)
+              })
+            }
+          })
+        })
+      })
+    })
+    // Docked follow-up composer
+    let _ = page.box(fn(dock : view::View) -> Unit {
+      let _ = dock.fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((24.0, 8.0, 24.0, 20.0)))
+      let _ = ai_card(dock, radius=999.0, width=704.0, fn(bar : view::View) -> Unit {
+        let _ = bar.row(view::Live::Is(true)).min_height(view::Live::Is(Some(48.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((18.0, 6.0, 6.0, 6.0))).gap(view::Live::Is(10.0))
+        let (_get_d, edited_d) = arc_inputs::text_value(bar, df, Some(fn() -> String { draft.get() }), "", fn(s : String) -> Unit { draft.set(s) })
+        let _ = arc_inputs::text_slot(
+          bar,
+          df,
+          label="Ask a follow-up",
+          placeholder=fn() -> String { "Ask a follow-up" },
+          size=14.0,
+          edited=edited_d,
+          submitted=fn(s : String) -> Unit { submit_follow(s) },
+        )
+        let _ = ai_send_stop_btn(
+          bar,
+          fn() -> Bool { streaming.get() },
+          fn() -> Bool { arc_parts::trim_spaces(draft.get()) != "" },
+          fn() -> Unit { submit_follow(signals::untracked(fn() -> String { draft.get() })) },
+          stop_stream,
+        )
+      })
+    })
+  })
+  let _ = root.on_key_first(fn(k : view::Key) -> Bool {
+    if !signals::untracked(fn() -> Bool { arc_parts::focus_in(root) }) {
+      return false
+    }
+    if k.code == ui::key_escape && signals::untracked(fn() -> Bool { streaming.get() }) {
+      stop_stream()
+      true
+    } else {
+      false
+    }
+  })
+  root
+}
+
+pub fn AiAnswer(
+  parent : view::View,
+  question~ : String = "How do we roll out passkeys without locking anyone out?",
+  title~ : String = "Passkeys",
+  model~ : String = "Claude Opus 5.5",
+  models~ : Array[String] = [],
+  provider~ : String = "anthropic",
+  sources~ : Array[AiAnswerSource] = [],
+  blocks~ : Array[AiAnswerBlock] = [],
+  answer~ : Array[AiAnswerBlock] = [],
+  reasoning~ : String = "Checked WebAuthn conditional mediation guidance, account recovery failure modes, and progressive enforcement patterns.",
+  thought_seconds~ : Int = 9,
+  tokens_used~ : Int = 101,
+  elapsed_seconds~ : Double = 10.1,
+  usage? : AiAnswerUsage,
+  follow_ups~ : Array[String] = [],
+  suggestions~ : Array[String] = [],
+  respond? : (String, Int) -> AiAnswerVersion,
+  on_ask_task? : (String, (String) -> Unit, (Result[AiAnswerVersion, String]) -> Unit) -> () -> Unit,
+  on_regenerate_task? : (String, Int, (String) -> Unit, (Result[AiAnswerVersion, String]) -> Unit) -> () -> Unit,
+  on_new_thread~ : () -> Unit = fn() -> Unit { () },
+  on_feedback~ : (String) -> Unit = fn(_v : String) -> Unit { () },
+  on_follow_up~ : (String) -> Unit = fn(_q : String) -> Unit { () },
+  on_share~ : () -> Unit = fn() -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  ai_answer_node(
+    parent,
+    question=question,
+    title=title,
+    model=model,
+    models=models,
+    provider=provider,
+    sources=sources,
+    blocks=blocks,
+    answer=answer,
+    reasoning=reasoning,
+    thought_seconds=thought_seconds,
+    tokens_used=tokens_used,
+    elapsed_seconds=elapsed_seconds,
+    usage?=usage,
+    follow_ups=follow_ups,
+    suggestions=suggestions,
+    respond?=respond,
+    on_ask_task?=on_ask_task,
+    on_regenerate_task?=on_regenerate_task,
+    on_new_thread=on_new_thread,
+    on_feedback=on_feedback,
+    on_follow_up=on_follow_up,
+    on_share=on_share,
+    loc=loc,
+  )
+}

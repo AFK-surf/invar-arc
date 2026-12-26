@@ -1,0 +1,781 @@
+// Domain verify: a domain is added, its DNS records are copied one by one, and a checker looks for them till each is
+// right or one is wrong and says how to put it right; then the domain is verified and its certificate issued. Without
+// handlers it is a sample that plays itself and asks no DNS.
+
+import "arc_actions"
+import "arc_inputs"
+import "arc_parts"
+import "arc_text"
+import "arc_tokens"
+import "motion"
+import "paint"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+/// A record to create where the domain's DNS is hosted. `purpose` is said with the record's type.
+#derive(Eq)
+pub struct ArcDnsRecord {
+  pub id : String
+  pub kind : String
+  pub name : String
+  pub value : String
+  pub purpose : String
+}
+
+pub fn ArcDnsRecord::new(id : String, kind : String, name : String, value : String, purpose~ : String = "") -> ArcDnsRecord { ArcDnsRecord::{ id, kind, name, value, purpose } }
+
+/// How a check found a record. One that is `Missing` is looked for again; one that is `Invalid` stops the checking.
+#derive(Eq)
+pub enum ArcDnsStatus {
+  Valid
+  Missing
+  Invalid
+}
+
+/// What a check found out about the record `id`: the value it `found` in place of the right one, how to `fix` it, and
+/// what else there is to say about it (`detail`).
+#derive(Eq)
+pub struct ArcDnsCheck {
+  pub id : String
+  pub status : ArcDnsStatus
+  pub detail : String
+  pub found : String
+  pub fix : String
+}
+
+pub fn ArcDnsCheck::new(id : String, status : ArcDnsStatus, detail~ : String = "", found~ : String = "", fix~ : String = "") -> ArcDnsCheck { ArcDnsCheck::{ id, status, detail, found, fix } }
+
+/// What one check of all the records came to. `propagated` of `total` regions see them (none are named while `total` is
+/// 0).
+#derive(Eq)
+pub struct ArcDnsChecks {
+  pub records : Array[ArcDnsCheck]
+  pub propagated : Int
+  pub total : Int
+}
+
+pub fn ArcDnsChecks::new(records : Array[ArcDnsCheck], propagated~ : Int = 0, total~ : Int = 0) -> ArcDnsChecks { ArcDnsChecks::{ records, propagated, total } }
+
+/// Which check this is: the `attempt` of the `run` its reader started, both from 1.
+#derive(Eq)
+pub struct ArcDnsAttempt {
+  pub run : Int
+  pub attempt : Int
+}
+
+/// A certificate: who issued it, and when it renews ("Jan 25, 2027").
+#derive(Eq)
+pub struct ArcDomainCertificate {
+  pub issuer : String
+  pub renews : String
+}
+
+pub fn ArcDomainCertificate::new(issuer : String, renews : String) -> ArcDomainCertificate { ArcDomainCertificate::{ issuer, renews } }
+
+/// How far a domain is.
+#derive(Eq)
+pub enum ArcDomainPhase {
+  Enter
+  Adding
+  Records
+  Checking
+  Invalid
+  Verified
+}
+
+/// How long the sample takes: to add a domain, to check its records the first time and again, to issue a certificate.
+let domain_add_ms : Double = 480.0
+
+let domain_check_ms : Double = 480.0
+
+let domain_recheck_ms : Double = 740.0
+
+let domain_issue_ms : Double = 1100.0
+
+/// The records a domain wants when no handler says so: where it points, whose it is, and who may certify it.
+fn sample_dns_records(domain : String) -> Array[ArcDnsRecord] {
+  let parts = split_byte(domain, 46)
+  let apex = parts.length() <= 2
+  let host = if apex { "@" } else { parts[0] }
+  let caa = ArcDnsRecord::new("caa", "CAA", host, "0 issue \"letsencrypt.org\"", purpose="Lets the certificate be issued")
+  let own = ArcDnsRecord::new("txt", "TXT", "_northwind" + (if apex { "" } else { "." + host }), "northwind-verify=ff01527be140063d", purpose="Proves the domain is yours")
+  if apex { [ArcDnsRecord::new("a", "A", "@", "192.0.2.24", purpose="Points the domain here"), own, caa] } else { [ArcDnsRecord::new("cname", "CNAME", host, "edge.northwind.example", purpose="Points the domain here"), own, caa] }
+}
+
+/// What the sample's checks find: the first record stands behind a proxy the first time round.
+fn sample_dns_checks(records : Array[ArcDnsRecord], at : ArcDnsAttempt, provider : String) -> ArcDnsChecks {
+  let out : Array[ArcDnsCheck] = []
+  for i in 0..<records.length() {
+    let early = at.attempt == 1 && (i == 0 || (i == 2 && at.run == 1))
+    out.push(
+      if early {
+        ArcDnsCheck::new(records[i].id, .Missing)
+      } else if i == 0 && at.run == 1 {
+        ArcDnsCheck::new(records[i].id, .Invalid, found="203.0.113.112", fix="Set the \{or_else(provider, "DNS")} proxy status to DNS only.")
+      } else {
+        ArcDnsCheck::new(records[i].id, .Valid)
+      },
+    )
+  }
+  ArcDnsChecks::new(out)
+}
+
+struct Domains {
+  phase : signals::Signal[ArcDomainPhase]
+  domain : signals::Signal[String]
+  records : signals::Signal[Array[ArcDnsRecord]]
+  checks : signals::Signal[ArcDnsChecks]
+  certificate : signals::Signal[Option[ArcDomainCertificate]]
+  /// Whether the certificate could not be issued.
+  uncertified : signals::Signal[Bool]
+  /// What is wrong with what was typed.
+  wrong : signals::Signal[String]
+  said : signals::Signal[String]
+  field : ui::Field
+  /// Goes up with every turn, so that what an earlier one asked for is not heard any more.
+  turn : signals::Ref[Int]
+  runs : signals::Ref[Int]
+  button : signals::Ref[Option[view::View]]
+  narrow : () -> Bool
+  provider : String
+  mark : Option[(view::View) -> Unit]
+  poll_ms : Double
+  get : Option[(String, (Option[Array[ArcDnsRecord]]) -> Unit) -> Unit]
+  verify : Option[(String, Array[ArcDnsRecord], ArcDnsAttempt, (Option[ArcDnsChecks]) -> Unit) -> Unit]
+  issue : Option[(String, (Option[ArcDomainCertificate]) -> Unit) -> Unit]
+  on_phase : (ArcDomainPhase) -> Unit
+  on_verified : (String, ArcDomainCertificate) -> Unit
+  on_remove : (String) -> Unit
+}
+
+fn Domains::goes(self : Domains, to : ArcDomainPhase) -> Unit {
+  self.turn.v = self.turn.v + 1
+  self.phase.set(to)
+  (self.on_phase)(to)
+}
+
+fn Domains::says(self : Domains, words : String) -> Unit { self.said.set(if self.verify is None { words + " Simulated, no DNS was queried." } else { words }) }
+
+/// Hands on the first answer to what this turn asked, if it still is this turn.
+fn[T] Domains::answer(self : Domains, does : (T) -> Unit) -> (T) -> Unit {
+  let mine = self.turn.v
+  let over = ui::ref_new(false)
+  fn(x : T) -> Unit { if !over.v && self.turn.v == mine { over.v = true; does(x) } }
+}
+
+/// Adds what is typed, `by_hand` or as the sample.
+fn Domains::adds(self : Domains, owner : view::View, by_hand~ : Bool = true) -> Unit {
+  if self.phase.untracked() != Enter { return () }
+  let d = normalize_domain(signals::untracked(fn() -> String { self.field.text() }))
+  if !is_valid_domain(d) {
+    self.wrong.set("Enter a valid domain")
+    self.says("Enter a valid domain, like app.example.com.")
+    if by_hand { let _ = self.field.focus() }
+    return ()
+  }
+  let typed = signals::untracked(fn() -> Bool { self.field.focused() })
+  self.wrong.set("")
+  self.domain.set(d)
+  self.field.set(d)
+  self.runs.v = 0
+  self.goes(Adding)
+  let added = self.answer(fn(all : Option[Array[ArcDnsRecord]]) -> Unit {
+    match all {
+      Some(rs) => {
+        self.checks.set(ArcDnsChecks::new([]))
+        self.records.set(rs)
+        self.goes(Records)
+        self.says("\{d} added. Add \{rs.length()} DNS record\{if rs.length() == 1 { "" } else { "s" }}, then verify.")
+        // (the field the keys were in is gone: they go on with the button)
+        if typed && by_hand { match self.button.v { Some(b) => { let _ = b.ask_focus(visible=true) }; None => () } }
+      }
+      None => {
+        self.wrong.set("Couldn’t add the domain. Try again.")
+        self.goes(Enter)
+        self.says("Couldn’t add \{d}. Try again.")
+      }
+    }
+  })
+  match self.get {
+    Some(get) => get(d, added)
+    None => { let _ = owner.at_moment(owner.cause_at() + domain_add_ms, fn() -> Unit { added(Some(sample_dns_records(d))) }) }
+  }
+}
+
+/// Looks for the records, and again while one is missing.
+fn Domains::verifies(self : Domains, owner : view::View) -> Unit {
+  let from = self.phase.untracked()
+  if from != Records && from != Invalid { return () }
+  self.runs.v = self.runs.v + 1
+  // (what was right stays right; the rest is looked for again)
+  let kept : Array[ArcDnsCheck] = []
+  for c in self.checks.untracked().records { if c.status == Valid { kept.push(c) } }
+  self.checks.set(ArcDnsChecks::new(kept))
+  self.goes(ArcDomainPhase::Checking)
+  self.says("Checking DNS for \{self.domain.untracked()}.")
+  self.looks(owner, 1)
+}
+
+fn Domains::looks(self : Domains, owner : view::View, attempt : Int) -> Unit {
+  let records = self.records.untracked()
+  let at = ArcDnsAttempt::{ run: self.runs.v, attempt }
+  let again = self.answer(fn(_u : Unit) -> Unit { self.looks(owner, attempt + 1) })
+  let told = self.answer(fn(all : Option[ArcDnsChecks]) -> Unit {
+    let mut wrong = 0
+    let mut right = 0
+    match all {
+      Some(found) => {
+        self.checks.set(found)
+        for r in records { match status_in(found, r.id) { Some(Valid) => right = right + 1; Some(Invalid) => wrong = wrong + 1; _ => () } }
+      }
+      // (a check that got no answer found nothing out)
+      None => ()
+    }
+    if wrong > 0 {
+      self.goes(Invalid)
+      self.says(fixes_wanted(wrong) + ".")
+    } else if right == records.length() {
+      self.certifies(owner)
+    } else {
+      let _ = owner.at_moment(owner.cause_at() + self.poll_ms, fn() -> Unit { again(()) })
+    }
+  })
+  match self.verify {
+    Some(verify) => verify(self.domain.untracked(), records, at, told)
+    None => { let _ = owner.at_moment(owner.cause_at() + (if attempt == 1 { domain_check_ms } else { domain_recheck_ms }), fn() -> Unit { told(Some(sample_dns_checks(records, at, self.provider))) }) }
+  }
+}
+
+fn Domains::certifies(self : Domains, owner : view::View) -> Unit {
+  let d = self.domain.untracked()
+  self.uncertified.set(false)
+  self.goes(Verified)
+  self.says("\{d} verified. Issuing the SSL certificate.")
+  let issued = self.answer(fn(c : Option[ArcDomainCertificate]) -> Unit {
+    match c {
+      Some(cert) => {
+        self.certificate.set(Some(cert))
+        self.says("SSL certificate issued by \{cert.issuer}. \{d} is live.")
+        (self.on_verified)(d, cert)
+      }
+      None => {
+        self.uncertified.set(true)
+        self.says("The SSL certificate wasn’t issued. Try again.")
+      }
+    }
+  })
+  match self.issue {
+    Some(issue) => issue(d, issued)
+    None => { let _ = owner.at_moment(owner.cause_at() + domain_issue_ms, fn() -> Unit { issued(Some(ArcDomainCertificate::new("Let’s Encrypt", "Jan 25, 2027"))) }) }
+  }
+}
+
+/// Takes the domain away and starts over with `text` typed.
+fn Domains::starts_over(self : Domains, text : String) -> Unit {
+  let was = self.domain.untracked()
+  self.field.set(text)
+  self.wrong.set("")
+  self.records.set([])
+  self.checks.set(ArcDnsChecks::new([]))
+  self.certificate.set(None)
+  self.uncertified.set(false)
+  self.goes(Enter)
+  (self.on_remove)(was)
+}
+
+/// What the one button does next.
+fn Domains::acts(self : Domains, owner : view::View) -> Unit {
+  match self.phase.untracked() {
+    Enter => self.adds(owner)
+    Records | Invalid => self.verifies(owner)
+    Verified => if self.uncertified.untracked() { self.certifies(owner) } else if self.certificate.untracked() is Some(_) { self.removes(owner) }
+    _ => ()
+  }
+}
+
+fn Domains::removes(self : Domains, owner : view::View) -> Unit {
+  let d = self.domain.untracked()
+  self.starts_over("")
+  self.said.set("\{d} removed")
+  let _ = owner.at_moment(owner.cause_at() + 16.0, fn() -> Unit { if self.phase.untracked() == Enter { let _ = self.field.focus() } })
+}
+
+fn status_in(all : ArcDnsChecks, id : String) -> Option[ArcDnsStatus] {
+  for c in all.records { if c.id == id { return Some(c.status) } }
+  None
+}
+
+fn fixes_wanted(n : Int) -> String { if n == 1 { "1 record needs a fix" } else { "\{n} records need a fix" } }
+
+/// What stands under the record `id`: what was found in its place, and what to do about it.
+fn Domains::hint(self : Domains, id : String) -> (String, String) {
+  for c in self.checks.get().records {
+    if c.id == id && c.status != Valid && (c.status == ArcDnsStatus::Invalid || c.detail != "") { return (c.found, or_else(c.fix, c.detail)) }
+  }
+  ("", "")
+}
+
+/// A record's state in a word: the key its mark and its words go by.
+fn Domains::state(self : Domains, id : String) -> String {
+  match status_in(self.checks.get(), id) {
+    Some(Valid) => "Valid"
+    Some(Invalid) => "Misconfigured"
+    _ => if self.phase.get() == ArcDomainPhase::Checking { "Checking" } else { "Not checked" }
+  }
+}
+
+/// What `key` names, in turn and in one line: the old fades out where it is, then the new one comes up by 2. `end`: it
+/// lies by the right edge.
+fn domain_turns(parent : view::View, key : () -> String, end~ : Bool = false, make : (view::View, String) -> Unit) -> Unit {
+  arc_parts::words_in_turn(parent, key, fn(v : view::View, now : String, way : arc_parts::WordsWay) -> Unit {
+    let _ = v
+    .row(view::Live::Is(true))
+    .shrink(view::Live::Is(if end { 0.0 } else { 1.0 }))
+    .min_width(view::Live::Is(Some(0.0)))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .over(view::Live::By(fn() -> Bool { way.passed() }), edges=(if end { None } else { Some(0.0) }, Some(0.0), if end { Some(0.0) } else { None }, None))
+    .offset(view::Live::By(fn() -> (Double, Double) { (0.0, 2.0 * arc_parts::dmax(way.off(), 0.0)) }))
+    .points(view::Live::By(fn() -> Bool { !v.leaving() }))
+    make(v, now)
+  }, out_ms=100.0, ms=200.0)
+}
+
+/// The mark of a record nobody has looked for: a circle of six dashes.
+fn unchecked_mark(parent : view::View, ink : () -> Int64) -> Unit {
+  let _ = parent.box(fn(v : view::View) -> Unit {
+    let _ = v.size(14.0, 14.0).shrink(view::Live::Is(0.0)).points(view::Live::Is(false)).lines(view::Live::By(fn() -> Array[paint::Line] {
+      let out : Array[paint::Line] = []
+      let turn = 6.283185307179586
+      for i in 0..<6 { out.push(paint::line(paint::arc(7.0, 7.0, 5.7, from=turn * (i.to_double() / 6.0 - 0.25 - 0.045), sweep=turn * 0.09), width=0.93, color=ink())) }
+      out
+    }))
+  })
+}
+
+/// A record's state: its mark and its word.
+fn Domains::status(self : Domains, parent : view::View, id : String) -> Unit {
+  let _ = parent.box(fn(cell : view::View) -> Unit {
+    // (wide enough for each state, so that the one fading out keeps its place beside a shorter one)
+    let _ = cell.row(view::Live::Is(true)).width(view::Live::Is(Some(124.0))).justify(view::Lies::End).height(view::Live::Is(Some(18.0))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 0.0, 1.0, 0.0)))
+    domain_turns(cell, fn() -> String { self.state(id) }, end=true, fn(v : view::View, now : String) -> Unit {
+      let ink = fn() -> Int64 {
+        let p = arc_tokens::tokens(v).palette
+        match now { "Valid" => p.success; "Misconfigured" => p.danger; "Checking" => p.link_accent; _ => p.text_secondary }
+      }
+      let _ = v.gap(view::Live::Is(4.0)).height(view::Live::Is(Some(18.0)))
+      match now {
+        "Valid" => { let _ = arc_parts::glyph_node(v, "check", 14.0, ink, stroke=1.6) }
+        "Misconfigured" => { let _ = arc_parts::glyph_node(v, "alert-circle", 14.0, ink, stroke=1.6) }
+        "Checking" => { let _ = arc_parts::spinner(v, 14.0, ink, loader=true) }
+        _ => unchecked_mark(v, ink)
+      }
+      let _ = line_text(v, fn() -> String { now }, size=12.0, line=16.0, tracking=0.0, ink=ink)
+    })
+  })
+}
+
+/// One record. A row opens for what is wrong with it.
+fn Domains::record(self : Domains, row : view::View, r : ArcDnsRecord, at : Int, narrow : Bool, last : () -> Bool) -> Unit {
+  let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(row).palette }
+  let second = fn() -> Int64 { p().text_secondary }
+  let rest = domain_row_h(narrow)
+  let open_top = if narrow { 76.8 } else { 38.0 }
+  let hint = signals::computed(fn(_p : Option[(String, String)]) -> (String, String) { self.hint(r.id) })
+  let hinted = fn() -> Bool { hint.get() != ("", "") }
+  let words_h = signals::signal(16.8)
+  let tall = arc_parts::springs(row, fn() -> Double { if hinted() { open_top + words_h.get() + 9.0 } else { rest } }, arc_parts::step_glide)
+  let seen = arc_parts::presence(row, enter=fn(_m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween_to(duration=160.0, ease=arc_tokens::ease_enter, delay=60.0 + 40.0 * at.to_double()) }, exit_ms=100.0)
+  let _ = row
+  .fills_across(view::Live::Is(true))
+  .shrink(view::Live::Is(0.0))
+  .height(view::Live::By(fn() -> Option[Double] { Some(tall()) }))
+  .alpha(view::Live::By(seen))
+  .points(view::Live::By(fn() -> Bool { !row.leaving() }))
+  .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::ListItem, label="\{r.kind} \{r.name}, \{self.state(r.id)}" + (if r.purpose == "" { "" } else { ", " + r.purpose }))) }))
+  let mono = fn(v : view::View, words : String, ink : () -> Int64) -> Unit { let _ = line_text(v, fn() -> String { words }, size=12.0, line=16.8, mono=true, cut=true, ink=ink) }
+  let value = fn(v : view::View) -> Unit {
+    let _ = v.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(32.0))).gap(view::Live::Is(4.0))
+    mono(v, r.value, fn() -> Int64 { p().foreground })
+    let _ = v.box(fn(cell : view::View) -> Unit {
+      let _ = cell.width(view::Live::Is(Some(32.0))).height(view::Live::Is(Some(32.0))).shrink(view::Live::Is(0.0)).center()
+      let _ = arc_actions::copy_button_node(cell, fn() -> String { r.value }, label=fn() -> String { "Copy \{r.kind} value" }, icon_only=true, variant=.Plain)
+    })
+  }
+  // (a row with nothing under it has its line in the middle; one with a hint starts a little higher)
+  let line_y = fn() -> Double { if narrow { 0.0 } else { 7.5 - 1.5 * arc_parts::clamp01((tall() - rest) / 15.8) } }
+  let _ = row.box(fn(line : view::View) -> Unit {
+    let _ = line.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).offset(view::Live::By(fn() -> (Double, Double) { (0.0, line_y()) }))
+    if narrow {
+      let _ = line.height(view::Live::Is(Some(rest)))
+      let _ = line.box(fn(top : view::View) -> Unit {
+        let _ = top.over(view::Live::Is(true), edges=(Some(0.0), Some(8.0), Some(0.0), None)).row(view::Live::Is(true)).height(view::Live::Is(Some(18.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        mono(top, r.kind, second)
+        spacer(top)
+        self.status(top, r.id)
+      })
+      let _ = form_at(line, Some(0.0), 28.0, right=Some(0.0), fn(v : view::View) -> Unit { mono(v, r.name, fn() -> Int64 { p().foreground }) })
+      let _ = form_at(line, Some(0.0), 44.8, right=Some(0.0), value)
+      return ()
+    }
+    let _ = line.row(view::Live::Is(true)).height(view::Live::Is(Some(32.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+    domain_columns(line, fn(v : view::View, i : Int) -> Unit {
+      match i {
+        0 => mono(v, r.kind, second)
+        1 => mono(v, r.name, fn() -> Int64 { p().foreground })
+        2 => value(v)
+        _ => self.status(v, r.id)
+      }
+    })
+  })
+  row.show(hinted, fn(v : view::View) -> Unit {
+    let kept = signals::signal(signals::untracked(fn() -> (String, String) { hint.get() }))
+    v.reacts(fn() -> (String, String) { hint.get() }, fn(h : (String, String)) -> Unit { if h != ("", "") { kept.set(h) } }, at_start=false)
+    let shown = arc_parts::presence(v, enter=fn(_m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween_to(duration=160.0, ease=arc_tokens::ease_enter, delay=40.0) }, exit_ms=60.0)
+    // (seen once the row has the room for it: the next row stands where it opens)
+    let _ = v.over(view::Live::Is(true), edges=(Some(if narrow { 0.0 } else { 68.0 }), Some(open_top), Some(0.0), None)).alpha(view::Live::By(fn() -> Double { shown() * arc_parts::clamp01((tall() - open_top - words_h.get()) / 6.0) }))
+    v.reacts(fn() -> Double { match v.laid_size_told() { Some((_, h)) => h; None => 0.0 } }, fn(h : Double) -> Unit { if h > 0.0 { words_h.set(h) } })
+    let _ = v.box(fn(t : view::View) -> Unit {
+      let runs = fn() -> Array[text::Run] {
+        let (found, fix) = kept.get()
+        let q = arc_tokens::tokens(t).palette
+        if found == "" { return [text::span(fix, color=q.text_secondary)] }
+        [text::span("Found ", color=q.text_secondary), text::span(found, mono=true, color=q.foreground), text::span(". " + fix, color=q.text_secondary)]
+      }
+      let _ = t.fills_across(view::Live::Is(true)).words_runs(view::Live::By(runs), look=view::WordsLook::of(12.0, weight=400, line=16.8, wrap=true, tracking=view::Spacing::Points(arc_parts::text_tracking)))
+    })
+  }, leave=60.0)
+  import_rule(row, on=fn() -> Bool { !last() })
+}
+
+fn domain_row_h(narrow : Bool) -> Double { if narrow { 85.8 } else { 48.0 } }
+
+/// The four columns of the wide table: type, name, value, status.
+fn domain_columns(row : view::View, make : (view::View, Int) -> Unit) -> Unit {
+  let _ = row.fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0))
+  for i in 0..<4 {
+    let _ = row.box(fn(cell : view::View) -> Unit {
+      let _ = cell.min_width(view::Live::Is(Some(0.0)))
+      if i == 2 { let _ = cell.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))) } else { let _ = cell.width(view::Live::Is(Some([56.0, 152.0, 0.0, 124.0][i]))).shrink(view::Live::Is(0.0)) }
+      make(cell, i)
+    })
+  }
+}
+
+/// The domain: a field to type it in, then its name and what is known about it.
+fn Domains::name_box(self : Domains, parent : view::View, owner : view::View, narrow : Bool, placeholder : String) -> Unit {
+  let _ = parent.box(fn(b : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(b).palette }
+    let open = fn() -> Bool { let now = self.phase.get(); now == Enter || now == Adding }
+    let ground = arc_parts::eased_ink(b, fn() -> Int64 { if open() { p().background } else { p().surface } })
+    let edge = arc_parts::eased_ink(b, fn() -> Int64 { if open() && (self.field.focused() || b.pointed_in()) { p().border_strong } else { p().border } })
+    let _ = b
+    .fills_across(view::Live::Is(true))
+    .height(view::Live::Is(Some(56.0)))
+    .shrink(view::Live::Is(0.0))
+    .radius(view::Live::Is(14.0))
+    .ground(view::Live::By(ground))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, edge()) }))
+    let left = if narrow { 13.0 } else { 45.0 }
+    if !narrow { let _ = form_at(b, Some(17.0), 20.0, fn(v : view::View) -> Unit { let _ = arc_parts::glyph_node(v, "globe", 16.0, fn() -> Int64 { p().text_muted }, stroke=1.6) }) }
+    b.show(open, fn(v : view::View) -> Unit {
+      let seen = arc_parts::presence(v, enter=fn(_m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween_to(duration=160.0, ease=arc_tokens::ease_enter, delay=80.0) }, exit_ms=100.0)
+      let _ = v
+      .over(view::Live::Is(true), edges=(Some(left), Some(8.0), Some(9.0), None))
+      .height(view::Live::Is(Some(40.0)))
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .alpha(view::Live::By(seen))
+      .presses(view::Live::By(fn() -> Bool { self.phase.get() == Enter }))
+      .on_press(fn() -> Unit { let _ = self.field.focus() })
+      .says(view::Live::Is(Some(view::said(view::Role::Group, label="Domain to add"))))
+      let _ = arc_inputs::text_slot(v, self.field, label="Domain", placeholder=fn() -> String { placeholder }, size=13.0, line=18.2, edited=fn(_s : String) -> Unit { self.wrong.set("") }, submitted=fn(_s : String) -> Unit { self.adds(owner) }, focusable=fn() -> Bool { self.phase.get() == Enter }, ink=fn() -> Int64 { if self.phase.get() == Enter { p().foreground } else { p().text_secondary } })
+    }, leave=100.0)
+    b.show(fn() -> Bool { !open() }, fn(v : view::View) -> Unit {
+      let seen = arc_parts::presence(v, enter=fn(_m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween_to(duration=160.0, ease=arc_tokens::ease_enter, delay=80.0) }, exit_ms=100.0)
+      let _ = v.over(view::Live::Is(true), edges=(Some(left), Some(0.0), Some(9.0), Some(0.0))).row(view::Live::Is(true)).gap(view::Live::Is(12.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).alpha(view::Live::By(seen)).points(view::Live::By(fn() -> Bool { !v.leaving() }))
+      let name = self.domain.untracked()
+      let _ = v.box(fn(words : view::View) -> Unit {
+        let _ = words.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+        let _ = line_text(words, fn() -> String { name }, line=18.2, weight=500, cut=true)
+        words.show(fn() -> Bool { self.about() != "" }, fn(line : view::View) -> Unit {
+          let _ = line.row(view::Live::Is(true)).height(view::Live::Is(Some(16.8))).shrink(view::Live::Is(0.0)).fills_across(view::Live::Is(true))
+          domain_turns(line, fn() -> String { self.about() }, fn(part : view::View, now : String) -> Unit { self.about_line(part, now, narrow) })
+        })
+      })
+      let _ = v.box(fn(cell : view::View) -> Unit {
+        let _ = cell.width(view::Live::Is(Some(32.0))).height(view::Live::Is(Some(32.0))).shrink(view::Live::Is(0.0)).center()
+        let _ = arc_actions::button_node(cell, fn() -> String { "Remove \{name}" }, fn() -> Unit { self.removes(owner) }, variant=fn() -> arc_actions::ArcButtonVariant { .Ghost }, size=.Sm, side_pad=0.0, leading="x", glyph_size=16.0, icon_only=true)
+      })
+    }, leave=100.0)
+  })
+}
+
+/// Which line stands under the domain's name.
+fn Domains::about(self : Domains) -> String {
+  if self.phase.get() == Verified { return if self.certificate.get() is Some(_) { "issued" } else if self.uncertified.get() { "failed" } else { "issuing" } }
+  if self.provider == "" { "" } else { "provider" }
+}
+
+fn Domains::about_line(self : Domains, v : view::View, now : String, narrow : Bool) -> Unit {
+  let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(v).palette }
+  let _ = v.gap(view::Live::Is(6.0)).height(view::Live::Is(Some(16.8)))
+  let plain = fn(words : String) -> Unit { let _ = line_text(v, fn() -> String { words }, size=12.0, line=16.8, cut=true, ink=fn() -> Int64 { p().text_secondary }) }
+  if now == "" { return () }
+  if now == "provider" {
+    let _ = v.box(fn(at : view::View) -> Unit {
+      let _ = at.size(14.0, 14.0).shrink(view::Live::Is(0.0)).center()
+      match self.mark { Some(draw) => draw(at); None => { let _ = arc_parts::glyph_node(at, "cloud", 14.0, fn() -> Int64 { p().warning }, stroke=2.0) } }
+    })
+    plain((if narrow { "DNS at " } else { "DNS hosted at " }) + self.provider)
+    return ()
+  }
+  let _ = arc_parts::glyph_node(v, if now == "failed" { "alert-circle" } else { "lock" }, 14.0, fn() -> Int64 { if now == "failed" { p().danger } else { p().text_muted } }, stroke=1.6)
+  if now == "issuing" {
+    let _ = arc_text::text_shimmer_node(v, fn() -> String { "Issuing SSL" }, size=12.0, weight=400, tracking=arc_parts::text_tracking)
+  } else if now == "failed" {
+    plain("SSL certificate not issued")
+  } else {
+    match self.certificate.untracked() { Some(c) => plain(if narrow || c.renews == "" { "SSL by \{c.issuer}" } else { "SSL by \{c.issuer}, renews \{c.renews}" }); None => () }
+  }
+}
+
+/// The words of the foot.
+fn Domains::foot_words(self : Domains) -> String {
+  let n = self.records.get().length()
+  match self.phase.get() {
+    Enter | Adding => or_else(self.wrong.get(), "Add a domain")
+    Records => "Add \{n} record\{if n == 1 { "" } else { "s" }} at \{or_else(self.provider, "your DNS host")}"
+    Checking => {
+      let c = self.checks.get()
+      if c.total > 0 { "Checking DNS, \{c.propagated} of \{c.total} regions" } else { "Checking DNS" }
+    }
+    Invalid => { let mut wrong = 0; for c in self.checks.get().records { if c.status == ArcDnsStatus::Invalid { wrong = wrong + 1 } }; fixes_wanted(wrong) }
+    Verified => "Domain verified"
+  }
+}
+
+fn Domains::foot(self : Domains, card : view::View, owner : view::View, narrow : Bool) -> Unit {
+  let _ = card.box(fn(foot : view::View) -> Unit {
+    let pad = if narrow { 17.0 } else { 21.0 }
+    let _ = foot.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).height(view::Live::Is(Some(if narrow { 84.2 } else { 58.0 }))).padding(view::Live::Is((pad, 13.0, pad, 0.0)))
+    if narrow { let _ = foot.gap(view::Live::Is(8.0)) } else { let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(12.0)) }
+    import_rule(foot, top=true)
+    let _ = foot.box(fn(words : view::View) -> Unit {
+      let _ = words.row(view::Live::Is(true)).height(view::Live::Is(Some(if narrow { 18.2 } else { 32.0 }))).lines_up(view::Live::Is(Some(view::Along::Middle))).min_width(view::Live::Is(Some(0.0)))
+      if narrow { let _ = words.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)) } else { let _ = words.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))) }
+      let _ = words.box(fn(line : view::View) -> Unit {
+        let _ = line.row(view::Live::Is(true)).height(view::Live::Is(Some(18.2))).min_width(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0)))
+        // (the words of a check go on while its count changes)
+        domain_turns(line, fn() -> String { if self.phase.get() == ArcDomainPhase::Checking { "Checking DNS" } else { self.foot_words() } }, fn(v : view::View, now : String) -> Unit {
+          if now == "Checking DNS" {
+            let words = signals::signal(signals::untracked(fn() -> String { self.foot_words() }))
+            v.reacts(fn() -> String { self.foot_words() }, fn(s : String) -> Unit { if self.phase.untracked() == ArcDomainPhase::Checking { words.set(s) } }, at_start=false)
+            let _ = arc_text::text_shimmer_node(v, fn() -> String { words.get() }, size=13.0, weight=400, tracking=arc_parts::text_tracking)
+            return ()
+          }
+          let bad = self.wrong.untracked() == now
+          let _ = line_text(v, fn() -> String { now }, line=18.2, cut=true, ink=fn() -> Int64 { let q = arc_tokens::tokens(v).palette; if bad { q.danger } else { q.foreground } })
+        })
+      })
+    })
+    let _ = foot.box(fn(cell : view::View) -> Unit {
+      let _ = cell.height(view::Live::Is(Some(32.0))).shrink(view::Live::Is(0.0)).justify(view::Lies::Middle)
+      if narrow { let _ = cell.fills_across(view::Live::Is(true)) } else { let _ = cell.width(view::Live::Is(Some(116.0))) }
+      let busy = fn() -> Bool { let now = self.phase.get(); now == Adding || now == ArcDomainPhase::Checking }
+      let label = fn() -> String {
+        match self.phase.get() {
+          Enter => "Add domain"
+          Adding => "Adding"
+          Records => "Verify DNS"
+          Checking => "Checking"
+          Invalid => "Check again"
+          Verified => if self.uncertified.get() { "Try again" } else { "Add another" }
+        }
+      }
+      let b = arc_actions::button_node(cell, label, fn() -> Unit { self.acts(owner) }, variant=fn() -> arc_actions::ArcButtonVariant { if self.phase.get() == Verified { .Secondary } else { .Primary } }, size=.Sm, side_pad=8.0, loading=busy, disabled=fn() -> Bool { self.phase.get() == Verified && self.certificate.get() is None && !self.uncertified.get() }, full_width=true)
+      self.button.v = Some(b)
+    })
+  })
+}
+
+fn Domains::card(self : Domains, card : view::View, owner : view::View, title : () -> String, description : () -> String, placeholder : String, narrow : Bool) -> Unit {
+  let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(card).palette }
+  let _ = card.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+  let _ = card.box(fn(body : view::View) -> Unit {
+    let pad = if narrow { 17.0 } else { 21.0 }
+    let _ = body.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((pad, pad, pad, 16.0)))
+    let _ = form_title(body, title)
+    form_gap(body, 4.0)
+    let _ = wrap_text(body, description, size=12.0, line_mult=1.4)
+    form_gap(body, 16.0)
+    self.name_box(body, owner, narrow, placeholder)
+    form_gap(body, 16.0)
+    if !narrow {
+      let _ = body.box(fn(head : view::View) -> Unit {
+        let _ = head.row(view::Live::Is(true)).height(view::Live::Is(Some(32.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        domain_columns(head, fn(cell : view::View, i : Int) -> Unit {
+          if i == 3 { let _ = cell.lines_up(view::Live::Is(Some(view::Along::End))) }
+          let _ = line_text(cell, fn() -> String { ["Type", "Name", "Value", "Status"][i] }, size=12.0, line=16.8, ink=fn() -> Int64 { p().text_muted })
+        })
+        import_rule(head)
+      })
+    }
+    let some = fn() -> Bool { self.records.get().length() > 0 }
+    let _ = body.box(fn(held : view::View) -> Unit {
+      let _ = held.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+      form_room(held, tracks=true, fn(list : view::View) -> Unit {
+        // (the room of three records waits for them, so that nothing moves as they come)
+        let _ = list.min_height(view::Live::By(fn() -> Option[Double] { if some() { None } else { Some(3.0 * domain_row_h(narrow)) } })).says(view::Live::By(fn() -> Option[view::Said] { if some() { Some(view::said(view::Role::List, label="DNS records")) } else { None } }))
+        let last = fn(id : String) -> Bool { let all = self.records.get(); all.length() > 0 && all[all.length() - 1].id == id }
+        list.each(fn() -> Array[ArcDnsRecord] { self.records.get() }, fn(r : ArcDnsRecord) -> String { r.id }, fn(row : view::View, r : signals::Signal[ArcDnsRecord]) -> Unit {
+          let mine = r.untracked()
+          let mut at = 0
+          let all = self.records.untracked()
+          for i in 0..<all.length() { if all[i].id == mine.id { at = i } }
+          self.record(row, mine, at, narrow, fn() -> Bool { last(mine.id) })
+        }, leave=100.0)
+        list.show(fn() -> Bool { !some() }, fn(none : view::View) -> Unit {
+          let seen = arc_parts::presence(none, enter=fn(_m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween_to(duration=160.0, ease=arc_tokens::ease_enter, delay=80.0) }, exit_ms=80.0)
+          let _ = none.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(3.0 * domain_row_h(narrow)))).center().alpha(view::Live::By(seen)).points(view::Live::Is(false))
+          let _ = wrap_text(none, fn() -> String { "DNS records appear here after you add a domain" }, size=12.0, line_mult=1.4, ink=fn() -> Int64 { p().text_muted }).fills_across(view::Live::Is(false))
+        }, leave=80.0)
+      })
+    })
+  })
+  self.foot(card, owner, narrow)
+}
+
+/// The sample's own run, until `off`: added, checked, put right, verified, and all over again.
+fn Domains::plays(self : Domains, owner : view::View, domain : String, off : signals::Ref[Bool]) -> Unit {
+  let round : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+  let after = fn(ms : Double, does : () -> Unit) -> Unit { let _ = owner.at_moment(owner.cause_at() + ms, fn() -> Unit { if !off.v { does() } }) }
+  let checked = domain_check_ms + self.poll_ms + domain_recheck_ms
+  round.v = fn() -> Unit {
+    after(1200.0, fn() -> Unit {
+      self.adds(owner, by_hand=false)
+      after(domain_add_ms + 1300.0, fn() -> Unit {
+        self.verifies(owner)
+        after(checked + 2700.0, fn() -> Unit {
+          self.verifies(owner)
+          after(checked + domain_issue_ms + 3400.0, fn() -> Unit { self.starts_over(domain); (round.v)() })
+        })
+      })
+    })
+  }
+  (round.v)()
+}
+
+/// Adding a custom domain and proving it. `get_records` answers with the records to create, `verify` with one check of
+/// them (asked again every `poll_ms` while a record is missing, 800 for the sample and 5000 else), `issue_certificate`
+/// with the certificate once all are right; each answers with None where it failed, and an answer that comes after the
+/// domain was removed or checked anew is not heard. `provider` is who hosts the DNS ("" where nobody knows), `mark` draws
+/// its mark in 14 by 14. `auto_play`: the sample runs by itself till somebody presses a key or a pointer on it.
+pub fn domain_verify_node(
+  parent : view::View,
+  default_domain~ : String = "app.example.com",
+  title~ : () -> String = fn() -> String { "Custom domain" },
+  description~ : () -> String = fn() -> String { "Connect a domain to your workspace." },
+  provider~ : String = "Cloudflare",
+  mark? : (view::View) -> Unit,
+  get_records? : (String, (Option[Array[ArcDnsRecord]]) -> Unit) -> Unit,
+  verify? : (String, Array[ArcDnsRecord], ArcDnsAttempt, (Option[ArcDnsChecks]) -> Unit) -> Unit,
+  issue_certificate? : (String, (Option[ArcDomainCertificate]) -> Unit) -> Unit,
+  poll_ms? : Double,
+  auto_play~ : Bool = false,
+  on_phase_change~ : (ArcDomainPhase) -> Unit = fn(_p : ArcDomainPhase) -> Unit { () },
+  on_verified~ : (String, ArcDomainCertificate) -> Unit = fn(_d : String, _c : ArcDomainCertificate) -> Unit { () },
+  on_remove~ : (String) -> Unit = fn(_d : String) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  parent.box(loc=loc, fn(host : view::View) -> Unit {
+    let _ = host.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+    let _ = centered_card(host, 680.0, fn(root : view::View) -> Unit {
+      let s = Domains::{
+        phase: signals::signal(Enter),
+        domain: signals::signal(normalize_domain(default_domain)),
+        records: signals::signal([]),
+        checks: signals::signal(ArcDnsChecks::new([])),
+        certificate: signals::signal(None),
+        uncertified: signals::signal(false),
+        wrong: signals::signal(""),
+        said: signals::signal(""),
+        field: ui::Field::new(text=default_domain),
+        turn: ui::ref_new(0),
+        runs: ui::ref_new(0),
+        button: ui::ref_new(None),
+        narrow: arc_parts::moves_by(root, fn() -> Bool { match root.laid_size_told() { Some((w, _)) => w > 0.0 && w < 544.0; None => false } }),
+        provider,
+        mark,
+        poll_ms: arc_parts::dmax(poll_ms.unwrap_or(if verify is None { 800.0 } else { 5000.0 }), 50.0),
+        get: get_records,
+        verify,
+        issue: issue_certificate,
+        on_phase: on_phase_change,
+        on_verified,
+        on_remove,
+      }
+      let off = ui::ref_new(!auto_play)
+      let _ = root.fills_across(view::Live::Is(true)).says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Region, label=title())) })).on_key_first(fn(_k : view::Key) -> Bool {
+        if signals::untracked(fn() -> Bool { arc_parts::focus_in(root) }) { off.v = true }
+        false
+      })
+      // Any press inside takes it over, on a control or beside one.
+      root.reacts(fn() -> Int { root.window_downs() }, fn(_n : Int) -> Unit {
+        if off.v { return () }
+        let (x, y, at) = signals::untracked(fn() -> (Double, Double, (Double, Double, Double, Double)) {
+          let (x, y) = root.window_down_point()
+          (x, y, root.placed_window_now())
+        })
+        if x >= at.0 && x < at.0 + at.2 && y >= at.1 && y < at.1 + at.3 { off.v = true }
+      }, at_start=false)
+      let _ = block_card(root, radius=24.0, fn(card : view::View) -> Unit {
+        let _ = card.shadow(view::Live::Is((0.0, 0.0, 0L)))
+        card.pick(s.narrow, fn(v : view::View, narrow : Bool) -> Unit { s.card(v, root, title, description, or_else(normalize_domain(default_domain), "app.example.com"), narrow) })
+      })
+      live_status(root, fn() -> String { s.said.get() })
+      if !off.v { s.plays(root, default_domain, off) }
+    })
+  })
+}
+
+/// `<DomainVerify get_records={...} verify={...} issue_certificate={...} on_verified={...} />`. With none of the three it
+/// is a sample that plays itself.
+pub fn DomainVerify(
+  parent : view::View,
+  default_domain~ : String = "app.example.com",
+  into title~ : view::Live[String] = .Is("Custom domain"),
+  title_by? : () -> String,
+  into description~ : view::Live[String] = .Is("Connect a domain to your workspace."),
+  description_by? : () -> String,
+  provider~ : String = "Cloudflare",
+  mark? : (view::View) -> Unit,
+  get_records? : (String, (Option[Array[ArcDnsRecord]]) -> Unit) -> Unit,
+  verify? : (String, Array[ArcDnsRecord], ArcDnsAttempt, (Option[ArcDnsChecks]) -> Unit) -> Unit,
+  issue_certificate? : (String, (Option[ArcDomainCertificate]) -> Unit) -> Unit,
+  poll_ms? : Double,
+  auto_play? : Bool,
+  on_phase_change~ : (ArcDomainPhase) -> Unit = fn(_p : ArcDomainPhase) -> Unit { () },
+  on_verified~ : (String, ArcDomainCertificate) -> Unit = fn(_d : String, _c : ArcDomainCertificate) -> Unit { () },
+  on_remove~ : (String) -> Unit = fn(_d : String) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  domain_verify_node(
+    parent,
+    default_domain=default_domain,
+    title=arc_parts::live_getter(title, title_by),
+    description=arc_parts::live_getter(description, description_by),
+    provider=provider,
+    mark?=mark,
+    get_records?=get_records,
+    verify?=verify,
+    issue_certificate?=issue_certificate,
+    poll_ms?=poll_ms,
+    auto_play=auto_play.unwrap_or(get_records is None && verify is None && issue_certificate is None),
+    on_phase_change=on_phase_change,
+    on_verified=on_verified,
+    on_remove=on_remove,
+    loc=loc,
+  )
+}

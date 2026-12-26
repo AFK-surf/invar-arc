@@ -1,0 +1,1415 @@
+// ChoroplethExplorer: filled-region map with real US Census / Natural Earth multi-ring polygons,
+// 8-country switch, custom regions/metrics support, sequential/diverging v2 Blue color ramps,
+// hoverable legend bins, synced ranked list, point-in-polygon hit testing, and smooth camera zoom
+// into real county polygons.
+
+import "arc_charts"
+import "arc_parts"
+import "arc_pickers"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// Metric definition for custom or built-in ChoroplethExplorer views.
+#derive(Eq)
+pub struct ChoroplethMetric {
+  pub id : String
+  pub label : String
+  pub headline_label : String
+  pub format : String // "currency" | "change" | "percent"
+  pub scale : String // "sequential" | "diverging"
+  pub weighted : Bool
+}
+
+/// Default 3 metrics matching the Arc v2 ChoroplethExplorer spec.
+pub fn default_choropleth_metrics() -> Array[ChoroplethMetric] {
+  [
+    ChoroplethMetric::{
+      id: "revenue",
+      label: "Revenue",
+      headline_label: "Annual recurring revenue",
+      format: "currency",
+      scale: "sequential",
+      weighted: false,
+    },
+    ChoroplethMetric::{
+      id: "growth",
+      label: "Growth",
+      headline_label: "Growth year over year",
+      format: "change",
+      scale: "diverging",
+      weighted: true,
+    },
+    ChoroplethMetric::{
+      id: "penetration",
+      label: "Penetration",
+      headline_label: "Market penetration",
+      format: "percent",
+      scale: "sequential",
+      weighted: true,
+    },
+  ]
+}
+
+/// Ray-casting point-in-polygon hit test.
+pub fn point_in_poly(px : Double, py : Double, pts : Array[(Double, Double)]) -> Bool {
+  let n = pts.length()
+  if n < 3 {
+    return false
+  }
+  let mut inside = false
+  let mut j = n - 1
+  for i in 0..<n {
+    let (xi, yi) = pts[i]
+    let (xj, yj) = pts[j]
+    let crosses = (yi > py) != (yj > py)
+    if crosses {
+      let ix = (xj - xi) * (py - yi) / (yj - yi) + xi
+      if px < ix {
+        inside = !inside
+      }
+    }
+    j = i
+  }
+  inside
+}
+
+fn rings_bbox(rings : Array[Array[(Double, Double)]]) -> (Double, Double, Double, Double) {
+  let mut found = false
+  let mut minx = 0.0
+  let mut miny = 0.0
+  let mut maxx = 1.0
+  let mut maxy = 1.0
+  for pts in rings {
+    for pt in pts {
+      if !found {
+        minx = pt.0
+        miny = pt.1
+        maxx = pt.0
+        maxy = pt.1
+        found = true
+      } else {
+        if pt.0 < minx { minx = pt.0 }
+        if pt.1 < miny { miny = pt.1 }
+        if pt.0 > maxx { maxx = pt.0 }
+        if pt.1 > maxy { maxy = pt.1 }
+      }
+    }
+  }
+  (minx, miny, maxx, maxy)
+}
+
+fn poly_bbox(pts : Array[(Double, Double)]) -> (Double, Double, Double, Double) {
+  rings_bbox([pts])
+}
+
+fn point_in_rings(px : Double, py : Double, rings : Array[Array[(Double, Double)]]) -> Bool {
+  for r in rings {
+    if point_in_poly(px, py, r) {
+      return true
+    }
+  }
+  false
+}
+
+fn metric_val(r : GeoRegion, metric : String) -> Double {
+  match metric {
+    "growth" => r.growth
+    "penetration" => r.pen
+    _ => r.rev_k * 1000.0
+  }
+}
+
+fn find_metric(metrics : Array[ChoroplethMetric], id : String) -> ChoroplethMetric {
+  for m in metrics {
+    if m.id == id { return m }
+  }
+  if metrics.length() > 0 {
+    metrics[0]
+  } else {
+    ChoroplethMetric::{ id: "revenue", label: "Revenue", headline_label: "Annual recurring revenue", format: "currency", scale: "sequential", weighted: false }
+  }
+}
+
+fn metric_fmt_def(v : Double, md : ChoroplethMetric, curr : String) -> String {
+  match md.format {
+    "change" => fmt_pct_val(v, decimals=1, signed=true)
+    "percent" => fmt_pct_val(v, decimals=1)
+    _ => fmt_money_upper_k(v, symbol=curr)
+  }
+}
+
+fn split_csv(s : String) -> Array[String] {
+  if s == "" {
+    return []
+  }
+  let out : Array[String] = []
+  let mut start = 0
+  for i in 0..<s.length() {
+    if s.code_unit_at(i) == 44 {
+      out.push(s.slice(start, i))
+      start = i + 1
+    }
+  }
+  if start <= s.length() {
+    out.push(s.slice(start, s.length()))
+  }
+  out
+}
+
+/// Compute 4 quantile breaks separating 5 color bins (sequential or diverging).
+fn compute_breaks(vals : Array[Double]) -> Array[Double] {
+  let sorted = sort_doubles(vals)
+  [
+    round_sig2(quantile_sorted(sorted, 0.2)),
+    round_sig2(quantile_sorted(sorted, 0.4)),
+    round_sig2(quantile_sorted(sorted, 0.6)),
+    round_sig2(quantile_sorted(sorted, 0.8)),
+  ]
+}
+
+fn bin_of(v : Double, breaks : Array[Double], scale : String) -> Int {
+  if scale == "diverging" {
+    if v < -2.0 { 0 } else if v < 5.0 { 1 } else if v < 14.0 { 2 } else if v < 22.0 { 3 } else { 4 }
+  } else {
+    let mut b = 0
+    for br in breaks {
+      if v >= br { b = b + 1 }
+    }
+    arc_charts::clampi(b, 5)
+  }
+}
+
+fn bin_color(p : arc_tokens::ArcPalette, dark : Bool, scale : String, bin : Int) -> Int64 {
+  let b = arc_charts::clampi(bin, 5)
+  let base_surf = if dark { arc_charts::mix(p.surface, p.foreground, 0.08) } else { p.surface }
+  if scale == "diverging" {
+    match b {
+      0 => p.series_3
+      1 => arc_charts::mix(base_surf, p.series_3, 0.42)
+      2 => arc_charts::mix(base_surf, p.series_1, 0.28)
+      3 => arc_charts::mix(base_surf, p.series_1, 0.62)
+      _ => p.series_1
+    }
+  } else {
+    let t = match b {
+      0 => if dark { 0.18 } else { 0.20 }
+      1 => if dark { 0.34 } else { 0.38 }
+      2 => if dark { 0.54 } else { 0.58 }
+      3 => if dark { 0.76 } else { 0.78 }
+      _ => 1.0
+    }
+    arc_charts::mix(base_surf, p.series_1, t)
+  }
+}
+
+/// Sub-region polygon set and metrics summing to the parent region total.
+#derive(Eq)
+pub struct SubRegionMetric {
+  pub name : String
+  pub rev_k : Double
+  pub growth : Double
+  pub pen : Double
+  pub poly : Array[(Double, Double)]
+  pub rings : Array[Array[(Double, Double)]]
+}
+
+/// Sutherland-Hodgman half-plane clip keeping vertices where `(p - a) . n >= 0`.
+pub fn clip_poly_halfplane(
+  pts : Array[(Double, Double)],
+  ax : Double,
+  ay : Double,
+  nx : Double,
+  ny : Double,
+) -> Array[(Double, Double)] {
+  let n = pts.length()
+  if n == 0 { return [] }
+  let out : Array[(Double, Double)] = []
+  let mut prev = pts[n - 1]
+  let mut prev_d = (prev.0 - ax) * nx + (prev.1 - ay) * ny
+  for i in 0..<n {
+    let cur = pts[i]
+    let cur_d = (cur.0 - ax) * nx + (cur.1 - ay) * ny
+    let cur_in = cur_d >= 0.0
+    let prev_in = prev_d >= 0.0
+    if cur_in != prev_in {
+      let denom = prev_d - cur_d
+      let t = if denom.abs() > 1.0e-9 { prev_d / denom } else { 0.0 }
+      out.push((prev.0 + (cur.0 - prev.0) * t, prev.1 + (cur.1 - prev.1) * t))
+    }
+    if cur_in {
+      out.push(cur)
+    }
+    prev = cur
+    prev_d = cur_d
+  }
+  out
+}
+
+fn partition_poly_fallback(
+  pts : Array[(Double, Double)],
+  count : Int,
+  out : Array[Array[(Double, Double)]],
+) -> Unit {
+  if count <= 1 || pts.length() < 3 {
+    out.push(pts)
+    return
+  }
+  let (x0, y0, x1, y1) = poly_bbox(pts)
+  let bw = x1 - x0
+  let bh = y1 - y0
+  let left_n = count / 2
+  let right_n = count - left_n
+  let ratio = left_n.to_double() / count.to_double()
+  let (ax, ay, nx, ny) = if bw >= bh {
+    (x0 + bw * ratio, (y0 + y1) * 0.5, -1.0, 0.0)
+  } else {
+    ((x0 + x1) * 0.5, y0 + bh * ratio, 0.0, -1.0)
+  }
+  let a = clip_poly_halfplane(pts, ax, ay, nx, ny)
+  let b = clip_poly_halfplane(pts, ax, ay, -nx, -ny)
+  partition_poly_fallback(if a.length() >= 3 { a } else { pts }, left_n, out)
+  partition_poly_fallback(if b.length() >= 3 { b } else { pts }, right_n, out)
+}
+
+/// Compute sub-region metrics using real US Census county polygons (`r.sub_polys`) whenever present.
+/// For caller-supplied custom regions without explicit `sub_polys`, partitions evenly across `r.sub`.
+pub fn region_sub_metrics(r : GeoRegion, map_w : Double, map_h : Double) -> Array[SubRegionMetric] {
+  if r.sub_polys.length() > 0 {
+    let n = r.sub_polys.length()
+    let out : Array[SubRegionMetric] = []
+    let mut rev_used = 0.0
+    for i in 0..<n {
+      let sp = r.sub_polys[i]
+      let rings = decode_rings(sp.poly, map_w, map_h)
+      if rings.length() == 0 { continue }
+      let rev = if i == n - 1 {
+        arc_parts::dmax(0.0, r.rev_k - rev_used)
+      } else {
+        let rv = (r.rev_k * sp.share * 10.0).round() / 10.0
+        rev_used = rev_used + rv
+        rv
+      }
+      out.push(SubRegionMetric::{
+        name: sp.name,
+        rev_k: rev,
+        growth: r.growth + sp.growth_off,
+        pen: arc_parts::clampd(r.pen + sp.pen_off, 1.0, 99.0),
+        poly: rings[0],
+        rings: rings,
+      })
+    }
+    return out
+  }
+  let subs = split_csv(r.sub)
+  let n = subs.length()
+  if n == 0 { return [] }
+  let base_pts = decode_poly(r.poly, map_w, map_h)
+  if base_pts.length() < 3 { return [] }
+  let polys : Array[Array[(Double, Double)]] = []
+  partition_poly_fallback(base_pts, n, polys)
+  let out : Array[SubRegionMetric] = []
+  let mut rev_used = 0.0
+  for i in 0..<n {
+    let rev = if i == n - 1 {
+      arc_parts::dmax(0.0, r.rev_k - rev_used)
+    } else {
+      let rv = (r.rev_k / n.to_double() * 10.0).round() / 10.0
+      rev_used = rev_used + rv
+      rv
+    }
+    let poly_i = if i < polys.length() { polys[i] } else { base_pts }
+    out.push(SubRegionMetric::{
+      name: subs[i],
+      rev_k: rev,
+      growth: r.growth,
+      pen: r.pen,
+      poly: poly_i,
+      rings: [poly_i],
+    })
+  }
+  out
+}
+
+/// Shared camera transform `(tx, ty, scale)` used identically by drawing and hit-testing.
+pub fn map_camera(m : GeoMap, zoom : String, map_w : Double, map_h : Double) -> (Double, Double, Double) {
+  if zoom == "" {
+    return (map_w * 0.5, map_h * 0.5, 1.0)
+  }
+  let mut found_rings : Array[Array[(Double, Double)]] = []
+  for r in m.regions {
+    if r.id == zoom { found_rings = decode_rings(r.poly, map_w, map_h) }
+  }
+  if found_rings.length() > 0 {
+    let (x0, y0, x1, y1) = rings_bbox(found_rings)
+    let bw = arc_parts::dmax(x1 - x0, 20.0)
+    let bh = arc_parts::dmax(y1 - y0, 20.0)
+    let s = arc_parts::clampd(arc_parts::dmin((map_w * 0.68) / bw, (map_h * 0.68) / bh), 1.4, 5.2)
+    ((x0 + x1) * 0.5, (y0 + y1) * 0.5, s)
+  } else {
+    (map_w * 0.5, map_h * 0.5, 1.0)
+  }
+}
+
+/// Transform a map-space coordinate into screen space using `cam`.
+pub fn map_to_screen(pt : (Double, Double), cam : (Double, Double, Double), map_w : Double, map_h : Double) -> (Double, Double) {
+  let (tx, ty, sc) = cam
+  ((pt.0 - tx) * sc + map_w * 0.5, (pt.1 - ty) * sc + map_h * 0.5)
+}
+
+/// Inverse-transform a screen-space coordinate back into map space using `cam`.
+pub fn screen_to_map(sx : Double, sy : Double, cam : (Double, Double, Double), map_w : Double, map_h : Double) -> (Double, Double) {
+  let (tx, ty, sc) = cam
+  let s = arc_parts::dmax(sc, 0.001)
+  ((sx - map_w * 0.5) / s + tx, (sy - map_h * 0.5) / s + ty)
+}
+
+/// Hit-test a screen point against all rings of `m.regions` under the active `zoom` camera.
+/// Hit-test a screen point against regions using an explicit `(tx, ty, scale)` camera.
+pub fn geo_hit_test_cam(m : GeoMap, cam : (Double, Double, Double), map_w : Double, map_h : Double, sx : Double, sy : Double) -> Int {
+  let (mx, my) = screen_to_map(sx, sy, cam, map_w, map_h)
+  let mut found = -1
+  for i in 0..<m.regions.length() {
+    let rings = decode_rings(m.regions[i].poly, map_w, map_h)
+    if point_in_rings(mx, my, rings) {
+      found = i
+    }
+  }
+  found
+}
+
+pub fn geo_hit_test(m : GeoMap, zoom : String, map_w : Double, map_h : Double, sx : Double, sy : Double) -> Int {
+  let cam = map_camera(m, zoom, map_w, map_h)
+  geo_hit_test_cam(m, cam, map_w, map_h, sx, sy)
+}
+
+/// Hit-test a map-space point against sub-region polygons (supports multi-ring county groups).
+pub fn sub_hit_test(subs : Array[SubRegionMetric], mx : Double, my : Double) -> Int {
+  for i in 0..<subs.length() {
+    if subs[i].rings.length() > 0 {
+      if point_in_rings(mx, my, subs[i].rings) { return i }
+    } else if point_in_poly(mx, my, subs[i].poly) {
+      return i
+    }
+  }
+  -1
+}
+
+/// Compact view-row model keeping signal subscriber counts small inside `list.each`.
+#derive(Eq)
+struct RankedRow {
+  id : String
+  rank : Int
+  name : String
+  val_str : String
+  share : Double
+  is_neg : Bool
+  has_sub : Bool
+  metric_name : String
+}
+
+/// Sort region indices descending by active metric.
+fn rank_indices(regs : Array[GeoRegion], metric : String) -> Array[Int] {
+  let idxs : Array[Int] = []
+  for i in 0..<regs.length() {
+    idxs.push(i)
+  }
+  for i in 1..<idxs.length() {
+    let key = idxs[i]
+    let kv = metric_val(regs[key], metric)
+    let mut j = i - 1
+    while j >= 0 && metric_val(regs[idxs[j]], metric) < kv {
+      idxs[j + 1] = idxs[j]
+      j = j - 1
+    }
+    idxs[j + 1] = key
+  }
+  idxs
+}
+
+/// ChoroplethExplorer builder supporting built-in 8-country maps or custom single-area `regions`.
+pub fn choropleth_explorer_node(
+  parent : view::View,
+  maps~ : Array[GeoMap] = geo_maps(),
+  default_map~ : String = "us",
+  regions? : Array[GeoRegion],
+  metrics? : Array[ChoroplethMetric],
+  default_metric~ : String = "revenue",
+  view_box~ : (Double, Double) = (975.0, 610.0),
+  area_name~ : String = "United States",
+  region_noun~ : String = "states",
+  title~ : String = "",
+  description~ : String = "Twelve months to August 31, 2026",
+  on_map_change~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  on_metric_change~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  on_region_open~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let metric_defs = match metrics {
+    Some(ms) => if ms.length() > 0 { ms } else { default_choropleth_metrics() }
+    None => default_choropleth_metrics()
+  }
+  let all_maps = match regions {
+    Some(custom_regs) => [
+      GeoMap::{
+        id: "custom",
+        name: area_name,
+        noun: region_noun,
+        title: if title != "" { title } else { "Revenue by region" },
+        currency: "$",
+        regions: custom_regs,
+      },
+    ]
+    None => if maps.length() > 0 { maps } else { geo_maps() }
+  }
+  let has_custom_regions = regions is Some(_)
+  let init_map = if has_custom_regions { "custom" } else { default_map }
+  let map_id = signals::signal(init_map)
+  map_id.set_broadcast(true)
+  let metric = signals::signal(default_metric)
+  metric.set_broadcast(true)
+  let menu_open = signals::signal(false)
+  let hovered_id = signals::signal("")
+  let hovered_sub = signals::signal("")
+  let pinned_sub = signals::signal("")
+  let zoomed_id = signals::signal("")
+  zoomed_id.set_broadcast(true)
+  let pinned_bin = signals::signal(-1)
+  pinned_bin.set_broadcast(true)
+  let list_focus_idx = signals::signal(0)
+  let live_msg = signals::signal("")
+
+  let vb_w = arc_parts::dmax(view_box.0, 1.0)
+  let vb_h = arc_parts::dmax(view_box.1, 1.0)
+  let vb_aspect = vb_h / vb_w
+  let vsc = view::Scroll::new()
+
+  let sub_val_of = fn(sr : SubRegionMetric, mt : String) -> Double {
+    match mt {
+      "growth" => sr.growth
+      "penetration" => sr.pen
+      _ => sr.rev_k * 1000.0
+    }
+  }
+  let sort_sub_indices = fn(subs : Array[SubRegionMetric], mt : String) -> Array[Int] {
+    let idxs : Array[Int] = []
+    for i in 0..<subs.length() { idxs.push(i) }
+    for i in 1..<idxs.length() {
+      let key = idxs[i]
+      let kv = sub_val_of(subs[key], mt)
+      let mut j = i - 1
+      while j >= 0 && sub_val_of(subs[idxs[j]], mt) < kv {
+        idxs[j + 1] = idxs[j]
+        j = j - 1
+      }
+      idxs[j + 1] = key
+    }
+    idxs
+  }
+  let active_map = fn() -> GeoMap {
+    let want = map_id.get()
+    for m in all_maps {
+      if m.id == want { return m }
+    }
+    all_maps[0]
+  }
+  let active_mdef = fn() -> ChoroplethMetric { find_metric(metric_defs, metric.get()) }
+  let noun_of = fn() -> String {
+    if !has_custom_regions && region_noun != "states" && map_id.get() == init_map {
+      region_noun
+    } else {
+      active_map().noun
+    }
+  }
+  let zoomed_region = fn() -> Option[GeoRegion] {
+    let z = zoomed_id.get()
+    if z == "" { return None }
+    for r in active_map().regions {
+      if r.id == z { return Some(r) }
+    }
+    None
+  }
+  let set_zoom = fn(next : String) -> Unit {
+    zoomed_id.set(next)
+    hovered_id.set("")
+    hovered_sub.set("")
+    pinned_sub.set("")
+    list_focus_idx.set(0)
+    vsc.put(0.0)
+    on_region_open(next)
+  }
+
+  let headline_text = fn() -> String {
+    let m = active_map()
+    let md = active_mdef()
+    if !md.weighted {
+      let mut s = 0.0
+      for r in m.regions { s = s + metric_val(r, md.id) }
+      metric_fmt_def(s, md, m.currency)
+    } else {
+      let mut wsum = 0.0
+      let mut vsum = 0.0
+      for r in m.regions {
+        let w = arc_parts::dmax(r.rev_k, 0.0)
+        wsum = wsum + w
+        vsum = vsum + w * metric_val(r, md.id)
+      }
+      metric_fmt_def(arc_charts::safe_div(vsum, wsum), md, m.currency)
+    }
+  }
+
+  let metric_segs : Array[arc_pickers::ArcSegment] = []
+  for md in metric_defs {
+    metric_segs.push(arc_pickers::ArcSegment::new(md.id, md.label))
+  }
+
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(root).palette }
+    let dark = fn() -> Bool { arc_tokens::tokens(root).dark() }
+    let is_stacked = fn() -> Bool {
+      match root.laid_size_told() {
+        Some((rw, _)) => rw < 820.0
+        None => false
+      }
+    }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .pad_all(24.0)
+    .radius(view::Live::Is(20.0))
+    .ground(view::Live::By(fn() -> Int64 { p().surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) }))
+    .gap(view::Live::Is(16.0))
+    .on_key(fn(k : view::Key) -> Bool {
+      if !arc_parts::focus_in(root) {
+        return false
+      }
+      if k.code == ui::key_escape {
+        if menu_open.untracked() {
+          menu_open.set(false)
+          return true
+        }
+        if pinned_bin.untracked() >= 0 {
+          pinned_bin.set(-1)
+          return true
+        }
+        if pinned_sub.untracked() != "" {
+          pinned_sub.set("")
+          return true
+        }
+        if zoomed_id.untracked() != "" {
+          set_zoom("")
+          return true
+        }
+      }
+      false
+    })
+
+    // Header: title + optional description, segmented metric switch + optional country picker
+    let map_trig_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+    let _ = root.box(fn(hdr : view::View) -> Unit {
+      let _ = hdr.fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0))
+      let _ = hdr.box(fn(top_row : view::View) -> Unit {
+        let _ = top_row.row(view::Live::Is(true)).wraps(view::Live::Is(Some(10.0))).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0))
+        let _ = top_row.box(fn(left : view::View) -> Unit {
+          let _ = left.grow(view::Live::Is(1.0)).basis(view::Live::By(fn() -> Option[Double] { if is_stacked() { Some(1000.0) } else { Some(220.0) } })).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+          let _ = txt(left, fn() -> String { if title != "" { title } else { active_map().title } }, 16.0, fn() -> Int64 { p().foreground }, weight=600, tracking=-0.02)
+          if description != "" {
+            let _ = stxt(left, description, 13.0, fn() -> Int64 { p().text_muted })
+          }
+        })
+        let _ = arc_pickers::segmented_control_node(
+          top_row,
+          metric_segs,
+          value=fn() -> String { metric.get() },
+          on_value_change=fn(v : String) -> Unit {
+            metric.set(v)
+            pinned_bin.set(-1)
+            let md = find_metric(metric_defs, v)
+            live_msg.set("Shaded by " + md.headline_label)
+            on_metric_change(v)
+          },
+          label=fn() -> String { "Metric" },
+        )
+        let _ = top_row.show(is_stacked, fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+        if all_maps.length() > 1 {
+          let _ = top_row.box(fn(wrap : view::View) -> Unit {
+            let _ = wrap.shrink(view::Live::Is(0.0))
+            let trig_btn = headless::button(
+              wrap,
+              fn() -> String { active_map().name },
+              fn(_v : view::View) -> Unit { menu_open.set(!menu_open.untracked()) },
+              fn(btn : view::View, st : headless::Button) -> Unit {
+                let _ = btn.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(7.0))
+                .height(view::Live::Is(Some(36.0))).padding(view::Live::Is((12.0, 0.0, 10.0, 0.0)))
+                .radius(view::Live::Is(18.0))
+                .ground(view::Live::By(fn() -> Int64 { if st.hovered() || menu_open.get() { p().surface_muted } else { p().surface } }))
+                .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) }))
+                arc_parts::focus_outline(btn, fn() -> Bool { btn.focus_shown() }, fn() -> Double { 18.0 })
+                let _ = data_icon(btn, "globe", 14.0, fn() -> Int64 { p().text_secondary }, width=1.6)
+                let _ = txt(btn, fn() -> String { active_map().name }, 13.0, fn() -> Int64 { p().foreground }, weight=500)
+                let _ = data_icon(btn, "chevron-down", 13.0, fn() -> Int64 { p().text_muted }, width=1.7)
+              },
+            )
+            map_trig_ref.v = Some(trig_btn)
+          })
+        }
+      })
+    })
+    if all_maps.length() > 1 {
+      arc_parts::float_layer(root, fn(layer : view::View) -> Unit {
+        let _ = layer.show(fn() -> Bool { menu_open.get() }, fn(pop : view::View) -> Unit {
+          let lp = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(pop).palette }
+          let ldark = fn() -> Bool { arc_tokens::tokens(pop).dark() }
+          match map_trig_ref.v {
+            Some(an) => { let _ = pop.beside(an.id(), side=view::Side::Bottom, along=view::Along::End, offset=6.0, padding=12.0) }
+            None => ()
+          }
+          let _ = pop
+          .points(view::Live::Is(true))
+          .width(view::Live::Is(Some(184.0))).padding(view::Live::Is((6.0, 6.0, 6.0, 6.0))).gap(view::Live::Is(2.0))
+          .radius(view::Live::Is(14.0))
+          .ground(view::Live::By(fn() -> Int64 { lp().surface_raised }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, lp().border) }))
+          .shadow_outside(view::Live::Is(true))
+          .shadow(view::Live::By(fn() -> (Double, Double, Int64) { arc_charts::floating_shadow(ldark()) }))
+          .on_key(fn(k : view::Key) -> Bool {
+            if !arc_parts::focus_in(pop) { return false }
+            if k.code == ui::key_escape {
+              menu_open.set(false)
+              true
+            } else {
+              false
+            }
+          })
+          for m in all_maps {
+            let _ = headless::button(
+              pop,
+              fn() -> String { m.name },
+              fn(_v : view::View) -> Unit {
+                map_id.set(m.id)
+                pinned_bin.set(-1)
+                hovered_id.set("")
+                set_zoom("")
+                menu_open.set(false)
+                on_map_change(m.id)
+              },
+              fn(mi : view::View, ms : headless::Button) -> Unit {
+                let active = fn() -> Bool { map_id.get() == m.id }
+                let _ = mi.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(36.0)))
+                .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0))).radius(view::Live::Is(8.0))
+                .ground(view::Live::By(fn() -> Int64 { if ms.hovered() || active() { lp().surface_muted } else { 0L } }))
+                let _ = stxt(mi, m.name, 13.0, fn() -> Int64 { lp().foreground }, weight=if map_id.untracked() == m.id { 500 } else { 400 }, grow=true)
+              },
+            )
+          }
+        })
+      })
+    }
+
+    // Main split: side-by-side >= 820pt, stacked below 820pt
+    let _ = root.box(fn(body : view::View) -> Unit {
+      let _ = body.row(view::Live::By(fn() -> Bool { !is_stacked() })).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(28.0))
+
+      // Left / top column: headline + map + stepped legend
+      let _ = body.box(fn(left : view::View) -> Unit {
+        let _ = left.fills_across(view::Live::By(is_stacked))
+        .grow(view::Live::By(fn() -> Double { if is_stacked() { 0.0 } else { 1.0 } }))
+        .basis(view::Live::By(fn() -> Option[Double] { if is_stacked() { None } else { Some(0.0) } }))
+        .min_width(view::Live::Is(Some(0.0)))
+        .gap(view::Live::Is(10.0))
+
+        let _ = left.box(fn(hl : view::View) -> Unit {
+          let _ = hl.gap(view::Live::Is(2.0))
+          let _ = hl.box(fn(top : view::View) -> Unit {
+            let _ = top.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+            let _ = txt(top, fn() -> String {
+              let z = zoomed_id.get()
+              if z == "" {
+                active_map().name
+              } else {
+                for r in active_map().regions {
+                  if r.id == z { return r.name }
+                }
+                active_map().name
+              }
+            }, 13.5, fn() -> Int64 { p().foreground }, weight=500)
+            let _ = top.show(fn() -> Bool { zoomed_id.get() != "" }, fn(bk : view::View) -> Unit {
+              let _ = headless::button(
+                bk,
+                fn() -> String { "Back to " + active_map().name },
+                fn(_v : view::View) -> Unit { set_zoom("") },
+                fn(b : view::View, _s : headless::Button) -> Unit {
+                  let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(3.0))
+                  .padding(view::Live::Is((10.0, 4.0, 10.0, 4.0))).radius(view::Live::Is(12.0))
+                  .ground(view::Live::By(fn() -> Int64 { p().surface_muted }))
+                  let _ = data_icon(b, "chevron-left", 12.0, fn() -> Int64 { p().foreground }, width=1.8)
+                  let _ = stxt(b, "All", 12.0, fn() -> Int64 { p().foreground }, weight=500)
+                },
+              )
+            })
+          })
+          let _ = hl.box(fn(val_row : view::View) -> Unit {
+            let _ = val_row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0))
+            let _ = txt(val_row, headline_text, 20.0, fn() -> Int64 { p().foreground }, weight=500, tabular=true, tracking=-0.02)
+            let _ = txt(val_row, fn() -> String { active_mdef().headline_label }, 12.0, fn() -> Int64 { p().text_muted })
+          })
+        })
+
+        // Responsive vector map canvas driven by view_box aspect ratio.
+        // Outer wrapper stays unclipped so the floating tooltip shadow is never clipped in dark mode.
+        let _ = left.box(fn(canvas_wrap : view::View) -> Unit {
+          let dims_of = fn() -> (Double, Double) {
+            let cw = match canvas_wrap.laid_size_told() {
+              Some((lw, _)) => arc_parts::dmax(lw, 220.0)
+              None => 780.0
+            }
+            (cw, (cw * vb_aspect).round())
+          }
+          let _ = canvas_wrap.fills_across(view::Live::Is(true))
+          .height(view::Live::By(fn() -> Option[Double] {
+            let (_, ch) = dims_of()
+            Some(ch)
+          }))
+          .shrink(view::Live::Is(0.0))
+
+          let _ = canvas_wrap.box(fn(canvas : view::View) -> Unit {
+            // Interruptible pan/zoom camera spring (glides between whole map and selected state; instant under reduced motion)
+            let (init_cw, init_ch) = signals::untracked(dims_of)
+            let cam_tx_way = motion::NodeWay::new(init_cw * 0.5)
+            let cam_ty_way = motion::NodeWay::new(init_ch * 0.5)
+            let cam_s_way = motion::NodeWay::new(1.0)
+            let cur_metric_ref = ui::ref_new(signals::untracked(fn() -> String { metric.get() }))
+            let prev_metric_ref = ui::ref_new(signals::untracked(fn() -> String { metric.get() }))
+            let metric_blend_way = motion::NodeWay::new(1.0)
+            let _ = canvas.reacts(
+              fn() -> String { metric.get() },
+              fn(nm : String) -> Unit {
+                let m = arc_tokens::tokens(canvas).motion
+                if m.reduced || nm == cur_metric_ref.v {
+                  prev_metric_ref.v = nm
+                  cur_metric_ref.v = nm
+                  metric_blend_way.put(1.0)
+                } else {
+                  prev_metric_ref.v = cur_metric_ref.v
+                  cur_metric_ref.v = nm
+                  metric_blend_way.put(0.0)
+                  metric_blend_way.go(canvas, 1.0, motion::tween(300.0, ease=ui::Ease::Out))
+                }
+              },
+              at_start=false,
+            )
+            let last_cam_key = ui::ref_new("")
+            let _ = canvas.reacts(
+              fn() -> (String, String, Double, Double) {
+                let (cw, ch) = dims_of()
+                (map_id.get(), zoomed_id.get(), cw, ch)
+              },
+              fn(st : (String, String, Double, Double)) -> Unit {
+                let (mid, z, cw, ch) = st
+                let (tx, ty, sc) = map_camera(active_map(), z, cw, ch)
+                let key = mid + "|" + z
+                let m = arc_tokens::tokens(canvas).motion
+                if m.reduced || last_cam_key.v == "" {
+                  cam_tx_way.put(tx)
+                  cam_ty_way.put(ty)
+                  cam_s_way.put(sc)
+                } else {
+                  cam_tx_way.go(canvas, tx, m.smooth)
+                  cam_ty_way.go(canvas, ty, m.smooth)
+                  cam_s_way.go(canvas, sc, m.smooth)
+                }
+                last_cam_key.v = key
+              },
+              at_start=true,
+            )
+            let region_pick = fn(px : Double, py : Double) -> Int {
+              let (cw, ch) = dims_of()
+              if px < 0.0 || py < 0.0 || px > cw || py > ch {
+                return -1
+              }
+              let m = active_map()
+              let z = zoomed_id.untracked()
+              let cam = (cam_tx_way.shown(canvas), cam_ty_way.shown(canvas), cam_s_way.shown(canvas))
+              let hit = geo_hit_test_cam(m, cam, cw, ch, px, py)
+              if z != "" && hit >= 0 && hit < m.regions.length() && m.regions[hit].id == z && (m.regions[hit].sub != "" || m.regions[hit].sub_polys.length() > 0) {
+                let (mx, my) = screen_to_map(px, py, cam, cw, ch)
+                let subs = region_sub_metrics(m.regions[hit], cw, ch)
+                let si = sub_hit_test(subs, mx, my)
+                return hit * 100 + (if si >= 0 { si + 1 } else { 0 })
+              }
+              if hit >= 0 { hit * 100 } else { -1 }
+            }
+            let _ = canvas.reacts(fn() -> Int { canvas.pointer_piece(region_pick) }, fn(code : Int) -> Unit {
+              let (cw, ch) = dims_of()
+              let m = active_map()
+              if code < 0 {
+                hovered_id.set("")
+                hovered_sub.set("")
+                return
+              }
+              let ridx = code / 100
+              let sidx = (code % 100) - 1
+              if ridx >= 0 && ridx < m.regions.length() {
+                let reg = m.regions[ridx]
+                hovered_id.set(reg.id)
+                if sidx >= 0 && (reg.sub != "" || reg.sub_polys.length() > 0) {
+                  let subs = region_sub_metrics(reg, cw, ch)
+                  hovered_sub.set(if sidx < subs.length() { subs[sidx].name } else { "" })
+                } else {
+                  hovered_sub.set("")
+                }
+              } else {
+                hovered_id.set("")
+                hovered_sub.set("")
+              }
+            })
+            let _ = canvas.fills_across(view::Live::Is(true))
+            .height(view::Live::By(fn() -> Option[Double] {
+              let (_, ch) = dims_of()
+              Some(ch)
+            }))
+            .shrink(view::Live::Is(0.0))
+            .clips(view::Live::Is(true))
+            .says(view::Live::By(fn() -> Option[view::Said] {
+              Some(view::said(view::Role::Image, label=active_map().name + " map shaded by " + active_mdef().headline_label))
+            }))
+            .presses(view::Live::Is(true))
+            .on_press(fn() -> Unit {
+              let h = hovered_id.untracked()
+              let z = zoomed_id.untracked()
+              let hs = hovered_sub.untracked()
+              if z != "" && h == z && hs != "" {
+                let next_s = if pinned_sub.untracked() == hs { "" } else { hs }
+                pinned_sub.set(next_s)
+                live_msg.set(if next_s == "" { "Cleared sub-region selection" } else { "Pinned " + next_s })
+              } else if h != "" {
+                if z == h {
+                  set_zoom("")
+                  live_msg.set("Returned to " + active_map().name)
+                } else {
+                  set_zoom(h)
+                  live_msg.set("Opened " + h)
+                }
+              }
+            })
+            .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+              let (cw, ch) = dims_of()
+              let m = active_map()
+              let md = active_mdef()
+              let vals : Array[Double] = []
+              for r in m.regions { vals.push(metric_val(r, md.id)) }
+              let breaks = compute_breaks(vals)
+              let bt = arc_parts::clamp01(metric_blend_way.shown(canvas))
+              let old_mid = prev_metric_ref.v
+              let old_scale = {
+                let mut sc = md.scale
+                for mm in metric_defs {
+                  if mm.id == old_mid { sc = mm.scale; break }
+                }
+                sc
+              }
+              let old_breaks = if bt < 0.999 && old_mid != md.id {
+                let ovals : Array[Double] = []
+                for rr in m.regions { ovals.push(metric_val(rr, old_mid)) }
+                compute_breaks(ovals)
+              } else {
+                breaks
+              }
+              let pbin = pinned_bin.get()
+              let hov = hovered_id.get()
+              let hov_s = hovered_sub.get()
+              let pin_s = pinned_sub.get()
+              let zoom = zoomed_id.get()
+              let out : Array[paint::Shape] = []
+              let stroke_col = if dark() { p().background } else { p().surface }
+              let cam = (cam_tx_way.shown(canvas), cam_ty_way.shown(canvas), cam_s_way.shown(canvas))
+
+              for r in m.regions {
+                let rings = decode_rings(r.poly, cw, ch)
+                if rings.length() == 0 { continue }
+                let runs : Array[(Array[Double], Bool)] = []
+                for ring in rings {
+                  if ring.length() < 3 { continue }
+                  let flat : Array[Double] = []
+                  for pt in ring {
+                    let (sx, sy) = map_to_screen(pt, cam, cw, ch)
+                    flat.push(sx)
+                    flat.push(sy)
+                  }
+                  runs.push((flat, true))
+                }
+                if runs.length() == 0 { continue }
+                let bn = bin_of(metric_val(r, md.id), breaks, md.scale)
+                let mut col = bin_color(p(), dark(), md.scale, bn)
+                if bt < 0.999 && old_mid != md.id {
+                  let old_bn = bin_of(metric_val(r, old_mid), old_breaks, old_scale)
+                  let old_col = bin_color(p(), dark(), old_scale, old_bn)
+                  col = arc_charts::mix(old_col, col, bt)
+                }
+                let dimmed_bin = pbin >= 0 && bn != pbin
+                let dimmed_zoom = zoom != "" && r.id != zoom
+                if dimmed_zoom {
+                  col = arc_charts::with_alpha(col, 0.22)
+                } else if dimmed_bin {
+                  col = arc_charts::with_alpha(col, 0.28)
+                }
+                let is_lit = r.id == hov || (zoom != "" && r.id == zoom)
+                // During zoom, combined fill and stroke shifted bounds by 0.5pt between
+                // isolated and full-frame repaints. Separate shapes share the same vertices.
+                out.push(paint::shape_of(runs, fill=col))
+                out.push(paint::shape_of(runs, stroke=if is_lit { p().foreground } else { stroke_col }, width=if is_lit { 1.8 } else { 1.0 }))
+
+                // Draw real US Census county polygons inside zoomed state
+                if zoom != "" && r.id == zoom && (r.sub != "" || r.sub_polys.length() > 0) {
+                  let subs = region_sub_metrics(r, cw, ch)
+                  let svals : Array[Double] = []
+                  for sr in subs { svals.push(sub_val_of(sr, md.id)) }
+                  let sbreaks = compute_breaks(svals)
+                  for si in 0..<subs.length() {
+                    let sr = subs[si]
+                    let sruns : Array[(Array[Double], Bool)] = []
+                    let src_rings = if sr.rings.length() > 0 { sr.rings } else { [sr.poly] }
+                    for ring in src_rings {
+                      if ring.length() < 3 { continue }
+                      let sflat : Array[Double] = []
+                      for pt in ring {
+                        let (sx, sy) = map_to_screen(pt, cam, cw, ch)
+                        sflat.push(sx)
+                        sflat.push(sy)
+                      }
+                      sruns.push((sflat, true))
+                    }
+                    if sruns.length() == 0 { continue }
+                    let sbin = bin_of(svals[si], sbreaks, md.scale)
+                    let s_lit = sr.name == hov_s || sr.name == pin_s
+                    out.push(paint::shape_of(sruns, fill=arc_charts::with_alpha(bin_color(p(), dark(), md.scale, sbin), if s_lit { 0.96 } else { 0.86 })))
+                    out.push(paint::shape_of(sruns, stroke=if s_lit { p().foreground } else { stroke_col }, width=if s_lit { 1.8 } else { 0.8 }))
+                  }
+                }
+              }
+              out
+            }))
+          })
+
+          // Hover / pinned tooltip (outside the clipped map canvas)
+          arc_charts::tooltip(
+            canvas_wrap,
+            fn() -> Bool { hovered_id.get() != "" || (zoomed_id.get() != "" && pinned_sub.get() != "") },
+            fn() -> String {
+              let z = zoomed_id.get()
+              let h = hovered_id.get()
+              let hs = hovered_sub.get()
+              let ps = pinned_sub.get()
+              let target_id = if h != "" { h } else { z }
+              let target_sub = if h == z && hs != "" { hs } else if z == target_id { ps } else { "" }
+              for r in active_map().regions {
+                if r.id == target_id {
+                  return if target_sub != "" && z == target_id { r.name + " / " + target_sub } else { r.name }
+                }
+              }
+              ""
+            },
+            fn() -> Array[arc_charts::TipRow] {
+              let (cw, ch) = dims_of()
+              let z = zoomed_id.get()
+              let h = hovered_id.get()
+              let hs = hovered_sub.get()
+              let ps = pinned_sub.get()
+              let target_id = if h != "" { h } else { z }
+              let target_sub = if h == z && hs != "" { hs } else if z == target_id { ps } else { "" }
+              let m = active_map()
+              let md = active_mdef()
+              for r in m.regions {
+                if r.id == target_id {
+                  if target_sub != "" && z == target_id && (r.sub != "" || r.sub_polys.length() > 0) {
+                    let subs = region_sub_metrics(r, cw, ch)
+                    for sr in subs {
+                      if sr.name == target_sub {
+                        return [arc_charts::tip_row(md.headline_label, metric_fmt_def(sub_val_of(sr, md.id), md, m.currency), swatch=p().series_1, active=true, dot=true)]
+                      }
+                    }
+                  }
+                  return [arc_charts::tip_row(md.headline_label, metric_fmt_def(metric_val(r, md.id), md, m.currency), swatch=p().series_1, active=true, dot=true)]
+                }
+              }
+              []
+            },
+            fn(tw : Double, _th : Double) -> (Double, Double) {
+              let (cw, _) = dims_of()
+              (arc_parts::dmax(12.0, cw - tw - 16.0), 12.0)
+            },
+          )
+        })
+
+        // Interactive stepped color ramp legend
+        let _ = left.box(fn(leg : view::View) -> Unit {
+          let _ = leg.gap(view::Live::Is(4.0))
+          let _ = leg.box(fn(bar : view::View) -> Unit {
+            let _ = bar.row(view::Live::Is(true)).gap(view::Live::Is(2.0))
+            for bi in 0..<5 {
+              let _ = headless::button(
+                bar,
+                fn() -> String { "Highlight bin " + (bi + 1).to_string() },
+                fn(_v : view::View) -> Unit {
+                  let cur = pinned_bin.untracked()
+                  pinned_bin.set(if cur == bi { -1 } else { bi })
+                },
+                fn(sw_wrap : view::View, _s : headless::Button) -> Unit {
+                  let _ = sw_wrap.size(72.0, 24.0).center()
+                  arc_parts::focus_outline(sw_wrap, fn() -> Bool { sw_wrap.focus_shown() }, fn() -> Double { 4.0 })
+                  let _ = sw_wrap.box(fn(sw : view::View) -> Unit {
+                    let _ = sw.size(72.0, 9.0).radius(view::Live::Is(if bi == 0 || bi == 4 { 4.0 } else { 1.0 }))
+                    .alpha(view::Live::By(fn() -> Double {
+                      let pb = pinned_bin.get()
+                      if pb < 0 || pb == bi { 1.0 } else { 0.35 }
+                    }))
+                    .ground(view::Live::By(fn() -> Int64 { bin_color(p(), dark(), active_mdef().scale, bi) }))
+                  })
+                },
+              )
+            }
+          })
+          let _ = leg.box(fn(ticks : view::View) -> Unit {
+            let _ = ticks.row(view::Live::Is(true)).gap(view::Live::Is(2.0)).width(view::Live::Is(Some(368.0)))
+            let tick_at = fn(bi : Int) -> String {
+              let m = active_map()
+              let md = active_mdef()
+              if md.scale == "diverging" {
+                match bi {
+                  0 => "\u{2212}2%"
+                  1 => "+5%"
+                  2 => "+14%"
+                  _ => "+22%"
+                }
+              } else if m.id == "us" && md.id == "revenue" {
+                match bi {
+                  0 => "$120K"
+                  1 => "$230K"
+                  2 => "$760K"
+                  _ => "$1.6M"
+                }
+              } else {
+                let vals : Array[Double] = []
+                for r in m.regions { vals.push(metric_val(r, md.id)) }
+                let br = compute_breaks(vals)
+                metric_fmt_def(br[arc_charts::clampi(bi, 4)], md, m.currency)
+              }
+            }
+            for bi in 0..<4 {
+              let _ = ticks.box(fn(tc : view::View) -> Unit {
+                let _ = tc.width(view::Live::Is(Some(72.0))).row(view::Live::Is(true))
+                let _ = tc.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+                let _ = txt(tc, fn() -> String { tick_at(bi) }, 12.0, fn() -> Int64 { p().text_muted }, tabular=true)
+              })
+            }
+          })
+          let _ = txt(leg, fn() -> String { "Shaded by " + arc_parts::lower_ascii(active_mdef().headline_label) }, 12.5, fn() -> Int64 { p().text_muted })
+        })
+      })
+
+      // Right / bottom column: synced ranked list
+      let _ = body.box(fn(right : view::View) -> Unit {
+        let _ = right.fills_across(view::Live::By(is_stacked))
+        .width(view::Live::By(fn() -> Option[Double] { if is_stacked() { None } else { Some(320.0) } }))
+        .shrink(view::Live::Is(0.0)).gap(view::Live::Is(8.0))
+        let _ = right.box(fn(rh : view::View) -> Unit {
+          let _ = rh.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+          let _ = txt(rh, fn() -> String {
+            match zoomed_region() {
+              Some(r) =>
+              if r.sub != "" || r.sub_polys.length() > 0 {
+                let cnt = if r.sub_polys.length() > 0 { r.sub_polys.length() } else { split_csv(r.sub).length() }
+                cnt.to_string() + " sub-regions"
+              } else {
+                "0 sub-regions"
+              }
+              None => active_map().regions.length().to_string() + " " + noun_of()
+            }
+          }, 13.0, fn() -> Int64 { p().foreground }, weight=600)
+          let _ = rh.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+          let _ = txt(rh, fn() -> String { "Ranked by " + metric.get() }, 12.5, fn() -> Int64 { p().text_muted })
+        })
+        let ranked_rows = fn() -> Array[RankedRow] {
+          let m = active_map()
+          let md = active_mdef()
+          match zoomed_region() {
+            Some(zr) => {
+              if zr.sub == "" && zr.sub_polys.length() == 0 { return [] }
+              let subs = region_sub_metrics(zr, vb_w, vb_h)
+              let order = sort_sub_indices(subs, md.id)
+              let max_v = if order.length() == 0 { 1.0 } else { arc_parts::dmax(sub_val_of(subs[order[0]], md.id).abs(), 0.001) }
+              let out : Array[RankedRow] = []
+              for rk in 0..<order.length() {
+                let sr = subs[order[rk]]
+                let mv = sub_val_of(sr, md.id)
+                out.push(RankedRow::{
+                  id: "sub:" + sr.name,
+                  rank: rk + 1,
+                  name: sr.name,
+                  val_str: metric_fmt_def(mv, md, m.currency),
+                  share: arc_parts::clamp01(mv.abs() / max_v),
+                  is_neg: md.scale == "diverging" && mv < 0.0,
+                  has_sub: false,
+                  metric_name: md.id,
+                })
+              }
+              out
+            }
+            None => {
+              let order = rank_indices(m.regions, md.id)
+              let max_v = if order.length() == 0 { 1.0 } else { arc_parts::dmax(metric_val(m.regions[order[0]], md.id).abs(), 0.001) }
+              let out : Array[RankedRow] = []
+              for rk in 0..<order.length() {
+                let r = m.regions[order[rk]]
+                let mv = metric_val(r, md.id)
+                out.push(RankedRow::{
+                  id: r.id,
+                  rank: rk + 1,
+                  name: r.name,
+                  val_str: metric_fmt_def(mv, md, m.currency),
+                  share: arc_parts::clamp01(mv.abs() / max_v),
+                  is_neg: md.scale == "diverging" && mv < 0.0,
+                  has_sub: r.sub != "" || r.sub_polys.length() > 0,
+                  metric_name: md.id,
+                })
+              }
+              out
+            }
+          }
+        }
+        let empty_ranked = RankedRow::{
+          id: "",
+          rank: 0,
+          name: "",
+          val_str: "",
+          share: 0.0,
+          is_neg: false,
+          has_sub: false,
+          metric_name: "",
+        }
+        let has_empty_sub = fn() -> Bool {
+          match zoomed_region() {
+            Some(r) => r.sub == "" && r.sub_polys.length() == 0
+            None => false
+          }
+        }
+        let _ = right.show(has_empty_sub, fn(ns : view::View) -> Unit {
+          let _ = ns.fills_across(view::Live::Is(true)).pad_all(16.0).gap(view::Live::Is(10.0)).radius(view::Live::Is(12.0))
+          .ground(view::Live::By(fn() -> Int64 { p().surface_muted }))
+          let _ = txt(ns, fn() -> String {
+            match zoomed_region() {
+              Some(r) => "No sub-region breakdown available for " + r.name + "."
+              None => ""
+            }
+          }, 13.0, fn() -> Int64 { p().text_secondary }, wrap=true)
+          let _ = headless::button(
+            ns,
+            fn() -> String { "Back to " + active_map().name },
+            fn(_v : view::View) -> Unit { set_zoom("") },
+            fn(b : view::View, _s : headless::Button) -> Unit {
+              let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0))
+              .padding(view::Live::Is((10.0, 6.0, 10.0, 6.0))).radius(view::Live::Is(8.0))
+              .ground(view::Live::By(fn() -> Int64 { p().surface }))
+              .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) }))
+              let _ = data_icon(b, "chevron-left", 12.0, fn() -> Int64 { p().foreground }, width=1.8)
+              let _ = txt(b, fn() -> String { "Back to " + active_map().name }, 12.5, fn() -> Int64 { p().foreground }, weight=500)
+            },
+          )
+        })
+        let next_sid : signals::Ref[Int] = ui::ref_new(1)
+        let slot_views : signals::Ref[Array[(Int, () -> Int, view::View)]] = ui::ref_new([])
+        let find_slot_view = fn(target_idx : Int) -> Option[view::View] {
+          for triple in slot_views.v {
+            if signals::untracked(triple.1) == target_idx { return Some(triple.2) }
+          }
+          None
+        }
+        let port_h = 536.0
+        let row_h = 50.0
+        let focus_after_scroll : signals::Ref[(Int, Int) -> Unit] = ui::ref_new(fn(_want : Int, _tries : Int) -> Unit { () })
+        let _ = right.box(fn(port : view::View) -> Unit {
+          focus_after_scroll.v = fn(want : Int, tries : Int) -> Unit {
+            if list_focus_idx.untracked() != want { return }
+            if arc_parts::focus_in(port.tree.root()) && !arc_parts::focus_in(port) { return }
+            match find_slot_view(want) {
+              Some(v) => { let _ = v.ask_focus(visible=true) }
+              None =>
+              if tries > 0 {
+                let _ = port.at_moment(port.cause_at() + 16.0, fn() -> Unit { (focus_after_scroll.v)(want, tries - 1) })
+              }
+            }
+          }
+          let _ = port.fills_across(view::Live::Is(true)).height(view::Live::By(fn() -> Option[Double] {
+            Some(if is_stacked() { 270.0 } else { port_h })
+          }))
+          .on_key(fn(k : view::Key) -> Bool {
+            if !arc_parts::focus_in(port) { return false }
+            let rows = ranked_rows()
+            let n = rows.length()
+            if n == 0 { return false }
+            let cur = list_focus_idx.untracked()
+            let next = if k.code == ui::key_code_down {
+              imin(cur + 1, n - 1)
+            } else if k.code == ui::key_code_up {
+              imax(cur - 1, 0)
+            } else if k.code == ui::key_code_home {
+              0
+            } else if k.code == ui::key_code_end {
+              n - 1
+            } else {
+              return false
+            }
+            list_focus_idx.set(next)
+            let vis_h = if is_stacked() { 270.0 } else { port_h }
+            let row_top = next.to_double() * row_h
+            let row_bot = row_top + row_h
+            let cur_scroll = vsc.at(port.tree)
+            let mut target_scroll = cur_scroll
+            if row_top < cur_scroll {
+              target_scroll = row_top
+            } else if row_bot > cur_scroll + vis_h {
+              target_scroll = arc_parts::dmax(0.0, row_bot - vis_h)
+            }
+            if (target_scroll - cur_scroll).abs() > 0.5 {
+              vsc.put(target_scroll)
+            }
+            match find_slot_view(next) {
+              Some(v) => { let _ = v.ask_focus(visible=true) }
+              None => {
+                let _ = port.at_moment(port.cause_at() + 16.0, fn() -> Unit { (focus_after_scroll.v)(next, 3) })
+              }
+            }
+            true
+          })
+          let _ = port.list_uniform(
+            fn() -> Int { ranked_rows().length() },
+            row_h,
+            fn(slot : view::View, idx_of : () -> Int) -> Unit {
+              let row_of = fn() -> RankedRow {
+                let rows = ranked_rows()
+                let i = idx_of()
+                if i >= 0 && i < rows.length() { rows[i] } else { empty_ranked }
+              }
+              let _ = headless::button(
+                slot,
+                fn() -> String {
+                  let r = row_of()
+                  r.rank.to_string() + ". " + r.name + " " + r.val_str
+                },
+                fn(_v : view::View) -> Unit {
+                  let r = signals::untracked(row_of)
+                  if r.id == "" { return }
+                  list_focus_idx.set(r.rank - 1)
+                  if r.id.starts_with("sub:") {
+                    hovered_id.set("")
+                    let next_s = if pinned_sub.untracked() == r.name { "" } else { r.name }
+                    pinned_sub.set(next_s)
+                    live_msg.set(if next_s == "" { "Cleared sub-region selection" } else { "Pinned " + next_s })
+                  } else {
+                    set_zoom(r.id)
+                    live_msg.set("Opened " + r.name)
+                  }
+                },
+                fn(row : view::View, st : headless::Button) -> Unit {
+                  let sid = next_sid.v
+                  next_sid.v = sid + 1
+                  slot_views.v.push((sid, idx_of, row))
+                  let _ = row.owns(fn() -> Unit {
+                    let kept : Array[(Int, () -> Int, view::View)] = []
+                    for triple in slot_views.v {
+                      if triple.0 != sid { kept.push(triple) }
+                    }
+                    slot_views.v = kept
+                  })
+                  let is_lit = fn() -> Bool {
+                    let r = row_of()
+                    if r.id == "" { return false }
+                    if r.id.starts_with("sub:") {
+                      st.hovered() || row.focus_shown() || hovered_sub.get() == r.name || pinned_sub.get() == r.name
+                    } else {
+                      st.hovered() || row.focus_shown() || hovered_id.get() == r.id || zoomed_id.get() == r.id
+                    }
+                  }
+                  let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  .height(view::Live::Is(Some(row_h))).padding(view::Live::Is((8.0, 4.0, 8.0, 4.0))).gap(view::Live::Is(10.0)).radius(view::Live::Is(8.0))
+                  .ground(view::Live::By(fn() -> Int64 { if is_lit() { p().surface_muted } else { 0L } }))
+                  arc_parts::focus_outline(row, fn() -> Bool { row.focus_shown() }, fn() -> Double { 8.0 }, inset=true)
+                  let _ = data_icon(row, "map-pin", 14.0, fn() -> Int64 {
+                    let r = row_of()
+                    if r.id.starts_with("sub:") && pinned_sub.get() == r.name { p().foreground } else { p().text_muted }
+                  }, width=1.6)
+                  let _ = row.box(fn(col : view::View) -> Unit {
+                    let _ = col.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(5.0))
+                    let _ = col.box(fn(top : view::View) -> Unit {
+                      let _ = top.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                      let _ = txt(top, fn() -> String { row_of().name }, 13.0, fn() -> Int64 { p().text_secondary }, weight=400, grow=true)
+                      let _ = txt(top, fn() -> String { row_of().val_str }, 13.0, fn() -> Int64 { p().text_secondary }, weight=400, tabular=true)
+                    })
+                    let _ = col.box(fn(bar : view::View) -> Unit {
+                      let _ = bar.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(3.0))).radius(view::Live::Is(1.5)).ground(view::Live::By(fn() -> Int64 { p().border_subtle }))
+                      .rects(view::Live::By(fn() -> Array[paint::Rect] {
+                        let w = match bar.laid_size_told() { Some((lw, _)) => lw, None => 240.0 }
+                        let r = row_of()
+                        let ink = if r.is_neg { p().series_3 } else { p().series_1 }
+                        [paint::rect(0.0, 0.0, arc_parts::dmax(4.0, w * r.share), 3.0, color=ink, corners=(1.5, 1.5, 1.5, 1.5))]
+                      }))
+                    })
+                  })
+                  let _ = row.box(fn(ch : view::View) -> Unit {
+                    let _ = ch.size(14.0, 14.0).center().shrink(view::Live::Is(0.0))
+                    let _ = ch.show(fn() -> Bool { row_of().has_sub }, fn(ic : view::View) -> Unit {
+                      let _ = data_icon(ic, "chevron-right", 13.0, fn() -> Int64 { p().text_muted }, width=1.6)
+                    })
+                  })
+                },
+              )
+            },
+            scroll=vsc,
+          )
+        })
+      })
+    })
+    arc_charts::live_region(root, fn() -> String { live_msg.get() })
+  })
+}
+
+/// ChoroplethExplorer JSX tag.
+pub fn ChoroplethExplorer(
+  parent : view::View,
+  maps~ : Array[GeoMap] = geo_maps(),
+  default_map~ : String = "us",
+  regions? : Array[GeoRegion],
+  metrics? : Array[ChoroplethMetric],
+  default_metric~ : String = "revenue",
+  view_box~ : (Double, Double) = (975.0, 610.0),
+  area_name~ : String = "United States",
+  region_noun~ : String = "states",
+  title~ : String = "",
+  description~ : String = "Twelve months to August 31, 2026",
+  on_map_change~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  on_metric_change~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  on_region_open~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  choropleth_explorer_node(
+    parent,
+    maps=maps,
+    default_map=default_map,
+    regions?=regions,
+    metrics?=metrics,
+    default_metric=default_metric,
+    view_box=view_box,
+    area_name=area_name,
+    region_noun=region_noun,
+    title=title,
+    description=description,
+    on_map_change=on_map_change,
+    on_metric_change=on_metric_change,
+    on_region_open=on_region_open,
+    loc=loc,
+  )
+}
