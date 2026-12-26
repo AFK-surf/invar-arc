@@ -18,9 +18,10 @@ pub struct InvoiceSendDetails {
   pub copy_me : Bool
 }
 
-/// What undoing puts back: an invoice as it was and where it stood, and what was shown.
+/// What undoing puts back: an invoice as it was, the expected post-action state, where it stood, and what was shown.
 struct InvoiceWas {
   invoice : StudioInvoice
+  expected_after : Option[StudioInvoice]
   at : Int
   current : String
   listing : Bool
@@ -57,6 +58,9 @@ struct InvoiceDesk {
   clients_open : signals::Signal[Bool]
   /// "", "send", "pay", "remind" or "delete".
   dialog : signals::Signal[String]
+  modal_target_id : signals::Signal[String]
+  modal_target_snapshot : signals::Ref[Option[StudioInvoice]]
+  modal_epoch : signals::Ref[Int]
   paid_with : signals::Signal[String]
   to : ui::Field
   to_now : signals::Signal[String]
@@ -73,6 +77,11 @@ struct InvoiceDesk {
   next_version : signals::Ref[Int]
   /// Those to be saved once nothing is changed for a while.
   queue : signals::Signal[Array[StudioInvoice]]
+  last_external : signals::Ref[Array[StudioInvoice]]
+  has_external : Bool
+  sent_snapshots : signals::Ref[Array[(String, Int, StudioInvoice)]]
+  deleted_ids : signals::Ref[Array[String]]
+  max_number : signals::Ref[Int]
   beat : signals::Signal[Int]
   /// Those changed with a line that says nothing yet, which are not saved.
   held : signals::Signal[Array[String]]
@@ -96,6 +105,7 @@ struct InvoiceDesk {
   /// The invoice on the page and those the list shows, worked out once for all that follow them.
   seen : signals::Ref[Option[() -> Option[StudioInvoice]]]
   listed : signals::Ref[Option[() -> Array[StudioInvoice]]]
+  rows : signals::Ref[Array[(String, view::View)]]
   root : signals::Ref[Option[view::View]]
   wide : signals::Signal[Double]
   on_save : (StudioInvoice) -> Unit
@@ -103,6 +113,7 @@ struct InvoiceDesk {
   on_send : (StudioInvoice) -> Unit
   on_send_task : Option[(StudioInvoice, InvoiceSendDetails, arc_parts::ArcTask) -> Unit]
   on_record_payment : (String) -> Unit
+  on_payment_recorded : Option[(StudioInvoice) -> Unit]
   on_export : Option[(StudioInvoice, String) -> Unit]
 }
 
@@ -117,6 +128,47 @@ fn InvoiceDesk::here(self : InvoiceDesk) -> Option[StudioInvoice] { match self.s
 
 /// The invoice on the page as it is now, unfollowed.
 fn InvoiceDesk::known(self : InvoiceDesk) -> Option[StudioInvoice] { signals::untracked(fn() -> Option[StudioInvoice] { self.here() }) }
+
+fn inv_by_id(xs : Array[StudioInvoice], id : String) -> Option[StudioInvoice] {
+  for inv in xs { if inv.id == id { return Some(inv) } }
+  None
+}
+
+fn inv_number_int(number : String) -> Int {
+  let parts = number.split("-")
+  parse_int_or(parts[parts.length() - 1], 0)
+}
+
+fn InvoiceDesk::modal_inv(self : InvoiceDesk) -> Option[StudioInvoice] {
+  let id = self.modal_target_id.get()
+  if id == "" { return None }
+  self.find(id)
+}
+
+fn InvoiceDesk::modal_inv_untracked(self : InvoiceDesk) -> Option[StudioInvoice] {
+  let id = self.modal_target_id.untracked()
+  if id == "" { return None }
+  self.known_id(id)
+}
+
+fn InvoiceDesk::modal_target_valid(self : InvoiceDesk, what : String, inv : StudioInvoice) -> Bool {
+  let _ = self
+  match what {
+    "send" | "delete" => inv.status == "draft"
+    "pay" | "remind" => inv.status == "open" || inv.status == "overdue"
+    _ => true
+  }
+}
+
+fn InvoiceDesk::modal_target_matches(self : InvoiceDesk, what : String, cur : StudioInvoice) -> Bool {
+  self.modal_target_valid(what, cur) && self.modal_target_snapshot.v == Some(cur)
+}
+
+fn InvoiceDesk::is_dirty(self : InvoiceDesk, id : String) -> Bool {
+  if self.version_of(id) != 0 { return true }
+  for q in self.queue.untracked() { if q.id == id { return true } }
+  str_list_has(self.held.untracked(), id)
+}
 
 fn InvoiceDesk::on_shelf(self : InvoiceDesk, shelf : String, inv : StudioInvoice) -> Bool {
   let _ = self
@@ -255,21 +307,203 @@ fn InvoiceDesk::save_later(self : InvoiceDesk, inv : StudioInvoice) -> Unit {
   self.beat.set(self.beat.untracked() + 1)
 }
 
+fn InvoiceDesk::record_sent_snapshot(self : InvoiceDesk, id : String, version : Int, inv : StudioInvoice) -> Unit {
+  if !self.has_external { return }
+  let next = self.sent_snapshots.v.copy()
+  let mut same_id = 0
+  for entry in next {
+    if entry.0 == id { same_id += 1 }
+  }
+  if same_id >= 64 {
+    let trimmed : Array[(String, Int, StudioInvoice)] = []
+    let mut dropped = false
+    for entry in next {
+      if !dropped && entry.0 == id { dropped = true; continue }
+      trimmed.push(entry)
+    }
+    trimmed.push((id, version, inv))
+    self.sent_snapshots.v = trimmed
+  } else {
+    next.push((id, version, inv))
+    self.sent_snapshots.v = next
+  }
+}
+
+fn InvoiceDesk::has_sent_snapshot(self : InvoiceDesk, id : String) -> Bool {
+  for entry in self.sent_snapshots.v {
+    if entry.0 == id { return true }
+  }
+  false
+}
+
+fn InvoiceDesk::clear_sent_snapshots(self : InvoiceDesk, id : String) -> Unit {
+  let next : Array[(String, Int, StudioInvoice)] = []
+  for entry in self.sent_snapshots.v {
+    if entry.0 != id { next.push(entry) }
+  }
+  self.sent_snapshots.v = next
+}
+
+fn InvoiceDesk::remove_sent_snapshot(self : InvoiceDesk, id : String, version : Int) -> Unit {
+  let next : Array[(String, Int, StudioInvoice)] = []
+  for entry in self.sent_snapshots.v {
+    if !(entry.0 == id && entry.1 == version) { next.push(entry) }
+  }
+  self.sent_snapshots.v = next
+}
+
+/// Recognizes an external echo of a snapshot sent by this screen and removes only the earliest matching entry.
+fn InvoiceDesk::consume_sent_echo(self : InvoiceDesk, ext : StudioInvoice) -> Bool {
+  let mut matched = -1
+  for i, entry in self.sent_snapshots.v {
+    if entry.0 == ext.id && entry.2 == ext {
+      matched = i
+      break
+    }
+  }
+  if matched < 0 { return false }
+  let next : Array[(String, Int, StudioInvoice)] = []
+  for i, entry in self.sent_snapshots.v {
+    if i != matched { next.push(entry) }
+  }
+  self.sent_snapshots.v = next
+  true
+}
+
+fn InvoiceDesk::is_deleted(self : InvoiceDesk, id : String) -> Bool {
+  for did in self.deleted_ids.v {
+    if did == id { return true }
+  }
+  false
+}
+
+fn InvoiceDesk::mark_deleted(self : InvoiceDesk, id : String) -> Unit {
+  if self.has_external && !self.is_deleted(id) {
+    self.deleted_ids.v.push(id)
+  }
+}
+
+fn InvoiceDesk::clear_deleted(self : InvoiceDesk, id : String) -> Unit {
+  let next : Array[String] = []
+  for did in self.deleted_ids.v {
+    if did != id { next.push(did) }
+  }
+  self.deleted_ids.v = next
+}
+
+fn InvoiceDesk::undo_still_valid(self : InvoiceDesk, list : Array[StudioInvoice]) -> Bool {
+  match self.was.v {
+    Some(w) => inv_by_id(list, w.invoice.id) == w.expected_after
+    None => false
+  }
+}
+
+fn InvoiceDesk::invalidate_undo_if_stale(self : InvoiceDesk, list : Array[StudioInvoice]) -> Unit {
+  match self.was.v {
+    Some(_) if !self.undo_still_valid(list) => {
+      self.was.v = None
+      match self.toast.untracked() {
+        Some(t) if t.undo => self.hush()
+        _ => ()
+      }
+    }
+    _ => ()
+  }
+}
+
+fn InvoiceDesk::persist_now(self : InvoiceDesk, inv : StudioInvoice, version : Int) -> Unit {
+  if self.version_of(inv.id) != version { return }
+  self.record_sent_snapshot(inv.id, version, inv)
+  match self.on_save_task {
+    Some(save) => save(inv, arc_parts::task_for(ui::ref_new(1), fn(ok : Bool) -> Unit {
+      if !ok { self.remove_sent_snapshot(inv.id, version) }
+      if self.version_of(inv.id) == version { self.set_version(inv.id, if ok { 0 } else { version }, !ok) }
+    }))
+    None => {
+      (self.on_save)(inv)
+      if self.version_of(inv.id) == version { self.set_version(inv.id, 0, false) }
+    }
+  }
+}
+
 fn InvoiceDesk::save_now(self : InvoiceDesk) -> Unit {
   let batch : Array[(StudioInvoice, Int)] = []
-  for inv in self.queue.untracked() { batch.push((inv, self.version_of(inv.id))) }
+  for inv in self.queue.untracked() {
+    if !inv_blank(inv) && self.known_id(inv.id) is Some(_) {
+      batch.push((inv, self.version_of(inv.id)))
+    }
+  }
   self.queue.set([])
-  for item in batch {
-    let (inv, version) = item
-    if self.version_of(inv.id) != version { continue }
-    match self.on_save_task {
-      Some(save) => save(inv, arc_parts::task_for(ui::ref_new(1), fn(ok : Bool) -> Unit {
-        if self.version_of(inv.id) == version { self.set_version(inv.id, if ok { 0 } else { version }, !ok) }
-      }))
-      None => {
-        (self.on_save)(inv)
-        if self.version_of(inv.id) == version { self.set_version(inv.id, 0, false) }
+  for item in batch { self.persist_now(item.0, item.1) }
+}
+
+fn InvoiceDesk::flush_pending_saves(self : InvoiceDesk) -> Unit {
+  if self.queue.untracked().length() == 0 { return }
+  self.save_now()
+}
+
+fn InvoiceDesk::sync_external(self : InvoiceDesk, next : Array[StudioInvoice]) -> Unit {
+  let prev_ext = self.last_external.v
+  if next == prev_ext { return }
+  let local = self.list.untracked()
+  let merged : Array[StudioInvoice] = []
+  for old_loc in local {
+    if inv_by_id(next, old_loc.id) is None && inv_by_id(prev_ext, old_loc.id) is None && (self.is_dirty(old_loc.id) || self.has_sent_snapshot(old_loc.id)) {
+      merged.push(old_loc)
+    }
+  }
+  for ext in next {
+    self.max_number.v = arc_parts::imax(self.max_number.v, inv_number_int(ext.number))
+    let old_ext = inv_by_id(prev_ext, ext.id)
+    let loc_inv = inv_by_id(local, ext.id)
+    let ext_unchanged = match old_ext { Some(o) => o == ext; None => false }
+    let is_own_echo = if ext_unchanged { false } else { self.consume_sent_echo(ext) }
+    if ext_unchanged || is_own_echo {
+      match loc_inv { Some(l) => merged.push(l); None => if !self.is_deleted(ext.id) { merged.push(ext) } }
+    } else {
+      self.clear_deleted(ext.id)
+      merged.push(ext)
+      self.clear_sent_snapshots(ext.id)
+      self.forget(ext.id)
+    }
+  }
+  for old_loc in local {
+    if inv_by_id(next, old_loc.id) is None {
+      if !(inv_by_id(prev_ext, old_loc.id) is None && (self.is_dirty(old_loc.id) || self.has_sent_snapshot(old_loc.id))) {
+        self.clear_sent_snapshots(old_loc.id)
+        self.forget(old_loc.id)
       }
+    }
+  }
+  let next_deleted : Array[String] = []
+  for did in self.deleted_ids.v {
+    let in_next = inv_by_id(next, did) is Some(_)
+    let was_in_prev = inv_by_id(prev_ext, did) is Some(_)
+    if in_next || (!was_in_prev && self.has_sent_snapshot(did)) {
+      next_deleted.push(did)
+    } else {
+      self.clear_sent_snapshots(did)
+    }
+  }
+  self.deleted_ids.v = next_deleted
+  self.last_external.v = next.copy()
+  self.list.set(merged)
+  self.invalidate_undo_if_stale(merged)
+  let cur = self.current.untracked()
+  let mut keep = false
+  for n in merged { if n.id == cur { keep = true; break } }
+  if merged.length() == 0 {
+    self.current.set("")
+    self.listing.set(true)
+  } else if !keep {
+    self.current.set(merged[0].id)
+  }
+  let dlg = self.dialog.untracked()
+  if dlg != "" {
+    let tid = self.modal_target_id.untracked()
+    match inv_by_id(merged, tid) {
+      Some(target) if self.modal_target_matches(dlg, target) => ()
+      _ => self.force_shut()
     }
   }
 }
@@ -290,26 +524,42 @@ fn InvoiceDesk::edit(self : InvoiceDesk, id : String, how : (StudioInvoice) -> S
   let up = how(inv)
   if up == inv { return }
   self.put(up)
+  self.invalidate_undo_if_stale(self.list.untracked())
   if inv_blank(up) { self.forget(id); self.hold(id, true) } else { self.save_later(up); if self.tried.untracked() == id { self.tried.set("") } }
 }
 
 /// Keeps what `up` was, to undo it, and tells the host of it as it is now.
-fn InvoiceDesk::settle(self : InvoiceDesk, up : StudioInvoice) -> Unit {
-  self.keep(up.id)
+fn InvoiceDesk::settle(self : InvoiceDesk, up : StudioInvoice, save_task~ : Bool = true) -> Unit {
+  self.keep(up.id, Some(up))
   self.put(up)
   self.forget(up.id)
-  (self.on_save)(up)
+  if save_task {
+    self.next_version.v += 1
+    let version = self.next_version.v
+    self.set_version(up.id, version, false)
+    self.persist_now(up, version)
+  } else {
+    self.next_version.v += 1
+    self.record_sent_snapshot(up.id, self.next_version.v, up)
+    (self.on_save)(up)
+  }
 }
 
-fn InvoiceDesk::keep(self : InvoiceDesk, id : String) -> Unit {
+fn InvoiceDesk::keep(self : InvoiceDesk, id : String, expected_after : Option[StudioInvoice]) -> Unit {
   for i, inv in self.list.untracked() {
-    if inv.id == id { self.was.v = Some(InvoiceWas::{ invoice: inv, at: i, current: self.current.untracked(), listing: self.listing.untracked() }) }
+    if inv.id == id { self.was.v = Some(InvoiceWas::{ invoice: inv, expected_after: expected_after, at: i, current: self.current.untracked(), listing: self.listing.untracked() }) }
   }
 }
 
 fn InvoiceDesk::undo(self : InvoiceDesk) -> Unit {
+  if !self.undo_still_valid(self.list.untracked()) {
+    self.was.v = None
+    self.hush()
+    return
+  }
   let was = match self.was.v { Some(w) => w; None => return }
   self.was.v = None
+  self.clear_deleted(was.invoice.id)
   match self.known_id(was.invoice.id) {
     Some(_) => self.put(was.invoice)
     None => {
@@ -350,6 +600,12 @@ fn InvoiceDesk::open(self : InvoiceDesk, id : String) -> Unit {
   self.told.set("")
 }
 
+fn InvoiceDesk::focus_row(self : InvoiceDesk, id : String) -> Unit {
+  for pair in self.rows.v {
+    if pair.0 == id && pair.1.alive() && !pair.1.leaving() { let _ = pair.1.ask_focus(); return }
+  }
+}
+
 /// The one before or after in the list, on the page it is on.
 fn InvoiceDesk::step(self : InvoiceDesk, by : Int) -> Unit {
   let all = signals::untracked(fn() -> Array[StudioInvoice] { self.shown() })
@@ -361,9 +617,35 @@ fn InvoiceDesk::step(self : InvoiceDesk, by : Int) -> Unit {
   self.page.set(next / inv_page)
 }
 
+/// Jump directly to an index in the filtered list, synchronizing page visibility and optional row focus.
+fn InvoiceDesk::step_to(self : InvoiceDesk, index : Int, focus_row~ : Bool = false) -> Unit {
+  let all = signals::untracked(fn() -> Array[StudioInvoice] { self.shown() })
+  if all.length() == 0 { return }
+  let next = clamp_idx(index, all.length())
+  let target_id = all[next].id
+  let prev_page = signals::untracked(fn() -> Int { self.page_now() })
+  let target_page = next / inv_page
+  self.current.set(target_id)
+  self.page.set(target_page)
+  if focus_row {
+    if target_page == prev_page {
+      self.focus_row(target_id)
+    } else {
+      match self.root.v {
+        Some(root) if root.alive() => { let _ = root.at_moment(root.cause_at() + 16.0, fn() -> Unit { self.focus_row(target_id) }) }
+        _ => ()
+      }
+    }
+  }
+}
+
 fn InvoiceDesk::ids(self : InvoiceDesk) -> Array[String] {
   let out : Array[String] = []
   for inv in self.list.untracked() { out.push(inv.id); for l in inv.lines { out.push(l.id) } }
+  for did in self.deleted_ids.v { out.push(did) }
+  for inv in self.last_external.v { out.push(inv.id); for l in inv.lines { out.push(l.id) } }
+  for entry in self.sent_snapshots.v { out.push(entry.0) }
+  match self.was.v { Some(w) => out.push(w.invoice.id); None => () }
   out
 }
 
@@ -371,12 +653,18 @@ fn InvoiceDesk::line_id(self : InvoiceDesk) -> String { alloc_unique_id(self.cou
 
 /// The number after the last one given out.
 fn InvoiceDesk::next_number(self : InvoiceDesk) -> Int {
-  let mut top = 1000
-  for inv in self.list.untracked() { let parts = inv.number.split("-"); top = arc_parts::imax(top, parse_int_or(parts[parts.length() - 1], 0)) }
-  top + 1
+  let mut top = arc_parts::imax(1000, self.max_number.v)
+  for inv in self.list.untracked() { top = arc_parts::imax(top, inv_number_int(inv.number)) }
+  for inv in self.last_external.v { top = arc_parts::imax(top, inv_number_int(inv.number)) }
+  for entry in self.sent_snapshots.v { top = arc_parts::imax(top, inv_number_int(entry.2.number)) }
+  match self.was.v { Some(w) => top = arc_parts::imax(top, inv_number_int(w.invoice.number)); None => () }
+  let next = top + 1
+  self.max_number.v = next
+  next
 }
 
 fn InvoiceDesk::start(self : InvoiceDesk, made : StudioInvoice, said : String) -> Unit {
+  self.clear_deleted(made.id)
   let next = [made]
   for inv in self.list.untracked() { next.push(inv) }
   self.list.set(next)
@@ -398,6 +686,7 @@ fn InvoiceDesk::create(self : InvoiceDesk) -> Unit {
     methods: ["card", "apple", "google", "bank"], reminders: true, paid: "", paid_by: "", activity: [InvoiceEvent::{ kind: "made", who: self.viewer, text: "\{self.viewer} created this draft", at: "Today, 2:20 PM" }],
   }
   self.wants.v = line
+  self.hold(made.id, true)
   self.start(made, "\{made.number} created")
 }
 
@@ -420,8 +709,12 @@ fn InvoiceDesk::duplicate(self : InvoiceDesk) -> Unit {
 }
 
 fn InvoiceDesk::delete(self : InvoiceDesk) -> Unit {
-  let inv = match self.known() { Some(inv) if inv.status == "draft" => inv; _ => return }
-  self.keep(inv.id)
+  if self.dialog.untracked() != "delete" { return }
+  let tid = self.modal_target_id.untracked()
+  let inv = match self.known_id(tid) { Some(inv) if self.modal_target_matches("delete", inv) => inv; _ => { self.force_shut(); return } }
+  self.shut()
+  self.mark_deleted(inv.id)
+  self.keep(inv.id, None)
   self.forget(inv.id)
   let next : Array[StudioInvoice] = []
   for x in self.list.untracked() { if x.id != inv.id { next.push(x) } }
@@ -451,6 +744,7 @@ fn InvoiceDesk::can_send(self : InvoiceDesk, inv : StudioInvoice) -> Bool {
 
 fn InvoiceDesk::ask(self : InvoiceDesk, what : String) -> Unit {
   let inv = match self.known() { Some(inv) => inv; None => return }
+  if !self.modal_target_valid(what, inv) { return }
   if what == "send" {
     if !self.can_send(inv) { return }
     let mut online = false
@@ -467,19 +761,32 @@ fn InvoiceDesk::ask(self : InvoiceDesk, what : String) -> Unit {
     self.send_error.set("")
   }
   if what == "pay" { self.paid_with.set("bank") }
+  self.modal_target_id.set(inv.id)
+  self.modal_target_snapshot.v = Some(inv)
+  self.modal_epoch.v += 1
   view::transition(fn() -> Unit { self.dialog.set(what) })
+}
+
+fn InvoiceDesk::force_shut(self : InvoiceDesk) -> Unit {
+  self.send_turn.v += 1
+  self.sending.set("")
+  self.modal_target_id.set("")
+  self.modal_target_snapshot.v = None
+  self.modal_epoch.v += 1
+  view::transition(fn() -> Unit { self.dialog.set("") })
 }
 
 fn InvoiceDesk::shut(self : InvoiceDesk) -> Unit {
   if self.sending.untracked() == "on" { return }
-  self.send_turn.v += 1
-  view::transition(fn() -> Unit { self.dialog.set("") })
+  self.force_shut()
 }
 
 fn InvoiceDesk::send(self : InvoiceDesk) -> Unit {
-  let inv = match self.known() { Some(inv) => inv; None => return }
-  let to = trim_s(self.to_now.untracked())
   if self.sending.untracked() != "" || self.dialog.untracked() != "send" { return }
+  let tid = self.modal_target_id.untracked()
+  let epoch = self.modal_epoch.v
+  let inv = match self.known_id(tid) { Some(inv) if self.modal_target_matches("send", inv) => inv; _ => { self.force_shut(); return } }
+  let to = trim_s(self.to_now.untracked())
   if !to.contains("@") { self.send_error.set("Enter an email address"); return }
   let details = InvoiceSendDetails::{ to: to, cc: "", message: self.message_now.untracked(), attach_pdf: self.pdf.untracked(), copy_me: self.copy_me.untracked() }
   let sent = { ..inv, status: "open", activity: self.with(inv, "sent", "Sent to \{to}") }
@@ -488,19 +795,35 @@ fn InvoiceDesk::send(self : InvoiceDesk) -> Unit {
   self.send_turn.v += 1
   let turn = self.send_turn.v
   let gone = fn() -> Unit {
-    self.settle(sent)
+    if self.send_turn.v != turn || self.modal_epoch.v != epoch { return }
+    match self.known_id(tid) {
+      Some(cur) if self.modal_target_matches("send", cur) => ()
+      _ => { self.force_shut(); return }
+    }
+    self.settle(sent, save_task=false)
     self.sending.set("done")
     self.after(700.0, fn() -> Unit {
-      if self.send_turn.v != turn { return }
+      if self.send_turn.v != turn || self.modal_epoch.v != epoch { return }
       self.shut()
-      self.say("\{inv.number} sent to \{to}", undo=true)
+      self.say("\{inv.number} sent to \{to}", undo=self.undo_still_valid(self.list.untracked()))
     })
   }
   match self.on_send_task {
     Some(send) => send(sent, details, arc_parts::task_for(self.send_turn, fn(ok : Bool) -> Unit {
+      if self.modal_epoch.v != epoch { return }
+      match self.known_id(tid) {
+        Some(cur) if self.modal_target_matches("send", cur) => ()
+        _ => { self.force_shut(); return }
+      }
       if ok { gone() } else { self.sending.set(""); self.send_error.set("Could not send invoice. Try again.") }
     }))
-    None => self.after(900.0, fn() -> Unit { if self.send_turn.v == turn { gone(); (self.on_send)(sent) } })
+    None => self.after(900.0, fn() -> Unit {
+      if self.send_turn.v != turn || self.modal_epoch.v != epoch { return }
+      match self.known_id(tid) {
+        Some(cur) if self.modal_target_matches("send", cur) => { gone(); (self.on_send)(sent) }
+        _ => self.force_shut()
+      }
+    })
   }
 }
 
@@ -512,16 +835,22 @@ fn InvoiceDesk::after(self : InvoiceDesk, ms : Double, act : () -> Unit) -> Unit
 let inv_ways : Array[(String, String)] = [("bank", "Bank transfer"), ("card", "Card"), ("check", "Check")]
 
 fn InvoiceDesk::pay(self : InvoiceDesk) -> Unit {
-  let inv = match self.known() { Some(inv) if inv.status == "open" || inv.status == "overdue" => inv; _ => return }
+  if self.dialog.untracked() != "pay" { return }
+  let tid = self.modal_target_id.untracked()
+  let inv = match self.known_id(tid) { Some(inv) if self.modal_target_matches("pay", inv) => inv; _ => { self.force_shut(); return } }
   let way = match self.paid_with.untracked() { "card" => "card"; "check" => "check"; _ => "bank transfer" }
+  let paid_inv = { ..inv, status: "paid", paid: inv_today, paid_by: way, activity: self.with(inv, "paid", "\{self.viewer} recorded a \{way}\{if way == "bank transfer" { "" } else { " payment" }}") }
   self.shut()
-  self.settle({ ..inv, status: "paid", paid: inv_today, paid_by: way, activity: self.with(inv, "paid", "\{self.viewer} recorded a \{way}\{if way == "bank transfer" { "" } else { " payment" }}") })
-  (self.on_record_payment)(inv.id)
-  self.say("\{fmt_usd(inv_total(inv))} recorded on \{inv.number}", undo=true)
+  self.settle(paid_inv)
+  (self.on_record_payment)(paid_inv.id)
+  match self.on_payment_recorded { Some(f) => f(paid_inv); None => () }
+  self.say("\{fmt_usd(inv_total(paid_inv))} recorded on \{paid_inv.number}", undo=self.undo_still_valid(self.list.untracked()))
 }
 
 fn InvoiceDesk::remind(self : InvoiceDesk) -> Unit {
-  let inv = match self.known() { Some(inv) => inv; None => return }
+  if self.dialog.untracked() != "remind" { return }
+  let tid = self.modal_target_id.untracked()
+  let inv = match self.known_id(tid) { Some(inv) if self.modal_target_matches("remind", inv) => inv; _ => { self.force_shut(); return } }
   self.shut()
   self.put({ ..inv, activity: self.with(inv, "sent", "Reminder sent to \{inv.client_email}") })
   self.reminded.set(inv.id)
@@ -624,6 +953,8 @@ fn InvoiceDesk::key_pressed(self : InvoiceDesk, k : view::Key, root : view::View
   if k.code == ui::key_of_char('/') { self.search.focus(); return true }
   if k.code == ui::key_code_down { self.step(1); return true }
   if k.code == ui::key_code_up { self.step(-1); return true }
+  if k.code == ui::key_code_home { self.step_to(0, focus_row=true); return true }
+  if k.code == ui::key_code_end { self.step_to(1000000, focus_row=true); return true }
   if k.code == ui::key_code_enter && self.current.untracked() != "" { self.open(self.current.untracked()); return true }
   false
 }
@@ -635,6 +966,7 @@ fn InvoiceDesk::look_for(self : InvoiceDesk, text : String) -> Unit { self.query
 pub fn invoice_studio_node(
   parent : view::View,
   initial_invoices : Array[StudioInvoice],
+  invoices_by? : () -> Array[StudioInvoice],
   clients? : Array[String],
   studio_name~ : String = "Northstar Studio",
   studio_address~ : String = "44 Hudson Street, New York, NY 10013",
@@ -644,25 +976,35 @@ pub fn invoice_studio_node(
   on_send~ : (StudioInvoice) -> Unit = fn(_inv : StudioInvoice) -> Unit { () },
   on_send_task? : (StudioInvoice, InvoiceSendDetails, arc_parts::ArcTask) -> Unit,
   on_record_payment~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  on_payment_recorded? : (StudioInvoice) -> Unit,
   on_export? : (StudioInvoice, String) -> Unit,
   loc~ : String = "",
 ) -> view::View {
   let mut first = if initial_invoices.length() > 0 { initial_invoices[0].id } else { "" }
-  for inv in initial_invoices { if inv.id == default_invoice_id { first = inv.id } }
+  let mut init_max = 1000
+  for inv in initial_invoices {
+    if inv.id == default_invoice_id { first = inv.id }
+    init_max = arc_parts::imax(init_max, inv_number_int(inv.number))
+  }
   let g = InvoiceDesk::{
     studio: studio_name, address: studio_address, viewer: "Emma Collins", clients: inv_book(initial_invoices, match clients { Some(xs) => xs; None => [] }),
     list: project_wide(signals::signal(initial_invoices)), current: project_wide(signals::signal(first)), shelf: project_wide(signals::signal("all")), listing: project_wide(signals::signal(initial_invoices.length() == 0)),
     query: project_wide(signals::signal("")), search: ui::Field::new(), page: project_wide(signals::signal(0)), sort: project_wide(signals::signal(("", false))), panel: project_wide(signals::signal(false)), rail: project_wide(signals::signal(false)), clients_open: project_wide(signals::signal(true)),
-    dialog: project_wide(signals::signal("")), paid_with: project_wide(signals::signal("bank")), to: ui::Field::new(), to_now: project_wide(signals::signal("")), message: ui::Field::new(), message_now: project_wide(signals::signal("")), pdf: project_wide(signals::signal(true)), copy_me: project_wide(signals::signal(false)),
+    dialog: project_wide(signals::signal("")), modal_target_id: project_wide(signals::signal("")), modal_target_snapshot: ui::ref_new(None), modal_epoch: ui::ref_new(0), paid_with: project_wide(signals::signal("bank")), to: ui::Field::new(), to_now: project_wide(signals::signal("")), message: ui::Field::new(), message_now: project_wide(signals::signal("")), pdf: project_wide(signals::signal(true)), copy_me: project_wide(signals::signal(false)),
     sending: project_wide(signals::signal("")), send_error: project_wide(signals::signal("")), send_turn: ui::ref_new(0),
-    versions: project_wide(signals::signal([])), next_version: ui::ref_new(0), queue: project_wide(signals::signal([])), beat: project_wide(signals::signal(0)), held: project_wide(signals::signal([])), tried: project_wide(signals::signal("")), reminded: project_wide(signals::signal("")),
+    versions: project_wide(signals::signal([])), next_version: ui::ref_new(0), queue: project_wide(signals::signal([])), last_external: ui::ref_new(initial_invoices.copy()), has_external: invoices_by is Some(_), sent_snapshots: ui::ref_new([]), deleted_ids: ui::ref_new([]), max_number: ui::ref_new(init_max), beat: project_wide(signals::signal(0)), held: project_wide(signals::signal([])), tried: project_wide(signals::signal("")), reminded: project_wide(signals::signal("")),
     toast: project_wide(signals::signal(None)), toasts: ui::ref_new(0), was: ui::ref_new(None), told: project_wide(signals::signal("")), wants: ui::ref_new(""), lift: project_wide(signals::signal(("", 0.0))), raised: project_wide(signals::signal("")),
-    copied: project_wide(signals::signal(false)), copies: ui::ref_new(0), counter: ui::ref_new(100), seen: ui::ref_new(None), listed: ui::ref_new(None), root: ui::ref_new(None), wide: project_wide(signals::signal(1182.0)),
-    on_save: on_save, on_save_task: on_save_task, on_send: on_send, on_send_task: on_send_task, on_record_payment: on_record_payment, on_export: on_export,
+    copied: project_wide(signals::signal(false)), copies: ui::ref_new(0), counter: ui::ref_new(100), seen: ui::ref_new(None), listed: ui::ref_new(None), rows: ui::ref_new([]), root: ui::ref_new(None), wide: project_wide(signals::signal(1182.0)),
+    on_save: on_save, on_save_task: on_save_task, on_send: on_send, on_send_task: on_send_task, on_record_payment: on_record_payment, on_payment_recorded: on_payment_recorded, on_export: on_export,
   }
   parent.box(loc=loc, fn(host : view::View) -> Unit {
     let _ = host.fill().min_width(Some(0.0)).min_height(Some(0.0))
     g.root.v = Some(host)
+    signals::on_cleanup(fn() -> Unit { g.flush_pending_saves() })
+    match invoices_by {
+      Some(f) => host.reacts(f, fn(next : Array[StudioInvoice]) -> Unit { g.sync_external(next) }, at_start=false)
+      None => ()
+    }
     let seen = signals::computed(fn(_prev : Option[Option[StudioInvoice]]) -> Option[StudioInvoice] { g.find(g.current.get()) })
     let listed = signals::computed(fn(_prev : Option[Array[StudioInvoice]]) -> Array[StudioInvoice] { g.pick_shown() })
     g.seen.v = Some(fn() -> Option[StudioInvoice] { seen.get() })
@@ -736,12 +1078,13 @@ pub fn InvoiceStudio(
   on_send~ : (StudioInvoice) -> Unit = fn(_inv : StudioInvoice) -> Unit { () },
   on_send_task? : (StudioInvoice, InvoiceSendDetails, arc_parts::ArcTask) -> Unit,
   on_record_payment~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  on_payment_recorded? : (StudioInvoice) -> Unit,
   on_export? : (StudioInvoice, String) -> Unit,
   loc~ : String = "",
 ) -> view::View {
   let given = match invoices_by { Some(f) => signals::untracked(f); None => match invoices { Some(xs) => xs; None => default_studio_invoices() } }
   invoice_studio_node(
-    parent, given, clients?=clients, studio_name=studio_name, studio_address=studio_address, default_invoice_id=default_invoice_id, on_save=on_save, on_save_task?=on_save_task,
-    on_send=on_send, on_send_task?=on_send_task, on_record_payment=on_record_payment, on_export?=on_export, loc=loc,
+    parent, given, invoices_by?=invoices_by, clients?=clients, studio_name=studio_name, studio_address=studio_address, default_invoice_id=default_invoice_id, on_save=on_save, on_save_task?=on_save_task,
+    on_send=on_send, on_send_task?=on_send_task, on_record_payment=on_record_payment, on_payment_recorded?=on_payment_recorded, on_export?=on_export, loc=loc,
   )
 }

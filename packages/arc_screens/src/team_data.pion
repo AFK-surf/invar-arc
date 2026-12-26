@@ -43,6 +43,7 @@ struct TeamExtra {
 struct TeamOffExtra {
   days : String
   note : String
+  out_now : Bool
   /// 0-based start/end day index in the 28-day timeline (Nov 9 = 0 .. Dec 6 = 27); -1 if outside.
   bar_start : Int
   bar_days : Int
@@ -377,12 +378,180 @@ fn default_time_off() -> Array[TimeOffReq] {
   ]
 }
 
+fn team_month_num(raw : String) -> Int {
+  let s = arc_parts::lower_ascii(trim_s(raw))
+  if s.starts_with("jan") { 1 }
+  else if s.starts_with("feb") { 2 }
+  else if s.starts_with("mar") { 3 }
+  else if s.starts_with("apr") { 4 }
+  else if s.starts_with("may") { 5 }
+  else if s.starts_with("jun") { 6 }
+  else if s.starts_with("jul") { 7 }
+  else if s.starts_with("aug") { 8 }
+  else if s.starts_with("sep") { 9 }
+  else if s.starts_with("oct") { 10 }
+  else if s.starts_with("nov") { 11 }
+  else if s.starts_with("dec") { 12 }
+  else { 0 }
+}
+
+/// Parses a single date token like "Nov 13", "Nov 13, 2026", "13", or "2026-11-13".
+/// Returns `(year, month, day, has_explicit_year)`.
+fn team_parse_single_date(raw : String, fallback_month : Int, base_year : Int) -> Option[(Int, Int, Int, Bool)] {
+  let s = trim_s(raw)
+  if s == "" { return None }
+  // ISO YYYY-MM-DD
+  let iso = s.split("-")
+  if iso.length() == 3 && iso[0].length() == 4 {
+    let y = parse_int_or(iso[0], 0)
+    let m = parse_int_or(iso[1], 0)
+    let d = parse_int_or(iso[2], 0)
+    if y >= 1970 && m >= 1 && m <= 12 && d >= 1 && d <= 31 { return Some((y, m, d, true)) }
+  }
+  let cleaned = s.replace(",", " ")
+  let raw_parts = cleaned.split(" ")
+  let parts : Array[String] = []
+  for p in raw_parts {
+    let tp = trim_s(p)
+    if tp != "" { parts.push(tp) }
+  }
+  if parts.length() == 1 {
+    let d = parse_int_or(parts[0], 0)
+    if fallback_month >= 1 && fallback_month <= 12 && d >= 1 && d <= 31 {
+      return Some((base_year, fallback_month, d, false))
+    }
+    return None
+  }
+  if parts.length() >= 2 {
+    let m = team_month_num(parts[0])
+    let d = parse_int_or(parts[1], 0)
+    if m >= 1 && m <= 12 && d >= 1 && d <= 31 {
+      if parts.length() >= 3 {
+        let y = parse_int_or(parts[2], 0)
+        if y >= 1970 { return Some((y, m, d, true)) }
+      }
+      return Some((base_year, m, d, false))
+    }
+    // Also tolerate "13 Nov" / "13 Nov 2026".
+    let d2 = parse_int_or(parts[0], 0)
+    let m2 = team_month_num(parts[1])
+    if m2 >= 1 && m2 <= 12 && d2 >= 1 && d2 <= 31 {
+      if parts.length() >= 3 {
+        let y = parse_int_or(parts[2], 0)
+        if y >= 1970 { return Some((y, m2, d2, true)) }
+      }
+      return Some((base_year, m2, d2, false))
+    }
+  }
+  None
+}
+
+fn team_split_date_range(raw : String) -> (String, String) {
+  let s = trim_s(raw)
+  for sep in [" to ", " \u{2013} ", "\u{2013}", " \u{2014} ", "\u{2014}", " - "] {
+    let parts = s.split(sep)
+    if parts.length() >= 2 {
+      return (trim_s(parts[0]), trim_s(parts[1]))
+    }
+  }
+  // Support compact non-ISO "Nov 10-16" / "Nov 10-Dec 4".
+  let iso_like = s.split("-")
+  if !(iso_like.length() == 3 && iso_like[0].length() == 4) && iso_like.length() == 2 {
+    return (trim_s(iso_like[0]), trim_s(iso_like[1]))
+  }
+  (s, "")
+}
+
+/// Parses a time-off date string into `(start_day, end_day)` civil day numbers.
+fn team_parse_off_range(dates : String) -> Option[(Int, Int)] {
+  let (a, b) = team_split_date_range(dates)
+  let start = match team_parse_single_date(a, 0, 2026) { Some(x) => x; None => return None }
+  let start_day = civil_days(start.0, start.1, start.2)
+  if b == "" { return Some((start_day, start_day)) }
+  let end = match team_parse_single_date(b, start.1, start.0) { Some(x) => x; None => return None }
+  let mut end_day = civil_days(end.0, end.1, end.2)
+  if !end.3 && end_day < start_day {
+    end_day = civil_days(end.0 + 1, end.1, end.2)
+  }
+  if end_day < start_day { return None }
+  Some((start_day, end_day))
+}
+
+fn team_count_workdays(start_day : Int, end_day : Int) -> Int {
+  let mut count = 0
+  let mut d = start_day
+  while d <= end_day {
+    // 1970-01-01 (day 0) is Thursday: 0=Thu, 1=Fri, 2=Sat, 3=Sun, 4=Mon, 5=Tue, 6=Wed.
+    let wd = ((d % 7) + 7) % 7
+    if wd != 2 && wd != 3 { count = count + 1 }
+    d = d + 1
+  }
+  if count > 0 { count } else { 1 }
+}
+
+fn is_default_time_off_sample(r : TimeOffReq) -> Bool {
+  for s in default_time_off_all() {
+    if r.id == s.id && r.person == s.person && r.dates == s.dates && r.kind == s.kind {
+      return true
+    }
+  }
+  false
+}
+
+/// Computes timeline placement, `out_now`, and display duration from `r.dates`;
+/// sample `id` metadata is strictly restricted to exact default demo records.
+fn team_off_meta(r : TimeOffReq) -> TeamOffExtra {
+  let sample = if is_default_time_off_sample(r) {
+    team_off_extra(r.id)
+  } else {
+    TeamOffExtra::{ days: "", note: "", out_now: false, bar_start: -1, bar_days: 0 }
+  }
+  match team_parse_off_range(r.dates) {
+    Some((start_day, end_day)) => {
+      let win_start = civil_days(2026, 11, 9)
+      let win_end = win_start + 27
+      let today = civil_days(2026, 11, 12)
+      let (bar_start, bar_days) = if end_day < win_start || start_day > win_end {
+        (-1, 0)
+      } else {
+        let cs = if start_day > win_start { start_day } else { win_start }
+        let ce = if end_day < win_end { end_day } else { win_end }
+        (cs - win_start, ce - cs + 1)
+      }
+      let out_now = today >= start_day && today <= end_day
+      let days = if sample.days != "" {
+        sample.days
+      } else {
+        let n = team_count_workdays(start_day, end_day)
+        "\{n} day\{if n == 1 { "" } else { "s" }}"
+      }
+      TeamOffExtra::{ days: days, note: sample.note, out_now: out_now, bar_start: bar_start, bar_days: bar_days }
+    }
+    None => sample
+  }
+}
+
 fn team_off_extra(id : String) -> TeamOffExtra {
   match id {
-    "to-1" => TeamOffExtra::{ days: "5 days", note: "Skiing in Laax. The billing migration ships the week before.", bar_start: 21, bar_days: 5 }
-    "to-2" => TeamOffExtra::{ days: "1 day", note: "", bar_start: 4, bar_days: 1 }
-    _ => TeamOffExtra::{ days: "", note: "", bar_start: -1, bar_days: 0 }
+    "to-1" => TeamOffExtra::{ days: "5 days", note: "Skiing in Laax. The billing migration ships the week before.", out_now: false, bar_start: 21, bar_days: 5 }
+    "to-2" => TeamOffExtra::{ days: "1 day", note: "", out_now: false, bar_start: 4, bar_days: 1 }
+    "to-ap-1" => TeamOffExtra::{ days: "5 days", note: "", out_now: true, bar_start: 1, bar_days: 7 }
+    "to-ap-2" => TeamOffExtra::{ days: "5 days", note: "", out_now: false, bar_start: 14, bar_days: 5 }
+    "to-ap-3" => TeamOffExtra::{ days: "8 days", note: "", out_now: false, bar_start: -1, bar_days: 0 }
+    "to-ap-4" => TeamOffExtra::{ days: "64 days", note: "", out_now: false, bar_start: -1, bar_days: 0 }
+    _ => TeamOffExtra::{ days: "", note: "", out_now: false, bar_start: -1, bar_days: 0 }
   }
+}
+
+fn default_time_off_all() -> Array[TimeOffReq] {
+  [
+    TimeOffReq::{ id: "to-1", person: "Daniel Kim", dates: "Nov 30 to Dec 4", kind: "Vacation", state: "pending", seed: 11 },
+    TimeOffReq::{ id: "to-2", person: "Ryan Sullivan", dates: "Nov 13", kind: "Personal day", state: "pending", seed: 3 },
+    TimeOffReq::{ id: "to-ap-1", person: "Olivia Bennett", dates: "Nov 10 to 16", kind: "Vacation", state: "approved", seed: 8 },
+    TimeOffReq::{ id: "to-ap-2", person: "Emma Collins", dates: "Nov 23 to 27", kind: "Vacation", state: "approved", seed: 0 },
+    TimeOffReq::{ id: "to-ap-3", person: "Marcus Johnson", dates: "Dec 21 to Jan 1", kind: "Vacation", state: "approved", seed: 1 },
+    TimeOffReq::{ id: "to-ap-4", person: "Ava Mitchell", dates: "Feb 1 to Apr 30", kind: "Parental leave", state: "approved", seed: 7 },
+  ]
 }
 
 fn default_approved_leaves() -> Array[TeamApprovedLeave] {

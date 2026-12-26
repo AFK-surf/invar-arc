@@ -397,6 +397,7 @@ struct Importer {
   at : signals::Signal[Int]
   batches : signals::Signal[Int]
   came_to : signals::Signal[(Int, Int, Int)]
+  imported_ids : signals::Signal[Array[Int]]
   said : signals::Signal[String]
   runs : signals::Ref[Int]
   forward : signals::Ref[Bool]
@@ -419,6 +420,7 @@ fn Importer::clears(self : Importer) -> Unit {
   self.file.set(None)
   self.rows.set([])
   self.lit.set([])
+  self.imported_ids.set([])
   self.fixing.set(false)
 }
 
@@ -577,17 +579,50 @@ fn Importer::records(self : Importer) -> Array[ArcImportRecord] {
   out
 }
 
+/// Rows from the original file whose row ID is not in `imported_ids`.
+fn skipped_rows_from(file_rows : Array[ImportRow], imported_ids : Array[Int]) -> Array[ImportRow] {
+  let out : Array[ImportRow] = []
+  for r in file_rows {
+    if !imported_ids.contains(r.row) {
+      out.push(r)
+    }
+  }
+  out
+}
+
+/// CSV text for all original file rows not present in `imported_ids`.
+fn skipped_csv_from(headers : Array[String], file_rows : Array[ImportRow], imported_ids : Array[Int]) -> String {
+  let sb = StringBuilder::new()
+  let line = fn(cells : Array[String]) -> Unit {
+    for i in 0..<cells.length() {
+      if i > 0 { sb.write_string(",") }
+      let v = cells[i]
+      sb.write_string(if v.contains(",") || v.contains("\"") || v.contains("\n") { "\"" + v.replace("\"", "\"\"") + "\"" } else { v })
+    }
+    sb.write_string("\n")
+  }
+  line(headers)
+  for r in skipped_rows_from(file_rows, imported_ids) { line(r.cells) }
+  sb.to_string()
+}
+
 /// Imports the rows that are ready.
 fn Importer::imports(self : Importer, owner : view::View) -> Unit {
   let all = signals::untracked(fn() -> Array[ArcImportRecord] { self.records() })
   if all.length() == 0 || self.fixing.untracked() { return () }
+  let file_rows = match self.file.untracked() { Some(f) => f.rows; None => [] }
+  let planned_ids : Array[Int] = []
+  for r in all {
+    if !planned_ids.contains(r.row) { planned_ids.push(r.row) }
+  }
   self.runs.v = self.runs.v + 1
   self.lit.set([])
+  self.imported_ids.set([])
   self.total.set(all.length())
   self.through.set(0)
   self.at.set(0)
   self.batches.set((all.length() + self.batch - 1) / self.batch)
-  self.came_to.set((0, 0, self.rows.untracked().length() - all.length()))
+  self.came_to.set((0, 0, skipped_rows_from(file_rows, planned_ids).length()))
   self.goes(3)
   self.sends(owner, all)
 }
@@ -609,10 +644,20 @@ fn Importer::sends(self : Importer, owner : view::View, all : Array[ArcImportRec
     let was = self.came_to.untracked()
     let mut created = was.0
     let mut updated = was.1
-    let skipped = was.2
-    for r in part { if self.existing.contains(arc_parts::lower_ascii(r.value("email"))) { updated = updated + 1 } else { created = created + 1 } }
-    self.came_to.set((created, updated, skipped))
+    let imported = self.imported_ids.untracked().copy()
+    for r in part {
+      if !imported.contains(r.row) { imported.push(r.row) }
+      if self.existing.contains(arc_parts::lower_ascii(r.value("email"))) { updated = updated + 1 } else { created = created + 1 }
+    }
+    self.imported_ids.set(imported)
     let now = from + part.length()
+    let skipped = if now < all.length() {
+      was.2
+    } else {
+      let file_rows = match self.file.untracked() { Some(f) => f.rows; None => [] }
+      skipped_rows_from(file_rows, imported).length()
+    }
+    self.came_to.set((created, updated, skipped))
     self.through.set(now)
     if now < all.length() { self.sends(owner, all); return () }
     // (seen full before it is said to be done)
@@ -642,21 +687,15 @@ fn Importer::cancels(self : Importer) -> Unit {
 /// The rows left out, as a file like the one that came.
 fn Importer::skipped_csv(self : Importer) -> String {
   let file = match self.file.get() { Some(f) => f; None => return "" }
-  let columns = self.columns()
-  let sent : Array[Int] = []
-  for r in self.rows.get() { if !self.wrong_in(r, columns) { sent.push(r.row) } }
-  let sb = StringBuilder::new()
-  let line = fn(cells : Array[String]) -> Unit {
-    for i in 0..<cells.length() {
-      if i > 0 { sb.write_string(",") }
-      let v = cells[i]
-      sb.write_string(if v.contains(",") || v.contains("\"") || v.contains("\n") { "\"" + v.replace("\"", "\"\"") + "\"" } else { v })
-    }
-    sb.write_string("\n")
+  let sent = if self.run.get() == Done {
+    self.imported_ids.get()
+  } else {
+    let columns = self.columns()
+    let ids : Array[Int] = []
+    for r in self.rows.get() { if !self.wrong_in(r, columns) { ids.push(r.row) } }
+    ids
   }
-  line(file.headers)
-  for r in file.rows { if !sent.contains(r.row) { line(r.cells) } }
-  sb.to_string()
+  skipped_csv_from(file.headers, file.rows, sent)
 }
 
 /// A number that turns over as it changes, in the line of the words beside it.
@@ -1522,7 +1561,7 @@ fn Importer::importing(self : Importer, body : view::View, owner : view::View) -
         "going" => self.foot(v, None, Some(cancel))
         "stopped" => self.foot(v, Some(cancel), Some(fn(cell : view::View, wide : Bool) -> Unit { import_button(cell, fn() -> String { "Try again" }, fn() -> Unit { self.runs.v = self.runs.v + 1; self.sends(owner, signals::untracked(fn() -> Array[ArcImportRecord] { self.records() })) }, wide=wide) }), shares=true, even=true)
         _ => {
-          let skipped = self.came_to.untracked().2 + (match self.file.untracked() { Some(f) => f.rows.length(); None => 0 }) - self.rows.untracked().length()
+          let skipped = self.came_to.untracked().2
           self.foot(v, if skipped == 0 { None } else { Some(fn(cell : view::View, wide : Bool) -> Unit {
             import_button(cell, fn() -> String { "Skipped rows CSV" }, fn() -> Unit {
               let stem = if arc_parts::lower_ascii(name).ends_with(".csv") { name.view(0, name.length() - 4).to_string() } else { name }
@@ -1576,6 +1615,7 @@ pub fn import_wizard_node(
         at: signals::signal(1),
         batches: signals::signal(1),
         came_to: signals::signal((0, 0, 0)),
+        imported_ids: signals::signal([]),
         said: signals::signal(""),
         runs: ui::ref_new(0),
         forward: ui::ref_new(true),

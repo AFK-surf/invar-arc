@@ -40,6 +40,115 @@ def package_sources(pkg):
     return out
 
 
+_PION_TOKEN_RE = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"')
+
+
+def strip_pion_comments(src, blank_strings=False):
+    """Strip `//` and `/* ... */` comments; optionally blank string literal contents."""
+    def repl(m):
+        tok = m.group(0)
+        if tok.startswith("//"):
+            return ""
+        if tok.startswith("/*"):
+            return "\n" * tok.count("\n")
+        if blank_strings:
+            return '"' + " " * (len(tok) - 2) + '"'
+        return tok
+
+    return _PION_TOKEN_RE.sub(repl, src)
+
+
+_CALL_NAME_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(|<([A-Za-z_][A-Za-z0-9_]*)\b")
+_TEST_HEADER_RE = re.compile(r'(?:^|\n)\s*test\s+"[^"]*"\s*\{')
+_FN_HEADER_RE = re.compile(
+    r'(?:^|\n)\s*(?:pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\s*\([^)]*\)(?:\s*->\s*[^\{]+)?\s*\{'
+)
+
+
+def _extract_braced_body(clean, brace):
+    """Return the substring inside matching `{ ... }` starting at `brace`."""
+    n = len(clean)
+    depth = 0
+    in_str = False
+    esc = False
+    i = brace
+    while i < n:
+        ch = clean[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return clean[brace + 1 : i]
+        i += 1
+    return ""
+
+
+def _extract_tests_and_helpers(src):
+    """Return (test_bodies, {helper_name: [bodies...]}) with comments and string contents stripped."""
+    clean = strip_pion_comments(src, blank_strings=True)
+    tests = []
+    for m in _TEST_HEADER_RE.finditer(clean):
+        body = _extract_braced_body(clean, m.end() - 1)
+        if body:
+            tests.append(body)
+    helpers = {}
+    for m in _FN_HEADER_RE.finditer(clean):
+        body = _extract_braced_body(clean, m.end() - 1)
+        if body:
+            helpers.setdefault(m.group(1), []).append(body)
+    return tests, helpers
+
+
+def _reachable_test_code(test_bodies, helpers):
+    """Collect real `test` bodies plus only helper functions transitively called from them."""
+    queue = list(test_bodies)
+    reachable = list(test_bodies)
+    visited = set()
+    while queue:
+        body = queue.pop()
+        for m in _CALL_NAME_RE.finditer(body):
+            callee = m.group(1) or m.group(2)
+            if callee in helpers and callee not in visited:
+                visited.add(callee)
+                for hbody in helpers[callee]:
+                    reachable.append(hbody)
+                    queue.append(hbody)
+    return "\n".join(reachable)
+
+
+def extract_test_bodies(src):
+    """Return concatenated bodies of real `test` blocks and helpers reachable from them."""
+    tests, helpers = _extract_tests_and_helpers(src)
+    return _reachable_test_code(tests, helpers)
+
+
+def _prepare_package_view(files):
+    """Cache comment-stripped production code and test code reachable from real `test` blocks."""
+    prod_parts = []
+    test_bodies = []
+    helpers = {}
+    for n, s in files.items():
+        if n.endswith("_test.pion"):
+            t_bodies, f_helpers = _extract_tests_and_helpers(s)
+            test_bodies.extend(t_bodies)
+            for fname, fbodies in f_helpers.items():
+                helpers.setdefault(fname, []).extend(fbodies)
+        else:
+            prod_parts.append(strip_pion_comments(s, blank_strings=False))
+    return "\n".join(prod_parts), _reachable_test_code(test_bodies, helpers)
+
+
 def validate(items):
     errors = []
     if len(items) != EXPECTED_TOTAL:
@@ -62,22 +171,22 @@ def validate(items):
             if not pkg or not tag:
                 errors.append(f"{slug}: a done component names its package and tag")
                 continue
-            files = cache.setdefault(pkg, package_sources(pkg))
-            if not files:
+            if pkg not in cache:
+                files = package_sources(pkg)
+                cache[pkg] = _prepare_package_view(files) if files else None
+            prepared = cache[pkg]
+            if prepared is None:
                 errors.append(f"{slug}: package {pkg} has no sources")
                 continue
-            exported = any(
-                not n.endswith("_test.pion") and re.search(r"^pub fn " + re.escape(tag) + r"(\[[^\]]*\])?\(", s, re.M)
-                for n, s in files.items()
-            )
+            prod_src, test_src = prepared
+            exported = bool(re.search(r"^pub fn " + re.escape(tag) + r"(\[[^\]]*\])?\(", prod_src, re.M))
             node_fn = slug.replace("-", "_") + "_node"
             demo_fn = slug.replace("-", "_") + "_demo_node"
-            tested = any(
-                n.endswith("_test.pion") and re.search(
+            tested = bool(
+                re.search(
                     r"(?:<" + re.escape(tag) + r"\b|\b" + re.escape(tag) + r"\s*\(|\b" + re.escape(node_fn) + r"\s*\(|\b" + re.escape(demo_fn) + r"\s*\()",
-                    s,
+                    test_src,
                 )
-                for n, s in files.items()
             )
             if not exported:
                 errors.append(f"{slug}: {pkg} does not export pub fn {tag}(")
@@ -96,7 +205,8 @@ def validate_blocks(items):
         errors.append(f"expected {EXPECTED_BLOCKS} blocks + {EXPECTED_SCREENS} screens, found {n_blocks} + {n_screens}")
     seen = set()
     cache = {}
-    facade = package_sources("arc_blocks")
+    facade_files = package_sources("arc_blocks")
+    facade_prod, facade_test = _prepare_package_view(facade_files) if facade_files else ("", "")
     for e in items:
         slug = e.get("slug", "")
         if not slug or slug in seen:
@@ -115,31 +225,25 @@ def validate_blocks(items):
             if not pkg or not tag:
                 errors.append(f"{slug}: a done block/screen names its package and tag")
                 continue
-            files = cache.setdefault(pkg, package_sources(pkg))
-            if not files:
+            if pkg not in cache:
+                files = package_sources(pkg)
+                cache[pkg] = _prepare_package_view(files) if files else None
+            prepared = cache[pkg]
+            if prepared is None:
                 errors.append(f"{slug}: package {pkg} has no sources")
                 continue
-            exported = any(
-                not n.endswith("_test.pion") and re.search(r"^pub fn " + re.escape(tag) + r"(\[[^\]]*\])?\(", s, re.M)
-                for n, s in files.items()
-            )
+            prod_src, test_src = prepared
+            exported = bool(re.search(r"^pub fn " + re.escape(tag) + r"(\[[^\]]*\])?\(", prod_src, re.M))
             node_fn = slug.replace("-", "_") + "_node"
             demo_fn = slug.replace("-", "_") + "_demo_node"
-            tested = any(
-                n.endswith("_test.pion") and re.search(
+            tested = bool(
+                re.search(
                     r"(?:<" + re.escape(tag) + r"\b|\b" + re.escape(tag) + r"\s*\(|\b" + re.escape(node_fn) + r"\s*\(|\b" + re.escape(demo_fn) + r"\s*\()",
-                    s,
+                    test_src,
                 )
-                for n, s in files.items()
             )
-            facade_exported = any(
-                not n.endswith("_test.pion") and re.search(r"^pub fn " + re.escape(tag) + r"(\[[^\]]*\])?\(", s, re.M)
-                for n, s in facade.items()
-            )
-            facade_tested = any(
-                n.endswith("_test.pion") and re.search(r"(?:<" + re.escape(tag) + r"\b|\b" + re.escape(tag) + r"\s*\()", s)
-                for n, s in facade.items()
-            )
+            facade_exported = bool(re.search(r"^pub fn " + re.escape(tag) + r"(\[[^\]]*\])?\(", facade_prod, re.M))
+            facade_tested = bool(re.search(r"(?:<" + re.escape(tag) + r"\b|\b" + re.escape(tag) + r"\s*\()", facade_test))
             if not exported:
                 errors.append(f"{slug}: {pkg} does not export pub fn {tag}(")
             if not tested:

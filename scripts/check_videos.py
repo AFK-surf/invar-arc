@@ -26,6 +26,7 @@ import math
 import os
 import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pixel_compare import Img  # noqa: E402
@@ -338,23 +339,225 @@ def _probe_video_size(mp4_path: str) -> tuple[int, int]:
     return int(stream["width"]), int(stream["height"])
 
 
-def _stream_motion_analysis(
+def _inset_corner_median_gray(buf: bytes | bytearray | list[int], w: int, h: int) -> int:
+    """Estimate grayscale background from the median of 4 inset corner samples."""
+    m = min(8, max(0, w // 25), max(0, h // 25))
+    pts = [
+        (m, m),
+        (max(0, w - 1 - m), m),
+        (m, max(0, h - 1 - m)),
+        (max(0, w - 1 - m), max(0, h - 1 - m)),
+    ]
+    vals = sorted(buf[y * w + x] for x, y in pts)
+    return vals[1]
+
+
+def _foreground_centroid(
+    buf: bytes | bytearray | list[int],
+    w: int,
+    h: int,
+    bg: int,
+    tol: int,
+) -> tuple[float, float] | None:
+    """Compute centroid of pixels differing from `bg` by more than `tol` in the full half canvas."""
+    sx = 0
+    sy = 0
+    cnt = 0
+    for y in range(h):
+        base = y * w
+        for x in range(w):
+            d = buf[base + x] - bg
+            if d > tol or d < -tol:
+                sx += x
+                sy += y
+                cnt += 1
+    if cnt == 0:
+        return None
+    return (sx / cnt, sy / cnt)
+
+
+def _motion_window_stats(
+    l_moved: list[bool],
+    r_moved: list[bool],
+    min_motion_window: int,
+) -> tuple[int, float | None, int]:
+    """Measure candidate active ratio and max freeze length inside reference continuous-motion windows."""
+    n = min(len(l_moved), len(r_moved))
+    total_win = 0
+    total_active = 0
+    worst_freeze = 0
+    i = 0
+    while i < n:
+        if not l_moved[i]:
+            i += 1
+            continue
+        start = i
+        while i < n and l_moved[i]:
+            i += 1
+        length = i - start
+        if length < min_motion_window:
+            continue
+        total_win += length
+        cur_freeze = 0
+        for k in range(start, i):
+            if r_moved[k]:
+                total_active += 1
+                cur_freeze = 0
+            else:
+                cur_freeze += 1
+                if cur_freeze > worst_freeze:
+                    worst_freeze = cur_freeze
+    if total_win == 0:
+        return 0, None, 0
+    return total_win, total_active / total_win, worst_freeze
+
+
+def _changed_centroid(
+    prev: bytes | bytearray | list[int],
+    curr: bytes | bytearray | list[int],
+    w: int,
+    h: int,
+    delta_thresh: int,
+    min_px: float,
+) -> tuple[float, float, float, float] | None:
+    """Compute (cx, cy, norm_spread_x, norm_spread_y) of pixels changing by at least `delta_thresh`."""
+    sx = 0
+    sy = 0
+    sxx = 0
+    syy = 0
+    cnt = 0
+    for y in range(h):
+        base = y * w
+        yy = y * y
+        for x in range(w):
+            d = curr[base + x] - prev[base + x]
+            if d >= delta_thresh or d <= -delta_thresh:
+                sx += x
+                sy += y
+                sxx += x * x
+                syy += yy
+                cnt += 1
+    if cnt == 0 or cnt <= min_px:
+        return None
+    cx = sx / cnt
+    cy = sy / cnt
+    spread_x = math.sqrt(max(0.0, sxx / cnt - cx * cx)) / max(1, w)
+    spread_y = math.sqrt(max(0.0, syy / cnt - cy * cy)) / max(1, h)
+    return (cx, cy, spread_x, spread_y)
+
+
+def _motion_delta_4d(
+    a: tuple[float, ...],
+    b: tuple[float, ...],
+    w: int,
+    h: int,
+) -> tuple[float, float, float, float]:
+    dx = (a[0] - b[0]) / w
+    dy = (a[1] - b[1]) / h
+    dsx = (a[2] - b[2]) if len(a) >= 4 and len(b) >= 4 else 0.0
+    dsy = (a[3] - b[3]) if len(a) >= 4 and len(b) >= 4 else 0.0
+    return (dx, dy, dsx, dsy)
+
+
+def _displacement_cos_stats(
+    l_centroids: list[tuple[float, ...] | None],
+    r_centroids: list[tuple[float, ...] | None],
+    half_w_l: int,
+    half_w_r: int,
+    half_h: int,
+    min_disp: float,
+) -> tuple[float | None, float | None]:
+    """Return (endpoint_cos, mean_trajectory_cos) over 4D (cx, cy, spread_x, spread_y) deltas from first paired frame."""
+    n = min(len(l_centroids), len(r_centroids))
+    t0: int | None = None
+    for t in range(n):
+        if l_centroids[t] is not None and r_centroids[t] is not None:
+            t0 = t
+            break
+    if t0 is None or t0 >= n - 1:
+        return None, None
+    l0 = l_centroids[t0]
+    r0 = r_centroids[t0]
+    assert l0 is not None and r0 is not None
+    wl = max(1, half_w_l)
+    wr = max(1, half_w_r)
+    hh = max(1, half_h)
+    cos_vals: list[float] = []
+    end_cos: float | None = None
+    for t in range(t0 + 1, n):
+        lc = l_centroids[t]
+        rc = r_centroids[t]
+        if lc is None or rc is None:
+            continue
+        ldx, ldy, ldsx, ldsy = _motion_delta_4d(lc, l0, wl, hh)
+        rdx, rdy, rdsx, rdsy = _motion_delta_4d(rc, r0, wr, hh)
+        lm = math.sqrt(ldx * ldx + ldy * ldy + ldsx * ldsx + ldsy * ldsy)
+        rm = math.sqrt(rdx * rdx + rdy * rdy + rdsx * rdsx + rdsy * rdsy)
+        if lm >= min_disp and rm >= min_disp:
+            dot = ldx * rdx + ldy * rdy + ldsx * rdsx + ldsy * rdsy
+            c = max(-1.0, min(1.0, dot / (lm * rm)))
+            cos_vals.append(c)
+            end_cos = c
+    mean_cos = (sum(cos_vals) / len(cos_vals)) if cos_vals else None
+    return end_cos, mean_cos
+
+
+def _displacement_undetermined(
+    l_centroids: list[tuple[float, ...] | None],
+    r_centroids: list[tuple[float, ...] | None],
+    half_w_l: int,
+    half_w_r: int,
+    half_h: int,
+    min_disp: float,
+) -> bool:
+    """True when at least one side shows significant 4D motion signature change yet no paired cosine could be formed."""
+    wl = max(1, half_w_l)
+    wr = max(1, half_w_r)
+    hh = max(1, half_h)
+
+    def max_span(seq: list[tuple[float, ...] | None], w: int) -> float:
+        first = next((c for c in seq if c is not None), None)
+        if first is None:
+            return 0.0
+        best = 0.0
+        for c in seq:
+            if c is None:
+                continue
+            dx, dy, dsx, dsy = _motion_delta_4d(c, first, w, hh)
+            m = math.sqrt(dx * dx + dy * dy + dsx * dsx + dsy * dsy)
+            if m > best:
+                best = m
+        return best
+
+    return max(max_span(l_centroids, wl), max_span(r_centroids, wr)) >= min_disp
+
+
+def _stream_motion_details(
     mp4_path: str,
     full_w: int,
     full_h: int,
     delta_thresh: int,
     area_pct: float,
-) -> tuple[int, int | None, int, int | None, int]:
-    """Stream downscaled grayscale frames from ffmpeg to compute frame count, onset, and motion frames."""
+    bg_tol: int = 24,
+) -> tuple[
+    int,
+    int | None,
+    int,
+    int | None,
+    int,
+    list[bool],
+    list[bool],
+    list[tuple[float, float] | None],
+    list[tuple[float, float] | None],
+    int,
+    int,
+    int,
+]:
+    """Stream downscaled grayscale frames from ffmpeg, collecting motion sequences and centroids."""
     hw = full_w // 2
     lw_full = max(1, hw - 2)
     rx0_full = min(full_w - 1, hw + 2)
-    rw_full = max(1, full_w - rx0_full)
-    # Match original half-of-half resolution (~1/2 of each half) for motion thresholding.
-    slw = max(1, lw_full // 2)
-    srw = max(1, rw_full // 2)
     sh = max(1, full_h // 2)
-    # Scale whole frame to (sw_tot, sh) where left and right split cleanly at ratio hw / full_w.
     sw_tot = max(2, full_w // 2)
     l_end = max(1, (lw_full * sw_tot) // full_w)
     r_start = min(sw_tot - 1, (rx0_full * sw_tot) // full_w)
@@ -363,81 +566,125 @@ def _stream_motion_analysis(
     frame_bytes = sw_tot * sh
     min_px_l = actual_lw * sh * (area_pct / 100.0)
     min_px_r = actual_rw * sh * (area_pct / 100.0)
-    _ = (slw, srw)
 
-    proc = subprocess.Popen(
-        [
-            "ffmpeg",
-            "-v",
-            "error",
-            "-i",
-            mp4_path,
-            "-vf",
-            f"scale={sw_tot}:{sh}:flags=bilinear",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "gray",
-            "-",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+    with tempfile.TemporaryFile() as stderr_file:
+        proc = subprocess.Popen(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                mp4_path,
+                "-vf",
+                f"scale={sw_tot}:{sh}:flags=bilinear",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "-",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=stderr_file,
+        )
+        assert proc.stdout is not None
+        n_frames = 0
+        l0: bytearray | None = None
+        r0: bytearray | None = None
+        lp: bytearray | None = None
+        rp: bytearray | None = None
+        l_first: int | None = None
+        r_first: int | None = None
+        l_mot = 0
+        r_mot = 0
+        l_moved_seq: list[bool] = []
+        r_moved_seq: list[bool] = []
+        l_centroids: list[tuple[float, float] | None] = []
+        r_centroids: list[tuple[float, float] | None] = []
+
+        def extract_halves(buf: bytes) -> tuple[bytearray, bytearray]:
+            lb = bytearray(actual_lw * sh)
+            rb = bytearray(actual_rw * sh)
+            for y in range(sh):
+                so = y * sw_tot
+                lb[y * actual_lw:(y + 1) * actual_lw] = buf[so:so + actual_lw]
+                rb[y * actual_rw:(y + 1) * actual_rw] = buf[so + r_start:so + r_start + actual_rw]
+            return lb, rb
+
+        def count_changed(a: bytearray, b: bytearray, limit: float) -> bool:
+            hits = 0
+            for x, y in zip(a, b):
+                d = x - y
+                if d >= delta_thresh or d <= -delta_thresh:
+                    hits += 1
+                    if hits > limit:
+                        return True
+            return False
+
+        try:
+            while True:
+                buf = proc.stdout.read(frame_bytes)
+                if not buf:
+                    break
+                if len(buf) < frame_bytes:
+                    raise RuntimeError(f"truncated grayscale frame {n_frames}: got {len(buf)}/{frame_bytes} bytes")
+                lb, rb = extract_halves(buf)
+                if n_frames == 0:
+                    l0 = lp = lb
+                    r0 = rp = rb
+                    l_centroids.append(None)
+                    r_centroids.append(None)
+                else:
+                    assert l0 is not None and r0 is not None and lp is not None and rp is not None
+                    if l_first is None and count_changed(l0, lb, min_px_l):
+                        l_first = n_frames
+                    if r_first is None and count_changed(r0, rb, min_px_r):
+                        r_first = n_frames
+                    lm = count_changed(lp, lb, min_px_l)
+                    rm = count_changed(rp, rb, min_px_r)
+                    l_moved_seq.append(lm)
+                    r_moved_seq.append(rm)
+                    if lm:
+                        l_mot += 1
+                    if rm:
+                        r_mot += 1
+                    l_centroids.append(_changed_centroid(lp, lb, actual_lw, sh, delta_thresh, min_px_l) if lm else None)
+                    r_centroids.append(_changed_centroid(rp, rb, actual_rw, sh, delta_thresh, min_px_r) if rm else None)
+                    lp, rp = lb, rb
+                n_frames += 1
+        finally:
+            proc.stdout.close()
+            rc = proc.wait()
+            stderr_file.seek(0)
+            stderr_data = stderr_file.read().decode("utf-8", errors="replace").strip()
+    if rc != 0:
+        detail = f": {stderr_data}" if stderr_data else ""
+        raise RuntimeError(f"ffmpeg motion analysis exited with {rc}{detail}")
+    return (
+        n_frames,
+        l_first,
+        l_mot,
+        r_first,
+        r_mot,
+        l_moved_seq,
+        r_moved_seq,
+        l_centroids,
+        r_centroids,
+        actual_lw,
+        actual_rw,
+        sh,
     )
-    assert proc.stdout is not None
-    n_frames = 0
-    l0: bytearray | None = None
-    r0: bytearray | None = None
-    lp: bytearray | None = None
-    rp: bytearray | None = None
-    l_first: int | None = None
-    r_first: int | None = None
-    l_mot = 0
-    r_mot = 0
 
-    def extract_halves(buf: bytes) -> tuple[bytearray, bytearray]:
-        lb = bytearray(actual_lw * sh)
-        rb = bytearray(actual_rw * sh)
-        for y in range(sh):
-            so = y * sw_tot
-            lb[y * actual_lw:(y + 1) * actual_lw] = buf[so:so + actual_lw]
-            rb[y * actual_rw:(y + 1) * actual_rw] = buf[so + r_start:so + r_start + actual_rw]
-        return lb, rb
 
-    def count_changed(a: bytearray, b: bytearray, limit: float) -> bool:
-        hits = 0
-        for x, y in zip(a, b):
-            d = x - y
-            if d >= delta_thresh or d <= -delta_thresh:
-                hits += 1
-                if hits > limit:
-                    return True
-        return False
-
-    try:
-        while True:
-            buf = proc.stdout.read(frame_bytes)
-            if len(buf) < frame_bytes:
-                break
-            lb, rb = extract_halves(buf)
-            if n_frames == 0:
-                l0 = lp = lb
-                r0 = rp = rb
-            else:
-                assert l0 is not None and r0 is not None and lp is not None and rp is not None
-                if l_first is None and count_changed(l0, lb, min_px_l):
-                    l_first = n_frames
-                if r_first is None and count_changed(r0, rb, min_px_r):
-                    r_first = n_frames
-                if count_changed(lp, lb, min_px_l):
-                    l_mot += 1
-                if count_changed(rp, rb, min_px_r):
-                    r_mot += 1
-                lp, rp = lb, rb
-            n_frames += 1
-    finally:
-        proc.stdout.close()
-        proc.wait()
-    return n_frames, l_first, l_mot, r_first, r_mot
+def _stream_motion_analysis(
+    mp4_path: str,
+    full_w: int,
+    full_h: int,
+    delta_thresh: int,
+    area_pct: float,
+) -> tuple[int, int | None, int, int | None, int]:
+    """Stream downscaled grayscale frames from ffmpeg to compute frame count, onset, and motion frames."""
+    res = _stream_motion_details(mp4_path, full_w, full_h, delta_thresh=delta_thresh, area_pct=area_pct)
+    return res[0], res[1], res[2], res[3], res[4]
 
 
 def _extract_rgb_frames(mp4_path: str, w: int, h: int, indices: list[int]) -> dict[int, Img]:
@@ -447,37 +694,48 @@ def _extract_rgb_frames(mp4_path: str, w: int, h: int, indices: list[int]) -> di
     uniq = sorted(set(indices))
     expr = "+".join(f"eq(n\\,{i})" for i in uniq)
     frame_bytes = w * h * 3
-    proc = subprocess.Popen(
-        [
-            "ffmpeg",
-            "-v",
-            "error",
-            "-i",
-            mp4_path,
-            "-vf",
-            f"select='{expr}'",
-            "-fps_mode",
-            "passthrough",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-    )
-    assert proc.stdout is not None
-    out: dict[int, Img] = {}
-    try:
-        for idx in uniq:
-            buf = proc.stdout.read(frame_bytes)
-            if len(buf) < frame_bytes:
-                break
-            out[idx] = Img(w, h, bytearray(buf))
-    finally:
-        proc.stdout.close()
-        proc.wait()
+    with tempfile.TemporaryFile() as stderr_file:
+        proc = subprocess.Popen(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                mp4_path,
+                "-vf",
+                f"select='{expr}'",
+                "-fps_mode",
+                "passthrough",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=stderr_file,
+        )
+        assert proc.stdout is not None
+        out: dict[int, Img] = {}
+        try:
+            for idx in uniq:
+                buf = proc.stdout.read(frame_bytes)
+                if not buf:
+                    break
+                if len(buf) < frame_bytes:
+                    raise RuntimeError(f"truncated RGB keyframe {idx}: got {len(buf)}/{frame_bytes} bytes")
+                out[idx] = Img(w, h, bytearray(buf))
+        finally:
+            proc.stdout.close()
+            rc = proc.wait()
+            stderr_file.seek(0)
+            stderr_data = stderr_file.read().decode("utf-8", errors="replace").strip()
+    if rc != 0:
+        detail = f": {stderr_data}" if stderr_data else ""
+        raise RuntimeError(f"ffmpeg keyframe extraction exited with {rc}{detail}")
+    missing = [idx for idx in uniq if idx not in out]
+    if missing:
+        raise RuntimeError(f"missing keyframes: {missing}")
     return out
 
 
@@ -529,22 +787,41 @@ def _evaluate_video_metrics(
     min_height_ratio: float,
     min_corr: float,
     bg_tol: int,
+    *,
+    l_moved_seq: list[bool] | None = None,
+    r_moved_seq: list[bool] | None = None,
+    l_centroids: list[tuple[float, float] | None] | None = None,
+    r_centroids: list[tuple[float, float] | None] | None = None,
+    half_w_l: int | None = None,
+    half_w_r: int | None = None,
+    half_h: int | None = None,
+    min_active_ratio: float = 0.5,
+    max_freeze_frames: int = 5,
+    min_motion_window: int = 5,
+    min_disp_cos: float = 0.5,
+    min_disp: float = 0.015,
 ) -> dict:
-    """Shared structural and motion-sync verdict over decoded keyframes and motion stats."""
+    """Shared structural, motion-sync, direction, and anti-freeze verdict."""
     if n_frames == 0:
         return {
             "file": file_label,
             "ok": False,
             "reasons": ["no frames"],
             "frames": 0,
+            "min_height_ratio": 0.0,
+            "min_corr": 0.0,
+            "max_keyframe_diff24": 0.0,
+            "keyframes": [],
         }
     hw = w // 2
     lx1 = max(1, hw - 2)
     rx0 = min(w - 1, hw + 2)
     keyframes: list[dict] = []
+    missing_kfs: list[int] = []
     for pct, idx in kfs:
         full_im = rgb_map.get(idx)
         if full_im is None:
+            missing_kfs.append(idx)
             continue
         li = _crop_img(full_im, (0, 0, lx1, h))
         ri = _crop_img(full_im, (rx0, 0, w, h))
@@ -572,11 +849,15 @@ def _evaluate_video_metrics(
         )
 
     onset_diff = (l_first - r_first) if (l_first is not None and r_first is not None) else None
-    min_hr = min((k["height_ratio"] for k in keyframes), default=1.0)
-    min_c = min((k["corr"] for k in keyframes), default=1.0)
+    min_hr = min((k["height_ratio"] for k in keyframes), default=0.0)
+    min_c = min((k["corr"] for k in keyframes), default=0.0)
     max_d24 = max((k["diff24"] for k in keyframes), default=0.0)
 
     reasons = []
+    if not kfs:
+        reasons.append("no keyframes configured")
+    if missing_kfs:
+        reasons.append(f"missing keyframes: {missing_kfs}")
     if l_first is None or r_first is None:
         reasons.append("missing onset")
     elif abs(onset_diff) > max_onset_diff:
@@ -585,14 +866,53 @@ def _evaluate_video_metrics(
         reasons.append(f"L_motion {l_mot} < {min_motion}")
     if r_mot < min_motion:
         reasons.append(f"R_motion {r_mot} < {min_motion}")
-    if min_hr < min_height_ratio:
+    if keyframes and min_hr < min_height_ratio:
         bad_k = next(k for k in keyframes if k["height_ratio"] == min_hr)
         reasons.append(
             f"height_ratio {min_hr:.2f} < {min_height_ratio:.2f} at {bad_k['pct']}% (L={bad_k['L_height']} R={bad_k['R_height']})"
         )
-    if min_c < min_corr:
+    if keyframes and min_c < min_corr:
         bad_k = next(k for k in keyframes if k["corr"] == min_c)
         reasons.append(f"corr {min_c:.2f} < {min_corr:.2f} at {bad_k['pct']}%")
+
+    ref_win_frames = 0
+    active_ratio: float | None = None
+    worst_freeze = 0
+    if l_moved_seq is not None and r_moved_seq is not None:
+        ref_win_frames, active_ratio, worst_freeze = _motion_window_stats(
+            l_moved_seq, r_moved_seq, min_motion_window=min_motion_window
+        )
+        if ref_win_frames > 0 and active_ratio is not None:
+            if active_ratio < min_active_ratio:
+                reasons.append(
+                    f"active_ratio {active_ratio:.2f} < {min_active_ratio:.2f} in ref motion window ({ref_win_frames}f)"
+                )
+            if worst_freeze > max_freeze_frames:
+                reasons.append(
+                    f"max_freeze {worst_freeze} > {max_freeze_frames} in ref motion window ({ref_win_frames}f)"
+                )
+
+    disp_end_cos: float | None = None
+    disp_traj_cos: float | None = None
+    if l_centroids is not None and r_centroids is not None:
+        wl = half_w_l if half_w_l is not None else max(1, lx1)
+        wr = half_w_r if half_w_r is not None else max(1, w - rx0)
+        hh = half_h if half_h is not None else max(1, h)
+        disp_end_cos, disp_traj_cos = _displacement_cos_stats(
+            l_centroids, r_centroids, wl, wr, hh, min_disp=min_disp
+        )
+        if disp_end_cos is not None and disp_end_cos < min_disp_cos:
+            reasons.append(f"displacement direction mismatch at end: cos={disp_end_cos:.2f} < {min_disp_cos:.2f}")
+        elif disp_traj_cos is not None and disp_traj_cos < min_disp_cos:
+            reasons.append(f"displacement trajectory mismatch: mean_cos={disp_traj_cos:.2f} < {min_disp_cos:.2f}")
+        elif (
+            disp_end_cos is None
+            and disp_traj_cos is None
+            and l_mot >= min_motion
+            and r_mot >= min_motion
+            and _displacement_undetermined(l_centroids, r_centroids, wl, wr, hh, min_disp=min_disp)
+        ):
+            reasons.append("displacement direction undetermined while both sides moved")
 
     return {
         "file": file_label,
@@ -602,6 +922,11 @@ def _evaluate_video_metrics(
         "onset_diff": onset_diff,
         "L_motion_frames": l_mot,
         "R_motion_frames": r_mot,
+        "ref_motion_window_frames": ref_win_frames,
+        "active_ratio": round(active_ratio, 4) if active_ratio is not None else None,
+        "max_freeze_frames": worst_freeze,
+        "disp_end_cos": round(disp_end_cos, 4) if disp_end_cos is not None else None,
+        "disp_traj_cos": round(disp_traj_cos, 4) if disp_traj_cos is not None else None,
         "min_height_ratio": round(min_hr, 4),
         "min_corr": round(min_c, 4),
         "max_keyframe_diff24": round(max_d24, 2),
@@ -621,6 +946,11 @@ def check_frames(
     min_height_ratio: float = 0.72,
     min_corr: float = 0.45,
     bg_tol: int = 24,
+    min_active_ratio: float = 0.5,
+    max_freeze_frames: int = 5,
+    min_motion_window: int = 5,
+    min_disp_cos: float = 0.5,
+    min_disp: float = 0.015,
 ) -> dict:
     """Pure-stdlib entry point mirroring check_video() over in-memory RGB Img frames."""
     if not frames:
@@ -654,10 +984,16 @@ def check_frames(
     r0: list[int] | None = None
     lp: list[int] | None = None
     rp: list[int] | None = None
+    bg_l = 0
+    bg_r = 0
     l_first: int | None = None
     r_first: int | None = None
     l_mot = 0
     r_mot = 0
+    l_moved_seq: list[bool] = []
+    r_moved_seq: list[bool] = []
+    l_centroids: list[tuple[float, float] | None] = []
+    r_centroids: list[tuple[float, float] | None] = []
 
     for n_idx, im in enumerate(frames):
         gray_full = _rgb_to_gray(im.px, w, h)
@@ -671,16 +1007,24 @@ def check_frames(
         if n_idx == 0:
             l0 = lp = lb
             r0 = rp = rb
+            l_centroids.append(None)
+            r_centroids.append(None)
         else:
             assert l0 is not None and r0 is not None and lp is not None and rp is not None
             if l_first is None and count_changed(l0, lb, min_px_l):
                 l_first = n_idx
             if r_first is None and count_changed(r0, rb, min_px_r):
                 r_first = n_idx
-            if count_changed(lp, lb, min_px_l):
+            lm = count_changed(lp, lb, min_px_l)
+            rm = count_changed(rp, rb, min_px_r)
+            l_moved_seq.append(lm)
+            r_moved_seq.append(rm)
+            if lm:
                 l_mot += 1
-            if count_changed(rp, rb, min_px_r):
+            if rm:
                 r_mot += 1
+            l_centroids.append(_changed_centroid(lp, lb, actual_lw, sh, delta_thresh, min_px_l) if lm else None)
+            r_centroids.append(_changed_centroid(rp, rb, actual_rw, sh, delta_thresh, min_px_r) if rm else None)
             lp, rp = lb, rb
 
     n_frames = len(frames)
@@ -702,6 +1046,18 @@ def check_frames(
         min_height_ratio,
         min_corr,
         bg_tol,
+        l_moved_seq=l_moved_seq,
+        r_moved_seq=r_moved_seq,
+        l_centroids=l_centroids,
+        r_centroids=r_centroids,
+        half_w_l=actual_lw,
+        half_w_r=actual_rw,
+        half_h=sh,
+        min_active_ratio=min_active_ratio,
+        max_freeze_frames=max_freeze_frames,
+        min_motion_window=min_motion_window,
+        min_disp_cos=min_disp_cos,
+        min_disp=min_disp,
     )
 
 
@@ -714,19 +1070,48 @@ def check_video(
     min_height_ratio: float = 0.72,
     min_corr: float = 0.45,
     bg_tol: int = 24,
+    min_active_ratio: float = 0.5,
+    max_freeze_frames: int = 5,
+    min_motion_window: int = 5,
+    min_disp_cos: float = 0.5,
+    min_disp: float = 0.015,
 ) -> dict:
-    w, h = _probe_video_size(mp4_path)
-    n_frames, l_first, l_mot, r_first, r_mot = _stream_motion_analysis(
-        mp4_path, w, h, delta_thresh=delta_thresh, area_pct=area_pct
-    )
-    if n_frames == 0:
-        return _evaluate_video_metrics(
-            os.path.basename(mp4_path), w, h, 0, None, 0, None, 0, [], {}, max_onset_diff, min_motion, min_height_ratio, min_corr, bg_tol
-        )
-    kfs = keyframe_indices(n_frames)
-    rgb_map = _extract_rgb_frames(mp4_path, w, h, [idx for _, idx in kfs])
+    label = os.path.basename(mp4_path)
+    try:
+        w, h = _probe_video_size(mp4_path)
+        (
+            n_frames,
+            l_first,
+            l_mot,
+            r_first,
+            r_mot,
+            l_moved_seq,
+            r_moved_seq,
+            l_centroids,
+            r_centroids,
+            actual_lw,
+            actual_rw,
+            sh,
+        ) = _stream_motion_details(mp4_path, w, h, delta_thresh=delta_thresh, area_pct=area_pct, bg_tol=bg_tol)
+        if n_frames == 0:
+            return _evaluate_video_metrics(
+                label, w, h, 0, None, 0, None, 0, [], {}, max_onset_diff, min_motion, min_height_ratio, min_corr, bg_tol
+            )
+        kfs = keyframe_indices(n_frames)
+        rgb_map = _extract_rgb_frames(mp4_path, w, h, [idx for _, idx in kfs])
+    except (subprocess.CalledProcessError, RuntimeError, json.JSONDecodeError, KeyError, IndexError) as exc:
+        return {
+            "file": label,
+            "frames": 0,
+            "ok": False,
+            "reasons": [str(exc)],
+            "min_height_ratio": 0.0,
+            "min_corr": 0.0,
+            "max_keyframe_diff24": 0.0,
+            "keyframes": [],
+        }
     return _evaluate_video_metrics(
-        os.path.basename(mp4_path),
+        label,
         w,
         h,
         n_frames,
@@ -741,6 +1126,18 @@ def check_video(
         min_height_ratio,
         min_corr,
         bg_tol,
+        l_moved_seq=l_moved_seq,
+        r_moved_seq=r_moved_seq,
+        l_centroids=l_centroids,
+        r_centroids=r_centroids,
+        half_w_l=actual_lw,
+        half_w_r=actual_rw,
+        half_h=sh,
+        min_active_ratio=min_active_ratio,
+        max_freeze_frames=max_freeze_frames,
+        min_motion_window=min_motion_window,
+        min_disp_cos=min_disp_cos,
+        min_disp=min_disp,
     )
 
 

@@ -9,6 +9,15 @@ import "signals"
 import "ui"
 import "view"
 
+#derive(Eq)
+struct TeamToast {
+  text : String
+  kind : String
+  target_id : String
+  has_undo : Bool
+  seq : Int
+}
+
 struct TeamDesk {
   workspace_name : String
   viewer : DirPerson
@@ -16,7 +25,6 @@ struct TeamDesk {
   start_date_for : Option[(DirPerson) -> String]
   people : signals::Signal[Array[DirPerson]]
   time_off : signals::Signal[Array[TimeOffReq]]
-  undo_time_off : signals::Ref[Option[Array[TimeOffReq]]]
   page : signals::Signal[String]
   view_mode : signals::Signal[String]
   team_filter : signals::Signal[String]
@@ -34,7 +42,9 @@ struct TeamDesk {
   invite_team : signals::Signal[String]
   copied_email : signals::Signal[String]
   appear_away : signals::Signal[Bool]
-  toast : signals::Signal[String]
+  toast : signals::Signal[Option[TeamToast]]
+  toast_undo : signals::Ref[Option[(Int, () -> Unit)]]
+  toast_seq : signals::Ref[Int]
   pinned_open : signals::Signal[Bool]
   depts_open : signals::Signal[Bool]
   offices_open : signals::Signal[Bool]
@@ -46,12 +56,16 @@ struct TeamDesk {
   folded : signals::Signal[Bool]
   nav : signals::Signal[Bool]
   id_seq : signals::Ref[Int]
+  org_cards : signals::Ref[Array[(String, view::View)]]
+  drag_pid : signals::Signal[String]
+  drop_target : signals::Signal[String]
   main_scroll : view::Scroll
   org_scroll : view::Scroll
   off_scroll : view::Scroll
   panel_scroll : view::Scroll
   on_person_select : (String) -> Unit
   on_invite : (String) -> Unit
+  on_invite_member : Option[(String, String) -> Unit]
   on_manager_change : (String, String) -> Unit
   on_time_off_decision : (String, String) -> Unit
 }
@@ -227,13 +241,34 @@ fn TeamDesk::open_invite(self : TeamDesk) -> Unit {
   self.invite_open.set(true)
 }
 
+fn TeamDesk::set_toast(self : TeamDesk, text : String, kind~ : String = "", target_id~ : String = "", undo_fn? : () -> Unit) -> Unit {
+  if text == "" {
+    self.clear_toast()
+  } else {
+    self.toast_seq.v = self.toast_seq.v + 1
+    let seq = self.toast_seq.v
+    let has_undo = match undo_fn {
+      Some(f) => { self.toast_undo.v = Some((seq, f)); true }
+      None => { self.toast_undo.v = None; false }
+    }
+    self.toast.set(Some(TeamToast::{ text: text, kind: kind, target_id: target_id, has_undo: has_undo, seq: seq }))
+  }
+}
+
+fn TeamDesk::clear_toast(self : TeamDesk) -> Unit {
+  self.toast_undo.v = None
+  self.toast.set(None)
+}
+
 fn TeamDesk::submit_invite(self : TeamDesk) -> Unit {
   let em = trim_s(self.invite_email.untracked())
   if em == "" { return }
-  self.id_seq.v = self.id_seq.v + 1
-  let nid = "d\{self.id_seq.v}"
+  let cur = self.people.untracked()
+  let ids : Array[String] = []
+  for x in cur { ids.push(x.id) }
+  let nid = alloc_unique_id(self.id_seq, "d", ids)
   let next : Array[DirPerson] = []
-  for x in self.people.untracked() { next.push(x) }
+  for x in cur { next.push(x) }
   let team = self.invite_team.untracked()
   next.push(DirPerson::{
     id: nid, name: em, role: "Invited member", team: team, office: "Remote", local_time: "13:32",
@@ -241,16 +276,42 @@ fn TeamDesk::submit_invite(self : TeamDesk) -> Unit {
   })
   self.people.set(next)
   (self.on_invite)(em)
+  match self.on_invite_member { Some(f) => f(em, team); None => () }
   self.invite_field.set("")
   self.invite_email.set("")
   self.invite_open.set(false)
-  self.toast.set("Sent invite to \{em}")
+  self.set_toast("Sent invite to \{em}", kind="invite", target_id=nid)
+}
+
+/// True if making `new_mgr` the manager of `pid` would introduce a cycle (or self-management).
+fn TeamDesk::would_cycle(self : TeamDesk, pid : String, new_mgr : String) -> Bool {
+  if new_mgr == "" { return false }
+  if new_mgr == pid { return true }
+  let all = self.people.untracked()
+  let seen : Array[String] = [pid]
+  let mut cur = new_mgr
+  while cur != "" {
+    if str_list_has(seen, cur) { return true }
+    seen.push(cur)
+    let mut next_mgr = ""
+    for p in all {
+      if p.id == cur { next_mgr = p.manager_id; break }
+    }
+    cur = next_mgr
+  }
+  false
 }
 
 fn TeamDesk::reassign_manager(self : TeamDesk, pid : String, new_mgr : String) -> Unit {
+  if self.would_cycle(pid, new_mgr) { return }
+  let all = self.people.untracked()
+  let mut found = false
+  let mut changed = false
   let next : Array[DirPerson] = []
-  for p in self.people.untracked() {
+  for p in all {
     if p.id == pid {
+      found = true
+      if p.manager_id != new_mgr { changed = true }
       next.push(DirPerson::{
         id: p.id, name: p.name, role: p.role, team: p.team, office: p.office, local_time: p.local_time,
         status: p.status, status_note: p.status_note, email: p.email, manager_id: new_mgr, seed: p.seed,
@@ -260,37 +321,43 @@ fn TeamDesk::reassign_manager(self : TeamDesk, pid : String, new_mgr : String) -
       next.push(p)
     }
   }
+  if !found || !changed { return }
   self.people.set(next)
   (self.on_manager_change)(pid, new_mgr)
 }
 
 fn TeamDesk::decide_time_off(self : TeamDesk, rid : String, decision : String) -> Unit {
+  let is_approve = decision == "approve" || decision == "approved"
+  let action = if is_approve { "approve" } else { "decline" }
+  let next_state = if is_approve { "approved" } else { "declined" }
   let cur = self.time_off.untracked()
-  self.undo_time_off.v = Some(cur)
+  let prev = cur.copy()
   let next : Array[TimeOffReq] = []
   let mut who = ""
   for r in cur {
     if r.id == rid {
       who = r.person
-      next.push(TimeOffReq::{ id: r.id, person: r.person, dates: r.dates, kind: r.kind, state: decision, seed: r.seed })
+      next.push(TimeOffReq::{ id: r.id, person: r.person, dates: r.dates, kind: r.kind, state: next_state, seed: r.seed })
     } else {
       next.push(r)
     }
   }
   self.time_off.set(next)
-  (self.on_time_off_decision)(rid, decision)
-  let verb = if decision == "approved" { "Approved" } else { "Declined" }
-  self.toast.set("\{verb} \{who}'s request")
+  (self.on_time_off_decision)(rid, action)
+  let verb = if is_approve { "Approved" } else { "Declined" }
+  self.set_toast("\{verb} \{who}'s request", kind="time_off", target_id=rid, undo_fn=fn() -> Unit {
+    self.time_off.set(prev)
+    self.clear_toast()
+  })
 }
 
-fn TeamDesk::undo_last_time_off(self : TeamDesk) -> Unit {
-  match self.undo_time_off.v {
-    Some(prev) => {
-      self.time_off.set(prev)
-      self.undo_time_off.v = None
-      self.toast.set("")
+fn TeamDesk::undo_last_toast(self : TeamDesk) -> Unit {
+  match (self.toast.untracked(), self.toast_undo.v) {
+    (Some(t), Some((seq, f))) if t.has_undo && t.seq == seq => {
+      self.toast_undo.v = None
+      f()
     }
-    None => self.toast.set("")
+    _ => self.clear_toast()
   }
 }
 
@@ -324,6 +391,7 @@ pub fn team_directory_node(
   default_profile_open~ : Bool = false,
   on_person_select~ : (String) -> Unit = fn(_id : String) -> Unit { () },
   on_invite~ : (String) -> Unit = fn(_email : String) -> Unit { () },
+  on_invite_member? : (String, String) -> Unit,
   on_manager_change~ : (String, String) -> Unit = fn(_pid : String, _mgr : String) -> Unit { () },
   on_time_off_decision~ : (String, String) -> Unit = fn(_rid : String, _decision : String) -> Unit { () },
   loc~ : String = "",
@@ -340,7 +408,10 @@ pub fn team_directory_node(
       }
     }
   }
-  let init_to = match time_off { Some(xs) => xs; None => default_time_off() }
+  let init_to = match time_off {
+    Some(xs) => xs
+    None => if !(people is None) && init_ppl.length() == 0 { [] } else { default_time_off_all() }
+  }
   let init_sel = if default_selected_id != "" { default_selected_id } else { match safe_at(init_ppl, 0) { Some(p) => p.id; None => "" } }
   let d = TeamDesk::{
     workspace_name: workspace_name,
@@ -349,7 +420,6 @@ pub fn team_directory_node(
     start_date_for: start_date_for,
     people: signals::signal(init_ppl),
     time_off: signals::signal(init_to),
-    undo_time_off: signals::ref_new(None),
     page: signals::signal(default_page),
     view_mode: signals::signal(default_view),
     team_filter: signals::signal("All teams"),
@@ -367,7 +437,9 @@ pub fn team_directory_node(
     invite_team: signals::signal("Engineering"),
     copied_email: signals::signal(""),
     appear_away: signals::signal(false),
-    toast: signals::signal(""),
+    toast: signals::signal(None),
+    toast_undo: signals::ref_new(None),
+    toast_seq: signals::ref_new(0),
     pinned_open: signals::signal(true),
     depts_open: signals::signal(true),
     offices_open: signals::signal(true),
@@ -379,12 +451,16 @@ pub fn team_directory_node(
     folded: signals::signal(false),
     nav: signals::signal(false),
     id_seq: signals::ref_new(50),
+    org_cards: signals::ref_new([]),
+    drag_pid: signals::signal(""),
+    drop_target: signals::signal(""),
     main_scroll: view::Scroll::new(),
     org_scroll: view::Scroll::new(),
     off_scroll: view::Scroll::new(),
     panel_scroll: view::Scroll::new(),
     on_person_select: on_person_select,
     on_invite: on_invite,
+    on_invite_member: on_invite_member,
     on_manager_change: on_manager_change,
     on_time_off_decision: on_time_off_decision,
   }
@@ -476,10 +552,10 @@ pub fn team_directory_node(
       panel_width=344.0,
       panel_sheet_below=1080.0,
       narrow_card_from=600.0,
-      toast_msg=fn() -> String { d.toast.get() },
-      toast_act=fn() -> String { match d.undo_time_off.v { Some(_) => "Undo"; None => "" } },
-      on_undo=fn() -> Unit { d.undo_last_time_off() },
-      on_dismiss_toast=fn() -> Unit { d.toast.set("") },
+      toast_msg=fn() -> String { match d.toast.get() { Some(t) => t.text; None => "" } },
+      toast_act=fn() -> String { match d.toast.get() { Some(t) if t.has_undo => "Undo"; _ => "" } },
+      on_undo=fn() -> Unit { d.undo_last_toast() },
+      on_dismiss_toast=fn() -> Unit { d.clear_toast() },
       aria_label="Team directory",
       on_key_screen=fn(k : view::Key, r : view::View) -> Bool { d.key_pressed(k, r) },
       sidebar_body=fn(inner : view::View, rail : () -> Bool) -> Unit { d.sidebar(inner, rail) },
@@ -517,6 +593,7 @@ pub fn TeamDirectory(
   default_profile_open~ : Bool = false,
   on_person_select~ : (String) -> Unit = fn(_id : String) -> Unit { () },
   on_invite~ : (String) -> Unit = fn(_email : String) -> Unit { () },
+  on_invite_member? : (String, String) -> Unit,
   on_manager_change~ : (String, String) -> Unit = fn(_pid : String, _mgr : String) -> Unit { () },
   on_time_off_decision~ : (String, String) -> Unit = fn(_rid : String, _decision : String) -> Unit { () },
   loc~ : String = "",
@@ -534,6 +611,7 @@ pub fn TeamDirectory(
     default_profile_open=default_profile_open,
     on_person_select=on_person_select,
     on_invite=on_invite,
+    on_invite_member?=on_invite_member,
     on_manager_change=on_manager_change,
     on_time_off_decision=on_time_off_decision,
     loc=loc,

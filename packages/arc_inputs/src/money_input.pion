@@ -8,6 +8,13 @@
 // Page keys ten); Enter settles the fraction (12.5 → 12.50); typing past `max` is refused with a sideways kick; below
 // `min` says so when the field is left. Chips and steps roll each digit in the direction of change; typing cuts
 // straight to the result. Reduced motion drops the rolls and the kick.
+// Controlled `value_by` is a scalar `Option[Int64]` signal. Inside `on_value_change`, a synchronous write that
+// observably changes `value_by` (`raw_after != raw_before`) to the emitted value settles all pending echoes so later
+// writes are external updates (do not partially flush only an earlier matching value inside the same callback, and
+// replay step-by-step when a synchronous round-trip would leave `value_by` equal to `raw_before`). Outside the
+// callback, echo pending values asynchronously in FIFO order; `signals::batch` coalescing is supported when the
+// batch's final value differs from the prior observed value and uniquely identifies that echo in the pending queue
+// (otherwise replay repeated or round-trip values in separate observable updates before writing an external value).
 
 import "arc_parts"
 import "arc_tokens"
@@ -24,6 +31,7 @@ pub fn currency_info(code : String) -> (String, String, Int) {
     "EUR" => ("€", "Euro", 2)
     "GBP" => ("£", "British Pound", 2)
     "JPY" => ("¥", "Japanese Yen", 0)
+    "KRW" => ("₩", "South Korean won", 0)
     "CAD" => ("C$", "Canadian Dollar", 2)
     "AUD" => ("A$", "Australian Dollar", 2)
     "CHF" => ("CHF", "Swiss Franc", 2)
@@ -32,10 +40,12 @@ pub fn currency_info(code : String) -> (String, String, Int) {
   }
 }
 
-/// The default currencies (compact set fitting standard cards without overflow).
+/// The default currencies (matching the published catalogue list).
 pub fn default_currencies() -> Array[String] {
-  ["USD", "EUR", "GBP", "JPY"]
+  ["USD", "EUR", "GBP", "JPY", "CAD", "AUD", "CHF", "INR"]
 }
+
+let max_money_whole_digits : Int = 12
 
 fn pow10(n : Int) -> Int64 {
   let mut x = 1L
@@ -45,15 +55,123 @@ fn pow10(n : Int) -> Int64 {
   x
 }
 
-/// `minor` units of `code` written with its symbol and grouping ("$2,480.00").
-pub fn format_money(minor : Int64, code : String) -> String {
-  let (sym, _n, d) = currency_info(code)
-  sym + fixed(minor.to_double() / pow10(d).to_double(), d, group=true)
+fn max_minor_for_digits(digits : Int) -> Int64 {
+  pow10(max_money_whole_digits + digits) - 1L
 }
 
-/// Typed text cleaned for an amount of `digits` minor digits: digits grouped by commas, at most one point, at most
-/// `digits` after it.
-pub fn group_typed(s : String, digits : Int) -> String {
+fn add_minor_checked(base : Int64, step_val : Int64, count : Int64, limit : Int64) -> Option[Int64] {
+  if step_val == 0L || count == 0L {
+    return if base > limit { None } else { Some(if base < 0L { 0L } else { base }) }
+  }
+  let max_i64 = 9223372036854775807L
+  if count > 0L {
+    if step_val > 0L {
+      if count > max_i64 / step_val {
+        return None
+      }
+      let delta = step_val * count
+      if base > limit - delta {
+        None
+      } else {
+        Some(base + delta)
+      }
+    } else {
+      None
+    }
+  } else {
+    if count == -9223372036854775807L - 1L {
+      return Some(0L)
+    }
+    let abs_c = -count
+    if step_val > 0L {
+      if abs_c > max_i64 / step_val {
+        Some(0L)
+      } else {
+        let delta = step_val * abs_c
+        Some(if base <= delta { 0L } else { base - delta })
+      }
+    } else {
+      None
+    }
+  }
+}
+
+fn has_decimal_sep(s : String) -> Bool {
+  for i in 0..<s.length() {
+    if s.code_unit_at(i) == 46 {
+      return true
+    }
+  }
+  false
+}
+
+fn group_digits_str(w : String) -> String {
+  let n = w.length()
+  if n <= 3 {
+    return w
+  }
+  let sb = StringBuilder::new()
+  for i in 0..<n {
+    if i > 0 && (n - i) % 3 == 0 {
+      sb.write_byte(44.to_byte())
+    }
+    sb.write_byte(w.code_unit_at(i).to_byte())
+  }
+  sb.to_string()
+}
+
+fn format_minor_plain(minor : Int64, digits : Int) -> String {
+  let neg = minor < 0L
+  let abs_m = if neg { -minor } else { minor }
+  let scale = pow10(digits)
+  let w = abs_m / scale
+  let sign = if neg { "-" } else { "" }
+  let ws = group_digits_str(w.to_string())
+  if digits <= 0 {
+    sign + ws
+  } else {
+    let mut fs = (abs_m % scale).to_string()
+    while fs.length() < digits {
+      fs = "0" + fs
+    }
+    sign + ws + "." + fs
+  }
+}
+
+fn convert_minor(m : Int64, old_d : Int, new_d : Int) -> Option[Int64] {
+  if old_d == new_d {
+    Some(m)
+  } else if new_d > old_d {
+    let factor = pow10(new_d - old_d)
+    let max_i64 = 9223372036854775807L
+    if m > max_i64 / factor { None } else { Some(m * factor) }
+  } else {
+    let factor = pow10(old_d - new_d)
+    let q = m / factor
+    let r = m % factor
+    if r * 2L >= factor { Some(q + 1L) } else { Some(q) }
+  }
+}
+
+fn whole_digits_of(s : String) -> String {
+  let whole = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 46 {
+      break
+    }
+    if c >= 48 && c <= 57 {
+      whole.write_byte(c.to_byte())
+    }
+  }
+  let mut w = whole.to_string()
+  while w.length() > 1 && w.code_unit_at(0) == 48 {
+    w = w.view(1, w.length()).to_string()
+  }
+  w
+}
+
+fn parse_decimal_parts(s : String, digits : Int) -> (String, String, Bool) {
   let whole = StringBuilder::new()
   let frac = StringBuilder::new()
   let mut point = false
@@ -69,31 +187,58 @@ pub fn group_typed(s : String, digits : Int) -> String {
       } else {
         whole.write_byte(c.to_byte())
       }
-    } else if c == 46 && !point && digits > 0 {
+    } else if c == 46 && !point {
       point = true
     }
   }
-  // No leading zeros but one.
   let mut w = whole.to_string()
   while w.length() > 1 && w.code_unit_at(0) == 48 {
     w = w.view(1, w.length()).to_string()
   }
-  if w == "" && point {
+  if w == "" && point && digits > 0 {
     w = "0"
   }
-  let g = if w == "" { "" } else { grouped(parse_number(w).unwrap_or(0.0).to_int64()) }
-  if point { g + "." + frac.to_string() } else { g }
+  (w, frac.to_string(), point)
 }
 
-/// The minor units typed text comes to (None where it is empty).
+/// `minor` units of `code` written with its symbol and grouping ("$2,480.00").
+pub fn format_money(minor : Int64, code : String) -> String {
+  let (sym, _n, d) = currency_info(code)
+  sym + format_minor_plain(minor, d)
+}
+
+/// Typed text cleaned for an amount of `digits` minor digits: digits grouped by commas, at most one point, at most
+/// `digits` after it (a separator is preserved when `digits == 0` so callers can detect and reject fractional input).
+pub fn group_typed(s : String, digits : Int) -> String {
+  let (w, frac, point) = parse_decimal_parts(s, digits)
+  let g = if w == "" { "" } else { group_digits_str(w) }
+  if point { g + "." + frac } else { g }
+}
+
+/// The minor units typed text comes to (None where empty, fractional on 0-decimal currency, or > 12 integer digits).
 pub fn typed_minor(s : String, digits : Int) -> Option[Int64] {
-  if digits_of(s) == "" {
+  if digits == 0 && has_decimal_sep(s) {
     return None
   }
-  match parse_number(s) {
-    Some(x) => Some((x * pow10(digits).to_double() + 0.5).floor().to_int64())
-    None => None
+  let (w, frac, _point) = parse_decimal_parts(s, digits)
+  if w == "" && frac == "" {
+    return None
   }
+  if w.length() > max_money_whole_digits {
+    return None
+  }
+  let mut whole_val = 0L
+  for i in 0..<w.length() {
+    whole_val = whole_val * 10L + (w.code_unit_at(i) - 48).to_int64()
+  }
+  let mut frac_val = 0L
+  let mut scale = 1L
+  for i in 0..<digits {
+    scale = scale * 10L
+    let d = if i < frac.length() { (frac.code_unit_at(i) - 48).to_int64() } else { 0L }
+    frac_val = frac_val * 10L + d
+  }
+  Some(whole_val * scale + frac_val)
 }
 
 /// The ghost digits typed text still waits for ("00" for "12", "0" for "12.5", "" once whole or empty).
@@ -154,14 +299,37 @@ pub fn money_input_node(
   let host : signals::Ref[Option[view::View]] = ui::ref_new(None)
   let is_open = signals::signal(false)
   let active = signals::signal("")
-  let text_of = fn(v : Option[Int64]) -> String {
+  let emitted_values : signals::Ref[Array[Option[Int64]]] = ui::ref_new([])
+  let typing_echo : signals::Ref[Option[(Option[Int64], String)]] = ui::ref_new(None)
+  // Baseline raw currency and value corresponding to `get()`, FIFO queue of requested switches,
+  // and latest local amount awaiting controlled `value_by` catch-up: (code, effective_val).
+  let last_code : signals::Ref[String] = ui::ref_new(signals::untracked(code))
+  let last_val : signals::Ref[Option[Int64]] = ui::ref_new(signals::untracked(get))
+  let requested_currencies : signals::Ref[Array[String]] = ui::ref_new([])
+  let local_pending : signals::Signal[Option[(String, Option[Int64])]] = signals::signal(None)
+  let effective_val_with = fn(raw_v : Option[Int64], cur_code : String, lp_opt : Option[(String, Option[Int64])]) -> Option[Int64] {
+    match lp_opt {
+      Some((pc, pv)) if pc == cur_code => pv
+      _ => raw_v
+    }
+  }
+  let effective_val_for = fn(raw_v : Option[Int64], cur_code : String) -> Option[Int64] {
+    effective_val_with(raw_v, cur_code, local_pending.get())
+  }
+  let effective_val_for_untracked = fn(raw_v : Option[Int64], cur_code : String) -> Option[Int64] {
+    effective_val_with(raw_v, cur_code, local_pending.untracked())
+  }
+  let effective_val = fn() -> Option[Int64] {
+    effective_val_for_untracked(signals::untracked(get), signals::untracked(code))
+  }
+  let text_of_for = fn(v : Option[Int64], d : Int) -> String {
     match v {
-      Some(m) => {
-        let d = signals::untracked(digits)
-        fixed(m.to_double() / pow10(d).to_double(), d, group=true)
-      }
+      Some(m) => format_minor_plain(m, d)
       None => ""
     }
+  }
+  let text_of = fn(v : Option[Int64]) -> String {
+    text_of_for(v, signals::untracked(digits))
   }
   let refuse = fn() -> Unit {
     match host.v {
@@ -172,25 +340,129 @@ pub fn money_input_node(
       _ => ()
     }
   }
-  let put = fn(v : Option[Int64]) -> Bool {
-    match (v, max) {
-      (Some(x), Some(hi)) if x > hi => {
-        refuse()
-        return false
-      }
-      _ => ()
+  let record_emitted = fn(v : Option[Int64]) -> Unit {
+    if value is Some(_) {
+      emitted_values.v.push(v)
     }
-    let was = signals::untracked(get).unwrap_or(0L)
+  }
+  let has_emitted = fn() -> Bool { emitted_values.v.length() > 0 }
+  let consume_emitted = fn(v : Option[Int64]) -> Bool {
+    let q = emitted_values.v
+    let mut idx = -1
+    for i in 0..<q.length() {
+      if q[i] == v {
+        idx = i
+        break
+      }
+    }
+    if idx < 0 {
+      return false
+    }
+    let next_q : Array[Option[Int64]] = []
+    for i in (idx + 1)..<q.length() {
+      next_q.push(q[i])
+    }
+    emitted_values.v = next_q
+    true
+  }
+  let emit_value_change = fn(prev_eff : Option[Int64], next_v : Option[Int64], target_code : String) -> Unit {
+    if value is Some(_) {
+      if prev_eff != next_v {
+        on_value_change(next_v, target_code)
+      }
+    } else {
+      set(next_v)
+    }
+  }
+  let commit_controlled_value = fn(
+    raw_before : Option[Int64],
+    prev_eff : Option[Int64],
+    next_v : Option[Int64],
+    target_code : String,
+  ) -> Bool {
+    let raw_after = signals::untracked(get)
+    last_code.v = target_code
+    last_val.v = raw_after
+    if value is None {
+      local_pending.set(None)
+      return false
+    }
+    if prev_eff == next_v {
+      if raw_after != next_v || has_emitted() {
+        local_pending.set(Some((target_code, next_v)))
+      } else {
+        local_pending.set(None)
+      }
+      return false
+    }
+    if raw_after == raw_before {
+      record_emitted(next_v)
+      local_pending.set(Some((target_code, next_v)))
+      return false
+    }
+    if raw_after == next_v {
+      emitted_values.v = []
+      local_pending.set(None)
+      return false
+    }
+    if consume_emitted(raw_after) {
+      record_emitted(next_v)
+      local_pending.set(Some((target_code, next_v)))
+      return false
+    }
+    // Host synchronously rewrote or cleared the amount inside on_value_change; adopt it.
+    requested_currencies.v = []
+    emitted_values.v = []
+    local_pending.set(None)
+    typing_echo.v = None
+    typing.set(false)
+    low.set(false)
+    let shown = text_of_for(raw_after, currency_info(target_code).2)
+    f.set(shown, caret=shown.length())
+    true
+  }
+  let put = fn(v : Option[Int64]) -> Bool {
+    match v {
+      Some(x) => {
+        if x > max_minor_for_digits(signals::untracked(digits)) {
+          refuse()
+          return false
+        }
+        match max {
+          Some(hi) if x > hi => {
+            refuse()
+            return false
+          }
+          _ => ()
+        }
+      }
+      None => ()
+    }
+    let cur_code = signals::untracked(code)
+    let raw_before = signals::untracked(get)
+    let prev_eff = effective_val_for_untracked(raw_before, cur_code)
+    let was = prev_eff.unwrap_or(0L)
     up.v = v.unwrap_or(0L) >= was
-    set(v)
+    if typing.untracked() {
+      typing_echo.v = Some((v, cur_code))
+    } else {
+      typing_echo.v = None
+    }
+    emit_value_change(prev_eff, v, cur_code)
+    let _ = commit_controlled_value(raw_before, prev_eff, v, cur_code)
     true
   }
   let step_by = fn(n : Int64) -> Unit {
-    let s = if step > 0L { step } else { pow10(signals::untracked(digits)) }
-    let now = signals::untracked(get).unwrap_or(0L)
-    let mut next = now + s * n
-    if next < 0L {
-      next = 0L
+    let d = signals::untracked(digits)
+    let lim = max_minor_for_digits(d)
+    let s = if step > 0L { step } else { pow10(d) }
+    let now = effective_val().unwrap_or(0L)
+    let mut next = match add_minor_checked(now, s, n, lim) {
+      Some(x) => x
+      None => {
+        refuse()
+        return
+      }
     }
     match max {
       Some(hi) if next > hi => {
@@ -200,12 +472,14 @@ pub fn money_input_node(
       _ => ()
     }
     typing.set(false)
+    typing_echo.v = None
     let _ = put(Some(next))
-    f.set(text_of(Some(next)))
+    f.set(text_of(effective_val()))
   }
   let settle = fn() -> Unit {
     typing.set(false)
-    let v = signals::untracked(get)
+    typing_echo.v = None
+    let v = effective_val()
     f.set(text_of(v))
     low.set(
       match (v, min) {
@@ -235,31 +509,178 @@ pub fn money_input_node(
       ""
     }
   }
-  // Picking a currency keeps the major amount.
+  // Shared currency-switch transition for both synchronous and deferred controlled confirmations.
+  let apply_currency_switch = fn(prev_c : String, prev_raw : Option[Int64], new_c : String, new_raw : Option[Int64]) -> Unit {
+    let prev_eff = effective_val_for_untracked(prev_raw, prev_c)
+    let nw = currency_info(new_c).2
+    last_code.v = new_c
+    if new_raw != prev_raw {
+      last_val.v = new_raw
+      if !consume_emitted(new_raw) {
+        emitted_values.v = []
+        local_pending.set(None)
+        typing_echo.v = None
+        typing.set(false)
+        low.set(false)
+        let shown = text_of_for(new_raw, nw)
+        f.set(shown, caret=shown.length())
+        return
+      }
+    }
+    typing_echo.v = None
+    typing.set(false)
+    low.set(false)
+    let next_v : Option[Int64] = match prev_eff {
+      Some(m) => {
+        let lim = max_minor_for_digits(nw)
+        let cap = match max {
+          Some(hi) if hi < lim => hi
+          _ => lim
+        }
+        let next_m = match convert_minor(m, currency_info(prev_c).2, nw) {
+          Some(x) if x <= cap => x
+          _ => {
+            refuse()
+            cap
+          }
+        }
+        up.v = next_m >= m
+        Some(next_m)
+      }
+      None => None
+    }
+    emit_value_change(prev_eff, next_v, new_c)
+    let overridden = commit_controlled_value(new_raw, prev_eff, next_v, new_c)
+    if !overridden {
+      let shown = text_of_for(effective_val_for_untracked(signals::untracked(get), new_c), nw)
+      f.set(shown, caret=shown.length())
+    }
+  }
+  // Picking a currency keeps the major amount; reject atomically before changing currency if converted amount exceeds max.
   let pick_currency = fn(c : String) -> Unit {
-    let old = currency_info(signals::untracked(code)).2
-    let nw = currency_info(c).2
-    is_open.set(false)
-    if c == signals::untracked(code) {
+    if signals::untracked(disabled) {
+      is_open.set(false)
+      active.set("")
       return
     }
-    let v = signals::untracked(get)
-    set_code(c)
+    let old_code = signals::untracked(code)
+    let old = currency_info(old_code).2
+    let nw = currency_info(c).2
+    is_open.set(false)
+    active.set("")
+    if c == old_code {
+      return
+    }
+    let prev_raw = signals::untracked(get)
+    let v = effective_val_for_untracked(prev_raw, old_code)
     match v {
       Some(m) => {
-        let major = m.to_double() / pow10(old).to_double()
-        let _ = put(Some((major * pow10(nw).to_double() + 0.5).floor().to_int64()))
+        match convert_minor(m, old, nw) {
+          Some(next_m) => {
+            if next_m > max_minor_for_digits(nw) {
+              refuse()
+              return
+            }
+            match max {
+              Some(hi) if next_m > hi => {
+                refuse()
+                return
+              }
+              _ => ()
+            }
+          }
+          None => {
+            refuse()
+            return
+          }
+        }
       }
       None => ()
     }
-    f.set(text_of(signals::untracked(get)))
+    typing_echo.v = None
+    set_code(c)
+    let active_code = signals::untracked(code)
+    if active_code != c {
+      // Controlled currency has not switched yet: append `c` without deduplicating
+      // so out-of-order host confirmations consume only their own entry.
+      last_code.v = old_code
+      last_val.v = prev_raw
+      requested_currencies.v.push(c)
+      return
+    }
+    // Keep any earlier deferred currency requests intact when this switch applies synchronously.
+    apply_currency_switch(old_code, prev_raw, c, signals::untracked(get))
   }
   field_frame(parent, label, description, err, hide_label=hide_label, loc=loc, fn(col : view::View) -> Unit {
     host.v = Some(col)
     f.set(text_of(signals::untracked(get)))
-    col.reacts(get, fn(v : Option[Int64]) -> Unit {
-      if !typing.untracked() {
-        f.set(text_of(v))
+    col.reacts(disabled, fn(off : Bool) -> Unit {
+      if off {
+        is_open.set(false)
+        active.set("")
+      }
+    }, at_start=false)
+    col.reacts(fn() -> (Option[Int64], String) { (get(), code()) }, fn(st : (Option[Int64], String)) -> Unit {
+      let (v, c) = st
+      let d = currency_info(c).2
+      if c == last_code.v {
+        if v != last_val.v {
+          last_val.v = v
+          if consume_emitted(v) {
+            if !has_emitted() {
+              local_pending.set(None)
+            }
+          } else {
+            requested_currencies.v = []
+            emitted_values.v = []
+            local_pending.set(None)
+          }
+        }
+      } else {
+        let prev_c = last_code.v
+        let prev_raw = last_val.v
+        let q = requested_currencies.v
+        let mut idx = -1
+        for i in 0..<q.length() {
+          if q[i] == c {
+            idx = i
+            break
+          }
+        }
+        if idx >= 0 {
+          // Consume only the matched request so out-of-order confirmations keep other intents intact.
+          let next_q : Array[String] = []
+          for i in 0..<q.length() {
+            if i != idx {
+              next_q.push(q[i])
+            }
+          }
+          requested_currencies.v = next_q
+          apply_currency_switch(prev_c, prev_raw, c, v)
+          return
+        } else {
+          last_code.v = c
+          requested_currencies.v = []
+          emitted_values.v = []
+          local_pending.set(None)
+          last_val.v = v
+        }
+      }
+      let keep_pending_display = match local_pending.untracked() {
+        Some((pc, _)) => pc == c
+        None => false
+      }
+      if !keep_pending_display {
+        match typing_echo.v {
+          Some(em) if em.0 == v && em.1 == c => ()
+          _ => {
+            typing_echo.v = None
+            typing.set(false)
+            low.set(false)
+            let next_txt = text_of_for(v, d)
+            f.set(next_txt, caret=next_txt.length())
+          }
+        }
       }
     }, at_start=false)
     let anchor : signals::Ref[Option[view::View]] = ui::ref_new(None)
@@ -326,7 +747,7 @@ pub fn money_input_node(
         .clips(view::Live::Is(true))
         .offset(view::Live::By(fn() -> (Double, Double) {
           let k = kick.shown(wrap)
-          (10.0 * k * (k * 25.0).sin(), 0.0)
+          (8.0 * k * (k * 3.141592653589793).sin(), 0.0)
         }))
         // The symbol, the digits and the ghost cents in the display face.
         let _ = arc_parts::display(wrap)
@@ -343,30 +764,41 @@ pub fn money_input_node(
           .min_width(view::Live::Is(Some(12.0)))
           .shrink(view::Live::Is(0.0))
           let ed = text_slot(num, f, label=signals::untracked(label), size=size, weight=500, bare=true, placeholder=fn() -> String { "0" }, focusable=fn() -> Bool { !disabled() }, edited=fn(s : String) -> Unit {
+            let d = signals::untracked(digits)
             // Disabled, nothing typed lands.
             if signals::untracked(disabled) {
-              f.set(text_of(signals::untracked(get)))
+              f.set(text_of_for(effective_val(), d))
+              return
+            }
+            // Reject fractional input on zero-decimal currencies and integer parts over 12 digits.
+            if (d == 0 && has_decimal_sep(s)) || whole_digits_of(s).length() > max_money_whole_digits {
+              refuse()
+              let prev = text_of_for(effective_val(), d)
+              f.set(prev, caret=prev.length())
               return
             }
             typing.set(true)
             low.set(false)
-            let g = group_typed(s, signals::untracked(digits))
-            if !put(typed_minor(g, signals::untracked(digits))) {
-              f.set(text_of(signals::untracked(get)))
+            let g = group_typed(s, d)
+            let next_v = typed_minor(g, d)
+            if !put(next_v) {
+              let prev = text_of_for(effective_val(), d)
+              f.set(prev, caret=prev.length())
               return
             }
-            if g != s {
+            if typing.untracked() && g != s {
               f.set(g)
             }
           }, submitted=fn(_s : String) -> Unit { settle() })
           let _ = ed.says(
             view::Live::By(fn() -> Option[view::Said] {
-              let v = get()
+              let cur_code = code()
+              let v = effective_val_for(get(), cur_code)
               let words = match v {
-                Some(m) => format_money(m, code())
+                Some(m) => format_money(m, cur_code)
                 None => ""
               }
-              let d = currency_info(code()).2
+              let d = currency_info(cur_code).2
               let major = v.unwrap_or(0L).to_double() / pow10(d).to_double()
               Some(view::said(view::Role::Slider, label=label(), value=words, range=(match min { Some(lo) => lo.to_double() / pow10(d).to_double(); None => 0.0 }, match max { Some(hi) => hi.to_double() / pow10(d).to_double(); None => major + 1.0 }, major)))
             }),
@@ -397,6 +829,11 @@ pub fn money_input_node(
         })
       } else {
         let _ = headless::button(ctl, fn() -> String { "Currency" }, fn(_v : view::View) -> Unit {
+          if signals::untracked(disabled) {
+            is_open.set(false)
+            active.set("")
+            return
+          }
           if is_open.untracked() {
             is_open.set(false)
           } else {
@@ -421,6 +858,13 @@ pub fn money_input_node(
           arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { arc_tokens::tokens(b).scale.radius_pill })
           let _ = b.on_key_first(fn(k : view::Key) -> Bool {
             // Keys come to every handler, topmost first: this one only answers while the focus is in it.
+            if signals::untracked(disabled) {
+              if is_open.untracked() {
+                is_open.set(false)
+                active.set("")
+              }
+              return false
+            }
             if !signals::untracked(fn() -> Bool { arc_parts::focus_in(b) || is_open.get() }) {
               return false
             }
@@ -477,6 +921,7 @@ pub fn money_input_node(
           radius=14.0,
           pad_x=10.0,
           item_h=38.0,
+          max_h=240.0,
           weight=500,
           quiet=true,
           meta_inline=true,
@@ -495,14 +940,22 @@ pub fn money_input_node(
             let words = fn() -> String { "+" + currency_info(code()).0 + n.to_string() }
             let _ = headless::button(chips, words, fn(_v : view::View) -> Unit {
               let d = signals::untracked(digits)
+              let lim = max_minor_for_digits(d)
+              let now = effective_val().unwrap_or(0L)
+              let next = match add_minor_checked(now, pow10(d), n.to_int64(), lim) {
+                Some(x) => x
+                None => {
+                  refuse()
+                  return
+                }
+              }
               typing.set(false)
-              let now = signals::untracked(get).unwrap_or(0L)
-              let next = now + n.to_int64() * pow10(d)
+              typing_echo.v = None
               match max {
                 Some(hi) if next > hi => refuse()
                 _ => {
                   let _ = put(Some(next))
-                  f.set(text_of(Some(next)))
+                  f.set(text_of(effective_val()))
                 }
               }
             }, fn(b : view::View, hb : headless::Button) -> Unit {
@@ -545,6 +998,7 @@ pub fn currency_options(codes : Array[String]) -> Array[ArcOption] {
 }
 
 /// `<MoneyInput label="Amount" default_value={Some(6000L)} min={100L} max={248000L} />`
+/// Controlled `value_by` follows observable synchronous settlement or ordered asynchronous FIFO echoes (replay round-trip or repeated integers in separate updates before external overrides).
 pub fn MoneyInput(
   parent : view::View,
   into label~ : view::Live[String] = .Is(""),
