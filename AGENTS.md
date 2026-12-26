@@ -84,14 +84,19 @@ on Invar. Read this before adding or changing a component.
 
 ## 3. Repository rules
 
-- Public MIT repository: no machine names, private paths, internal product names, model names or personal data in
-  code, comments, commits or PRs (`python3 scripts/check_hygiene.py` catches the mechanical cases).
+- Public MIT repository: no machine names, private paths, internal product names, internal development/review model
+  names or personal data in code, comments, commits or PRs (`python3 scripts/check_hygiene.py` catches the mechanical
+  cases). Sample model display names used in public `uiarc.dev` AI demo components (e.g. `ModelPicker` / `AiChat`
+  default data) are intentional demo content and are distinct from internal model names.
 - `AFK-surf/invar` is pinned to one revision in `pion.toml` (`[workspace.dependencies]`),
   `packages/arc_shots/pion.toml` and `packages/arc_showcase_app/pion.toml`; bump all three together and keep
   `PION_SHA` in CI on the Pion revision that invar revision is built with.
-- CI: one job per OS, `timeout-minutes: 3`, aiming at 60 s; never split jobs or shard to dodge the limit. Only `main`
-  saves caches (pull requests restore them) and `main` runs are never cancelled; the `ci-policy` job runs the org's
-  pinned CI policy linter (`AFK-surf/pion` `reusable-ci-policy.yml`) over `.github/workflows` on every push.
+- CI: two workspace-layer shards per OS (`components` and `blocks`, established in PR #41), each capped at
+  `timeout-minutes: 3` and aiming at 60 s. The workflow validates that `COMPONENTS_PKGS` + `BLOCKS_PKGS` exactly
+  partition `[workspace].members` in `pion.toml` (no duplicates, no omissions); do not split jobs arbitrarily to
+  dodge slow tests. Only `main` saves caches (pull requests restore them) and `main` runs are never cancelled; the
+  `ci-policy` job runs the org's pinned CI policy linter (`AFK-surf/pion` `reusable-ci-policy.yml`) over
+  `.github/workflows` on every push.
 - Generated files: `packages/arc_tokens/src/palette_gen.pion` (`scripts/gen_palette.py`); `catalog.json`,
   `llms.txt` and `packages/arc_showcase/src/catalog_gen.pion` (`scripts/gen_catalog.py`). Edit the generators'
   inputs, never the outputs.

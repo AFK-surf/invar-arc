@@ -138,8 +138,33 @@ fn wanted_digits(c : ArcPhoneCountry) -> Int {
   n
 }
 
+let canadian_npas : Array[String] = [
+  "204", "226", "236", "249", "250", "257", "263", "289",
+  "306", "343", "354", "365", "367", "368", "382", "387",
+  "403", "416", "418", "428", "431", "437", "438", "450",
+  "468", "474", "506", "514", "519", "548", "579", "581",
+  "584", "587", "604", "613", "639", "647", "672", "683",
+  "705", "709", "742", "753", "778", "780", "782", "807",
+  "819", "825", "867", "873", "879", "902", "905", "942",
+]
+
+fn is_canadian_npa(npa : String) -> Bool {
+  canadian_npas.contains(npa)
+}
+
+fn find_in_pool(pool : Array[ArcPhoneCountry], iso : String) -> Option[ArcPhoneCountry] {
+  for c in pool {
+    if c.iso == iso {
+      return Some(c)
+    }
+  }
+  None
+}
+
 /// `input` read as an international number ("+44 …", "0044 …"): its country (among `pool`) and national digits.
-pub fn parse_phone_number(input : String, pool~ : Array[ArcPhoneCountry] = phone_countries) -> Option[(ArcPhoneCountry, String)] {
+/// Shared `+1` numbers are disambiguated between Canada and the US by NPA when 3+ national digits are present;
+/// partial inputs keep `prefer` when it is among the matching candidates.
+pub fn parse_phone_number(input : String, pool~ : Array[ArcPhoneCountry] = phone_countries, prefer~ : String = "") -> Option[(ArcPhoneCountry, String)] {
   let t = arc_parts::trim_spaces(input)
   let mut d = digits_of(t)
   if t.length() > 0 && t.code_unit_at(0) == 43 {
@@ -149,27 +174,47 @@ pub fn parse_phone_number(input : String, pool~ : Array[ArcPhoneCountry] = phone
   } else {
     return None
   }
-  // The longest calling code that matches.
-  let mut best : Option[ArcPhoneCountry] = None
+  // Collect all countries matching the longest calling code prefix.
+  let mut best_len = 0
+  let candidates : Array[ArcPhoneCountry] = []
   for c in pool {
     if starts_with_text(d, c.dial) {
-      match best {
-        Some(b) if b.dial.length() >= c.dial.length() => ()
-        _ => best = Some(c)
+      let dl = c.dial.length()
+      if dl > best_len {
+        candidates.clear()
+        candidates.push(c)
+        best_len = dl
+      } else if dl == best_len {
+        candidates.push(c)
       }
     }
   }
-  match best {
-    Some(c) => {
-      let mut nat = d.view(c.dial.length(), d.length()).to_string()
-      // "(0)" after the code.
-      if c.trunk == "0" && starts_with_text(nat, "0") {
-        nat = nat.view(1, nat.length()).to_string()
-      }
-      Some((c, nat))
-    }
-    None => None
+  if candidates.length() == 0 {
+    return None
   }
+  let mut nat = d.view(best_len, d.length()).to_string()
+  let chosen = if candidates.length() == 1 {
+    candidates[0]
+  } else {
+    let mut picked : Option[ArcPhoneCountry] = None
+    if candidates[0].dial == "1" && nat.length() >= 3 {
+      let npa = nat.view(0, 3).to_string()
+      let target_iso = if is_canadian_npa(npa) { "CA" } else { "US" }
+      picked = find_in_pool(candidates, target_iso)
+    }
+    if picked is None && prefer != "" {
+      picked = find_in_pool(candidates, prefer)
+    }
+    if picked is None && candidates[0].dial == "1" {
+      picked = find_in_pool(candidates, "US")
+    }
+    picked.unwrap_or(candidates[0])
+  }
+  // "(0)" after the code.
+  if chosen.trunk == "0" && starts_with_text(nat, "0") {
+    nat = nat.view(1, nat.length()).to_string()
+  }
+  Some((chosen, nat))
 }
 
 /// `national` digits of `c` written E.164 ("" where there are none).
@@ -242,18 +287,37 @@ pub fn phone_input_node(
     }
     out
   }
-  let (iso, set_iso) = arc_parts::owned_state(country, default_country, on_country_change)
+  let pool_or_all = if pool.length() > 0 { pool } else { phone_countries }
+  let initial_val = match value {
+    Some(g) => signals::untracked(g)
+    None => default_value
+  }
+  let fallback_iso = match find_in_pool(pool_or_all, default_country) {
+    Some(c) => c.iso
+    None => pool_or_all[0].iso
+  }
+  let init_parsed = if initial_val != "" {
+    parse_phone_number(initial_val, pool=pool_or_all, prefer=fallback_iso)
+  } else {
+    None
+  }
+  let init_iso = match init_parsed {
+    Some((c, _)) => c.iso
+    None => fallback_iso
+  }
+  let (iso, set_iso) = arc_parts::owned_state(country, init_iso, on_country_change)
   let (get, set) = arc_parts::owned_state(value, default_value, fn(v : String) -> Unit { on_value_change(v, signals::untracked(iso)) })
-  let entry = fn() -> ArcPhoneCountry { phone_country(iso()) }
+  let entry = fn() -> ArcPhoneCountry {
+    let target = iso()
+    find_in_pool(pool_or_all, target).unwrap_or(pool_or_all[0])
+  }
   let is_open = signals::signal(false)
   let query = signals::signal("")
   let active = signals::signal("")
   let left = signals::signal(false)
-  let national_of = fn(e : String) -> String {
-    match parse_phone_number(e, pool~) {
-      Some((_c, n)) => n
-      None => ""
-    }
+  let last_emitted_val : signals::Ref[Option[String]] = ui::ref_new(None)
+  let parse_in_pool = fn(e : String) -> Option[(ArcPhoneCountry, String)] {
+    parse_phone_number(e, pool=pool_or_all, prefer=signals::untracked(iso))
   }
   let opts = fn() -> Array[ArcOption] {
     let q = query.get()
@@ -293,6 +357,10 @@ pub fn phone_input_node(
     is_open.set(false)
     query.set("")
     sf.set("")
+    if signals::untracked(disabled) {
+      quiet_closed.set(false)
+      return
+    }
     if back_to_number {
       quiet_closed.set(false)
       f.focus()
@@ -323,34 +391,59 @@ pub fn phone_input_node(
     sf.focus()
   }
   let pick = fn(o : ArcOption) -> Unit {
-    let c = phone_country(iso_of(o.value))
+    if signals::untracked(disabled) {
+      if is_open.untracked() {
+        close(false, false)
+      }
+      return
+    }
+    let target_iso = iso_of(o.value)
+    let c = find_in_pool(pool_or_all, target_iso).unwrap_or(pool_or_all[0])
     set_iso(c.iso)
     let nat = digits_of(f.text())
-    set(to_e164(c, nat))
+    let e164 = to_e164(c, nat)
+    last_emitted_val.v = Some(e164)
+    set(e164)
     f.set(format_national(c, nat))
     close(true, false)
   }
   let edited = fn(s : String) -> Unit {
+    if signals::untracked(disabled) {
+      return
+    }
     left.set(false)
-    // + opens the picker searching calling codes; a pasted international number picks its country.
-    if s.length() > 0 && s.code_unit_at(0) == 43 {
-      match parse_phone_number(s, pool~) {
+    let trimmed = arc_parts::trim_spaces(s)
+    let has_plus = trimmed.length() > 0 && trimmed.code_unit_at(0) == 43
+    let raw_digits = digits_of(trimmed)
+    let has_00 = !has_plus && starts_with_text(raw_digits, "00")
+    // + opens the picker searching calling codes; pasted or typed international numbers (+... or 00...) pick their country.
+    if has_plus || has_00 {
+      match parse_in_pool(if has_00 { raw_digits } else { trimmed }) {
         Some((c, nat)) if nat.length() >= 4 => {
-          set_iso(c.iso)
-          set(to_e164(c, nat))
+          if c.iso != signals::untracked(iso) {
+            set_iso(c.iso)
+          }
+          let e164 = to_e164(c, nat)
+          last_emitted_val.v = Some(e164)
+          set(e164)
           f.set(format_national(c, nat))
+          return
         }
         _ => {
-          f.set(digits_of(s))
-          open_with("+" + digits_of(s))
+          if has_plus {
+            f.set(raw_digits)
+            open_with("+" + raw_digits)
+            return
+          }
         }
       }
-      return
     }
     let c = signals::untracked(entry)
     let d = digits_of(s)
     let shown = format_national(c, d)
-    set(to_e164(c, d))
+    let e164 = to_e164(c, d)
+    last_emitted_val.v = Some(e164)
+    set(e164)
     if shown != s {
       f.set(shown)
     }
@@ -370,13 +463,40 @@ pub fn phone_input_node(
     }
   }
   field_frame(parent, label, description, wrong, hide_label=hide_label, loc=loc, fn(col : view::View) -> Unit {
-    f.set(format_national(signals::untracked(entry), national_of(signals::untracked(get))))
+    match init_parsed {
+      Some((c, n)) => f.set(format_national(c, n))
+      None => f.set("")
+    }
+    col.reacts(disabled, fn(off : Bool) -> Unit {
+      if off && is_open.untracked() {
+        close(false, false)
+      }
+    }, at_start=false)
     col.reacts(get, fn(v : String) -> Unit {
-      let n = national_of(v)
-      if digits_of(signals::untracked(fn() -> String { f.text() })) != n && v != "" {
-        f.set(format_national(signals::untracked(entry), n))
-      } else if v == "" && signals::untracked(fn() -> String { f.text() }) != "" && !f.focused() {
-        f.set("")
+      match last_emitted_val.v {
+        Some(em) if em == v => return
+        _ => ()
+      }
+      last_emitted_val.v = None
+      if v == "" {
+        left.set(false)
+        if signals::untracked(fn() -> String { f.text() }) != "" {
+          f.set("", caret=0)
+        }
+        return
+      }
+      match parse_in_pool(v) {
+        Some((c, n)) => {
+          if c.iso != signals::untracked(iso) {
+            set_iso(c.iso)
+          }
+          let cur_c = signals::untracked(entry)
+          let shown = format_national(if country is Some(_) { cur_c } else { c }, n)
+          if digits_of(signals::untracked(fn() -> String { f.text() })) != n || f.text() != shown {
+            f.set(shown, caret=shown.length())
+          }
+        }
+        None => ()
       }
     }, at_start=false)
     let sh_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
@@ -425,6 +545,9 @@ pub fn phone_input_node(
         }))
         let _ = tb.on_key_first(fn(k : view::Key) -> Bool {
           // Keys come to every handler, topmost first: this one only answers while the focus is in it.
+          if signals::untracked(disabled) {
+            return false
+          }
           if !signals::untracked(fn() -> Bool { arc_parts::focus_in(tb) }) {
             return false
           }
@@ -554,12 +677,24 @@ pub fn phone_input_node(
             .group_alpha(view::Live::By(fn() -> Double { if panel.leaving() { 0.0 } else { 1.0 } }))
             let _ = arc_parts::icon_node(row, "search", size=16.0, ink=fn() -> Int64 { arc_tokens::tokens(row).palette.text_muted })
             let se = text_slot(row, sf, label="Country or code", placeholder=fn() -> String { "Country or code" }, edited=fn(s : String) -> Unit {
+              if signals::untracked(disabled) {
+                if is_open.untracked() {
+                  close(false, false)
+                }
+                return
+              }
               query.set(s)
               let os = signals::untracked(opts)
               if option_index(os, active.untracked()) < 0 {
                 active.set(edge_value(os, true))
               }
             }, submitted=fn(_s : String) -> Unit {
+              if signals::untracked(disabled) {
+                if is_open.untracked() {
+                  close(false, false)
+                }
+                return
+              }
               let os = signals::untracked(opts)
               let i = option_index(os, active.untracked())
               if i >= 0 {
@@ -569,6 +704,12 @@ pub fn phone_input_node(
             let _ = se.says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Combobox, label="Country or code", value=query.get(), expanded=true)) }))
             let _ = row.on_key_first(fn(k : view::Key) -> Bool {
               // Keys come to every handler, topmost first: this one only answers while the focus is in it.
+              if signals::untracked(disabled) {
+                if is_open.untracked() {
+                  close(false, false)
+                }
+                return false
+              }
               if !signals::untracked(fn() -> Bool { arc_parts::focus_in(row) }) {
                 return false
               }

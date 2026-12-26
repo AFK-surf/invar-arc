@@ -53,11 +53,12 @@ pub struct ArcUndoHandle {
   mut remove_it : (String, String) -> Unit
   mut undo_it : () -> Unit
   mut commit_it : () -> Unit
+  priv mut mount_id : Int
 }
 
 /// A handle to give an undo list (`handle=`).
 pub fn ArcUndoHandle::new() -> ArcUndoHandle {
-  ArcUndoHandle::{ remove_it: fn(_k : String, _d : String) -> Unit { () }, undo_it: fn() -> Unit { () }, commit_it: fn() -> Unit { () } }
+  ArcUndoHandle::{ remove_it: fn(_k : String, _d : String) -> Unit { () }, undo_it: fn() -> Unit { () }, commit_it: fn() -> Unit { () }, mount_id: 0 }
 }
 
 /// Remove item `key` as `kind` ("" for the first kind).
@@ -80,6 +81,7 @@ pub fn ArcUndoHandle::commit(self : ArcUndoHandle) -> Unit {
 enum UndoFace {
   UndoOff
   UndoCounting
+  UndoCommitting
   UndoRestoring
   UndoRestored
   UndoFailed
@@ -178,11 +180,16 @@ pub fn undo_toast_node[T : Eq](
   }
   // The pending batch: each removed key with its kind, in the order removed.
   let batch : signals::Signal[Array[(String, String)]] = signals::signal([])
+  // Keys whose async commit or undo is currently in flight (removed from `batch` so new removals stay independent).
+  let committing_keys : signals::Signal[Array[String]] = signals::signal([])
+  let restoring_keys : signals::Signal[Array[String]] = signals::signal([])
   let face = signals::signal(UndoFace::UndoOff)
   let restored_n = signals::signal(0)
   let failure = signals::signal("")
   let restores : signals::Signal[Array[(String, Int)]] = signals::signal([])
-  let epoch = ui::ref_new(0)
+  let flush_collapse = signals::signal(0)
+  let mount_epoch = ui::ref_new(0)
+  let state_epoch = ui::ref_new(0)
   let kind_of = fn(k : String) -> String { if k == "" && actions.length() > 0 { actions[0].kind } else { k } }
   let is_removed = fn(key : String) -> Bool {
     for b in batch.get() {
@@ -190,14 +197,38 @@ pub fn undo_toast_node[T : Eq](
         return true
       }
     }
+    if committing_keys.get().contains(key) || restoring_keys.get().contains(key) {
+      return true
+    }
     false
   }
-  let entries = fn() -> Array[ArcUndoEntry[T]] {
+  let drop_keys = fn(sig : signals::Signal[Array[String]], rm : Array[String]) -> Unit {
+    let out : Array[String] = []
+    for k in sig.untracked() {
+      if !rm.contains(k) {
+        out.push(k)
+      }
+    }
+    sig.set(out)
+  }
+  let add_keys = fn(sig : signals::Signal[Array[String]], add : Array[String]) -> Unit {
+    let out : Array[String] = []
+    for k in sig.untracked() {
+      out.push(k)
+    }
+    for k in add {
+      if !out.contains(k) {
+        out.push(k)
+      }
+    }
+    sig.set(out)
+  }
+  let entries_of = fn(pairs : Array[(String, String)]) -> Array[ArcUndoEntry[T]] {
     let all = signals::untracked(list)
     let out : Array[ArcUndoEntry[T]] = []
     for i, it in all {
       let k = get_key(it)
-      for b in batch.untracked() {
+      for b in pairs {
         if b.0 == k {
           out.push(ArcUndoEntry::{ key: k, item: it, index: i, kind: b.1 })
         }
@@ -236,6 +267,7 @@ pub fn undo_toast_node[T : Eq](
       (later.v)()
       later.v = after(root, ms, fn() -> Unit {
         if face.untracked() == UndoRestored || face.untracked() == UndoFailed {
+          failure.set("")
           face.set(UndoOff)
         }
       })
@@ -262,6 +294,9 @@ pub fn undo_toast_node[T : Eq](
         out.push((k, stamp.to_int()))
       }
       restores.set(out)
+      if keys.length() > 0 {
+        flush_collapse.set(flush_collapse.untracked() + 1)
+      }
     }
     let handoff_key : signals::Signal[Option[String]] = signals::signal(None)
     let handoff_pt : signals::Ref[Option[(Double, Double)]] = ui::ref_new(None)
@@ -314,6 +349,10 @@ pub fn undo_toast_node[T : Eq](
       next.push((key, k))
       batch.set(next)
       (later.v)()
+      state_epoch.v = state_epoch.v + 1
+      if was != UndoCounting {
+        failure.set("")
+      }
       face.set(UndoCounting)
       if was == UndoCounting {
         refill()
@@ -322,7 +361,7 @@ pub fn undo_toast_node[T : Eq](
         run()
       }
       let one : Array[ArcUndoEntry[T]] = []
-      for e in entries() {
+      for e in entries_of(next) {
         if e.key == key {
           one.push(e)
         }
@@ -335,93 +374,153 @@ pub fn undo_toast_node[T : Eq](
         return
       }
       (due.v)()
-      epoch.v = epoch.v + 1
-      let es = entries()
+      due.v = fn() -> Unit { () }
+      let pairs = batch.untracked()
+      let es = entries_of(pairs)
       let keys : Array[String] = []
-      for b in batch.untracked() {
+      for b in pairs {
         keys.push(b.0)
       }
+      let my_epoch = state_epoch.v + 1
+      state_epoch.v = my_epoch
+      // Mark in-flight before removing from `batch` so `is_removed` never blips false -> true.
       let finish = fn(ok : Bool) -> Unit {
         if ok {
-          clear_handoff()
+          drop_keys(restoring_keys, keys)
+          let has_pending = batch.untracked().length() > 0 || state_epoch.v != my_epoch
+          if !has_pending {
+            clear_handoff()
+          }
           restored_n.set(keys.length())
-          batch.set([])
           restore_all(keys)
-          face.set(UndoRestored)
-          hide_after(1800.0)
+          if state_epoch.v == my_epoch && batch.untracked().length() == 0 && (face.untracked() == UndoRestoring || face.untracked() == UndoCounting) {
+            face.set(UndoRestored)
+            hide_after(1800.0)
+          }
         } else {
+          let merged : Array[(String, String)] = []
+          for b in pairs {
+            merged.push(b)
+          }
+          for b in batch.untracked() {
+            merged.push(b)
+          }
+          batch.set(merged)
+          drop_keys(restoring_keys, keys)
           failure.set("Couldn’t undo, try again")
-          face.set(UndoCounting)
+          if face.untracked() != UndoCounting {
+            face.set(UndoCounting)
+          }
           drain.put(1.0)
           run()
         }
       }
       match on_undo {
         Some(f) => {
+          add_keys(restoring_keys, keys)
+          batch.set([])
           face.set(UndoRestoring)
-          f(es, arc_parts::task_for(epoch, finish))
+          f(es, arc_parts::task_for(mount_epoch, finish))
         }
-        None => finish(true)
+        None => {
+          batch.set([])
+          finish(true)
+        }
       }
     }
     commit.v = fn() -> Unit {
-      if face.untracked() != UndoCounting {
+      if face.untracked() != UndoCounting || batch.untracked().length() == 0 {
         return
       }
       (due.v)()
-      epoch.v = epoch.v + 1
-      let es = entries()
+      due.v = fn() -> Unit { () }
+      let pairs = batch.untracked()
+      let es = entries_of(pairs)
       let keys : Array[String] = []
-      for b in batch.untracked() {
+      for b in pairs {
         keys.push(b.0)
       }
-      let first_kind = if batch.untracked().length() > 0 { batch.untracked()[0].1 } else { "" }
+      let first_kind = pairs[0].1
+      let my_epoch = state_epoch.v + 1
+      state_epoch.v = my_epoch
+      // Mark in-flight before removing from `batch` so `is_removed` never blips false -> true.
       let finish = fn(ok : Bool) -> Unit {
+        let has_pending = batch.untracked().length() > 0 || state_epoch.v != my_epoch
         if ok {
-          clear_handoff()
+          if !has_pending {
+            clear_handoff()
+          }
           let kept : Array[T] = []
           for it in signals::untracked(list) {
             if !keys.contains(get_key(it)) {
               kept.push(it)
             }
           }
-          batch.set([])
           if items is None {
             own.set(kept)
           }
+          drop_keys(committing_keys, keys)
           on_items_change(kept)
-          face.set(UndoOff)
-        } else {
-          let mut lbl = first_kind
-          for a in actions {
-            if a.kind == first_kind {
-              lbl = a.label
-            }
+          if state_epoch.v == my_epoch && batch.untracked().length() == 0 && (face.untracked() == UndoCommitting || face.untracked() == UndoCounting) {
+            failure.set("")
+            face.set(UndoOff)
           }
-          batch.set([])
-          failure.set("Couldn’t " + recase(lbl, 0, false) + " " + (if keys.length() == 1 { noun.0 } else { noun.1 }))
-          restore_all(keys)
-          face.set(UndoFailed)
-          hide_after(4000.0)
+        } else {
+          drop_keys(committing_keys, keys)
+          if state_epoch.v == my_epoch && batch.untracked().length() == 0 {
+            let mut lbl = first_kind
+            for a in actions {
+              if a.kind == first_kind {
+                lbl = a.label
+              }
+            }
+            failure.set("Couldn’t " + recase(lbl, 0, false) + " " + (if keys.length() == 1 { noun.0 } else { noun.1 }))
+            restore_all(keys)
+            if face.untracked() == UndoCommitting || face.untracked() == UndoCounting {
+              face.set(UndoFailed)
+              hide_after(4000.0)
+            }
+          } else {
+            restore_all(keys)
+          }
         }
       }
       match on_commit {
-        Some(f) => f(es, arc_parts::task_for(epoch, finish))
-        None => finish(true)
+        Some(f) => {
+          add_keys(committing_keys, keys)
+          batch.set([])
+          face.set(UndoCommitting)
+          f(es, arc_parts::task_for(mount_epoch, finish))
+        }
+        None => {
+          batch.set([])
+          finish(true)
+        }
       }
     }
-    match handle {
+    let bound_mount = match handle {
       Some(h) => {
+        h.mount_id = h.mount_id + 1
+        let my_id = h.mount_id
         h.remove_it = fn(k : String, d : String) -> Unit { remove(k, d) }
         h.undo_it = undo
         h.commit_it = fn() -> Unit { (commit.v)() }
+        Some((h, my_id))
       }
-      None => ()
+      None => None
     }
     let _ = root.owns(fn() -> Unit {
       (due.v)()
       (later.v)()
-      epoch.v = epoch.v + 1
+      mount_epoch.v = mount_epoch.v + 1
+      match bound_mount {
+        Some((h, my_id)) if h.mount_id == my_id => {
+          h.remove_it = fn(_k : String, _d : String) -> Unit { () }
+          h.undo_it = fn() -> Unit { () }
+          h.commit_it = fn() -> Unit { () }
+        }
+        _ => ()
+      }
     })
     // Cmd+Z / Ctrl+Z undoes the pending batch.
     if undo_shortcut {
@@ -496,14 +595,18 @@ pub fn undo_toast_node[T : Eq](
           }
           // Delay row-height collapse briefly after fade/slide begins (zero delay under reduced motion).
           let collapsed = signals::signal(signals::untracked(removed))
+          let smooth_close : signals::Ref[Bool] = ui::ref_new(false)
           let collapse_cancel : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
           let _ = slot.owns(fn() -> Unit { (collapse_cancel.v)() })
           slot.reacts(removed, fn(r : Bool) -> Unit {
             (collapse_cancel.v)()
             collapse_cancel.v = fn() -> Unit { () }
             let m = arc_parts::tokens_now(slot).motion
-            if !r || m.reduced {
-              collapsed.set(r)
+            if !r {
+              smooth_close.v = false
+              collapsed.set(false)
+            } else if m.reduced {
+              collapsed.set(true)
             } else {
               collapse_cancel.v = slot.at_moment(slot.cause_at() + 490.0, fn() -> Unit {
                 collapse_cancel.v = fn() -> Unit { () }
@@ -513,7 +616,22 @@ pub fn undo_toast_node[T : Eq](
               })
             }
           }, at_start=false)
-          let f = fold(slot, fn() -> Bool { !collapsed.get() }, close_ms=480.0)
+          let f = fold(slot, fn() -> Bool { !collapsed.get() }, close_ms=480.0, fast_close=fn() -> Bool { smooth_close.v })
+          // When another row expands back in, collapse already-removed rows on the same spring to avoid a list bounce.
+          slot.reacts(fn() -> Int { flush_collapse.get() }, fn(_n : Int) -> Unit {
+            if !signals::untracked(removed) {
+              return
+            }
+            (collapse_cancel.v)()
+            collapse_cancel.v = fn() -> Unit { () }
+            smooth_close.v = true
+            let m = arc_parts::tokens_now(slot).motion
+            if !collapsed.untracked() {
+              collapsed.set(true)
+            } else if f.way.goes(slot) {
+              f.way.go(slot, 0.0, m.smooth)
+            }
+          }, at_start=false)
           f.apply(slot)
           lets_go_while(slot, removed)
           let slide = motion::NodeWay::new(0.0)
@@ -646,6 +764,7 @@ pub fn undo_toast_node[T : Eq](
             let (n, msg) = undo_message(kinds, actions, noun)
             let text = match face.get() {
               UndoCounting => (if n >= 0 { "\{n} " } else { "" }) + msg + ". Press Command Z or the Undo button to undo"
+              UndoCommitting => "Saving"
               UndoRestoring => "Restoring"
               UndoRestored => "\{restored_n.get()} " + (if restored_n.get() == 1 { noun.0 } else { noun.1 }) + " restored"
               UndoFailed => failure.get()
@@ -675,6 +794,9 @@ pub fn undo_toast_node[T : Eq](
                 let _ = motion::rolling_slots_node(g, secs, fn() -> Double { -1.0 }, fn() -> ui::TextStyle {
                   ui::text_style(size=ui::TextSize::Exact(12.0, 12.0), weight=ui::Weight::Medium, tabular=true)
                 }, fn() -> Int64 { p().foreground }, rolls=fn() -> Bool { !reduced_of(g) })
+              }
+              UndoCommitting => {
+                let _ = arc_parts::spinner(g, 18.0, fn() -> Int64 { p().text_muted })
               }
               UndoRestoring => {
                 let _ = arc_parts::spinner(g, 18.0, fn() -> Int64 { p().text_muted })
@@ -718,6 +840,7 @@ pub fn undo_toast_node[T : Eq](
           let text = fn() -> String {
             match face.get() {
               UndoCounting => if failure.get() != "" { failure.get() } else { parts().1 }
+              UndoCommitting => "Saving"
               UndoRestoring => "Restoring"
               UndoRestored => "\{restored_n.get()} " + (if restored_n.get() == 1 { noun.0 } else { noun.1 }) + " restored"
               UndoFailed => failure.get()
@@ -735,7 +858,7 @@ pub fn undo_toast_node[T : Eq](
       }, leave=160.0)
     })
     // A new batch starts with no failure line; a restore clears what was put back.
-    root.reacts(fn() -> Int { batch.get().length() }, fn(n : Int) -> Unit { if n == 0 { failure.set("") } }, at_start=false)
+    root.reacts(fn() -> Int { batch.get().length() }, fn(n : Int) -> Unit { if n == 0 && face.untracked() == UndoOff { failure.set("") } }, at_start=false)
   })
 }
 

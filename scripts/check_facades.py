@@ -3,6 +3,7 @@
 forward all parameters of their inner package targets with matching defaults."""
 from __future__ import annotations
 
+import json
 import pathlib
 import re
 import sys
@@ -191,6 +192,153 @@ def normalize_default(val: str, pkg_name: str) -> str:
     return v
 
 
+def find_matching_brace(text: str, open_idx: int) -> int:
+    depth = 0
+    in_str = False
+    esc = False
+    i = open_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == "/" and i + 1 < n and text[i + 1] == "/":
+                nl = text.find("\n", i)
+                i = n if nl == -1 else nl
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    return -1
+
+
+def parse_call_arg(raw: str) -> tuple[str | None, str, str]:
+    """Parse one call argument as (name_or_none, op, expr)."""
+    cleaned = strip_comments(raw).strip()
+    m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(\?=|=)(?!=)\s*(.+)$", cleaned, re.S)
+    if m:
+        return (m.group(1), m.group(2), re.sub(r"\s+", " ", m.group(3).strip()))
+    sm = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)~$", cleaned)
+    if sm:
+        name = sm.group(1)
+        return (name, "~", name)
+    return (None, "", re.sub(r"\s+", " ", cleaned))
+
+
+def find_target_calls(
+    body: str,
+    pkg: str,
+    target: str,
+) -> list[tuple[list[tuple[str | None, str, str]], dict[str, set[str]], set[str]]]:
+    """Find direct calls to `pkg::target[...](...)` in `body`, tracking enclosing `match` arms."""
+    calls: list[tuple[list[tuple[str | None, str, str]], dict[str, set[str]], set[str]]] = []
+    match_re = re.compile(r"\bmatch\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{")
+    some_arm_re = re.compile(r"\bSome\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*=>")
+    none_arm_re = re.compile(r"\bNone\s*=>")
+    call_re = re.compile(rf"\b{re.escape(pkg)}::{re.escape(target)}(?:\[[^\]]*\])?\(")
+
+    brace_depth = 0
+    match_stack: list[dict] = []
+    in_str = False
+    esc = False
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and body[i + 1] == "/":
+            nl = body.find("\n", i)
+            i = n if nl == -1 else nl
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+
+        # Check `match <param> {` before advancing past `{`.
+        mm = match_re.match(body, i)
+        if mm and (i == 0 or not (body[i - 1].isalnum() or body[i - 1] == "_")):
+            match_stack.append({
+                "param": mm.group(1),
+                "depth": brace_depth + 1,
+                "arm": None,
+                "alias": None,
+            })
+            brace_depth += 1
+            i = mm.end()
+            continue
+
+        if match_stack and brace_depth == match_stack[-1]["depth"]:
+            top = match_stack[-1]
+            sm = some_arm_re.match(body, i)
+            if sm and (i == 0 or not (body[i - 1].isalnum() or body[i - 1] == "_")):
+                top["arm"] = "Some"
+                top["alias"] = sm.group(1)
+                i = sm.end()
+                continue
+            nm = none_arm_re.match(body, i)
+            if nm and (i == 0 or not (body[i - 1].isalnum() or body[i - 1] == "_")):
+                top["arm"] = "None"
+                top["alias"] = None
+                i = nm.end()
+                continue
+            if body.startswith("=>", i):
+                # Only reset when not inside a nested expression arrow (we are at match arm brace depth).
+                top["arm"] = None
+                top["alias"] = None
+                i += 2
+                continue
+
+        # Check call to `pkg::target[...](...)`.
+        cm = call_re.match(body, i)
+        if cm and (i == 0 or not (body[i - 1].isalnum() or body[i - 1] == "_")):
+            open_paren = cm.end() - 1
+            close_paren = find_matching_paren(body, open_paren)
+            if close_paren == -1:
+                i = cm.end()
+                continue
+            args = [parse_call_arg(a) for a in split_top_level(body[open_paren + 1 : close_paren])]
+            some_aliases: dict[str, set[str]] = {}
+            none_params: set[str] = set()
+            for ctx in match_stack:
+                if ctx["arm"] == "Some" and ctx["alias"]:
+                    some_aliases.setdefault(ctx["param"], set()).add(ctx["alias"])
+                elif ctx["arm"] == "None":
+                    none_params.add(ctx["param"])
+            calls.append((args, some_aliases, none_params))
+            i = close_paren + 1
+            continue
+
+        if ch == "{":
+            brace_depth += 1
+        elif ch == "}":
+            if match_stack and brace_depth == match_stack[-1]["depth"]:
+                match_stack.pop()
+            brace_depth = max(0, brace_depth - 1)
+        i += 1
+    return calls
+
+
 def index_package_fns(packages_dir: pathlib.Path | None = None) -> tuple[
     dict[tuple[str, str], tuple[pathlib.Path, int, dict[str, tuple[str, str | None]]]],
     dict[tuple[str, str], str],
@@ -198,7 +346,7 @@ def index_package_fns(packages_dir: pathlib.Path | None = None) -> tuple[
     pkg_root = PACKAGES_DIR if packages_dir is None else packages_dir
     idx: dict[tuple[str, str], tuple[pathlib.Path, int, dict[str, tuple[str, str | None]]]] = {}
     consts: dict[tuple[str, str], str] = {}
-    fn_re = re.compile(r"^pub fn ([A-Za-z_][A-Za-z0-9_]*)\(", re.M)
+    fn_re = re.compile(r"^pub fn ([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\(", re.M)
     const_re = re.compile(r"^(?:pub )?let ([A-Za-z_][A-Za-z0-9_]*)\s*:\s*[A-Za-z0-9_:]+\s*=\s*([^\n]+)", re.M)
     for pkg_dir in sorted(pkg_root.iterdir()):
         src = pkg_dir / "src"
@@ -259,12 +407,15 @@ def check_facade_tree(
         ("packages/arc/src/arc.pion", "button_node"),
         ("packages/arc/src/charts.pion", "tip_row"),
     }
-    fn_re = re.compile(r"^pub fn ([A-Za-z_][A-Za-z0-9_]*)\(", re.M)
+    fn_re = re.compile(r"^pub fn ([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\(", re.M)
     doc_ref_re = re.compile(r"/// See `([a-z0-9_]+)::([A-Za-z_][A-Za-z0-9_]*)`\.")
     issues: list[str] = []
     checked = 0
+    seen_facade_refs: dict[str, set[tuple[str, str]]] = {}
 
     for d in f_dirs:
+        facade_pkg = d.parent.name
+        seen_for_pkg = seen_facade_refs.setdefault(facade_pkg, set())
         for f in sorted(d.glob("*.pion")):
             if f.name.endswith("_test.pion"):
                 continue
@@ -284,6 +435,7 @@ def check_facade_tree(
                 if (pkg, target) not in inner:
                     continue
                 checked += 1
+                seen_for_pkg.add((pkg, target))
                 close = find_matching_paren(text, m.end() - 1)
                 if close == -1:
                     continue
@@ -293,12 +445,15 @@ def check_facade_tree(
                 irel = ipath.relative_to(base_root)
 
                 # Ignore positional args when comparing named/optional params
+                fpos = [k for k, v in fparams.items() if v[0] == "pos"]
+                ipos = [k for k, v in iparams.items() if v[0] == "pos"]
                 fnamed = {k: v for k, v in fparams.items() if v[0] in ("~", "?")}
                 inamed = {k: v for k, v in iparams.items() if v[0] in ("~", "?")}
+                is_exempt = (str(rel), fname) in EXEMPT_MISSING
 
                 missing = [k for k in inamed if k not in fnamed]
                 extra = [k for k in fnamed if k not in inamed]
-                if missing and (str(rel), fname) not in EXEMPT_MISSING:
+                if missing and not is_exempt:
                     issues.append(f"MISSING  {rel}:{fline} {fname} (vs {irel}:{iline} {pkg}::{target}): {', '.join(missing)}")
                 if extra:
                     issues.append(f"EXTRA    {rel}:{fline} {fname} (vs {irel}:{iline} {pkg}::{target}): {', '.join(extra)}")
@@ -338,6 +493,96 @@ def check_facade_tree(
                             if inner_i.startswith(".") and (inner_f == inner_i[1:] or inner_f.endswith("::" + inner_i[1:])):
                                 continue
                         issues.append(f"DEFAULT  {rel}:{fline} {fname}.{k}: facade={nf} vs inner={ni} ({irel}:{iline})")
+
+                # Verify the facade body forwards every parameter faithfully to `pkg::target(...)`.
+                if not is_exempt:
+                    brace = text.find("{", close + 1)
+                    end_brace = find_matching_brace(text, brace) if brace != -1 else -1
+                    if brace == -1 or end_brace == -1:
+                        issues.append(f"NO_BODY  {rel}:{fline} {fname}: could not locate function body")
+                    else:
+                        body = text[brace + 1 : end_brace]
+                        calls = find_target_calls(body, pkg, target)
+                        if not calls:
+                            issues.append(f"NO_CALL  {rel}:{fline} {fname}: body does not call {pkg}::{target}")
+                        else:
+                            ever_forwarded: set[str] = set()
+                            flagged_missing: set[str] = set()
+                            for args, some_aliases, none_params in calls:
+                                seen_args: set[str] = set()
+                                pos_idx = 0
+                                for arg_name, _op, arg_val in args:
+                                    if arg_name is None:
+                                        if pos_idx < len(ipos):
+                                            target_pos = ipos[pos_idx]
+                                            if target_pos in fpos:
+                                                allowed_refs = {target_pos} | some_aliases.get(target_pos, set())
+                                                expr_no_str = re.sub(r'"(?:[^"\\]|\\.)*"', '""', arg_val)
+                                                refs = re.findall(r"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*(?![A-Za-z0-9_])", expr_no_str)
+                                                if not any(r in allowed_refs for r in refs):
+                                                    issues.append(
+                                                        f"FORWARD_POS_BAD {rel}:{fline} {fname}[{pos_idx}] ({target_pos}): passed {arg_val!r} (expected {target_pos})"
+                                                    )
+                                        pos_idx += 1
+                                        continue
+                                    if arg_name in seen_args:
+                                        issues.append(
+                                            f"FORWARD_DUP {rel}:{fline} {fname}.{arg_name}: duplicate argument in call to {pkg}::{target}"
+                                        )
+                                        continue
+                                    seen_args.add(arg_name)
+                                    if arg_name not in inamed:
+                                        issues.append(
+                                            f"FORWARD_EXTRA {rel}:{fline} {fname}.{arg_name}: unknown argument passed to {pkg}::{target}"
+                                        )
+                                        continue
+                                    if arg_name not in fnamed:
+                                        issues.append(
+                                            f"FORWARD_BAD {rel}:{fline} {fname}.{arg_name}: passed {arg_val!r} without facade parameter"
+                                        )
+                                        continue
+                                    allowed = {arg_name} | some_aliases.get(arg_name, set())
+                                    if arg_val not in allowed:
+                                        issues.append(
+                                            f"FORWARD_BAD {rel}:{fline} {fname}.{arg_name}: passed {arg_val!r} (expected {arg_name})"
+                                        )
+                                for k in fnamed:
+                                    if k in seen_args:
+                                        ever_forwarded.add(k)
+                                    elif k not in none_params and k not in flagged_missing:
+                                        flagged_missing.add(k)
+                                        issues.append(
+                                            f"FORWARD_MISSING {rel}:{fline} {fname}.{k}: not forwarded to {pkg}::{target}"
+                                        )
+                            for k in fnamed:
+                                if k not in ever_forwarded and k not in flagged_missing:
+                                    issues.append(
+                                        f"FORWARD_MISSING {rel}:{fline} {fname}.{k}: never forwarded to {pkg}::{target}"
+                                    )
+
+    # Check required facade exports against catalog files when present.
+    catalog_checks = [
+        ("arc", base_root / "catalog/components.json", "components"),
+        ("arc_blocks", base_root / "catalog/blocks.json", "blocks"),
+    ]
+    for facade_pkg, cat_path, key in catalog_checks:
+        if facade_pkg not in seen_facade_refs or not cat_path.is_file():
+            continue
+        data = json.loads(cat_path.read_text(encoding="utf-8"))
+        entries = data.get(key, []) if isinstance(data, dict) else []
+        seen_for_pkg = seen_facade_refs[facade_pkg]
+        for entry in entries:
+            if entry.get("status") != "done":
+                continue
+            epkg = entry.get("package")
+            etag = entry.get("tag")
+            eslug = entry.get("slug", "")
+            if not epkg or not etag:
+                continue
+            if (epkg, etag) not in seen_for_pkg:
+                issues.append(
+                    f"MISSING_FACADE {cat_path.relative_to(base_root)} {eslug}: missing {epkg}::{etag} in {facade_pkg} facade"
+                )
 
     return checked, issues
 

@@ -38,9 +38,45 @@ fn language_own(code : String) -> String {
   code
 }
 
+/// Decodes one UTF-8 scalar value starting at byte offset `i`.
+/// Returns `(codepoint, next_byte_offset)` and always advances by at least 1 byte.
+fn decode_utf8_at(s : String, i : Int) -> (Int, Int) {
+  let n = s.length()
+  let b0 = s.code_unit_at(i)
+  if b0 < 0x80 {
+    return (b0, i + 1)
+  }
+  if b0 >= 0xC2 && b0 <= 0xDF && i + 1 < n {
+    let b1 = s.code_unit_at(i + 1)
+    if (b1 & 0xC0) == 0x80 {
+      return (((b0 & 0x1F) << 6) | (b1 & 0x3F), i + 2)
+    }
+  } else if b0 >= 0xE0 && b0 <= 0xEF && i + 2 < n {
+    let b1 = s.code_unit_at(i + 1)
+    let b2 = s.code_unit_at(i + 2)
+    if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
+      let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+      if cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF) {
+        return (cp, i + 3)
+      }
+    }
+  } else if b0 >= 0xF0 && b0 <= 0xF4 && i + 3 < n {
+    let b1 = s.code_unit_at(i + 1)
+    let b2 = s.code_unit_at(i + 2)
+    let b3 = s.code_unit_at(i + 3)
+    if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 {
+      let cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
+      if cp >= 0x10000 && cp <= 0x10FFFF {
+        return (cp, i + 4)
+      }
+    }
+  }
+  (0xFFFD, i + 1)
+}
+
 /// The language of `text` by a light stopword count (English when nothing stands out).
 pub fn detect_language(text : String) -> String {
-  let lower = " " + lower_ascii(text).replace(",", " ").replace(".", " ").replace("?", " ").replace("!", " ") + " "
+  let lower = " " + lower_ascii(text).replace(",", " ").replace(".", " ").replace("?", " ").replace("!", " ").replace("。", " ").replace("！", " ").replace("？", " ").replace("，", " ") + " "
   let words_of = fn(ws : Array[String]) -> Int {
     let mut n = 0
     for w in ws {
@@ -57,12 +93,14 @@ pub fn detect_language(text : String) -> String {
     }
     n
   }
-  // Japanese: any kana.
-  for i in 0..<text.length() {
-    let c = text.code_unit_at(i)
-    if c == 0xE3 || c >= 0x3040 && c <= 0x30FF {
+  // Japanese: any Hiragana or Katakana scalar value.
+  let mut i = 0
+  while i < text.length() {
+    let (cp, next) = decode_utf8_at(text, i)
+    if cp >= 0x3040 && cp <= 0x30FF {
       return "ja"
     }
+    i = next
   }
   let scores = [
     ("fr", words_of(["le", "la", "les", "des", "est", "et", "une", "pour", "avec", "nous"])),
@@ -141,7 +179,10 @@ pub fn ai_translate_node(
     let xs = arc_parts::tokens_now(root).scale.text_xs
     let base = sm + 2.0
     let due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
-    let _ = root.owns(fn() -> Unit { (due.v)() })
+    let _ = root.owns(fn() -> Unit {
+      epoch.v = epoch.v + 1
+      (due.v)()
+    })
     root.reacts(text, fn(_t : String) -> Unit {
       (due.v)()
       due.v = fn() -> Unit { () }
@@ -179,21 +220,23 @@ pub fn ai_translate_node(
       status.set(1)
       live.set("")
       live_consumed.set(-1)
+      let settled = ui::ref_new(false)
       let reply = ArcTranslateReply::{
         on_write: fn(s : String) -> Unit {
-          if epoch.v == mine {
+          if epoch.v == mine && !settled.v {
             live_consumed.set(-1)
             live.set(s)
           }
         },
         on_write_consumed: fn(s : String, source_consumed : Int) -> Unit {
-          if epoch.v == mine {
+          if epoch.v == mine && !settled.v {
             live_consumed.set(source_consumed)
             live.set(s)
           }
         },
         on_done: fn() -> Unit {
-          if epoch.v == mine {
+          if epoch.v == mine && !settled.v {
+            settled.v = true
             let out : Array[(String, String)] = []
             for kv in cache.untracked() {
               out.push(kv)
@@ -205,7 +248,8 @@ pub fn ai_translate_node(
           }
         },
         on_fail: fn(why : String) -> Unit {
-          if epoch.v == mine {
+          if epoch.v == mine && !settled.v {
+            settled.v = true
             failure.set(why)
             status.set(2)
           }
@@ -502,12 +546,17 @@ fn is_ascii_ws(c : Int) -> Bool {
   c == 32 || c == 9 || c == 10 || c == 13
 }
 
-fn is_sentence_end(c : Int) -> Bool {
-  c == 46 || c == 33 || c == 63 || c == 0x3002 || c == 0xFF01 || c == 0xFF1F
+fn is_cjk_sentence_end(c : Int) -> Bool {
+  c == 0x3002 || c == 0xFF01 || c == 0xFF1F
 }
 
-/// Splits `s` into `(start, end)` spans at sentence-ending punctuation followed by whitespace or end of string.
-/// Decimal numbers like `4.2` are never split.
+fn is_ascii_sentence_end(c : Int) -> Bool {
+  c == 46 || c == 33 || c == 63
+}
+
+/// Splits `s` into `(start, end)` UTF-8 byte spans at sentence-ending punctuation.
+/// ASCII punctuation requires trailing whitespace or end of string so decimals like `4.2` are never split.
+/// Full-width CJK sentence ends (`。`, `！`, `？`) split with or without following whitespace.
 pub fn split_sentences(s : String) -> Array[(Int, Int)] {
   let n = s.length()
   let out : Array[(Int, Int)] = []
@@ -517,9 +566,10 @@ pub fn split_sentences(s : String) -> Array[(Int, Int)] {
   }
   let mut i = start
   while i < n {
-    let c = s.code_unit_at(i)
-    if is_sentence_end(c) && (i + 1 >= n || is_ascii_ws(s.code_unit_at(i + 1))) {
-      let end = i + 1
+    let (cp, next_i) = decode_utf8_at(s, i)
+    let closes = is_cjk_sentence_end(cp) || (is_ascii_sentence_end(cp) && (next_i >= n || is_ascii_ws(s.code_unit_at(next_i))))
+    if closes {
+      let end = next_i
       if end > start {
         out.push((start, end))
       }
@@ -530,7 +580,7 @@ pub fn split_sentences(s : String) -> Array[(Int, Int)] {
       start = next
       i = next
     } else {
-      i = i + 1
+      i = next_i
     }
   }
   if start < n {
