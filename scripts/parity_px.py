@@ -90,6 +90,7 @@ WAVES = {
         "morph-loader", "skeleton-morph",
     ]),
     "v2-new3": ("content", ["status-dot", "glass-magnifier", "agent-console"]),
+    "v2-wave13": ("content", ["plan-matrix", "model-race"]),
     "v2-components": ("content", [
         "button", "segmented-control", "tabs", "badge", "switch", "checkbox", "radio-group", "select", "slider",
         "toggle-group", "billing-toggle", "accordion", "breadcrumb", "tree-view", "dialog", "toast", "model-card",
@@ -130,6 +131,8 @@ PX_CASES = {
     "status-dot": ["rest", "away_settled", "busy_settled", "offline_settled"],
     "glass-magnifier": ["rest", "hover_settled"],
     "agent-console": ["rest", "stopped", "expanded"],
+    "plan-matrix": ["rest", "diff", "mid", "narrow"],
+    "model-race": ["rest", "keep", "blind", "narrow"],
 }
 _V2_STATIC_BLOCKS = {"call-insights", "domain-verify", "manifesto-scroll", "otp-input", "stats-band"}
 for _s in WAVES["v2-blocks"][1]:
@@ -276,18 +279,187 @@ def moved_by(img, dx, dy, ground):
     return out
 
 
-def resolve_content_ref(ref_root, slug, theme, accent, case):
-    nested = os.path.join(ref_root, slug, f"{theme}-{accent}", "preview.png" if case is None else f"{case}.png")
-    if os.path.exists(nested):
+def w13_has_nested_accent_dir(ref_root, cand_root, slugs):
+    accents = ("blue", "neutral", "violet")
+    themes = ("light", "dark")
+    for slug in slugs:
+        for theme in themes:
+            for acc in accents:
+                if os.path.isdir(os.path.join(ref_root, slug, f"{theme}-{acc}")):
+                    return True
+                if os.path.isdir(os.path.join(ref_root, f"{theme}-{acc}", slug)):
+                    return True
+                if os.path.isdir(os.path.join(cand_root, f"{theme}-{acc}", slug)):
+                    return True
+    return False
+
+
+def resolve_content_ref(ref_root, slug, theme, accent, case, wave="", allow_flat=True):
+    fname = "preview.png" if case is None else f"{case}.png"
+    candidates = [
+        os.path.join(ref_root, slug, f"{theme}-{accent}", fname),
+        os.path.join(ref_root, f"{theme}-{accent}", slug, fname),
+    ]
+    if case == "rest" and wave != "v2-wave13":
+        candidates.append(os.path.join(ref_root, slug, f"{theme}-{accent}", "preview.png"))
+    if allow_flat:
+        candidates.append(os.path.join(ref_root, f"{slug}-{theme}-{case or 'rest'}.png"))
+    for p in candidates:
+        if os.path.exists(p):
+            return p
+    return candidates[0]
+
+
+def resolve_content_cand(cand_root, slug, theme, accent, case, wave="", allow_flat=True):
+    name = slug if case is None else f"{slug}-{case}"
+    alt_case = case or "rest"
+    nested = os.path.join(cand_root, f"{theme}-{accent}", slug, f"{alt_case}.png")
+    if not allow_flat:
         return nested
-    if case == "rest":
-        nested_preview = os.path.join(ref_root, slug, f"{theme}-{accent}", "preview.png")
-        if os.path.exists(nested_preview):
-            return nested_preview
-    flat = os.path.join(ref_root, f"{slug}-{theme}-{case or 'rest'}.png")
-    if os.path.exists(flat):
-        return flat
-    return nested
+    flat_px = os.path.join(cand_root, f"px-{name}-{theme}.png")
+    flat_v2 = os.path.join(cand_root, f"v2-{slug}-{theme}-{alt_case}.png")
+    for p in (nested, flat_px, flat_v2):
+        if os.path.exists(p):
+            return p
+    return nested if wave == "v2-wave13" else flat_px
+
+
+def strip_outer_bg(img, tol=6):
+    """Crop away uniform outer background margins from `img` (fast row/col byte scan)."""
+    bg = img.get(0, 0)
+    w, h = img.w, img.h
+    px = img.px
+    bg_row = bytes(bg) * w
+    stride = w * 3
+
+    def row_matches(y):
+        off = y * stride
+        row = px[off:off + stride]
+        if row == bg_row:
+            return True
+        if tol <= 0:
+            return False
+        br, bgg, bb = bg
+        for i in range(0, stride, 3):
+            if abs(row[i] - br) > tol or abs(row[i + 1] - bgg) > tol or abs(row[i + 2] - bb) > tol:
+                return False
+        return True
+
+    y0 = 0
+    while y0 < h and row_matches(y0):
+        y0 += 1
+    if y0 >= h:
+        return img
+    y1 = h - 1
+    while y1 > y0 and row_matches(y1):
+        y1 -= 1
+
+    br, bgg, bb = bg
+    x0 = w
+    x1 = -1
+    for y in range(y0, y1 + 1):
+        off = y * stride
+        row = px[off:off + stride]
+        if row == bg_row:
+            continue
+        for x in range(0, min(x0, w)):
+            i = x * 3
+            if abs(row[i] - br) > tol or abs(row[i + 1] - bgg) > tol or abs(row[i + 2] - bb) > tol:
+                x0 = x
+                break
+        for x in range(w - 1, max(x1, -1), -1):
+            i = x * 3
+            if abs(row[i] - br) > tol or abs(row[i + 1] - bgg) > tol or abs(row[i + 2] - bb) > tol:
+                x1 = x
+                break
+        if x0 == 0 and x1 == w - 1:
+            break
+    if x1 < x0:
+        return img
+    cw, ch = x1 - x0 + 1, y1 - y0 + 1
+    if cw == w and ch == h:
+        return img
+    out = pc.Img(cw, ch)
+    out.blit(img, -x0, -y0)
+    return out
+
+
+def compare_card_half_gray(ref_path, cand_path, sbs_path, bg_tol=6, loose=24):
+    """Card-cropped top-left aligned half-size grayscale `|diff| > loose` parity metric (matches v2-components.md)."""
+    ref = pc.Img.load(ref_path)
+    raw_cand = pc.Img.load(cand_path, ground=ref.corner())
+    cand = strip_outer_bg(raw_cand, tol=bg_tol)
+    rw, rh = ref.w, ref.h
+    cw, ch = cand.w, cand.h
+    uw, uh = max(rw, cw), max(rh, ch)
+    fill = ref.corner()
+    a = pc.Img(uw, uh, fill=fill)
+    b = pc.Img(uw, uh, fill=fill)
+    a.blit(ref, 0, 0)
+    b.blit(cand, 0, 0)
+    hw, hh = uw // 2, uh // 2
+    heat = pc.Img(uw, uh, fill=(0, 0, 0))
+    apx, bpx, hpx = a.px, b.px, heat.px
+    ustr = uw * 3
+    changed = 0
+    total = hw * hh
+    for y in range(hh):
+        r0 = (y * 2) * ustr
+        r1 = r0 + ustr
+        for x in range(hw):
+            o = x * 6
+            ra = (apx[r0 + o] + apx[r0 + o + 3] + apx[r1 + o] + apx[r1 + o + 3]) >> 2
+            ga = (apx[r0 + o + 1] + apx[r0 + o + 4] + apx[r1 + o + 1] + apx[r1 + o + 4]) >> 2
+            ba = (apx[r0 + o + 2] + apx[r0 + o + 5] + apx[r1 + o + 2] + apx[r1 + o + 5]) >> 2
+            rb = (bpx[r0 + o] + bpx[r0 + o + 3] + bpx[r1 + o] + bpx[r1 + o + 3]) >> 2
+            gb = (bpx[r0 + o + 1] + bpx[r0 + o + 4] + bpx[r1 + o + 1] + bpx[r1 + o + 4]) >> 2
+            bb = (bpx[r0 + o + 2] + bpx[r0 + o + 5] + bpx[r1 + o + 2] + bpx[r1 + o + 5]) >> 2
+            la = (299 * ra + 587 * ga + 114 * ba + 500) // 1000
+            lb = (299 * rb + 587 * gb + 114 * bb + 500) // 1000
+            d = abs(la - lb)
+            if d > loose:
+                changed += 1
+                hc = (min(255, d * 4), 24, 24)
+            else:
+                v = (la * 90) // 255
+                hc = (v, v, v)
+            for dy in (0, 1):
+                ho = (y * 2 + dy) * ustr + o
+                hpx[ho:ho + 3] = bytes(hc)
+                hpx[ho + 3:ho + 6] = bytes(hc)
+    if sbs_path:
+        halve(pc.triple(a, b, heat)).save(sbs_path)
+    pct = round(100.0 * changed / max(total, 1), 3)
+    return {
+        "ref_px": [rw, rh],
+        "cand_px": [cw, ch],
+        "union_px": [uw, uh],
+        "half_px": [hw, hh],
+        "diff24_px": changed,
+        "total_px": total,
+        "diff24_pct": pct,
+        "changed_pct": {f"t{loose}": pct},
+        "sbs": sbs_path,
+    }
+
+
+def wave13_accents_and_cases(accent_arg, cases_arg, slug):
+    explicit_cases = [c.strip() for c in cases_arg.split(",") if c.strip()] if cases_arg else None
+    if accent_arg == "all":
+        accents = ["blue", "neutral", "violet"]
+    else:
+        accents = [accent_arg]
+    plan = []
+    for acc in accents:
+        if explicit_cases is not None:
+            cs = explicit_cases
+        elif acc == "blue":
+            cs = PX_CASES.get(slug, ["rest"])
+        else:
+            cs = ["rest"]
+        for c in cs:
+            plan.append((acc, c))
+    return plan
 
 
 def run_content(a, slugs):
@@ -295,27 +467,45 @@ def run_content(a, slugs):
     os.makedirs(a.out, exist_ok=True)
     rows = {}
     missing = []
+    is_w13 = a.wave == "v2-wave13"
+    allow_flat = (not is_w13) or (a.accent != "all" and not w13_has_nested_accent_dir(a.ref, a.cand, slugs))
+    explicit_cases = [c.strip() for c in a.cases.split(",") if c.strip()] if a.cases else None
     for slug in slugs:
-        for case in PX_CASES.get(slug, [None]):
+        if is_w13:
+            plan = wave13_accents_and_cases(a.accent, a.cases, slug)
+        else:
+            cs = explicit_cases if explicit_cases is not None else PX_CASES.get(slug, [None])
+            plan = [(a.accent, c) for c in cs]
+        for acc, case in plan:
             name = slug if case is None else f"{slug}-{case}"
+            row_key = f"{name}-{acc}" if a.accent == "all" else name
             for theme in a.themes.split(","):
-                ref = resolve_content_ref(a.ref, slug, theme, a.accent, case)
-                cand = os.path.join(a.cand, f"px-{name}-{theme}.png")
-                if not os.path.exists(cand):
-                    alt_case = case or "rest"
-                    alt_cand = os.path.join(a.cand, f"v2-{slug}-{theme}-{alt_case}.png")
-                    if os.path.exists(alt_cand):
-                        cand = alt_cand
+                ref = resolve_content_ref(a.ref, slug, theme, acc, case, wave=a.wave, allow_flat=allow_flat)
+                cand = resolve_content_cand(a.cand, slug, theme, acc, case, wave=a.wave, allow_flat=allow_flat)
                 if not os.path.exists(ref) or not os.path.exists(cand):
                     kind = "reference" if not os.path.exists(ref) else "candidate"
-                    msg = f"{name} {theme}: missing {kind} ({ref if kind == 'reference' else cand})"
+                    msg = f"{row_key} {theme}: missing {kind} ({ref if kind == 'reference' else cand})"
                     missing.append(msg)
                     print(msg)
                     continue
-                # (a state's cell holds the page round the preview's frame: look for content past the frame's corners)
-                r = one(ref, cand, os.path.join(a.out, f"{name}-{theme}.png"), inset=INSET if case is None else 56)
-                rows.setdefault(name, {})[theme] = r
-                print(f"{name:24} {theme:5} changed>24: {r['changed_pct']['t24']:6.2f} %  rmse {r['rmse']:6.2f}  offset {r['offset']}")
+                sbs_name = f"{name}-{theme}-{acc}.png" if a.accent == "all" else f"{name}-{theme}.png"
+                sbs_path = os.path.join(a.out, sbs_name)
+                if is_w13:
+                    r = compare_card_half_gray(ref, cand, sbs_path, bg_tol=6, loose=24)
+                    r["accent"] = acc
+                    r["case"] = case
+                    r["slug"] = slug
+                    rows.setdefault(row_key, {})[theme] = r
+                    print(
+                        f"{row_key:28} {theme:5} ref={r['ref_px'][0]}x{r['ref_px'][1]:<4} "
+                        f"cand={r['cand_px'][0]}x{r['cand_px'][1]:<4} "
+                        f"diff24: {r['diff24_pct']:6.3f} % ({r['diff24_px']}/{r['total_px']})"
+                    )
+                else:
+                    # (a state's cell holds the page round the preview's frame: look for content past the frame's corners)
+                    r = one(ref, cand, sbs_path, inset=INSET if case is None else 56)
+                    rows.setdefault(row_key, {})[theme] = r
+                    print(f"{row_key:24} {theme:5} changed>24: {r['changed_pct']['t24']:6.2f} %  rmse {r['rmse']:6.2f}  offset {r['offset']}")
     if a.json:
         with open(a.json, "w") as f:
             json.dump(rows, f, indent=1)
@@ -1009,10 +1199,13 @@ def main(argv=None):
     ap.add_argument("--only", help="one slug")
     ap.add_argument("--slugs", default="", help="some slugs, comma-separated")
     ap.add_argument("--themes", default="light,dark")
-    ap.add_argument("--accent", default="neutral", help="reference accent directory suffix (e.g. neutral, blue)")
+    ap.add_argument("--cases", default="", help="override cases per slug, comma-separated (e.g. rest,narrow)")
+    ap.add_argument("--accent", default=None, help="reference/candidate accent (default blue for v2-wave13, neutral otherwise; v2-wave13 supports all)")
     ap.add_argument("--json", dest="json")
     ap.add_argument("--search", type=int, default=48, help="preview method: how far (2x pixels) to look for the offset")
     a = ap.parse_args(argv)
+    if a.accent is None:
+        a.accent = "blue" if a.wave == "v2-wave13" else "neutral"
     a.json_out = a.json
     method, all_slugs = WAVES[a.wave]
     slugs = [a.only] if a.only else ([s for s in a.slugs.split(",") if s] or all_slugs)

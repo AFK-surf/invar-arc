@@ -15,7 +15,7 @@
 // The reference's typeface (Inter 400 / 500 / 600 / 700, the same file the preview sets its words in) is kept in
 // $HOME/.cache/invar-arc-ref/fonts for the Invar parity cells (packages/arc_shots/src/parity.pion).
 
-import { mkdirSync, existsSync, writeFileSync, readFileSync } from 'node:fs';
+import { mkdirSync, existsSync, writeFileSync, readFileSync, openSync, readSync, closeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -154,6 +154,33 @@ async function runCase(page, c, opts) {
     if (!r) throw new Error(`${c.id}: nothing matches ${JSON.stringify(spec)}`);
     return r;
   };
+  if (c.stageWidth) {
+    const resizeTo = async (targetW) => {
+      await page.eval(`(() => {
+        const cv = document.querySelector('#preview-canvas');
+        if (!cv) throw new Error('missing #preview-canvas');
+        cv.style.width = ${(targetW + 106).toFixed(2)} + 'px';
+        return true;
+      })()`);
+      await sleep(500);
+      for (let i = 0; i < 2; i++) {
+        const info = await page.eval(`(() => {
+          const cv = document.querySelector('#preview-canvas');
+          const el = window.__arcFind(${JSON.stringify({ ...ctl, hidden: true })});
+          if (!cv || !el) return null;
+          return { cvW: parseFloat(cv.style.width) || cv.getBoundingClientRect().width, elW: el.getBoundingClientRect().width };
+        })()`);
+        if (!info) throw new Error(`${c.id}: missing #preview-canvas or target for stageWidth ${targetW}`);
+        const diff = targetW - info.elW;
+        if (Math.abs(diff) <= 1) break;
+        await page.eval(`(() => { const cv = document.querySelector('#preview-canvas'); cv.style.width = ${(info.cvW + diff).toFixed(2)} + 'px'; return true; })()`);
+        await sleep(300);
+      }
+      await page.eval(`(() => { const el = window.__arcFind(${JSON.stringify({ ...ctl, hidden: true })}); if (el) el.scrollIntoView({ block: 'center', behavior: 'instant' }); return true; })()`);
+      await sleep(240);
+    };
+    await resizeTo(c.stageWidth);
+  }
   const mouse = (type, x, y) => page.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1, buttons: type === 'mouseReleased' ? 0 : 1 });
   const key = async (k, code, keyCode) => {
     await page.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: k, code, windowsVirtualKeyCode: keyCode });
@@ -227,17 +254,39 @@ async function runCase(page, c, opts) {
     last = now;
   }
   const metrics = await page.eval(`(() => { const e = window.__arcFind(${JSON.stringify({ ...ctl, hidden: true })}); return window.__arcMetrics(${c.box ? `e.querySelector(${JSON.stringify(c.box)})` : 'e'}); })()`);
-  const rect = await page.eval(`(() => { const e = window.__arcFind(${JSON.stringify({ ...ctl, hidden: true })}); const t = ${c.box ? `e.querySelector(${JSON.stringify(c.box)})` : 'e'}; window.__arcIsolate(e); const b = t.getBoundingClientRect(); return [b.x, b.y, b.width, b.height]; })()`);
-  const [cw, ch] = opts.cell;
-  // Snap the cell to device pixels (2x): centred on the control's box.
-  const cx = rect[0] + rect[2] / 2;
-  const cy = rect[1] + rect[3] / 2;
-  const x = Math.round((cx - cw / 2) * 2) / 2;
-  const y = Math.round((cy - ch / 2) * 2) / 2;
+  if (c.stageWidth) {
+    const actualW = await page.eval(`(() => { const e = window.__arcFind(${JSON.stringify({ ...ctl, hidden: true })}); return e ? e.getBoundingClientRect().width : -1; })()`);
+    if (Math.abs(actualW - c.stageWidth) > 3) {
+      throw new Error(`${c.id}: expected stageWidth ${c.stageWidth} (±3), got ${actualW.toFixed(2)}`);
+    }
+  }
+  if (c.expect) {
+    const ok = await page.eval(`(() => { const el = window.__arcFind(${JSON.stringify({ ...ctl, hidden: true })}); return !!el && !!(${c.expect}); })()`);
+    if (!ok) throw new Error(`${c.id}: expect failed: ${c.expect}`);
+  }
   await sleep(c.shotDelay ?? 0);
-  const png = await page.shot({ x, y, width: cw, height: ch });
+  let png;
+  if (c.cropCard) {
+    await page.eval(`(() => { const e = window.__arcFind(${JSON.stringify({ ...ctl, hidden: true })}); if (e) e.scrollIntoView({ block: 'center', behavior: 'instant' }); return true; })()`);
+    await sleep(120);
+    const rect = await page.eval(`(() => { const e = window.__arcFind(${JSON.stringify({ ...ctl, hidden: true })}); const b = e.getBoundingClientRect(); return [b.x, b.y, b.width, b.height, scrollX, scrollY]; })()`);
+    if (rect[1] < -1 || rect[1] + rect[3] > opts.viewportH + 1) {
+      throw new Error(`${c.id}: card rect [${rect.slice(0, 4).map((v) => v.toFixed(1)).join(', ')}] outside viewport height ${opts.viewportH}`);
+    }
+    png = await page.shot({ x: rect[0] + rect[4], y: rect[1] + rect[5], width: rect[2], height: rect[3] });
+    metrics.cell = { w: +rect[2].toFixed(2), h: +rect[3].toFixed(2), cropCard: true };
+  } else {
+    const rect = await page.eval(`(() => { const e = window.__arcFind(${JSON.stringify({ ...ctl, hidden: true })}); const t = ${c.box ? `e.querySelector(${JSON.stringify(c.box)})` : 'e'}; window.__arcIsolate(e); const b = t.getBoundingClientRect(); return [b.x, b.y, b.width, b.height]; })()`);
+    const [cw, ch] = opts.cell;
+    // Snap the cell to device pixels (2x): centred on the control's box.
+    const cx = rect[0] + rect[2] / 2;
+    const cy = rect[1] + rect[3] / 2;
+    const x = Math.round((cx - cw / 2) * 2) / 2;
+    const y = Math.round((cy - ch / 2) * 2) / 2;
+    png = await page.shot({ x, y, width: cw, height: ch });
+    metrics.cell = { w: cw, h: ch, controlAt: { x: +(rect[0] - x).toFixed(2), y: +(rect[1] - y).toFixed(2) } };
+  }
   if (held) await mouse('mouseReleased', held[0], held[1]);
-  metrics.cell = { w: cw, h: ch, controlAt: { x: +(rect[0] - x).toFixed(2), y: +(rect[1] - y).toFixed(2) } };
   return { png, metrics };
 }
 
@@ -246,8 +295,17 @@ async function captureTheme(slug, theme, accent, outDir, opts) {
   mkdirSync(outDir, { recursive: true });
   const metricsPath = join(outDir, 'metrics.json');
   let previous = {};
-  if (existsSync(metricsPath)) previous = JSON.parse(readFileSync(metricsPath, 'utf8')).cases || {};
-  const page = await launch({ width: 1280, height: 900, scale: 2 });
+  if (!(opts.force && !opts.only) && existsSync(metricsPath)) {
+    try {
+      previous = JSON.parse(readFileSync(metricsPath, 'utf8')).cases || {};
+    } catch {
+      previous = {};
+    }
+  }
+  const useCard = !!(all && all.cases && all.cases.some((c) => c.cropCard));
+  const viewportW = useCard ? 1600 : 1280;
+  const viewportH = useCard ? 1300 : 900;
+  const page = await launch({ width: viewportW, height: viewportH, scale: 2 });
   try {
     await page.send('Browser.grantPermissions', { permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'], origin: 'https://uiarc.dev' }).catch(() => {});
     let initId = null;
@@ -276,7 +334,7 @@ async function captureTheme(slug, theme, accent, outDir, opts) {
       if (opts.only && c.id !== opts.only) continue;
       await load(c.slow || 1);
       try {
-        const { png, metrics } = await runCase(page, c, opts);
+        const { png, metrics } = await runCase(page, c, { ...opts, viewportH });
         writeFileSync(join(outDir, `${c.id}.png`), png);
         out.cases[c.id] = { note: c.note || '', forced: c.forced || null, ...metrics };
         process.stderr.write(`  ${slug}/${theme}-${accent}/${c.id}: ${metrics.box.w}x${metrics.box.h}\n`);
@@ -314,6 +372,52 @@ async function ensureFonts(dir) {
   process.stderr.write(`fonts: Inter kept in ${dir}\n`);
 }
 
+function pngWidth(path) {
+  let fd;
+  try {
+    fd = openSync(path, 'r');
+    const buf = Buffer.alloc(24);
+    const n = readSync(fd, buf, 0, 24, 0);
+    if (n < 24 || buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e || buf[3] !== 0x47) return -1;
+    return buf.readUInt32BE(16);
+  } catch {
+    return -1;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+function isThemeCached(slug, dir) {
+  const metricsPath = join(dir, 'metrics.json');
+  if (!existsSync(metricsPath)) return false;
+  let metrics;
+  try {
+    metrics = JSON.parse(readFileSync(metricsPath, 'utf8'));
+  } catch {
+    return false;
+  }
+  const cases = metrics && metrics.cases;
+  if (!cases || typeof cases !== 'object') return false;
+  const spec = CASES[slug];
+  if (spec && Array.isArray(spec.cases) && spec.cases.length > 0) {
+    return spec.cases.every((c) => {
+      const entry = cases[c.id];
+      const pngPath = join(dir, `${c.id}.png`);
+      if (!entry || entry.error || !existsSync(pngPath)) return false;
+      if (Boolean(entry.cell?.cropCard) !== Boolean(c.cropCard)) return false;
+      const expectedW = c.stageWidth || c.width;
+      if (c.cropCard && expectedW && pngWidth(pngPath) !== Math.round(expectedW * 2)) return false;
+      return true;
+    });
+  }
+  const entries = Object.entries(cases);
+  return entries.length > 0 && entries.every(([id, entry]) => !!entry && !entry.error && existsSync(join(dir, `${id}.png`)));
+}
+
 async function main() {
   const a = parseArgs(process.argv.slice(2));
   if (a.help || !a.slug) {
@@ -326,12 +430,12 @@ async function main() {
   const results = [];
   for (const theme of themes) {
     const dir = a.out ? join(a.out, `${theme}-${a.accent}`) : join(homedir(), '.cache', 'invar-arc-ref', a.slug, `${theme}-${a.accent}`);
-    if (!a.force && !a.only && existsSync(join(dir, 'metrics.json'))) {
+    if (!a.force && !a.only && isThemeCached(a.slug, dir)) {
       process.stderr.write(`${a.slug} ${theme}-${a.accent}: cached at ${dir} (--force to take it again)\n`);
       results.push({ theme, dir, cached: true });
       continue;
     }
-    const out = await captureTheme(a.slug, theme, a.accent, dir, { cell: [cw, ch], only: a.only });
+    const out = await captureTheme(a.slug, theme, a.accent, dir, { cell: [cw, ch], only: a.only, force: a.force });
     const failed = Object.entries(out.cases).filter(([, v]) => v.error).map(([k]) => k);
     results.push({ theme, dir, cases: Object.keys(out.cases).length, failed });
   }

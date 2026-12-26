@@ -337,6 +337,101 @@ export const CASES = {
       { id: 'expanded', find: { within: 'body', sel: '#preview-canvas' }, steps: [{ wait: 1400 }, { click: { sel: 'button', text: 'List refunds', within: 'body' } }, { wait: 600 }] },
     ],
   },
+  // Arc v2 Wave 13 additions: plan-matrix, model-race (exact stage widths, whole card crops, ARC_SHOTS_PARITY=1).
+  'plan-matrix': {
+    rules: ['plan-matrix_'],
+    cases: [
+      {
+        id: 'rest',
+        find: { within: '[data-fit-layer]', sel: 'section' },
+        stageWidth: 654,
+        cropCard: true,
+        steps: [{ wait: 600 }],
+      },
+      {
+        id: 'diff',
+        find: { within: '[data-fit-layer]', sel: 'section' },
+        stageWidth: 654,
+        cropCard: true,
+        steps: [
+          { wait: 400 },
+          { eval: `const sw = document.querySelector('[data-fit-layer] section [role="switch"]'); if (!sw) throw new Error('missing switch'); sw.click();` },
+          { wait: 850 },
+        ],
+        expect: `el.querySelector('[role="switch"]')?.getAttribute('aria-checked') === 'true'`,
+      },
+      {
+        id: 'mid',
+        find: { within: '[data-fit-layer]', sel: 'section' },
+        stageWidth: 506,
+        cropCard: true,
+        steps: [{ wait: 600 }],
+        expect: `!!el.querySelector('[role="tablist"]')`,
+      },
+      {
+        id: 'narrow',
+        find: { within: '[data-fit-layer]', sel: 'section' },
+        stageWidth: 342,
+        cropCard: true,
+        steps: [{ wait: 600 }],
+        expect: `!!el.querySelector('[role="tablist"]')`,
+      },
+    ],
+  },
+  'model-race': {
+    rules: ['model-race_'],
+    cases: [
+      {
+        id: 'rest',
+        find: { within: '[data-fit-layer]', sel: 'section' },
+        stageWidth: 522,
+        cropCard: true,
+        steps: [
+          { until: "[...el.querySelectorAll('article button')].filter(b => /^Keep/i.test(b.innerText.trim())).length >= 3 && [...el.querySelectorAll('article button')].filter(b => /^Keep/i.test(b.innerText.trim())).every(b => !b.disabled)", timeout: 12000 },
+          { wait: 450 },
+        ],
+        expect: `[...el.querySelectorAll('article button')].filter(b => /^Keep/i.test(b.innerText.trim())).length >= 3 && [...el.querySelectorAll('article button')].filter(b => /^Keep/i.test(b.innerText.trim())).every(b => !b.disabled)`,
+      },
+      {
+        id: 'keep',
+        find: { within: '[data-fit-layer]', sel: 'section' },
+        stageWidth: 522,
+        cropCard: true,
+        steps: [
+          { until: "[...el.querySelectorAll('article button')].filter(b => /^Keep/i.test(b.innerText.trim())).length >= 3 && [...el.querySelectorAll('article button')].filter(b => /^Keep/i.test(b.innerText.trim())).every(b => !b.disabled)", timeout: 12000 },
+          { wait: 400 },
+          { eval: `const b = [...document.querySelectorAll('[data-fit-layer] section article button')].find(x => /^Keep/i.test(x.innerText.trim()) && !x.disabled); if (!b) throw new Error('Keep button missing or disabled'); b.click();` },
+          { until: "[...el.querySelectorAll('article button')].some(b => /^Kept/i.test(b.innerText.trim()) && b.getAttribute('aria-pressed') === 'true')", timeout: 5000 },
+          { wait: 800 },
+        ],
+        expect: `[...el.querySelectorAll('article button')].some(b => b.getAttribute('aria-pressed') === 'true' && /^Kept/i.test(b.innerText.trim()))`,
+      },
+      {
+        id: 'blind',
+        find: { within: '[data-fit-layer]', sel: 'section' },
+        stageWidth: 522,
+        cropCard: true,
+        steps: [
+          { until: "[...el.querySelectorAll('article button')].filter(b => /^Keep/i.test(b.innerText.trim())).length >= 3 && [...el.querySelectorAll('article button')].filter(b => /^Keep/i.test(b.innerText.trim())).every(b => !b.disabled)", timeout: 12000 },
+          { wait: 450 },
+          { eval: `const b = document.querySelector('[data-fit-layer] section button[aria-label="Blind"]'); if (!b) throw new Error('missing Blind button'); b.click();` },
+          { wait: 600 },
+        ],
+        expect: `el.querySelector('button[aria-label="Blind"]')?.getAttribute('aria-pressed') === 'true'`,
+      },
+      {
+        id: 'narrow',
+        find: { within: '[data-fit-layer]', sel: 'section' },
+        stageWidth: 342,
+        cropCard: true,
+        steps: [
+          { until: "[...el.querySelectorAll('article button')].filter(b => /^Keep/i.test(b.innerText.trim())).length >= 3 && [...el.querySelectorAll('article button')].filter(b => /^Keep/i.test(b.innerText.trim())).every(b => !b.disabled)", timeout: 12000 },
+          { wait: 450 },
+        ],
+        expect: `(() => { const a = [...el.querySelectorAll('article')]; const ks = [...el.querySelectorAll('article button')].filter(b => /^Keep/i.test(b.innerText.trim())); return a.length >= 2 && a[1].getBoundingClientRect().top > a[0].getBoundingClientRect().bottom - 2 && ks.length >= 3 && ks.every(b => !b.disabled); })()`,
+      },
+    ],
+  },
   // Wave 3 (Arc v2 blocks and screens, ARC_SHOTS_SET=v2-blocks / v2-blocks-1..4). Whole-preview
   // rest, act1_mid (~140-150ms post-tap), and act1_settled (~500-600ms post-tap) captures.
   ...Object.fromEntries([

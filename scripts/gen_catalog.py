@@ -21,8 +21,8 @@ LLMS = os.path.join(ROOT, "llms.txt")
 SHOWCASE = os.path.join(ROOT, "packages", "arc_showcase", "src", "catalog_gen.pion")
 # The showcase's navigation order.
 CATEGORIES = ["Actions", "Inputs", "Disclosure", "Feedback", "Data", "Text", "Special"]
-# Arc v2 catalogue: 222 / 222 components and 125 / 125 blocks/screens (347 / 347 total) implemented.
-EXPECTED_TOTAL = 222
+# Arc v2 catalogue: 224 / 224 components and 125 / 125 blocks/screens (349 / 349 total) implemented.
+EXPECTED_TOTAL = 224
 EXPECTED_BLOCKS = 110
 EXPECTED_SCREENS = 15
 EXPECTED_BLOCKS_TOTAL = EXPECTED_BLOCKS + EXPECTED_SCREENS

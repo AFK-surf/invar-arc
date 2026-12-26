@@ -1,18 +1,19 @@
-# Arc v2 components parity (222 / 222, light and dark, `.Blue`)
+# Arc v2 components parity (224 / 224, light and dark, `.Blue`)
 
-Full-catalogue pixel parity verification of **all 222 Arc v2 components** (`catalog/components.json`) in **both light
-and dark themes** with the default `.Blue` accent at 2× native scale (`444 / 444` rest captures, `0` missing, `444 / 444`
-exact pixel dimension matches, **0 true blank renders**). All 444 component captures and metrics below were rendered
-from commit `1f111eb78fbba63b976cbcccc637bfc9cf31cb64` (`1f111eb`), where **all 222 / 222 showcase previews** are unified onto a single source of
+Full-catalogue pixel parity verification of **all 224 Arc v2 components** (`catalog/components.json`) in **both light
+and dark themes** with the default `.Blue` accent at 2× native scale. The full-catalogue baseline table below (`n = 222`,
+`444 / 444` rest captures, `0` missing, `444 / 444` exact pixel dimension matches, **0 true blank renders**) was rendered
+from commit `1f111eb78fbba63b976cbcccc637bfc9cf31cb64` (`1f111eb`), where showcase previews are unified onto a single source of
 truth (`arc_showcase::preview_for_slug(slug)`), `v2_components_all.pion` has zero per-slug overrides, and CI enforces
-`scripts/check_showcase_single_source.py` unconditionally (without `--catalog-only`).
+`scripts/check_showcase_single_source.py` unconditionally (without `--catalog-only`). The 2 Wave 13 additions
+(`plan-matrix`, `model-race`) are recorded separately below without altering the historical `1f111eb` aggregate.
 
 ## Method
 
 - **Reference:** Live `https://uiarc.dev/components/<slug>` v2 `.Blue` captures (light and dark, 2×) under
   `components/<slug>/<theme>/rest.png`.
 - **Invar:** `ARC_SHOTS_SET=v2-components-all` ([`packages/arc_shots/src/v2_components_all.pion`](../../packages/arc_shots/src/v2_components_all.pion))
-  injects the bundled WebP loader via `arc_showcase::set_photo_loader` and routes **222 / 222** slugs through
+  injects the bundled WebP loader via `arc_showcase::set_photo_loader` and routes **224 / 224** slugs through
   `arc_showcase::preview_for_slug(slug)`, reading `Card.stage_w` for natural stage framing. Any missing showcase entry
   hard-panics instead of emitting a blank frame.
 - **Compare (whole-canvas & content-region):**
@@ -60,7 +61,79 @@ truth (`arc_showcase::preview_for_slug(slug)`), `v2_components_all.pion` has zer
 - **Real showcase page check:** Rendered 16 representative components inside `arc_showcase::showcase_page` at
   `1440×1100` (16 / 16 ok, `asym <= 2 px`, 0 stray bleed, 0 overflow).
 - **CI enforcement:** `scripts/check_showcase_single_source.py` runs unconditionally on Linux and macOS CI jobs
-  (without `--catalog-only`), confirming 222 / 222 showcase entries and 222 / 222 harness routes with zero overrides.
+  (without `--catalog-only`), confirming 224 / 224 showcase entries and 224 / 224 harness routes with zero overrides.
+
+## Wave 13 additions (`+2`, total `224 / 224`)
+
+Both Wave 13 additions are registered in `scripts/parity_px.py` (`v2-wave13`), `scripts/uiarc_cases.mjs`, and
+`packages/arc_shots/src/parity.pion` (`ARC_SHOTS_PARITY=1`, using `arc_showcase::preview_for_slug` directly with
+reference Inter/Geist faces). Measured below with top-left card registration (non-background crop padded to union size,
+half-size grayscale `|diff| > 24`) at 2× native scale against live `https://uiarc.dev/components/<slug>` captures:
+
+| Component | Theme / Accent | State | Ref px (2×) | Cand px (2×) | `diff24` (px changed) |
+| --- | --- | --- | ---: | ---: | ---: |
+| `plan-matrix` (`arc_data::PlanMatrix`) | Light / `.Blue` | `rest` (654 pt) | 1308×1582 | 1308×1580 | **2.722%** (14,082 / 517,314) |
+| `plan-matrix` | Dark / `.Blue` | `rest` (654 pt) | 1308×1582 | 1308×1580 | **2.623%** (13,569 / 517,314) |
+| `plan-matrix` | Light / `.Blue` | `diff` (654 pt) | 1308×1259 | 1308×1256 | **2.637%** (10,848 / 411,366) |
+| `plan-matrix` | Dark / `.Blue` | `diff` (654 pt) | 1308×1259 | 1308×1256 | **2.534%** (10,425 / 411,366) |
+| `plan-matrix` | Light / `.Blue` | `mid` (506 pt) | 1012×1490 | 1012×1476 | **3.621%** (13,649 / 376,970) |
+| `plan-matrix` | Dark / `.Blue` | `mid` (506 pt) | 1012×1490 | 1012×1476 | **3.428%** (12,924 / 376,970) |
+| `plan-matrix` | Light / `.Blue` | `narrow` (342 pt) | 684×1684 | 684×1636 | **4.983%** (14,348 / 287,964) |
+| `plan-matrix` | Dark / `.Blue` | `narrow` (342 pt) | 684×1684 | 684×1636 | **4.731%** (13,625 / 287,964) |
+| `plan-matrix` | Light / `.Neutral` | `rest` (654 pt) | 1308×1582 | 1308×1580 | **2.722%** (14,079 / 517,314) |
+| `plan-matrix` | Dark / `.Neutral` | `rest` (654 pt) | 1308×1582 | 1308×1580 | **2.634%** (13,628 / 517,314) |
+| `plan-matrix` | Light / `.Violet` | `rest` (654 pt) | 1308×1582 | 1308×1580 | **2.726%** (14,101 / 517,314) |
+| `plan-matrix` | Dark / `.Violet` | `rest` (654 pt) | 1308×1582 | 1308×1580 | **2.630%** (13,606 / 517,314) |
+| `model-race` (`arc_ai_extras::ModelRace`) | Light / `.Blue` | `rest` (522 pt) | 1044×926 | 1044×926 | **6.089%** (14,716 / 241,686) |
+| `model-race` | Dark / `.Blue` | `rest` (522 pt) | 1044×926 | 1044×926 | **6.109%** (14,764 / 241,686) |
+| `model-race` | Light / `.Blue` | `keep` (522 pt) | 1044×926 | 1044×926 | **5.801%** (14,021 / 241,686) |
+| `model-race` | Dark / `.Blue` | `keep` (522 pt) | 1044×926 | 1044×926 | **5.640%** (13,632 / 241,686) |
+| `model-race` | Light / `.Blue` | `blind` (522 pt) | 1044×926 | 1044×926 | **7.852%** (18,976 / 241,686) |
+| `model-race` | Dark / `.Blue` | `blind` (522 pt) | 1044×926 | 1044×926 | **9.070%** (21,920 / 241,686) |
+| `model-race` | Light / `.Blue` | `narrow` (342 pt) | 684×1202 | 684×1202 | **10.309%** (21,189 / 205,542) |
+| `model-race` | Dark / `.Blue` | `narrow` (342 pt) | 684×1202 | 684×1202 | **10.141%** (20,845 / 205,542) |
+| `model-race` | Light / `.Neutral` | `rest` (522 pt) | 1044×926 | 1044×926 | **6.253%** (15,112 / 241,686) |
+| `model-race` | Dark / `.Neutral` | `rest` (522 pt) | 1044×926 | 1044×926 | **6.308%** (15,245 / 241,686) |
+| `model-race` | Light / `.Violet` | `rest` (522 pt) | 1044×926 | 1044×926 | **6.085%** (14,706 / 241,686) |
+| `model-race` | Dark / `.Violet` | `rest` (522 pt) | 1044×926 | 1044×926 | **6.166%** (14,902 / 241,686) |
+
+Reproduce Wave 13 references, native renders, and comparisons:
+
+```sh
+# 1. Capture live references (24 PNGs: blue 4 states, neutral/violet rest)
+for slug in plan-matrix model-race; do
+  node scripts/capture_uiarc_ref.mjs --slug "$slug" --theme both --accent blue --force --out /tmp/arc-refs/"$slug"
+  for acc in neutral violet; do
+    node scripts/capture_uiarc_ref.mjs --slug "$slug" --theme both --accent "$acc" --only rest --force --out /tmp/arc-refs/"$slug"
+  done
+done
+
+# 2. Render native 2x parity candidates (24 PNGs)
+ARC_FONT_DIR=/path/to/fonts ARC_SHOTS_PARITY=1 ARC_SHOTS_ACCENT=blue \
+  ARC_SHOTS_ONLY=plan-matrix,model-race ARC_SHOTS_OUT=/tmp/arc-wave13 \
+  pionc run packages/arc_shots
+for acc in neutral violet; do
+  ARC_FONT_DIR=/path/to/fonts ARC_SHOTS_PARITY=1 ARC_SHOTS_ACCENT="$acc" \
+    ARC_SHOTS_ONLY=plan-matrix/rest,model-race/rest ARC_SHOTS_OUT=/tmp/arc-wave13 \
+    pionc run packages/arc_shots
+done
+
+# 3. Compare (default runs blue 16 rows; --accent all runs all 24 rows)
+python3 -s -B scripts/parity_px.py --wave v2-wave13 --cand /tmp/arc-wave13 --ref /tmp/arc-refs --accent all
+```
+
+Wave 13 kept differences:
+
+- **CoreText vs Blink glyph metrics & anti-aliasing:** accounts for the baseline `~2.6%–2.7%` difference on `plan-matrix`
+  (`1308×1580` vs `1308×1582`, −2 px) and `~6.1%` on `model-race` (`1044×926` exact match, step curves and dense reply text).
+- **`plan-matrix` narrow/mid heights:** `506 pt` renders `1012×1476` vs `1012×1490` (−14 px; single-row toolbar retained),
+  `342 pt` renders `684×1636` vs `684×1684` (−48 px) due to slightly tighter CoreText line heights and row spacing.
+- **`model-race` blind-mode shuffle order:** `blind` shuffles `Answer A / B / C` per round, producing `7.852%` L / `9.070%` D
+  when answer slots permute relative to the captured live round.
+- **`.Neutral` accent palette:** `arc_tokens` `.Neutral` uses monochrome `#353535` (with `arc_gradient_line` on the
+  featured plan top edge and dark-gray Gemini curve), whereas on `uiarc.dev` both `data-accent="neutral"` and
+  `data-accent="blue"` currently resolve `--accent` to `oklch(54% .2 259)` on the live page. `.Violet`
+  matches the live violet `#7747FF` accent directly.
 
 ## Top 25 differences (`1f111eb`, light & dark)
 
