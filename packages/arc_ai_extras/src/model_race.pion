@@ -1,0 +1,2273 @@
+// ModelRace: one prompt sent to two to four models, drawn as a live race of tokens above side-by-side answer cards.
+// Each model draws a stepped curve rising one step per token over a time axis starting at `span` seconds (growing as
+// models take longer). Pointing over the race scrubs both curves and answer text back to that moment. Keeping an
+// answer highlights its curve, sends a one-shot light pulse along its line, marks its card with the accent border,
+// and turns Next solid accent. Blind mode hides brand marks, real names (also from assistive technology), colours,
+// and win squares until an answer is kept, and shuffles display order deterministically per `round`.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "paint"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+/// The state of one model's answer in a race.
+#derive(Eq)
+pub enum ArcRaceStatus {
+  Waiting
+  Streaming
+  Done
+  Error
+}
+
+/// One streamed token and the seconds elapsed after the prompt was sent.
+#derive(Eq)
+pub struct ArcRaceToken {
+  pub text : String
+  pub at : Double
+}
+
+/// A streamed token (see `ArcRaceToken`).
+pub fn ArcRaceToken::new(text : String, at : Double) -> ArcRaceToken {
+  ArcRaceToken::{ text, at }
+}
+
+/// One model's current answer state.
+#derive(Eq)
+pub struct ArcRaceAnswer {
+  pub status : ArcRaceStatus
+  pub tokens : Array[ArcRaceToken]
+  pub error : String
+}
+
+/// An answer entry for one model (see `ArcRaceAnswer`).
+pub fn ArcRaceAnswer::new(
+  status : ArcRaceStatus,
+  tokens~ : Array[ArcRaceToken] = [],
+  error~ : String = "",
+) -> ArcRaceAnswer {
+  ArcRaceAnswer::{ status, tokens, error }
+}
+
+/// One model competing in the race (`color` `0L` picks the built-in palette swatch).
+#derive(Eq)
+pub struct ArcRaceModel {
+  pub id : String
+  pub name : String
+  pub mark : String
+  pub color : Int64
+}
+
+/// A competing model (see `ArcRaceModel`).
+pub fn ArcRaceModel::new(
+  id : String,
+  name : String,
+  mark~ : String = "",
+  color~ : Int64 = 0L,
+) -> ArcRaceModel {
+  ArcRaceModel::{ id, name, mark, color }
+}
+
+// Measured reference geometry constants (points) matching the 522x463 desktop and 342x601 narrow stage specs.
+let mr_outer_r : Double = 22.0
+let mr_pad : Double = 6.0
+let mr_inner_r : Double = 16.0
+let mr_card_r : Double = 8.0
+let mr_stack_at : Double = 460.0
+let mr_chart_h : Double = 176.0
+let mr_plot_h : Double = 148.0
+let mr_plot_top : Double = 52.0
+let mr_plot_px : Double = 15.5
+let mr_body_lh : Double = 19.0
+let mr_body_sz : Double = 13.0
+let mr_max_w : Double = 580.0
+let mr_label_h : Double = 16.0
+let mr_label_gap : Double = 3.0
+
+/// Empty fallback answer when a model id has no entry in `answers`.
+fn mr_empty_answer() -> ArcRaceAnswer {
+  ArcRaceAnswer::{ status: Waiting, tokens: [], error: "" }
+}
+
+fn mr_find_answer(answers : Array[(String, ArcRaceAnswer)], id : String) -> ArcRaceAnswer {
+  for entry in answers {
+    if entry.0 == id {
+      return entry.1
+    }
+  }
+  mr_empty_answer()
+}
+
+fn mr_find_wins(wins : Array[(String, Int)], id : String) -> Int {
+  for entry in wins {
+    if entry.0 == id {
+      return arc_parts::imax(0, entry.1)
+    }
+  }
+  0
+}
+
+fn mr_blind_letter(slot : Int) -> String {
+  match slot {
+    0 => "A"
+    1 => "B"
+    2 => "C"
+    3 => "D"
+    _ => (slot + 1).to_string()
+  }
+}
+
+/// Deterministic FNV-1a-style hash used to shuffle blind order stably per `round`.
+fn mr_hash(seed : String) -> Int64 {
+  let mut h : Int64 = 2166136261L
+  for i in 0..<seed.length() {
+    h = h ^ seed.code_unit_at(i).to_int64()
+    h = (h * 16777619L) & 0x7FFFFFFFL
+  }
+  h
+}
+
+/// 31-bit-safe SplitMix-style integer mixer so shifts stay non-negative and never overflow signed Int64.
+fn mr_mix(seed : Int64, step : Int64) -> Int64 {
+  let mut x = (seed + step * 0x9E3779B9L) & 0x7FFFFFFFL
+  x = ((x ^ (x >> 15)) * 0x2C1B3C6DL) & 0x7FFFFFFFL
+  x = ((x ^ (x >> 12)) * 0x297A2D39L) & 0x7FFFFFFFL
+  (x ^ (x >> 15)) & 0x7FFFFFFFL
+}
+
+/// Order indices for display: identity normally, or unbiased deterministic Fisher-Yates shuffle by `round` while blind.
+fn mr_display_order(models : Array[ArcRaceModel], round : String, blind : Bool) -> Array[Int] {
+  let n = models.length()
+  let order : Array[Int] = []
+  for i in 0..<n {
+    order.push(i)
+  }
+  if !blind || n <= 1 {
+    return order
+  }
+  let seed = mr_hash(round + ":" + n.to_string())
+  let mut i = n - 1
+  while i > 0 {
+    let j = (mr_mix(seed, i.to_int64() + 1L) % (i + 1).to_int64()).to_int()
+    let tmp = order[i]
+    order[i] = order[j]
+    order[j] = tmp
+    i = i - 1
+  }
+  order
+}
+
+/// Monochrome blind swatch ramp (high to subtle contrast by display slot).
+fn mr_blind_color(p : arc_tokens::ArcPalette, dark : Bool, slot : Int) -> Int64 {
+  let stops = if dark {
+    [p.foreground, arc_tokens::mix(p.foreground, 0.7, p.surface_muted), arc_tokens::mix(p.foreground, 0.5, p.surface_muted), arc_tokens::mix(p.foreground, 0.36, p.surface_muted)]
+  } else {
+    [p.foreground, arc_tokens::mix(p.foreground, 0.58, p.surface_muted), arc_tokens::mix(p.foreground, 0.40, p.surface_muted), arc_tokens::mix(p.foreground, 0.28, p.surface_muted)]
+  }
+  stops[slot % stops.length()]
+}
+
+/// Default colour swatch for a model when `model.color == 0L`.
+/// Intentional brand palette colours (distinct from theme accent) for built-in model marks.
+fn mr_default_color(p : arc_tokens::ArcPalette, dark : Bool, model : ArcRaceModel, index : Int) -> Int64 {
+  let apricot = if dark { 0xF8A558FFL } else { 0xE87822FFL }
+  let mint = if dark { 0x64D6B5FFL } else { 0x009B7AFFL }
+  let blue = p.accent
+  let violet = p.tone_violet
+  if model.color != 0L {
+    return model.color
+  }
+  match model.mark {
+    "claude" => apricot
+    "openai" => mint
+    "gemini" => blue
+    "meta" => violet
+    _ => [apricot, mint, blue, violet][index % 4]
+  }
+}
+
+/// Darken in light mode / lighten in dark mode for crisp finish-time label contrast.
+fn mr_label_ink(p : arc_tokens::ArcPalette, dark : Bool, base : Int64) -> Int64 {
+  if dark {
+    arc_tokens::mix(base, 0.78, p.foreground)
+  } else {
+    arc_tokens::mix(base, 0.72, p.foreground)
+  }
+}
+
+// 12-ray starburst for Claude mark, scaled inside a 16x16 box.
+fn mr_claude_lines(color : Int64) -> Array[paint::Line] {
+  let out : Array[paint::Line] = []
+  let cx = 8.0
+  let cy = 8.0
+  let rays = 10
+  for i in 0..<rays {
+    let a = i.to_double() * arc_parts::tau / rays.to_double() - 0.12
+    let r1 = if i % 2 == 0 { 6.3 } else { 5.4 }
+    let r0 = 1.5
+    out.push(
+      paint::line(
+        [(cx + r0 * a.cos(), cy + r0 * a.sin()), (cx + r1 * a.cos(), cy + r1 * a.sin())],
+        width=1.45,
+        color=color,
+      ),
+    )
+  }
+  out
+}
+
+let mr_openai_ribbon : Array[(Double, Double)] = arc_parts::contour(
+  "M5.9 9.21V4.35L9.84 2.08C12.65.46 16.22 3.60 14.05 6.63",
+)
+
+fn mr_openai_lines(color : Int64) -> Array[paint::Line] {
+  let out : Array[paint::Line] = []
+  for i in 0..<6 {
+    let a = i.to_double() * arc_parts::tau / 6.0
+    let pts : Array[(Double, Double)] = []
+    for q in mr_openai_ribbon {
+      let x = q.0 - 8.0
+      let y = q.1 - 8.0
+      pts.push((8.0 + (x * a.cos() - y * a.sin()) * 0.92, 8.0 + (x * a.sin() + y * a.cos()) * 0.92))
+    }
+    out.push(paint::line(pts, width=1.15, color=color))
+  }
+  out
+}
+
+fn mr_gemini_shapes(dimmed : Bool, p : arc_tokens::ArcPalette, dark : Bool) -> Array[paint::Shape] {
+  let radius = 6.9
+  let blue = if dimmed { arc_tokens::mix(0x3388F8FFL, 0.45, p.surface) } else { 0x3388F8FFL }
+  let at = fn(t : Double) -> (Double, Double) {
+    let c = t.cos()
+    let s = t.sin()
+    (8.0 + radius * c * c * c, 8.0 + radius * s * s * s)
+  }
+  let body : Array[(Double, Double)] = []
+  for i in 0..<48 {
+    body.push(at(arc_parts::tau * i.to_double() / 48.0))
+  }
+  let out = [poly(body, blue)]
+  if !dimmed {
+    for tip in [(1, 0x21AC82FFL), (2, 0xF4BE37FFL), (3, 0xEC5462FFL)] {
+      let angle = arc_parts::tau * tip.0.to_double() / 4.0
+      for i in 1..=6 {
+        let u = i.to_double() / 6.0
+        let da = 0.92 - 0.54 * u
+        let pts : Array[(Double, Double)] = []
+        for j in 0..=12 {
+          pts.push(at(angle + (j.to_double() / 6.0 - 1.0) * da))
+        }
+        out.push(poly(pts, arc_tokens::mix(tip.1, u, blue)))
+      }
+    }
+  } else if dark {
+    let _ = dark
+  }
+  out
+}
+
+fn mr_meta_lines(color : Int64) -> Array[paint::Line] {
+  let pts : Array[(Double, Double)] = []
+  let n = 40
+  for i in 0..=n {
+    let t = i.to_double() / n.to_double() * arc_parts::tau
+    let x = 8.0 + 5.9 * t.sin()
+    let y = 8.0 + 3.2 * (2.0 * t).sin()
+    pts.push((x, y))
+  }
+  [paint::line(pts, width=1.45, color=color)]
+}
+
+/// Draw the 3x3 dotted neutral badge shown while blind mode hides model identity.
+fn mr_blind_badge(parent : view::View, ink : () -> Int64) -> Unit {
+  let _ = parent.box(fn(m : view::View) -> Unit {
+    let _ = m
+    .size(16.0, 16.0)
+    .shrink(view::Live::Is(0.0))
+    .points(view::Live::Is(false))
+    .rects(
+      view::Live::By(fn() -> Array[paint::Rect] {
+        let k = ink()
+        let out : Array[paint::Rect] = []
+        let weights = [
+          [0.25, 0.9, 0.9, 0.25],
+          [0.25, 0.25, 0.95, 0.25],
+          [0.25, 0.9, 0.25, 0.25],
+          [0.25, 0.85, 0.25, 0.25],
+        ]
+        for r in 0..<4 {
+          for c in 0..<4 {
+            let x = 3.2 + c.to_double() * 2.8
+            let y = 3.2 + r.to_double() * 2.8
+            let a = weights[r][c]
+            out.push(paint::rect(x, y, 1.8, 1.8, color=arc_tokens::faded(k, a), corners=(0.9, 0.9, 0.9, 0.9)))
+          }
+        }
+        out
+      }),
+    )
+  })
+}
+
+/// Draw a model's 15 pt vector mark inside the 26 pt circular badge.
+fn mr_model_mark(
+  parent : view::View,
+  mark : () -> String,
+  color : () -> Int64,
+  blind_hidden : () -> Bool,
+  dimmed : () -> Bool,
+) -> Unit {
+  let _ = parent.pick(
+    fn() -> String { if blind_hidden() { "__blind__" } else { mark() } },
+    fn(slot : view::View, kind : String) -> Unit {
+      let _ = slot.size(16.0, 16.0).center().shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+      if kind == "__blind__" {
+        mr_blind_badge(slot, fn() -> Int64 { pal(slot).foreground })
+        return
+      }
+      let ink_for = fn(base : Int64) -> Int64 {
+        let p = pal(slot)
+        if dimmed() { arc_tokens::mix(base, 0.42, p.surface_muted) } else { base }
+      }
+      match kind {
+        "claude" => {
+          let _ = slot.lines(view::Live::By(fn() -> Array[paint::Line] {
+            let c = if dark_of(slot) { 0xE8825EFFL } else { 0xD9653CFFL }
+            mr_claude_lines(ink_for(c))
+          }))
+        }
+        "openai" => {
+          let _ = slot.lines(view::Live::By(fn() -> Array[paint::Line] {
+            mr_openai_lines(ink_for(pal(slot).foreground))
+          }))
+        }
+        "gemini" => {
+          let _ = slot.shapes(view::Live::By(fn() -> Array[paint::Shape] {
+            mr_gemini_shapes(dimmed(), pal(slot), dark_of(slot))
+          }))
+        }
+        "meta" => {
+          let _ = slot.lines(view::Live::By(fn() -> Array[paint::Line] {
+            mr_meta_lines(ink_for(color()))
+          }))
+        }
+        _ => {
+          let _ = slot.shapes(view::Live::By(fn() -> Array[paint::Shape] {
+            [disc(8.0, 8.0, 4.5, ink_for(color()))]
+          }))
+        }
+      }
+    },
+    at_once=true,
+  )
+}
+
+/// Format seconds cleanly to one decimal place (e.g. `1.6s`).
+fn mr_sec_text(t : Double) -> String {
+  fixed(arc_parts::dmax(0.0, t), 1) + "s"
+}
+
+/// Stepped curve geometry for one model up to an optional cutoff time `cutoff` (`< 0` means full).
+/// When `extend_tail` is true (streaming), a finished-so-far line whose last token precedes `cutoff`
+/// extends horizontally to `x_of(cutoff)` so the live cursor square stays attached to the stroke.
+fn mr_curve_points(
+  tokens : Array[ArcRaceToken],
+  x_of : (Double) -> Double,
+  y_of : (Int) -> Double,
+  cutoff : Double,
+  extend_tail~ : Bool = false,
+) -> (Array[(Double, Double)], Array[(Double, Double)]) {
+  let past : Array[(Double, Double)] = []
+  let future : Array[(Double, Double)] = []
+  let n = tokens.length()
+  if n == 0 {
+    return (past, future)
+  }
+  let has_cut = cutoff >= 0.0
+  let y0 = y_of(0)
+  let t0 = arc_parts::dmax(0.0, tokens[0].at)
+  if !has_cut || t0 <= cutoff {
+    past.push((x_of(t0), y0))
+  } else {
+    future.push((x_of(t0), y0))
+  }
+  let mut crossed = has_cut && t0 > cutoff
+  let mut max_t = t0
+  for i in 0..<n {
+    let ti = arc_parts::dmax(0.0, tokens[i].at)
+    if ti > max_t {
+      max_t = ti
+    }
+    let x = x_of(ti)
+    let y_prev = y_of(i)
+    let y_cur = y_of(i + 1)
+    if !has_cut || ti <= cutoff {
+      past.push((x, y_prev))
+      past.push((x, y_cur))
+    } else {
+      if !crossed {
+        crossed = true
+        let cx = x_of(cutoff)
+        past.push((cx, y_prev))
+        future.push((cx, y_prev))
+      }
+      future.push((x, y_prev))
+      future.push((x, y_cur))
+    }
+  }
+  if has_cut && extend_tail && !crossed && past.length() > 0 && max_t < cutoff {
+    past.push((x_of(cutoff), y_of(n)))
+  }
+  (past, future)
+}
+
+/// Count how many tokens have arrived at or before time `t` (tolerates out-of-order timestamps).
+fn mr_step_count_at(tokens : Array[ArcRaceToken], t : Double) -> Int {
+  let mut c = 0
+  for tok in tokens {
+    if tok.at <= t {
+      c = c + 1
+    }
+  }
+  c
+}
+
+/// Stable ascending sort by token timestamp (`at` clamped `>= 0.0`) for monotonic curve drawing.
+fn mr_sort_tokens(tokens : Array[ArcRaceToken]) -> Array[ArcRaceToken] {
+  let out : Array[ArcRaceToken] = []
+  let n = tokens.length()
+  if n == 0 {
+    return out
+  }
+  for i in 0..<n {
+    let tok = tokens[i]
+    let t = arc_parts::dmax(0.0, tok.at)
+    let item = ArcRaceToken::{ text: tok.text, at: t }
+    out.push(item)
+  }
+  for i in 1..<n {
+    let key = out[i]
+    let mut j = i - 1
+    while j >= 0 && out[j].at > key.at {
+      out[j + 1] = out[j]
+      j = j - 1
+    }
+    out[j + 1] = key
+  }
+  out
+}
+
+/// Pure scalar horizontal plot coordinate (never reads signals).
+fn mr_x_of(t : Double, axis_span : Double, plot_w : Double) -> Double {
+  let s = arc_parts::dmax(0.5, axis_span)
+  let inner = arc_parts::dmax(1.0, plot_w - 2.0 * mr_plot_px)
+  mr_plot_px + arc_parts::clamp01(t / s) * inner
+}
+
+/// Pure scalar vertical plot coordinate (never reads signals).
+fn mr_y_of(count : Int, max_tokens : Int) -> Double {
+  let mt = arc_parts::imax(1, max_tokens).to_double()
+  let span_y = mr_plot_h - mr_plot_top
+  mr_plot_h - arc_parts::clamp01(count.to_double() / mt) * span_y
+}
+
+/// Memoized per-model snapshot built once per change to models/answers/round/blind.
+struct MrModelSnap {
+  model : ArcRaceModel
+  orig_idx : Int
+  slot : Int
+  status : ArcRaceStatus
+  error : String
+  full_text : String
+  raw_tokens : Array[ArcRaceToken]
+  sorted_tokens : Array[ArcRaceToken]
+  min_t : Double
+  max_t : Double
+}
+
+/// Bucket streamed token counts into coarse ceilings so completed curves stay vertically steady during a round.
+fn mr_stream_y_bucket(n : Int) -> Int {
+  if n <= 24 {
+    24
+  } else if n <= 36 {
+    36
+  } else if n <= 48 {
+    48
+  } else if n <= 64 {
+    64
+  } else {
+    ((n + 15) / 16) * 16
+  }
+}
+
+/// Memoized race snapshot so scrubbing and frame redraws never re-scan `answers()`.
+struct MrRaceSnap {
+  entries : Array[MrModelSnap]
+  max_t : Double
+  max_tokens : Int
+  axis_span : Double
+  any_active : Bool
+}
+
+fn mr_build_snapshot(
+  models : Array[ArcRaceModel],
+  answers : Array[(String, ArcRaceAnswer)],
+  round : String,
+  blind : Bool,
+  min_span : Double,
+) -> MrRaceSnap {
+  let order = mr_display_order(models, round, blind)
+  let entries : Array[MrModelSnap] = []
+  let mut max_t = 0.0
+  let mut max_tokens = 1
+  let mut any_active = false
+  for slot in 0..<order.length() {
+    let idx = order[slot]
+    if idx < 0 || idx >= models.length() {
+      continue
+    }
+    let md = models[idx]
+    let ans = mr_find_answer(answers, md.id)
+    let full_buf = StringBuilder::new()
+    for tok in ans.tokens {
+      full_buf.write_string(tok.text)
+    }
+    let full_text = full_buf.to_string()
+    let sorted = mr_sort_tokens(ans.tokens)
+    let n = sorted.length()
+    let min_t = if n > 0 { sorted[0].at } else { 0.0 }
+    let m_max = if n > 0 { sorted[n - 1].at } else { 0.0 }
+    if m_max > max_t {
+      max_t = m_max
+    }
+    if n > max_tokens {
+      max_tokens = n
+    }
+    if ans.status == Waiting || ans.status == Streaming {
+      any_active = true
+    }
+    entries.push(MrModelSnap::{
+      model: md,
+      orig_idx: idx,
+      slot,
+      status: ans.status,
+      error: ans.error,
+      full_text,
+      raw_tokens: ans.tokens,
+      sorted_tokens: sorted,
+      min_t,
+      max_t: m_max,
+    })
+  }
+  let raw = arc_parts::dmax(arc_parts::dmax(0.5, min_span), max_t)
+  let axis_span = arc_parts::dmax(1.0, raw.ceil())
+  MrRaceSnap::{ entries, max_t, max_tokens, axis_span, any_active }
+}
+
+fn mr_find_entry(snap : MrRaceSnap, id : String) -> Option[MrModelSnap] {
+  for e in snap.entries {
+    if e.model.id == id {
+      return Some(e)
+    }
+  }
+  None
+}
+
+fn mr_has_model(snap : MrRaceSnap, id : String) -> Bool {
+  mr_find_entry(snap, id) is Some(_)
+}
+
+/// Choose readable integer tick marks across `axis_span` that never overlap at `plot_w`.
+fn mr_axis_ticks(axis_span : Double, plot_w : Double) -> Array[Int] {
+  let s = arc_parts::imax(1, axis_span.to_int())
+  let inner = arc_parts::dmax(1.0, plot_w - 2.0 * mr_plot_px)
+  let max_label_w = (s.to_string().length() + 1).to_double() * 7.2 + 4.0
+  let need = max_label_w + 18.0
+  let candidates = [1, 2, 5, 10, 15, 20, 30, 60, 120, 300, 600]
+  let mut step = 600
+  for cand in candidates {
+    let spacing = (cand.to_double() / arc_parts::dmax(1.0, axis_span)) * inner
+    if spacing >= need {
+      step = cand
+      break
+    }
+  }
+  let out : Array[Int] = []
+  let mut t = 0
+  while t <= s {
+    out.push(t)
+    t = t + step
+  }
+  out
+}
+
+/// Width reserved for a bottom time-axis tick label based on digit count.
+fn mr_tick_width(t : Int) -> Double {
+  if t >= 100 { 38.0 } else if t >= 10 { 26.0 } else { 18.0 }
+}
+
+struct MrFinishLabel {
+  slot : Int
+  orig_idx : Int
+  model : ArcRaceModel
+  text : String
+  x : Double
+  y : Double
+  w : Double
+}
+
+fn mr_labels_overlap(ax : Double, ay : Double, aw : Double, bx : Double, by : Double, bw : Double) -> Bool {
+  (ay - by).abs() < mr_label_h && ax < bx + bw + mr_label_gap && bx < ax + aw + mr_label_gap
+}
+
+fn mr_has_label_overlap(
+  placed : Array[MrFinishLabel],
+  count : Int,
+  x : Double,
+  y : Double,
+  w : Double,
+) -> Bool {
+  for j in 0..<count {
+    let prev = placed[j]
+    if mr_labels_overlap(prev.x, prev.y, prev.w, x, y, w) {
+      return true
+    }
+  }
+  false
+}
+
+/// Place all visible finish-time labels together, nudging horizontally and staggering vertically across full height to prevent overlap.
+fn mr_layout_finish_labels(
+  snap : MrRaceSnap,
+  axis_span : Double,
+  max_tokens : Int,
+  plot_w : Double,
+  cut : Double,
+  blind_hidden : Bool,
+) -> Array[MrFinishLabel] {
+  let out : Array[MrFinishLabel] = []
+  for e in snap.entries {
+    if e.status != Done || e.sorted_tokens.length() == 0 {
+      continue
+    }
+    if cut >= 0.0 && e.max_t > cut {
+      continue
+    }
+    let dur = mr_sec_text(e.max_t)
+    let txt = if blind_hidden { mr_blind_letter(e.slot) + " " + dur } else { dur }
+    let w = txt.length().to_double() * 7.4 + 4.0
+    let max_x = arc_parts::dmax(6.0, plot_w - w - 6.0)
+    let x = arc_parts::clampd(mr_x_of(e.max_t, axis_span, plot_w) - w * 0.5, 6.0, max_x)
+    let y = arc_parts::dmax(4.0, mr_y_of(e.sorted_tokens.length(), max_tokens) - 22.0)
+    out.push(MrFinishLabel::{ slot: e.slot, orig_idx: e.orig_idx, model: e.model, text: txt, x, y, w })
+  }
+  let n = out.length()
+  if n <= 1 {
+    return out
+  }
+  // Sort left-to-right by ideal x (tie-break by slot).
+  for i in 1..<n {
+    let key = out[i]
+    let mut j = i - 1
+    while j >= 0 && (out[j].x > key.x || (out[j].x == key.x && out[j].slot > key.slot)) {
+      out[j + 1] = out[j]
+      j = j - 1
+    }
+    out[j + 1] = key
+  }
+  let max_y = arc_parts::dmax(4.0, mr_plot_h - 18.0)
+  let step_y = mr_label_h + 1.0
+  for i in 1..<n {
+    let cur = out[i]
+    if !mr_has_label_overlap(out, i, cur.x, cur.y, cur.w) {
+      continue
+    }
+    let max_x = arc_parts::dmax(6.0, plot_w - cur.w - 6.0)
+    // First try nudging right inside the plot bounds.
+    let mut pushed_r = cur.x
+    for j in 0..<i {
+      let prev = out[j]
+      if mr_labels_overlap(prev.x, prev.y, prev.w, pushed_r, cur.y, cur.w) {
+        pushed_r = prev.x + prev.w + mr_label_gap
+      }
+    }
+    if pushed_r <= max_x && !mr_has_label_overlap(out, i, pushed_r, cur.y, cur.w) {
+      out[i] = MrFinishLabel::{ slot: cur.slot, orig_idx: cur.orig_idx, model: cur.model, text: cur.text, x: pushed_r, y: cur.y, w: cur.w }
+      continue
+    }
+    // Next try nudging left inside the plot bounds.
+    let mut pushed_l = cur.x
+    let mut j_l = i - 1
+    while j_l >= 0 {
+      let prev = out[j_l]
+      if mr_labels_overlap(prev.x, prev.y, prev.w, pushed_l, cur.y, cur.w) {
+        pushed_l = prev.x - cur.w - mr_label_gap
+      }
+      j_l = j_l - 1
+    }
+    if pushed_l >= 6.0 && !mr_has_label_overlap(out, i, pushed_l, cur.y, cur.w) {
+      out[i] = MrFinishLabel::{ slot: cur.slot, orig_idx: cur.orig_idx, model: cur.model, text: cur.text, x: pushed_l, y: cur.y, w: cur.w }
+      continue
+    }
+    // Otherwise search vertical slots alternating above/below inside [4, max_y], shifting left by a column if full.
+    let mut placed_x = cur.x
+    let mut placed_y = cur.y
+    let mut found = false
+    for col in 0..<6 {
+      if found {
+        break
+      }
+      let col_x = arc_parts::clampd(cur.x - col.to_double() * (cur.w + mr_label_gap), 6.0, max_x)
+      if col > 0 && !mr_has_label_overlap(out, i, col_x, cur.y, cur.w) {
+        placed_x = col_x
+        placed_y = cur.y
+        found = true
+        break
+      }
+      for k in 1..=12 {
+        let up_y = cur.y - k.to_double() * step_y
+        if up_y >= 4.0 && up_y <= max_y && !mr_has_label_overlap(out, i, col_x, up_y, cur.w) {
+          placed_x = col_x
+          placed_y = up_y
+          found = true
+          break
+        }
+        let dn_y = cur.y + k.to_double() * step_y
+        if dn_y >= 4.0 && dn_y <= max_y && !mr_has_label_overlap(out, i, col_x, dn_y, cur.w) {
+          placed_x = col_x
+          placed_y = dn_y
+          found = true
+          break
+        }
+      }
+    }
+    out[i] = MrFinishLabel::{ slot: cur.slot, orig_idx: cur.orig_idx, model: cur.model, text: cur.text, x: placed_x, y: placed_y, w: cur.w }
+  }
+  out
+}
+
+/// Build an inline filled rounded square drawing for the live streaming caret.
+fn mr_caret_drawing(color : Int64) -> text::InlineDrawing {
+  let s = 0.56
+  let r = 0.14
+  let pts = flat(round_rect_pts(0.0, 0.0, s, s, r))
+  text::InlineDrawing::{
+    width: s + 0.08,
+    height: s,
+    baseline: s - 0.02,
+    paths: [[(pts, true)]],
+    words: [],
+  }
+}
+
+/// Render a win square strip (`6x6` rounded squares in `color`) with optional `+N` overflow badge.
+fn mr_win_strip(
+  parent : view::View,
+  count : () -> Int,
+  color : () -> Int64,
+  dimmed : () -> Bool,
+  blind_hidden : () -> Bool,
+) -> Unit {
+  let _ = parent.show(
+    fn() -> Bool { !blind_hidden() && count() > 0 },
+    fn(outer : view::View) -> Unit {
+      let _ = outer
+      .row(view::Live::Is(true))
+      .min_height(view::Live::Is(Some(14.0)))
+      .gap(view::Live::Is(4.0))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .shrink(view::Live::Is(1.0))
+      .min_width(view::Live::Is(Some(0.0)))
+      .says(
+        view::Live::By(fn() -> Option[view::Said] {
+          let n = count()
+          let word = if n == 1 { "1 win" } else { "\{n} wins" }
+          Some(view::said(view::Role::Image, label=word))
+        }),
+      )
+      let _ = outer.box(fn(wrap : view::View) -> Unit {
+        let _ = wrap
+        .row(view::Live::Is(true))
+        .wrap_on(line_gap=2.0)
+        .gap(view::Live::Is(2.0))
+        .max_width(view::Live::Is(Some(95.0)))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .shrink(view::Live::Is(1.0))
+        .min_width(view::Live::Is(Some(0.0)))
+        let _ = wrap.each(
+          fn() -> Array[Int] {
+            let c0 = count()
+            let n = if c0 < 24 { c0 } else { 24 }
+            let out : Array[Int] = []
+            for i in 0..<n {
+              out.push(i)
+            }
+            out
+          },
+          fn(i : Int) -> String { i.to_string() },
+          fn(sq : view::View, _s : signals::Signal[Int]) -> Unit {
+            let _ = sq
+            .size(6.0, 6.0)
+            .shrink(view::Live::Is(0.0))
+            .radius(view::Live::Is(2.0))
+            .points(view::Live::Is(false))
+            .ground(
+              view::Live::By(fn() -> Int64 {
+                let c = color()
+                if dimmed() { arc_tokens::mix(c, 0.50, pal(sq).surface_muted) } else { c }
+              }),
+            )
+          },
+        )
+      })
+      let _ = outer.show(
+        fn() -> Bool { count() > 24 },
+        fn(extra : view::View) -> Unit {
+          let _ = extra.shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+          let _ = line_text(
+            extra,
+            fn() -> String { "+" + (count() - 24).to_string() },
+            11.0,
+            fn() -> Int64 {
+              let p = pal(extra)
+              if dimmed() { p.text_muted } else { p.text_secondary }
+            },
+            weight=500,
+            line=12.0,
+            tabular=true,
+          )
+        },
+      )
+    },
+  )
+}
+
+/// Build the `ModelRace` card in `parent` (see the file's head comment).
+pub fn model_race_node(
+  parent : view::View,
+  prompt : () -> String,
+  models : () -> Array[ArcRaceModel],
+  answers : () -> Array[(String, ArcRaceAnswer)],
+  round~ : () -> String = fn() -> String { "0" },
+  kept? : () -> Option[String],
+  default_kept~ : Option[String] = None,
+  on_keep~ : (Option[String]) -> Unit = fn(_id : Option[String]) -> Unit { () },
+  wins~ : () -> Array[(String, Int)] = fn() -> Array[(String, Int)] { [] },
+  blind? : () -> Bool,
+  default_blind~ : Bool = false,
+  on_blind_change~ : (Bool) -> Unit = fn(_b : Bool) -> Unit { () },
+  on_retry? : (String) -> Unit,
+  on_next? : () -> Unit,
+  span~ : Double = 3.0,
+  lines~ : Int = 6,
+  loc~ : String = "",
+) -> view::View {
+  let own_kept : signals::Signal[Option[String]] = signals::signal(default_kept)
+  let kept_now = fn() -> Option[String] {
+    match kept {
+      Some(f) => f()
+      None => own_kept.get()
+    }
+  }
+  let own_blind : signals::Signal[Bool] = signals::signal(default_blind)
+  let blind_now = fn() -> Bool {
+    match blind {
+      Some(f) => f()
+      None => own_blind.get()
+    }
+  }
+  let scrub_px : signals::Signal[Option[Double]] = signals::signal(None)
+  let chart_w : signals::Signal[Double] = signals::signal(494.0)
+  let plot_w = fn() -> Double { arc_parts::dmax(60.0, chart_w.get()) }
+  let elapsed_sig : signals::Signal[Double] = signals::signal(0.0)
+  let pulse_way = motion::NodeWay::new(1.0)
+  let pulse_id : signals::Signal[String] = signals::signal("")
+  let last_round : signals::Ref[String] = ui::ref_new(signals::untracked(round))
+  let last_kept : signals::Ref[Option[String]] = ui::ref_new(signals::untracked(kept_now))
+  let min_span = arc_parts::dmax(0.5, span)
+
+  let race_snap = signals::computed_ref(fn(_prev : Option[MrRaceSnap]) -> MrRaceSnap {
+    mr_build_snapshot(models(), answers(), round(), blind_now(), min_span)
+  })
+  // Subtree broadcast hubs: one ModelRace has 2-4 cards, chart layers, and up to 24 win squares each.
+  race_snap.set_broadcast(true)
+  let effective_kept_c = signals::computed(fn(_prev : Option[Option[String]]) -> Option[String] {
+    match kept_now() {
+      Some(id) =>
+      match mr_find_entry(race_snap.get(), id) {
+        Some(e) => if e.status == Done { Some(id) } else { None }
+        None => None
+      }
+      None => None
+    }
+  })
+  effective_kept_c.set_broadcast(true)
+  let effective_kept = fn() -> Option[String] { effective_kept_c.get() }
+  let kept_is_some_c = signals::computed(fn(_prev : Option[Bool]) -> Bool { effective_kept() is Some(_) })
+  let kept_is_some = fn() -> Bool { kept_is_some_c.get() }
+  let blind_hidden_c = signals::computed(fn(_prev : Option[Bool]) -> Bool { blind_now() && !kept_is_some() })
+  blind_hidden_c.set_broadcast(true)
+  let blind_hidden = fn() -> Bool { blind_hidden_c.get() }
+  let any_active_c = signals::computed(fn(_prev : Option[Bool]) -> Bool { race_snap.get().any_active })
+  let round_was_active : signals::Signal[Bool] = signals::signal(signals::untracked(fn() -> Bool { race_snap.get().any_active }))
+  let round_y_cap : signals::Signal[Int] = signals::signal(
+    if signals::untracked(fn() -> Bool { race_snap.get().any_active }) {
+      mr_stream_y_bucket(signals::untracked(fn() -> Int { race_snap.get().max_tokens }))
+    } else {
+      0
+    },
+  )
+  let effective_span_c = signals::broadcast_computed(fn(_prev : Option[Double]) -> Double {
+    let snap = race_snap.get()
+    let live_t = if snap.any_active { elapsed_sig.get() } else { 0.0 }
+    let raw = arc_parts::dmax(arc_parts::dmax(0.5, min_span), arc_parts::dmax(snap.max_t, live_t))
+    arc_parts::dmax(1.0, raw.ceil())
+  })
+  let scrub_t_c = signals::broadcast_computed(fn(_prev : Option[Option[Double]]) -> Option[Double] {
+    match scrub_px.get() {
+      Some(px) => {
+        let inner = arc_parts::dmax(1.0, plot_w() - 2.0 * mr_plot_px)
+        let share = arc_parts::clamp01((px - mr_plot_px) / inner)
+        Some(share * effective_span_c.get())
+      }
+      None => None
+    }
+  })
+  let scrub_t = fn() -> Option[Double] { scrub_t_c.get() }
+  let effective_max_tokens_c = signals::broadcast_computed(fn(_prev : Option[Int]) -> Int {
+    let snap = race_snap.get()
+    if round_was_active.get() || snap.any_active {
+      arc_parts::imax(round_y_cap.get(), mr_stream_y_bucket(snap.max_tokens))
+    } else {
+      arc_parts::imax(1, snap.max_tokens)
+    }
+  })
+  let card_count_c = signals::computed(fn(_prev : Option[Int]) -> Int { race_snap.get().entries.length() })
+  let card_ids_c = signals::computed(fn(_prev : Option[Array[String]]) -> Array[String] {
+    let out : Array[String] = []
+    for e in race_snap.get().entries {
+      out.push(e.model.id)
+    }
+    out
+  })
+
+  let card_w : signals::Signal[Double] = signals::signal(mr_max_w)
+  card_w.set_broadcast(true)
+  let stacked = fn() -> Bool { card_w.get() < mr_stack_at }
+
+  parent.box(loc=loc, fn(card : view::View) -> Unit {
+    let sc = signals::untracked(fn() -> arc_tokens::ArcScale { arc_tokens::tokens(card).scale })
+    let _ = card
+    .fills_across(view::Live::Is(true))
+    .max_width(view::Live::Is(Some(mr_max_w)))
+    .padding(view::Live::Is((mr_pad, mr_pad, mr_pad, mr_pad)))
+    .radius(view::Live::Is(mr_outer_r))
+    .ground(view::Live::By(fn() -> Int64 { pal(card).surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(card).border) }))
+    .says(view::Live::Is(Some(view::said(view::Role::Region, label="Compare models"))))
+
+    // Live status announcement confirming the kept model (empty when none or invalid/rejected).
+    let status_text = fn() -> String {
+      match effective_kept() {
+        Some(id) => {
+          match mr_find_entry(race_snap.get(), id) {
+            Some(e) => "Kept " + e.model.name
+            None => ""
+          }
+        }
+        None => ""
+      }
+    }
+    let _ = card.box(fn(st : view::View) -> Unit {
+      let _ = st
+      .size(1.0, 1.0)
+      .over(view::Live::Is(true))
+      .points(view::Live::Is(false))
+      .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Status, label=status_text())) }))
+    })
+
+    // Real-time elapsed clock driven only while at least one model is Waiting or Streaming.
+    let cancel_elapsed : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let tick_elapsed_ref : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+    let elapsed_start_ms : signals::Ref[Double] = ui::ref_new(0.0)
+    let elapsed_epoch : signals::Ref[Int] = ui::ref_new(0)
+    let stop_elapsed = fn() -> Unit {
+      elapsed_epoch.v = elapsed_epoch.v + 1
+      (cancel_elapsed.v)()
+      cancel_elapsed.v = fn() -> Unit { () }
+    }
+    let start_elapsed = fn() -> Unit {
+      stop_elapsed()
+      let my_epoch = elapsed_epoch.v
+      let start_ms = card.cause_at()
+      elapsed_start_ms.v = start_ms
+      elapsed_sig.set(0.0)
+      tick_elapsed_ref.v = fn() -> Unit {
+        if elapsed_epoch.v != my_epoch {
+          return
+        }
+        let now = card.cause_at()
+        elapsed_sig.set(arc_parts::dmax(0.0, (now - elapsed_start_ms.v) / 1000.0))
+        if signals::untracked(fn() -> Bool { race_snap.get().any_active }) {
+          cancel_elapsed.v = card.at_moment(now + 16.0, tick_elapsed_ref.v)
+        } else {
+          cancel_elapsed.v = fn() -> Unit { () }
+        }
+      }
+      cancel_elapsed.v = card.at_moment(start_ms + 16.0, tick_elapsed_ref.v)
+    }
+    let _ = card.owns(stop_elapsed)
+    let _ = card.reacts(
+      fn() -> Bool { any_active_c.get() },
+      fn(active : Bool) -> Unit {
+        if active {
+          start_elapsed()
+        } else {
+          stop_elapsed()
+          elapsed_sig.set(0.0)
+        }
+      },
+      at_start=true,
+    )
+
+    // Keep tracked laid width synced for responsive < 460pt breakpoint.
+    let _ = card.reacts(
+      fn() -> Option[(Double, Double)] { card.laid_size_told() },
+      fn(sz : Option[(Double, Double)]) -> Unit {
+        match sz {
+          Some((w, _)) => {
+            if w > 0.0 && (w - card_w.untracked()).abs() > 0.5 {
+              card_w.set(w)
+            }
+          }
+          None => ()
+        }
+      },
+    )
+
+    let _ = card.reacts(
+      fn() -> (Bool, Int) {
+        let s = race_snap.get()
+        (s.any_active, s.max_tokens)
+      },
+      fn(pair : (Bool, Int)) -> Unit {
+        if pair.0 {
+          if !round_was_active.untracked() {
+            round_was_active.set(true)
+          }
+          let b = mr_stream_y_bucket(pair.1)
+          if b > round_y_cap.untracked() {
+            round_y_cap.set(b)
+          }
+        }
+      },
+      at_start=true,
+    )
+
+    // Clear uncontrolled selection when the kept model disappears or is no longer Done.
+    if kept is None {
+      let _ = card.reacts(
+        fn() -> Bool {
+          match own_kept.get() {
+            Some(id) =>
+            match mr_find_entry(race_snap.get(), id) {
+              Some(e) => e.status != Done
+              None => true
+            }
+            None => false
+          }
+        },
+        fn(stale : Bool) -> Unit {
+          if stale {
+            own_kept.set(None)
+          }
+        },
+        at_start=true,
+      )
+    }
+
+    // Clear uncontrolled kept and scrub cursor when `round` changes; reset elapsed timer and sticky Y bucket.
+    let _ = card.reacts(
+      round,
+      fn(r : String) -> Unit {
+        if r != last_round.v {
+          last_round.v = r
+          scrub_px.set(None)
+          pulse_id.set("")
+          if kept is None {
+            own_kept.set(None)
+          }
+          let active_now = signals::untracked(fn() -> Bool { race_snap.get().any_active })
+          let max_tok_now = signals::untracked(fn() -> Int { race_snap.get().max_tokens })
+          round_was_active.set(active_now)
+          round_y_cap.set(if active_now { mr_stream_y_bucket(max_tok_now) } else { 0 })
+          if active_now {
+            start_elapsed()
+          } else {
+            stop_elapsed()
+            elapsed_sig.set(0.0)
+          }
+        }
+      },
+      at_start=false,
+    )
+
+    // Trigger one-shot light pulse along the newly kept model's curve.
+    let _ = card.reacts(
+      effective_kept,
+      fn(k : Option[String]) -> Unit {
+        if k != last_kept.v {
+          last_kept.v = k
+          match k {
+            Some(id) => {
+              pulse_id.set(id)
+              if reduced_of(card) {
+                pulse_way.put(1.0)
+              } else {
+                pulse_way.go_from(card, 0.0, 1.0, motion::tween(680.0, ease=ui::Ease::Out))
+              }
+            }
+            None => {
+              pulse_id.set("")
+              pulse_way.put(1.0)
+            }
+          }
+        }
+      },
+      at_start=false,
+    )
+
+    let toggle_keep = fn(id : String) -> Unit {
+      let cur = signals::untracked(kept_now)
+      let next : Option[String] = match cur {
+        Some(existing) => if existing == id { None } else { Some(id) }
+        None => Some(id)
+      }
+      if kept is None {
+        own_kept.set(next)
+      }
+      on_keep(next)
+    }
+
+    let toggle_blind = fn(next : Bool) -> Unit {
+      if blind is None {
+        own_blind.set(next)
+      }
+      on_blind_change(next)
+    }
+
+    let display_name_of = fn(m : ArcRaceModel, slot : Int) -> String {
+      if blind_hidden() { "Answer " + mr_blind_letter(slot) } else { m.name }
+    }
+
+    let color_of = fn(p : arc_tokens::ArcPalette, dark : Bool, m : ArcRaceModel, orig_idx : Int, slot : Int) -> Int64 {
+      if blind_hidden() { mr_blind_color(p, dark, slot) } else { mr_default_color(p, dark, m, orig_idx) }
+    }
+
+    // --- Header: prompt + Blind toggle + optional Next button ---
+    let _ = card.box(fn(hdr : view::View) -> Unit {
+      let _ = hdr
+      .row(view::Live::Is(true))
+      .fills_across(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .gap(view::Live::Is(sc.space_1))
+      .height(view::Live::Is(Some(42.0)))
+      .padding(view::Live::Is((10.0, 0.0, 2.0, 6.0)))
+
+      let _ = hdr.box(fn(tw : view::View) -> Unit {
+        let _ = tw
+        .grow(view::Live::Is(1.0))
+        .shrink(view::Live::Is(1.0))
+        .min_width(view::Live::Is(Some(0.0)))
+        .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Heading, label=prompt())) }))
+        let _ = tw
+        .words(
+          view::Live::By(prompt),
+          look=view::WordsLook::of(14.0, weight=500, wrap=false, line=19.6, tracking=view::Spacing::Points(-0.168)),
+        )
+        .ink(view::Live::By(fn() -> Int64 { pal(tw).foreground }))
+        .ellipsis_past(view::Live::Is(true))
+      })
+
+      // Blind toggle icon button (36pt hit area around 32x32 visual pill).
+      let _ = headless::toggle(
+        hdr,
+        headless::ToggleKind::Button,
+        fn() -> String { "Blind" },
+        blind_now,
+        toggle_blind,
+        fn(bv : view::View, tg : headless::Toggle) -> Unit {
+          let _ = bv.size(36.0, 36.0).center().shrink(view::Live::Is(0.0))
+          arc_parts::guard_space_keyup(bv, fn() -> Unit { toggle_blind(!signals::untracked(blind_now)) })
+          arc_parts::press_scale(bv, fn() -> Bool { true }, deeper=true)
+          let _ = bv.box(fn(face : view::View) -> Unit {
+            let _ = face
+            .size(32.0, 32.0)
+            .center()
+            .radius(view::Live::Is(13.0))
+            .ground(
+              view::Live::By(fn() -> Int64 {
+                if tg.on() || tg.hovered() { pal(face).surface_muted } else { 0L }
+              }),
+            )
+            let _ = face.pick(
+              fn() -> Bool { tg.on() },
+              fn(ic : view::View, is_on : Bool) -> Unit {
+                let _ = icon(
+                  ic,
+                  if is_on { "eye-off" } else { "eye" },
+                  16.0,
+                  fn() -> Int64 {
+                    let p = pal(ic)
+                    if is_on || tg.hovered() { p.foreground } else { p.text_secondary }
+                  },
+                )
+              },
+              at_once=true,
+            )
+            arc_parts::focus_outline(face, fn() -> Bool { tg.focus_shown() }, fn() -> Double { 13.0 })
+          })
+        },
+      )
+
+      // Next button (only when `on_next` is provided).
+      match on_next {
+        Some(next_fn) => {
+          let (guarded_next, attach_next) = arc_parts::guard_target_activation(next_fn, target_key=round)
+          let _ = headless::button(
+            hdr,
+            fn() -> String { "Next" },
+            guarded_next,
+            fn(bv : view::View, b : headless::Button) -> Unit {
+              let _ = bv.height(view::Live::Is(Some(36.0))).center().shrink(view::Live::Is(0.0))
+              attach_next(bv)
+              arc_parts::press_scale(bv, fn() -> Bool { true })
+              let _ = bv.box(fn(pill : view::View) -> Unit {
+                let _ = pill
+                .row(view::Live::Is(true))
+                .center()
+                .height(view::Live::Is(Some(32.0)))
+                .padding(view::Live::Is((sc.space_3, 0.0, sc.space_3, 0.0)))
+                .radius(view::Live::Is(13.0))
+                .ground(
+                  view::Live::By(fn() -> Int64 {
+                    let p = pal(pill)
+                    if kept_is_some() {
+                      if b.hovered() { p.accent_strong } else { p.accent }
+                    } else if b.hovered() {
+                      p.surface_muted
+                    } else {
+                      p.surface
+                    }
+                  }),
+                )
+                .edge(
+                  view::Live::By(fn() -> (Double, Int64) {
+                    let p = pal(pill)
+                    if kept_is_some() { (1.0, p.accent) } else { (1.0, p.border) }
+                  }),
+                )
+                let _ = line_text(
+                  pill,
+                  fn() -> String { "Next" },
+                  13.0,
+                  fn() -> Int64 {
+                    let p = pal(pill)
+                    if kept_is_some() { p.accent_foreground } else { p.foreground }
+                  },
+                  weight=500,
+                )
+                arc_parts::focus_outline(pill, fn() -> Bool { b.focus_shown() }, fn() -> Double { 13.0 })
+              })
+            },
+          )
+        }
+        None => ()
+      }
+    })
+
+    // --- Race chart ---
+    let _ = card.box(fn(chart : view::View) -> Unit {
+      let _ = chart
+      .fills_across(view::Live::Is(true))
+      .height(view::Live::Is(Some(mr_chart_h)))
+      .radius(view::Live::Is(mr_inner_r))
+      .clips(view::Live::Is(true))
+      .ground(view::Live::By(fn() -> Int64 { pal(chart).surface_muted }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(chart).border) }))
+      .says(view::Live::Is(Some(view::said(view::Role::Image, label="Token race chart"))))
+
+      let _ = chart.reacts(
+        fn() -> Option[(Double, Double)] { chart.laid_size_told() },
+        fn(sz : Option[(Double, Double)]) -> Unit {
+          match sz {
+            Some((w, _)) => {
+              if w > 0.0 && (w - chart_w.untracked()).abs() > 0.5 {
+                chart_w.set(w)
+              }
+            }
+            None => ()
+          }
+        },
+      )
+
+      // Pointer scrub across the race chart stores local pointer x so axis changes update the scrubbed time live.
+      // Reading `chart.pointed()` inside `reacts` registers the chart as pointer-sensitive (`points_alone`) so
+      // `on_pointer_moved` fires while hovering over the plot and clears the scrub cursor when the pointer leaves.
+      let _ = chart.on_pointer_moved(fn() -> Unit {
+        match chart.pointer_here() {
+          Some((px, _)) => scrub_px.set(Some(px))
+          None => scrub_px.set(None)
+        }
+      })
+      let _ = chart.reacts(
+        fn() -> Bool { chart.pointed() },
+        fn(on : Bool) -> Unit {
+          if !on {
+            scrub_px.set(None)
+          }
+        },
+        at_start=false,
+      )
+
+      let active_t_c = signals::computed(fn(_prev : Option[Double]) -> Double {
+        match scrub_t() {
+          Some(t) => t
+          None => {
+            if any_active_c.get() { arc_parts::dmax(elapsed_sig.get(), race_snap.get().max_t) } else { -1.0 }
+          }
+        }
+      })
+      let active_t = fn() -> Double { active_t_c.get() }
+
+      let ticks_c = signals::computed_ref(fn(_prev : Option[Array[Int]]) -> Array[Int] {
+        mr_axis_ticks(effective_span_c.get(), plot_w())
+      })
+      let ticks = fn() -> Array[Int] { ticks_c.get() }
+
+      // Grid lines and baseline rule.
+      let _ = chart.box(fn(grid : view::View) -> Unit {
+        let _ = grid
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .lines(
+          view::Live::By(fn() -> Array[paint::Line] {
+            let p = pal(grid)
+            let span_now = effective_span_c.get()
+            let pw = plot_w()
+            let grid_ink = arc_tokens::faded(p.border_strong, 0.28)
+            let out : Array[paint::Line] = []
+            for t in mr_axis_ticks(span_now, pw) {
+              let x = mr_x_of(t.to_double(), span_now, pw)
+              out.push(paint::line([(x, 0.0), (x, mr_plot_h)], width=1.0, color=grid_ink))
+            }
+            // Baseline separator.
+            out.push(paint::line([(0.0, mr_plot_h - 0.5), (pw, mr_plot_h - 0.5)], width=1.0, color=arc_tokens::mix(p.border, 0.5, p.border_strong)))
+            out
+          }),
+        )
+      })
+
+      // Area fills under stepped curves.
+      let _ = chart.box(fn(areas : view::View) -> Unit {
+        let _ = areas
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .shapes(
+          view::Live::By(fn() -> Array[paint::Shape] {
+            let p = pal(areas)
+            let dark = dark_of(areas)
+            let snap = race_snap.get()
+            let span_now = effective_span_c.get()
+            let max_toks = effective_max_tokens_c.get()
+            let pw = plot_w()
+            let kid = effective_kept()
+            let cut = active_t()
+            let scrubbing = scrub_px.get() is Some(_)
+            let x_of = fn(t : Double) -> Double { mr_x_of(t, span_now, pw) }
+            let y_of = fn(c : Int) -> Double { mr_y_of(c, max_toks) }
+            let out : Array[paint::Shape] = []
+            for e in snap.entries {
+              if e.sorted_tokens.length() == 0 {
+                continue
+              }
+              let base_c = color_of(p, dark, e.model, e.orig_idx, e.slot)
+              let is_kept = match kid {
+                Some(id) => id == e.model.id
+                None => false
+              }
+              let other_kept = kid is Some(_) && !is_kept
+              let fill_a = if other_kept {
+                if dark { 0.06 } else { 0.05 }
+              } else if is_kept {
+                if dark { 0.24 } else { 0.22 }
+              } else if dark {
+                0.18
+              } else {
+                0.14
+              }
+              let (past, future) = mr_curve_points(e.sorted_tokens, x_of, y_of, cut, extend_tail=e.status == Streaming)
+              if past.length() >= 2 {
+                let poly_pts = past.copy()
+                poly_pts.push((past[past.length() - 1].0, mr_plot_h))
+                poly_pts.push((past[0].0, mr_plot_h))
+                out.push(poly(poly_pts, arc_tokens::faded(base_c, fill_a)))
+              }
+              if future.length() >= 2 && scrubbing {
+                let fpts = future.copy()
+                fpts.push((future[future.length() - 1].0, mr_plot_h))
+                fpts.push((future[0].0, mr_plot_h))
+                out.push(poly(fpts, arc_tokens::faded(p.text_muted, 0.03)))
+              }
+            }
+            out
+          }),
+        )
+      })
+
+      // Stepped curve strokes, light pulse along kept model, cursor hairline & dots.
+      let _ = chart.box(fn(strokes : view::View) -> Unit {
+        let _ = strokes
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .lines(
+          view::Live::By(fn() -> Array[paint::Line] {
+            let p = pal(strokes)
+            let dark = dark_of(strokes)
+            let snap = race_snap.get()
+            let span_now = effective_span_c.get()
+            let max_toks = effective_max_tokens_c.get()
+            let pw = plot_w()
+            let kid = effective_kept()
+            let cut = active_t()
+            let scrubbing = scrub_px.get() is Some(_)
+            let pid = pulse_id.get()
+            let pp = pulse_way.shown(strokes)
+            let x_of = fn(t : Double) -> Double { mr_x_of(t, span_now, pw) }
+            let y_of = fn(c : Int) -> Double { mr_y_of(c, max_toks) }
+            let out : Array[paint::Line] = []
+            for e in snap.entries {
+              if e.sorted_tokens.length() == 0 {
+                continue
+              }
+              let base_c = color_of(p, dark, e.model, e.orig_idx, e.slot)
+              let is_kept = match kid {
+                Some(id) => id == e.model.id
+                None => false
+              }
+              let other_kept = kid is Some(_) && !is_kept
+              let line_c = if other_kept {
+                arc_tokens::mix(base_c, 0.34, p.surface_muted)
+              } else {
+                base_c
+              }
+              let (past, future) = mr_curve_points(e.sorted_tokens, x_of, y_of, cut, extend_tail=e.status == Streaming)
+              if future.length() >= 2 && scrubbing {
+                out.push(paint::line(future, width=1.6, color=arc_tokens::faded(p.text_muted, 0.22)))
+              }
+              if past.length() >= 2 {
+                out.push(paint::line(past, width=if is_kept { 2.0 } else { 1.75 }, color=line_c))
+              }
+              // One-shot traveling light pulse on the newly kept line.
+              if is_kept && pid == e.model.id && pp < 0.999 && past.length() >= 2 {
+                let total = path_len(past)
+                let head = total * arc_parts::clamp01(pp)
+                let tail = arc_parts::dmax(0.0, head - arc_parts::dmax(28.0, total * 0.22))
+                let seg : Array[(Double, Double)] = []
+                let samples = 18
+                for s_i in 0..=samples {
+                  let f = s_i.to_double() / samples.to_double()
+                  let pos = (tail + (head - tail) * f) / arc_parts::dmax(total, 1.0)
+                  seg.push(along(past, pos))
+                }
+                let glow = arc_tokens::mix(0xFFFFFFFFL, 0.72, base_c)
+                out.push(paint::line(seg, width=3.4, color=arc_tokens::faded(glow, 0.92 * (1.0 - pp * 0.45))))
+              }
+            }
+            // Vertical time cursor line when scrubbing or active (waiting/streaming).
+            if cut >= 0.0 {
+              let cx = x_of(cut)
+              out.push(paint::line([(cx, 0.0), (cx, mr_plot_h)], width=1.0, color=arc_tokens::faded(p.foreground, 0.48)))
+            }
+            out
+          }),
+        )
+      })
+
+      // Start & end hollow rings and cursor squares.
+      let _ = chart.box(fn(dots : view::View) -> Unit {
+        let _ = dots
+        .over(view::Live::Is(true))
+        .points(view::Live::Is(false))
+        .shapes(
+          view::Live::By(fn() -> Array[paint::Shape] {
+            let p = pal(dots)
+            let dark = dark_of(dots)
+            let snap = race_snap.get()
+            let span_now = effective_span_c.get()
+            let max_toks = effective_max_tokens_c.get()
+            let pw = plot_w()
+            let kid = effective_kept()
+            let cut = active_t()
+            let scrubbing = scrub_px.get() is Some(_)
+            let x_of = fn(t : Double) -> Double { mr_x_of(t, span_now, pw) }
+            let y_of = fn(c : Int) -> Double { mr_y_of(c, max_toks) }
+            let out : Array[paint::Shape] = []
+            for e in snap.entries {
+              let n = e.sorted_tokens.length()
+              if n == 0 {
+                continue
+              }
+              let base_c = color_of(p, dark, e.model, e.orig_idx, e.slot)
+              let is_kept = match kid {
+                Some(id) => id == e.model.id
+                None => false
+              }
+              let other_kept = kid is Some(_) && !is_kept
+              let ring_c = if other_kept {
+                arc_tokens::mix(base_c, 0.36, p.surface_muted)
+              } else {
+                base_c
+              }
+              let t0 = e.min_t
+              let tn = e.max_t
+              // Start ring on baseline.
+              if cut < 0.0 || t0 <= cut {
+                out.push(ring_shape(x_of(t0), mr_plot_h - 0.5, 3.2, ring_c, 1.4, fill=p.surface))
+              }
+              // End ring when model is finished and reached.
+              if e.status == Done && (cut < 0.0 || tn <= cut) {
+                out.push(ring_shape(x_of(tn), y_of(n), 3.2, ring_c, 1.4, fill=p.surface))
+              }
+              // Cursor square marker when scrubbing or streaming through this model.
+              if cut >= 0.0 && t0 <= cut && (e.status == Streaming || (scrubbing && cut < tn)) {
+                let cnt = mr_step_count_at(e.sorted_tokens, cut)
+                let cx = x_of(cut)
+                let cy = y_of(cnt)
+                out.push(poly(round_rect_pts(cx - 4.0, cy - 4.0, 8.0, 8.0, 2.5), p.surface))
+                out.push(poly(round_rect_pts(cx - 2.8, cy - 2.8, 5.6, 5.6, 1.6), base_c))
+              }
+            }
+            out
+          }),
+        )
+      })
+
+      // Finish-time labels laid out together to prevent overlaps on tight finishes.
+      let placed_labels_c = signals::computed_ref(fn(_prev : Option[Array[MrFinishLabel]]) -> Array[MrFinishLabel] {
+        mr_layout_finish_labels(
+          race_snap.get(),
+          effective_span_c.get(),
+          effective_max_tokens_c.get(),
+          plot_w(),
+          active_t(),
+          blind_hidden(),
+        )
+      })
+      let placed_labels = fn() -> Array[MrFinishLabel] { placed_labels_c.get() }
+      let _ = chart.each(
+        fn() -> Array[Int] {
+          let out : Array[Int] = []
+          for lbl in placed_labels() {
+            out.push(lbl.slot)
+          }
+          out
+        },
+        fn(slot : Int) -> String { slot.to_string() },
+        fn(lbl : view::View, slot_sig : signals::Signal[Int]) -> Unit {
+          let find_lbl = fn() -> Option[MrFinishLabel] {
+            let target = slot_sig.get()
+            for item in placed_labels() {
+              if item.slot == target {
+                return Some(item)
+              }
+            }
+            None
+          }
+          let _ = lbl
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+          .points(view::Live::Is(false))
+          .offset(
+            view::Live::By(fn() -> (Double, Double) {
+              match find_lbl() {
+                Some(item) => (item.x, item.y)
+                None => (0.0, 0.0)
+              }
+            }),
+          )
+          .words(
+            view::Live::By(fn() -> String {
+              match find_lbl() {
+                Some(item) => item.text
+                None => ""
+              }
+            }),
+            look=view::WordsLook::of(12.0, weight=500, wrap=false, line=mr_label_h, tabular=Some(true)),
+          )
+          .ink(
+            view::Live::By(fn() -> Int64 {
+              let p = pal(lbl)
+              match find_lbl() {
+                Some(item) => {
+                  let base = mr_label_ink(p, dark_of(lbl), color_of(p, dark_of(lbl), item.model, item.orig_idx, item.slot))
+                  match effective_kept() {
+                    Some(id) => if id == item.model.id { base } else { arc_tokens::mix(base, 0.36, p.surface_muted) }
+                    None => base
+                  }
+                }
+                None => p.foreground
+              }
+            }),
+          )
+        },
+      )
+
+      // Bottom time axis labels (`0s`, `1s`, ..., `120s`).
+      let _ = chart.each(
+        ticks,
+        fn(t : Int) -> String { t.to_string() },
+        fn(tk : view::View, t_sig : signals::Signal[Int]) -> Unit {
+          let _ = tk
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+          .points(view::Live::Is(false))
+          .offset(
+            view::Live::By(fn() -> (Double, Double) {
+              let t = t_sig.get()
+              let pw = plot_w()
+              let lw = mr_tick_width(t)
+              let raw_x = mr_x_of(t.to_double(), effective_span_c.get(), pw) - lw * 0.5
+              let x = arc_parts::clampd(raw_x, 2.0, arc_parts::dmax(2.0, pw - lw - 2.0))
+              (x, mr_plot_h + 7.0)
+            }),
+          )
+          .width(view::Live::By(fn() -> Option[Double] { Some(mr_tick_width(t_sig.get())) }))
+          .words_centered(view::Live::Is(true))
+          .words(
+            view::Live::By(fn() -> String { "\{t_sig.get()}s" }),
+            look=view::WordsLook::of(11.0, weight=400, wrap=false, line=14.0, tabular=Some(true)),
+          )
+          .ink(view::Live::By(fn() -> Int64 { pal(tk).text_muted }))
+        },
+      )
+
+      // Active cursor time pill on the x-axis strip (scrubbing, waiting, or streaming).
+      let _ = chart.show(
+        fn() -> Bool { active_t() >= 0.0 },
+        fn(badge : view::View) -> Unit {
+          let badge_w : signals::Signal[Double] = signals::signal(0.0)
+          let _ = badge.reacts(
+            fn() -> Option[(Double, Double)] { badge.laid_size_told() },
+            fn(sz : Option[(Double, Double)]) -> Unit {
+              match sz {
+                Some((w, _)) => {
+                  if w > 0.0 && (w - badge_w.untracked()).abs() > 0.5 {
+                    badge_w.set(w)
+                  }
+                }
+                None => ()
+              }
+            },
+          )
+          let _ = badge
+          .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+          .points(view::Live::Is(false))
+          .height(view::Live::Is(Some(18.0)))
+          .padding(view::Live::Is((6.0, 0.0, 6.0, 0.0)))
+          .center()
+          .radius(view::Live::Is(6.0))
+          .ground(view::Live::By(fn() -> Int64 { pal(badge).foreground }))
+          .offset(
+            view::Live::By(fn() -> (Double, Double) {
+              let t = arc_parts::dmax(0.0, active_t())
+              let pw = plot_w()
+              let est_w = arc_parts::dmax(36.0, mr_sec_text(t).length().to_double() * 6.8 + 14.0)
+              let w = arc_parts::dmax(est_w, badge_w.get())
+              let raw_x = mr_x_of(t, effective_span_c.get(), pw) - w * 0.5
+              let x = arc_parts::clampd(raw_x, 4.0, arc_parts::dmax(4.0, pw - w - 4.0))
+              (x, mr_plot_h + 5.0)
+            }),
+          )
+          let _ = line_text(
+            badge,
+            fn() -> String { mr_sec_text(active_t()) },
+            11.0,
+            fn() -> Int64 { pal(badge).surface },
+            weight=500,
+            tabular=true,
+          )
+        },
+      )
+    })
+
+    // --- Side-by-side (2-3), 2x2 grid (4+ wide), or stacked (< 460pt) answer cards ---
+    let render_card = fn(art : view::View, id_sig : signals::Signal[String], layout_mode : String) -> Unit {
+      let body_scroll = view::Scroll::new()
+      let is_stacked = layout_mode == "stack"
+      let is_grid = layout_mode == "2x2"
+      let my_entry_c = signals::computed_ref(fn(_prev : Option[MrModelSnap]) -> MrModelSnap {
+        match mr_find_entry(race_snap.get(), id_sig.get()) {
+          Some(e) => e
+          None => MrModelSnap::{
+            model: ArcRaceModel::new("", ""),
+            orig_idx: 0,
+            slot: 0,
+            status: Waiting,
+            error: "",
+            full_text: "",
+            raw_tokens: [],
+            sorted_tokens: [],
+            min_t: 0.0,
+            max_t: 0.0,
+          }
+        }
+      })
+      let my_entry = fn() -> MrModelSnap { my_entry_c.get() }
+      let my_slot_c = signals::computed(fn(_prev : Option[Int]) -> Int { my_entry_c.get().slot })
+      let my_status_c = signals::computed(fn(_prev : Option[ArcRaceStatus]) -> ArcRaceStatus { my_entry_c.get().status })
+      let my_error_c = signals::computed(fn(_prev : Option[String]) -> String { my_entry_c.get().error })
+      let my_mark_c = signals::computed(fn(_prev : Option[String]) -> String { my_entry_c.get().model.mark })
+      let my_name_c = signals::computed(fn(_prev : Option[String]) -> String {
+        let e = my_entry_c.get()
+        display_name_of(e.model, e.slot)
+      })
+      let my_name = fn() -> String { my_name_c.get() }
+      let is_kept_c = signals::computed(fn(_prev : Option[Bool]) -> Bool {
+        match effective_kept() {
+          Some(id) => id == id_sig.get()
+          None => false
+        }
+      })
+      let is_kept = fn() -> Bool { is_kept_c.get() }
+      let other_kept_c = signals::computed(fn(_prev : Option[Bool]) -> Bool { kept_is_some() && !is_kept_c.get() })
+      let other_kept = fn() -> Bool { other_kept_c.get() }
+      let my_color = fn(v : view::View) -> Int64 {
+        let e = my_entry()
+        color_of(pal(v), dark_of(v), e.model, e.orig_idx, e.slot)
+      }
+      let my_wins_c = signals::computed(fn(_prev : Option[Int]) -> Int { mr_find_wins(wins(), id_sig.get()) })
+      let my_wins = fn() -> Int { my_wins_c.get() }
+
+      let my_corners = fn() -> Option[(Double, Double, Double, Double)] {
+        let n = card_count_c.get()
+        let s = my_slot_c.get()
+        if is_stacked {
+          let bot = if s == n - 1 { mr_inner_r } else { mr_card_r }
+          Some((mr_card_r, mr_card_r, bot, bot))
+        } else if is_grid {
+          let bl = if s == 2 { mr_inner_r } else { mr_card_r }
+          let br = if s == n - 1 { mr_inner_r } else { mr_card_r }
+          Some((mr_card_r, mr_card_r, br, bl))
+        } else {
+          let bl = if s == 0 { mr_inner_r } else { mr_card_r }
+          let br = if s == n - 1 { mr_inner_r } else { mr_card_r }
+          Some((mr_card_r, mr_card_r, br, bl))
+        }
+      }
+
+      let _ = art
+      .padding(view::Live::Is(if is_stacked { (10.0, 10.0, 10.0, 10.0) } else { (10.0, 10.0, 10.0, sc.space_1) }))
+      .gap(view::Live::Is(10.0))
+      .corners(view::Live::By(my_corners))
+      .ground(
+        view::Live::By(fn() -> Int64 {
+          let p = pal(art)
+          if is_kept() { p.surface } else { p.surface_muted }
+        }),
+      )
+      .edge(
+        view::Live::By(fn() -> (Double, Int64) {
+          let p = pal(art)
+          if is_kept() { (1.5, p.accent) } else { (1.0, p.border) }
+        }),
+      )
+      .says(
+        view::Live::By(fn() -> Option[view::Said] {
+          let busy = if my_status_c.get() == Streaming { "Busy" } else { "" }
+          Some(view::said(view::Role::Group, label=my_name(), value=busy))
+        }),
+      )
+
+      // Reset answer scroll offset only when `round` changes (preserve position during live streaming updates).
+      let _ = art.reacts(
+        round,
+        fn(_r : String) -> Unit { body_scroll.put(0.0) },
+        at_start=false,
+      )
+
+      // Wide/2x2: equal columns (`grow=1, basis=0`). Stacked: full width (`fills_across=true`).
+      let _ = art
+      .grow(view::Live::Is(if is_stacked { 0.0 } else { 1.0 }))
+      .shrink(view::Live::Is(if is_stacked { 0.0 } else { 1.0 }))
+      .basis(view::Live::Is(if is_stacked { None } else { Some(0.0) }))
+      .fills_across(view::Live::Is(is_stacked))
+      .min_width(view::Live::Is(Some(0.0)))
+
+      // Helper for the Keep / Kept toggle button (shared between wide footer and narrow header).
+      let render_keep = fn(host : view::View) -> Unit {
+        let _ = host.show(
+          fn() -> Bool { my_status_c.get() != Error },
+          fn(slot : view::View) -> Unit {
+            let keep_disabled = fn() -> Bool {
+              let st = my_status_c.get()
+              st == Streaming || st == Waiting
+            }
+            let keep_action = fn() -> Unit {
+              let id = signals::untracked(fn() -> String { id_sig.get() })
+              if id != "" {
+                toggle_keep(id)
+              }
+            }
+            let keep_key = fn() -> String {
+              let r = round()
+              r.length().to_string() + ":" + r + ":" + id_sig.get()
+            }
+            let keep_node : signals::Ref[Option[view::View]] = ui::ref_new(None)
+            let (guarded_keep, attach_keep) = arc_parts::guard_target_activation(
+              keep_action,
+              disabled=keep_disabled,
+              target_key=keep_key,
+            )
+            let _ = headless::toggle(
+              slot,
+              headless::ToggleKind::Button,
+              fn() -> String {
+                let prefix = if is_kept() { "Kept " } else { "Keep " }
+                prefix + my_name()
+              },
+              is_kept,
+              fn(_next : Bool) -> Unit {
+                match keep_node.v {
+                  Some(bv) => guarded_keep(bv)
+                  None => ()
+                }
+              },
+              fn(bv : view::View, tg : headless::Toggle) -> Unit {
+                keep_node.v = Some(bv)
+                let _ = bv
+                .height(view::Live::Is(Some(36.0)))
+                .margin(view::Live::Is(if is_stacked { (0.0, -2.0, 0.0, -2.0) } else { (0.0, 0.0, 0.0, 0.0) }))
+                .center()
+                .shrink(view::Live::Is(0.0))
+                .alpha(view::Live::By(fn() -> Double { if keep_disabled() { 0.5 } else { 1.0 } }))
+                attach_keep(bv)
+                arc_parts::press_scale(bv, fn() -> Bool { !keep_disabled() })
+                let _ = bv.box(fn(pill : view::View) -> Unit {
+                  let _ = pill
+                  .row(view::Live::Is(true))
+                  .center()
+                  .gap(view::Live::Is(sc.space_1))
+                  .height(view::Live::Is(Some(32.0)))
+                  .padding(view::Live::By(fn() -> (Double, Double, Double, Double) {
+                    if tg.on() { (sc.space_2, 0.0, 10.0, 0.0) } else { (11.0, 0.0, 11.0, 0.0) }
+                  }))
+                  .radius(view::Live::Is(13.0))
+                  .ground(
+                    view::Live::By(fn() -> Int64 {
+                      let p = pal(pill)
+                      if tg.on() {
+                        if tg.hovered() { p.border } else { p.surface_muted }
+                      } else if tg.hovered() && !keep_disabled() {
+                        p.surface_muted
+                      } else {
+                        p.surface
+                      }
+                    }),
+                  )
+                  .edge(
+                    view::Live::By(fn() -> (Double, Int64) {
+                      let p = pal(pill)
+                      if tg.on() { (1.0, p.border_strong) } else { (1.0, p.border) }
+                    }),
+                  )
+                  let _ = pill.show(
+                    fn() -> Bool { tg.on() },
+                    fn(ic : view::View) -> Unit {
+                      let _ = icon(ic, "check", 13.0, fn() -> Int64 { pal(ic).foreground })
+                    },
+                  )
+                  let _ = line_text(
+                    pill,
+                    fn() -> String { if tg.on() { "Kept" } else { "Keep" } },
+                    13.0,
+                    fn() -> Int64 { pal(pill).foreground },
+                    weight=500,
+                  )
+                  arc_parts::focus_outline(pill, fn() -> Bool { tg.focus_shown() }, fn() -> Double { 13.0 })
+                })
+              },
+              disabled=keep_disabled,
+            )
+          },
+        )
+      }
+
+      // Card header: [icon circle] [Model name] (+ on narrow: [wins] [Keep])
+      let _ = art.box(fn(ah : view::View) -> Unit {
+        let _ = ah
+        .row(view::Live::Is(true))
+        .fills_across(view::Live::Is(true))
+        .lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .gap(view::Live::Is(sc.space_2))
+        .height(view::Live::Is(if is_stacked { Some(32.0) } else { None }))
+        .min_height(view::Live::Is(Some(26.0)))
+
+        // Circular 26x26 badge containing the vector mark.
+        let _ = ah.box(fn(badge : view::View) -> Unit {
+          let _ = badge
+          .size(26.0, 26.0)
+          .center()
+          .shrink(view::Live::Is(0.0))
+          .radius(view::Live::Is(13.0))
+          .ground(view::Live::By(fn() -> Int64 { pal(badge).surface }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(badge).border) }))
+          mr_model_mark(
+            badge,
+            fn() -> String { my_mark_c.get() },
+            fn() -> Int64 { my_color(badge) },
+            blind_hidden,
+            other_kept,
+          )
+        })
+
+        let _ = line_text(
+          ah,
+          my_name,
+          13.0,
+          fn() -> Int64 {
+            let p = pal(ah)
+            if other_kept() { p.text_secondary } else { p.foreground }
+          },
+          weight=500,
+          cut=true,
+          line=18.2,
+        )
+
+        // Narrow (< 460pt): win squares & Keep sit right next to model name.
+        if is_stacked {
+          let _ = ah.box(fn(right : view::View) -> Unit {
+            let _ = right
+            .row(view::Live::Is(true))
+            .grow(view::Live::Is(1.0))
+            .min_width(view::Live::Is(Some(0.0)))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(sc.space_2))
+            mr_win_strip(right, my_wins, fn() -> Int64 { my_color(right) }, other_kept, blind_hidden)
+            let _ = right.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+            render_keep(right)
+          })
+        }
+      })
+
+      // Body area (reserved lines side-by-side, half when stacked; longer ones scroll).
+      let l = arc_parts::imax(1, lines)
+      let reserved_lines = if is_stacked { arc_parts::imax(1, (l + 1) / 2) } else { l }
+      let body_min_h = if is_stacked { reserved_lines.to_double() * mr_body_lh } else { reserved_lines.to_double() * mr_body_lh + 17.0 }
+
+      let _ = art.box(fn(bw : view::View) -> Unit {
+        let _ = bw
+        .fills_across(view::Live::Is(true))
+        .grow(view::Live::Is(if is_stacked { 0.0 } else { 1.0 }))
+        .min_height(view::Live::Is(Some(body_min_h)))
+
+        let _ = bw.show(
+          fn() -> Bool { my_status_c.get() == Error },
+          fn(err_box : view::View) -> Unit {
+            let _ = err_box.fills_across(view::Live::Is(true)).gap(view::Live::Is(sc.space_2))
+            let _ = err_box.box(fn(msg : view::View) -> Unit {
+              let _ = msg
+              .row(view::Live::Is(true))
+              .fills_across(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Start)))
+              .gap(view::Live::Is(6.0))
+              .says(
+                view::Live::By(fn() -> Option[view::Said] {
+                  let e = my_error_c.get()
+                  Some(view::said(view::Role::Text, label=if e == "" { "Response failed" } else { e }))
+                }),
+              )
+              let _ = msg.box(fn(icw : view::View) -> Unit {
+                let _ = icw.height(view::Live::Is(Some(mr_body_lh))).center().shrink(view::Live::Is(0.0))
+                let _ = icon(icw, "alert-triangle", 14.0, fn() -> Int64 { pal(icw).danger })
+              })
+              let _ = para(
+                msg,
+                fn() -> String {
+                  let e = my_error_c.get()
+                  if e == "" { "Response failed" } else { e }
+                },
+                mr_body_sz,
+                fn() -> Int64 { pal(msg).danger },
+                line=mr_body_lh,
+              )
+              .grow(view::Live::Is(1.0))
+              .shrink(view::Live::Is(1.0))
+              .min_width(view::Live::Is(Some(0.0)))
+            })
+            match on_retry {
+              Some(retry_fn) => {
+                let retry_action = fn() -> Unit {
+                  let id = signals::untracked(fn() -> String { id_sig.get() })
+                  if id != "" {
+                    retry_fn(id)
+                  }
+                }
+                let retry_key = fn() -> String {
+                  let r = round()
+                  r.length().to_string() + ":" + r + ":" + id_sig.get()
+                }
+                let (guarded_retry, attach_retry) = arc_parts::guard_target_activation(
+                  retry_action,
+                  target_key=retry_key,
+                )
+                let _ = headless::button(
+                  err_box,
+                  fn() -> String { "Retry " + my_name() },
+                  guarded_retry,
+                  fn(bv : view::View, b : headless::Button) -> Unit {
+                    let _ = bv.height(view::Live::Is(Some(36.0))).center().shrink(view::Live::Is(0.0))
+                    attach_retry(bv)
+                    arc_parts::press_scale(bv, fn() -> Bool { true })
+                    let _ = bv.box(fn(pill : view::View) -> Unit {
+                      let _ = pill
+                      .row(view::Live::Is(true))
+                      .center()
+                      .gap(view::Live::Is(5.0))
+                      .height(view::Live::Is(Some(30.0)))
+                      .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
+                      .radius(view::Live::Is(12.0))
+                      .ground(view::Live::By(fn() -> Int64 { if b.hovered() { pal(pill).surface_muted } else { pal(pill).surface } }))
+                      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, pal(pill).border) }))
+                      let _ = icon(pill, "refresh", 13.0, fn() -> Int64 { pal(pill).foreground })
+                      let _ = line_text(pill, fn() -> String { "Retry" }, 12.5, fn() -> Int64 { pal(pill).foreground }, weight=500)
+                      arc_parts::focus_outline(pill, fn() -> Bool { b.focus_shown() }, fn() -> Double { 12.0 })
+                    })
+                  },
+                )
+              }
+              None => ()
+            }
+          },
+        )
+
+        let _ = bw.show(
+          fn() -> Bool { my_status_c.get() != Error },
+          fn(txt_host : view::View) -> Unit {
+            let _ = txt_host
+            .fills_across(view::Live::Is(true))
+            .height(view::Live::Is(Some(body_min_h)))
+            .max_height(view::Live::Is(Some(body_min_h)))
+            .clips(view::Live::Is(true))
+            .says(
+              view::Live::By(fn() -> Option[view::Said] {
+                let s = my_entry().full_text
+                if s == "" {
+                  None
+                } else {
+                  Some(view::said(view::Role::Text, label=s))
+                }
+              }),
+            )
+            let runs = fn() -> Array[text::Run] {
+              let e = my_entry()
+              let p = pal(txt_host)
+              let fg = if other_kept() { p.text_secondary } else { p.foreground }
+              let ghost = arc_tokens::faded(p.text_muted, 0.34)
+              let st = scrub_t()
+              let out : Array[text::Run] = []
+              let mut buf = StringBuilder::new()
+              let mut has_run = false
+              let mut cur_past = true
+              // Keep raw token order while coalescing consecutive tokens with the same reached/future state.
+              for tok in e.raw_tokens {
+                let is_past = match st {
+                  Some(cutoff) => tok.at <= cutoff
+                  None => true
+                }
+                if has_run && is_past != cur_past {
+                  let s = buf.to_string()
+                  if s != "" {
+                    out.push(text::span(s, color=if cur_past { fg } else { ghost }))
+                  }
+                  buf = StringBuilder::new()
+                }
+                has_run = true
+                cur_past = is_past
+                buf.write_string(tok.text)
+              }
+              if has_run {
+                let s = buf.to_string()
+                if s != "" {
+                  out.push(text::span(s, color=if cur_past { fg } else { ghost }))
+                }
+              }
+              if (e.status == Waiting || e.status == Streaming) && st is None {
+                let c = my_color(txt_host)
+                out.push(text::span(" ", color=c, drawing=Some(mr_caret_drawing(c))))
+              }
+              if out.length() == 0 {
+                out.push(text::span("", color=fg))
+              }
+              out
+            }
+            let _ = ui::scroll_box(txt_host, scroll=body_scroll, bar=true, fn(sc_body : view::View) -> Unit {
+              let _ = sc_body
+              .fills_across(view::Live::Is(true))
+              .words_runs(
+                view::Live::By(runs),
+                look=view::WordsLook::of(mr_body_sz, weight=400, line=mr_body_lh, wrap=true, tracking=view::Spacing::Points(-0.065)),
+              )
+            })
+          },
+        )
+      })
+
+      // Wide/2x2 footer: [win squares] ... [Keep button]
+      if !is_stacked {
+        let _ = art.box(fn(ftr : view::View) -> Unit {
+          let _ = ftr
+          .row(view::Live::Is(true))
+          .fills_across(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(6.0))
+          .min_height(view::Live::Is(Some(36.0)))
+          mr_win_strip(ftr, my_wins, fn() -> Int64 { my_color(ftr) }, other_kept, blind_hidden)
+          let _ = ftr.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+          render_keep(ftr)
+        })
+      }
+    }
+
+    let _ = card.box(fn(grid : view::View) -> Unit {
+      let _ = grid
+      .fills_across(view::Live::Is(true))
+      .padding(view::Live::Is((0.0, mr_pad, 0.0, 0.0)))
+
+      let layout_mode_c = signals::computed(fn(_prev : Option[String]) -> String {
+        if stacked() {
+          "stack"
+        } else if card_count_c.get() >= 4 {
+          "2x2"
+        } else {
+          "row"
+        }
+      })
+      let _ = grid.pick(
+        fn() -> String { layout_mode_c.get() },
+        fn(mode_box : view::View, layout_mode : String) -> Unit {
+          let _ = mode_box.fills_across(view::Live::Is(true)).gap(view::Live::Is(sc.space_1))
+          if layout_mode == "2x2" {
+            let ids_slice = fn(from : Int, to : Int) -> Array[String] {
+              let all = card_ids_c.get()
+              let out : Array[String] = []
+              let hi = if to < all.length() { to } else { all.length() }
+              let mut i = from
+              while i < hi {
+                out.push(all[i])
+                i = i + 1
+              }
+              out
+            }
+            let _ = mode_box.box(fn(r0 : view::View) -> Unit {
+              let _ = r0.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(sc.space_1))
+              let _ = r0.each(
+                fn() -> Array[String] { ids_slice(0, 2) },
+                fn(id : String) -> String { id },
+                fn(art : view::View, id_sig : signals::Signal[String]) -> Unit { render_card(art, id_sig, "2x2") },
+              )
+            })
+            let _ = mode_box.box(fn(r1 : view::View) -> Unit {
+              let _ = r1.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(sc.space_1))
+              let _ = r1.each(
+                fn() -> Array[String] { ids_slice(2, card_count_c.get()) },
+                fn(id : String) -> String { id },
+                fn(art : view::View, id_sig : signals::Signal[String]) -> Unit { render_card(art, id_sig, "2x2") },
+              )
+            })
+          } else {
+            let _ = mode_box.row(view::Live::Is(layout_mode == "row"))
+            let _ = mode_box.each(
+              fn() -> Array[String] { card_ids_c.get() },
+              fn(id : String) -> String { id },
+              fn(art : view::View, id_sig : signals::Signal[String]) -> Unit { render_card(art, id_sig, layout_mode) },
+            )
+          }
+        },
+        at_once=true,
+      )
+    })
+  })
+}
+
+/// Compare two to four models racing on one prompt, with stepped token curves and side-by-side answer cards.
+pub fn ModelRace(
+  parent : view::View,
+  into prompt~ : view::Live[String] = .Is(""),
+  prompt_by? : () -> String,
+  into models~ : view::Live[Array[ArcRaceModel]] = .Is([]),
+  models_by? : () -> Array[ArcRaceModel],
+  into answers~ : view::Live[Array[(String, ArcRaceAnswer)]] = .Is([]),
+  answers_by? : () -> Array[(String, ArcRaceAnswer)],
+  into round~ : view::Live[String] = .Is("0"),
+  round_by? : () -> String,
+  kept? : Option[String],
+  kept_by? : () -> Option[String],
+  default_kept~ : Option[String] = None,
+  on_keep~ : (Option[String]) -> Unit = fn(_id : Option[String]) -> Unit { () },
+  into wins~ : view::Live[Array[(String, Int)]] = .Is([]),
+  wins_by? : () -> Array[(String, Int)],
+  blind? : Bool,
+  blind_by? : () -> Bool,
+  default_blind~ : Bool = false,
+  on_blind_change~ : (Bool) -> Unit = fn(_b : Bool) -> Unit { () },
+  on_retry? : (String) -> Unit,
+  on_next? : () -> Unit,
+  span~ : Double = 3.0,
+  lines~ : Int = 6,
+  loc~ : String = "",
+) -> view::View {
+  let pr = arc_parts::live_getter(prompt, prompt_by)
+  let ms = arc_parts::live_getter(models, models_by)
+  let an = arc_parts::live_getter(answers, answers_by)
+  let rd = arc_parts::live_getter(round, round_by)
+  let wn = arc_parts::live_getter(wins, wins_by)
+  let kp : Option[() -> Option[String]] = match kept_by {
+    Some(f) => Some(f)
+    None =>
+    match kept {
+      Some(v) => Some(fn() -> Option[String] { v })
+      None => None
+    }
+  }
+  let bl : Option[() -> Bool] = match blind_by {
+    Some(f) => Some(f)
+    None =>
+    match blind {
+      Some(v) => Some(fn() -> Bool { v })
+      None => None
+    }
+  }
+  model_race_node(
+    parent,
+    pr,
+    ms,
+    an,
+    round=rd,
+    kept?=kp,
+    default_kept=default_kept,
+    on_keep=on_keep,
+    wins=wn,
+    blind?=bl,
+    default_blind=default_blind,
+    on_blind_change=on_blind_change,
+    on_retry?=on_retry,
+    on_next?=on_next,
+    span=span,
+    lines=lines,
+    loc=loc,
+  )
+}

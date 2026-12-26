@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify all 222 catalogue components share `arc_showcase::preview_for_slug` as their single source.
+"""Verify all 224 catalogue components share `arc_showcase::preview_for_slug` as their single source.
 
 Asserts:
   1. Every slug in `catalog/components.json` has a non-comment match arm in `packages/arc_showcase/src/previews*.pion`.
