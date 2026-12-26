@@ -16,10 +16,19 @@ concurrency:
 env:
   # Pion toolchain for both CI platforms.
   PION_SHA: b50e85852ecb57100de0e6ab2409bd8c8ebbb797
+  COMPONENTS_PKGS: >-
+    arc_tokens arc_parts arc_actions arc_text arc_feedback arc_disclosure
+    arc_richtext arc_pickers arc_charts arc_data arc_inputs arc_ai arc_fx
+    arc_ai_extras arc_surfaces arc_showcase_fx arc_shaders arc_audio arc
+    arc_showcase
+  BLOCKS_PKGS: >-
+    arc_blocks_auth arc_blocks_forms arc_blocks_workspace arc_blocks_marketing
+    arc_blocks_commerce arc_blocks_ai arc_blocks_data arc_blocks_fx arc_screens
+    arc_blocks
 
 jobs:
-  linux:
-    name: Linux x86_64
+  linux-components:
+    name: Linux x86_64 (components)
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
@@ -31,7 +40,6 @@ jobs:
         with:
           persist-credentials: false
 
-      # Split restore + save: on a hit nothing of Pion is checked out or built.
       - name: Restore Pion toolchain
         id: pion-toolchain
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -60,7 +68,6 @@ jobs:
           OUT="$HOME/.cache/pion-toolchain"
           TMP="$(mktemp -d)"
           mkdir -p "$OUT/out"
-          # QBE, the runtime and the seed in parallel (runtime flags come from Pion's own script).
           sh .pion/scripts/build-qbe.sh "$OUT/out/qbe" &
           P1=$!
           sh .pion/scripts/build-runtime.sh --out-dir "$OUT/out" --cli &
@@ -79,7 +86,6 @@ jobs:
           "$OUT/out/pionc" --version
           rm -rf "$TMP" .pion
 
-      # Only main saves caches, so pull requests never evict the default branch's warm entries.
       - name: Save Pion toolchain (main only)
         if: github.ref == 'refs/heads/main' && steps.pion-toolchain.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -87,24 +93,23 @@ jobs:
           path: ~/.cache/pion-toolchain
           key: pion-toolchain-linux-x86_64-${{ env.PION_SHA }}
 
-      # Restore keys stay within the same PION_SHA so objects of another compiler are never mixed in.
       - name: Restore Pion CAS and git dependencies
         id: pion-cas
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/pion/cas
-          key: pion-cas-linux-x86_64-${{ env.PION_SHA }}-${{ hashFiles('pion.toml', 'pion.lock', 'packages/**/pion.toml', 'packages/**/*.pion') }}
+          key: pion-cas-linux-x86_64-components-${{ env.PION_SHA }}-${{ hashFiles('pion.toml', 'pion.lock', 'packages/**/pion.toml', 'packages/**/*.pion') }}
           restore-keys: |
+            pion-cas-linux-x86_64-components-${{ env.PION_SHA }}-
             pion-cas-linux-x86_64-${{ env.PION_SHA }}-
 
-      - name: Format, check, test, catalog and hygiene gates
+      - name: Format, python gates, and component tests
         run: |
           set -euo pipefail
           export PIONC="$HOME/.cache/pion-toolchain/out/pionc"
           export PION_QBE="$HOME/.cache/pion-toolchain/out/qbe"
           export PION_RT_LIB="$HOME/.cache/pion-toolchain/out/libpionrt.a"
           export PION_CACHE_DIR="$HOME/.cache/pion/cas"
-          # Phase 1: run Python gates, syntax-only fmt check, and tests (warms git deps + 30-pkg CAS) in parallel.
           (
             set -euo pipefail
             python3 scripts/gen_catalog.py --check
@@ -116,6 +121,19 @@ jobs:
             python3 scripts/check_facades.py
             python3 -B scripts/test_check_videos.py
             python3 -B scripts/check_showcase_single_source.py
+            python3 - <<'PYEOF'
+          import os, re
+          txt = open("pion.toml", encoding="utf-8").read()
+          m = re.search(r"members\s*=\s*\[(.*?)\]", txt, re.S)
+          assert m, "missing [workspace].members in pion.toml"
+          members = [p[9:] if p.startswith("packages/") else p for p in re.findall(r'"([^"]+)"', m.group(1))]
+          comp = os.environ["COMPONENTS_PKGS"].split()
+          blk = os.environ["BLOCKS_PKGS"].split()
+          combined = comp + blk
+          assert len(combined) == len(set(combined)), f"duplicate CI shard packages: {combined}"
+          assert set(members) == set(combined), f"mismatch: only_toml={sorted(set(members)-set(combined))} only_ci={sorted(set(combined)-set(members))}"
+          print(f"ci shards ok: components={len(comp)} blocks={len(blk)} total={len(members)}")
+          PYEOF
           ) &
           P_PY=$!
           (
@@ -126,20 +144,17 @@ jobs:
           P_FMT=$!
           (
             set -euo pipefail
-            OUT="$("$PIONC" test --json)"
+            ARGS=()
+            for P in $COMPONENTS_PKGS; do ARGS+=(-p "$P"); done
+            OUT="$("$PIONC" test --json "${ARGS[@]}")"
             printf '%s\n' "$OUT" | tail -c 2000
-            # Pinned pion @ b50e8585 omits `isolated_reruns` when 0;
-            # validate `tests[]` directly and fail if any rerun or count mismatch occurs.
-            printf '%s' "$OUT" | python3 -c 'import json, sys; d = json.load(sys.stdin); reruns = d.get("isolated_reruns", 0); tests = d.get("tests"); ok = d.get("ok") is True and type(d.get("passed")) is int and d["passed"] > 0 and type(d.get("failed")) is int and d["failed"] == 0 and type(reruns) is int and reruns == 0 and isinstance(tests, list) and len(tests) == d["passed"] and not any(isinstance(t, dict) and t.get("isolated_rerun") for t in tests); print("pionc test ok: passed=%d failed=%d isolated_reruns=%d" % (d["passed"], d["failed"], reruns)) if ok else print("TEST GATE FAILED:", d, file=sys.stderr); sys.exit(0 if ok else 1)'
+            printf '%s' "$OUT" | python3 -c 'import json, sys; d = json.load(sys.stdin); reruns = d.get("isolated_reruns", 0); tests = d.get("tests"); ok = d.get("ok") is True and type(d.get("passed")) is int and d["passed"] > 0 and type(d.get("failed")) is int and d["failed"] == 0 and type(reruns) is int and reruns == 0 and isinstance(tests, list) and len(tests) == d["passed"] and not any(isinstance(t, dict) and t.get("isolated_rerun") for t in tests); print("pionc test (components) ok: passed=%d failed=%d isolated_reruns=%d" % (d["passed"], d["failed"], reruns)) if ok else print("TEST GATE FAILED:", d, file=sys.stderr); sys.exit(0 if ok else 1)'
           ) &
           P_TEST=$!
           RC=0
           wait "$P_PY" || RC=1
           wait "$P_FMT" || RC=1
           wait "$P_TEST" || RC=1
-          # Phase 2: type-check after P_TEST has warmed git deps and CAS (no cold-CAS contention).
-          OUT="$("$PIONC" check --json)"
-          printf '%s' "$OUT" | grep -q '"ok":true' || { printf '%s\n' "$OUT"; RC=1; }
           [ "$RC" -eq 0 ]
 
       - name: Save Pion CAS and git dependencies (main only)
@@ -153,13 +168,122 @@ jobs:
         if: always()
         run: |
           ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
-          echo "Job linux duration: ${ELAPSED}s"
+          echo "Job linux-components duration: ${ELAPSED}s"
           if [ "$ELAPSED" -gt 60 ]; then
-            echo "::warning title=CI duration > 60s::linux took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+            echo "::warning title=CI duration > 60s::linux-components took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
           fi
 
-  macos:
-    name: macOS ARM64
+  linux-blocks:
+    name: Linux x86_64 (blocks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Restore Pion toolchain
+        id: pion-toolchain
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/pion-toolchain
+          key: pion-toolchain-linux-x86_64-${{ env.PION_SHA }}
+
+      - name: Fetch prebuilt Pion toolchain (cache miss only)
+        id: pion-prebuilt
+        if: steps.pion-toolchain.outputs.cache-hit != 'true'
+        run: bash scripts/ci-fetch-pion-prebuilt.sh linux-x86_64 "$HOME/.cache/pion-toolchain"
+
+      - name: Checkout Pion (cache miss only)
+        if: steps.pion-toolchain.outputs.cache-hit != 'true' && steps.pion-prebuilt.outputs.hit != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: AFK-surf/pion
+          ref: ${{ env.PION_SHA }}
+          path: .pion
+          persist-credentials: false
+
+      - name: Bootstrap pionc (cache miss only)
+        if: steps.pion-toolchain.outputs.cache-hit != 'true' && steps.pion-prebuilt.outputs.hit != 'true'
+        run: |
+          set -euo pipefail
+          OUT="$HOME/.cache/pion-toolchain"
+          TMP="$(mktemp -d)"
+          mkdir -p "$OUT/out"
+          sh .pion/scripts/build-qbe.sh "$OUT/out/qbe" &
+          P1=$!
+          sh .pion/scripts/build-runtime.sh --out-dir "$OUT/out" --cli &
+          P2=$!
+          gzip -dc .pion/bootstrap/pionc-seed.ssa.gz > "$TMP/seed.ssa" &
+          P3=$!
+          wait "$P1"; wait "$P2"; wait "$P3"
+          rm -rf "$OUT/std"
+          cp -R .pion/std "$OUT/std"
+          "$OUT/out/qbe" -t amd64_sysv --obj -o "$TMP/pionc0.o" "$TMP/seed.ssa"
+          cc "$TMP/pionc0.o" "$OUT/out/libpionrt_cli.a" -lm -lpthread -o "$TMP/pionc0"
+          PION_QBE="$OUT/out/qbe" PION_RT_LIB="$OUT/out/libpionrt_cli.a" PION_CACHE_DIR="$TMP/cas1" \
+            "$TMP/pionc0" build -o "$TMP/pionc1" .pion/compiler/src/core .pion/compiler/src/cli
+          PION_QBE="$OUT/out/qbe" PION_RT_LIB="$OUT/out/libpionrt_cli.a" PION_CACHE_DIR="$TMP/cas2" \
+            "$TMP/pionc1" build -o "$OUT/out/pionc" .pion/compiler/src/core .pion/compiler/src/cli
+          "$OUT/out/pionc" --version
+          rm -rf "$TMP" .pion
+
+      - name: Save Pion toolchain (main only)
+        if: github.ref == 'refs/heads/main' && steps.pion-toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/pion-toolchain
+          key: pion-toolchain-linux-x86_64-${{ env.PION_SHA }}
+
+      - name: Restore Pion CAS and git dependencies
+        id: pion-cas
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/pion/cas
+          key: pion-cas-linux-x86_64-blocks-${{ env.PION_SHA }}-${{ hashFiles('pion.toml', 'pion.lock', 'packages/**/pion.toml', 'packages/**/*.pion') }}
+          restore-keys: |
+            pion-cas-linux-x86_64-blocks-${{ env.PION_SHA }}-
+            pion-cas-linux-x86_64-${{ env.PION_SHA }}-
+
+      - name: Block tests and workspace check
+        run: |
+          set -euo pipefail
+          export PIONC="$HOME/.cache/pion-toolchain/out/pionc"
+          export PION_QBE="$HOME/.cache/pion-toolchain/out/qbe"
+          export PION_RT_LIB="$HOME/.cache/pion-toolchain/out/libpionrt.a"
+          export PION_CACHE_DIR="$HOME/.cache/pion/cas"
+          # Phase 1: run block & screen shard tests (warms git deps and CAS).
+          ARGS=()
+          for P in $BLOCKS_PKGS; do ARGS+=(-p "$P"); done
+          OUT="$("$PIONC" test --json "${ARGS[@]}")"
+          printf '%s\n' "$OUT" | tail -c 2000
+          printf '%s' "$OUT" | python3 -c 'import json, sys; d = json.load(sys.stdin); reruns = d.get("isolated_reruns", 0); tests = d.get("tests"); ok = d.get("ok") is True and type(d.get("passed")) is int and d["passed"] > 0 and type(d.get("failed")) is int and d["failed"] == 0 and type(reruns) is int and reruns == 0 and isinstance(tests, list) and len(tests) == d["passed"] and not any(isinstance(t, dict) and t.get("isolated_rerun") for t in tests); print("pionc test (blocks) ok: passed=%d failed=%d isolated_reruns=%d" % (d["passed"], d["failed"], reruns)) if ok else print("TEST GATE FAILED:", d, file=sys.stderr); sys.exit(0 if ok else 1)'
+          # Phase 2: type-check full 30-package workspace on warm CAS.
+          OUT="$("$PIONC" check --json)"
+          printf '%s' "$OUT" | grep -q '"ok":true' || { printf '%s\n' "$OUT"; exit 1; }
+
+      - name: Save Pion CAS and git dependencies (main only)
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/pion/cas
+          key: ${{ steps.pion-cas.outputs.cache-primary-key }}
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job linux-blocks duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::linux-blocks took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
+
+  macos-components:
+    name: macOS ARM64 (components)
     runs-on: macos-15
     timeout-minutes: 3
     steps:
@@ -182,7 +306,6 @@ jobs:
         with:
           persist-credentials: false
 
-      # Split restore + save: on a hit nothing of Pion is checked out or built.
       - name: Restore Pion toolchain
         id: pion-toolchain
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -211,7 +334,6 @@ jobs:
           OUT="$HOME/.cache/pion-toolchain"
           TMP="$(mktemp -d)"
           mkdir -p "$OUT/out"
-          # QBE, the runtime and the seed in parallel (runtime flags come from Pion's own script).
           sh .pion/scripts/build-qbe.sh "$OUT/out/qbe" &
           P1=$!
           sh .pion/scripts/build-runtime.sh --out-dir "$OUT/out" --cli &
@@ -230,7 +352,6 @@ jobs:
           "$OUT/out/pionc" --version
           rm -rf "$TMP" .pion
 
-      # Only main saves caches, so pull requests never evict the default branch's warm entries.
       - name: Save Pion toolchain (main only)
         if: github.ref == 'refs/heads/main' && steps.pion-toolchain.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -238,24 +359,23 @@ jobs:
           path: ~/.cache/pion-toolchain
           key: pion-toolchain-darwin-arm64-${{ env.PION_SHA }}
 
-      # Restore keys stay within the same PION_SHA so objects of another compiler are never mixed in.
       - name: Restore Pion CAS and git dependencies
         id: pion-cas
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/pion/cas
-          key: pion-cas-darwin-arm64-${{ env.PION_SHA }}-${{ hashFiles('pion.toml', 'pion.lock', 'packages/**/pion.toml', 'packages/**/*.pion') }}
+          key: pion-cas-darwin-arm64-components-${{ env.PION_SHA }}-${{ hashFiles('pion.toml', 'pion.lock', 'packages/**/pion.toml', 'packages/**/*.pion') }}
           restore-keys: |
+            pion-cas-darwin-arm64-components-${{ env.PION_SHA }}-
             pion-cas-darwin-arm64-${{ env.PION_SHA }}-
 
-      - name: Format, check, test, catalog and hygiene gates
+      - name: Format, python gates, component tests, and showcase app check
         run: |
           set -euo pipefail
           export PIONC="$HOME/.cache/pion-toolchain/out/pionc"
           export PION_QBE="$HOME/.cache/pion-toolchain/out/qbe"
           export PION_RT_LIB="$HOME/.cache/pion-toolchain/out/libpionrt.a"
           export PION_CACHE_DIR="$HOME/.cache/pion/cas"
-          # Phase 1: run Python gates, syntax-only fmt checks, and tests (warms git deps + 30-pkg CAS) in parallel.
           (
             set -euo pipefail
             python3 scripts/gen_catalog.py --check
@@ -267,6 +387,19 @@ jobs:
             python3 scripts/check_facades.py
             python3 -B scripts/test_check_videos.py
             python3 -B scripts/check_showcase_single_source.py
+            python3 - <<'PYEOF'
+          import os, re
+          txt = open("pion.toml", encoding="utf-8").read()
+          m = re.search(r"members\s*=\s*\[(.*?)\]", txt, re.S)
+          assert m, "missing [workspace].members in pion.toml"
+          members = [p[9:] if p.startswith("packages/") else p for p in re.findall(r'"([^"]+)"', m.group(1))]
+          comp = os.environ["COMPONENTS_PKGS"].split()
+          blk = os.environ["BLOCKS_PKGS"].split()
+          combined = comp + blk
+          assert len(combined) == len(set(combined)), f"duplicate CI shard packages: {combined}"
+          assert set(members) == set(combined), f"mismatch: only_toml={sorted(set(members)-set(combined))} only_ci={sorted(set(combined)-set(members))}"
+          print(f"ci shards ok: components={len(comp)} blocks={len(blk)} total={len(members)}")
+          PYEOF
           ) &
           P_PY=$!
           (
@@ -281,34 +414,152 @@ jobs:
           P_FMT=$!
           (
             set -euo pipefail
-            OUT="$("$PIONC" test --json)"
+            ARGS=()
+            for P in $COMPONENTS_PKGS; do ARGS+=(-p "$P"); done
+            OUT="$("$PIONC" test --json "${ARGS[@]}")"
             printf '%s\n' "$OUT" | tail -c 2000
-            # Pinned pion @ b50e8585 omits `isolated_reruns` when 0;
-            # validate `tests[]` directly and fail if any rerun or count mismatch occurs.
-            printf '%s' "$OUT" | python3 -c 'import json, sys; d = json.load(sys.stdin); reruns = d.get("isolated_reruns", 0); tests = d.get("tests"); ok = d.get("ok") is True and type(d.get("passed")) is int and d["passed"] > 0 and type(d.get("failed")) is int and d["failed"] == 0 and type(reruns) is int and reruns == 0 and isinstance(tests, list) and len(tests) == d["passed"] and not any(isinstance(t, dict) and t.get("isolated_rerun") for t in tests); print("pionc test ok: passed=%d failed=%d isolated_reruns=%d" % (d["passed"], d["failed"], reruns)) if ok else print("TEST GATE FAILED:", d, file=sys.stderr); sys.exit(0 if ok else 1)'
+            printf '%s' "$OUT" | python3 -c 'import json, sys; d = json.load(sys.stdin); reruns = d.get("isolated_reruns", 0); tests = d.get("tests"); ok = d.get("ok") is True and type(d.get("passed")) is int and d["passed"] > 0 and type(d.get("failed")) is int and d["failed"] == 0 and type(reruns) is int and reruns == 0 and isinstance(tests, list) and len(tests) == d["passed"] and not any(isinstance(t, dict) and t.get("isolated_rerun") for t in tests); print("pionc test (components) ok: passed=%d failed=%d isolated_reruns=%d" % (d["passed"], d["failed"], reruns)) if ok else print("TEST GATE FAILED:", d, file=sys.stderr); sys.exit(0 if ok else 1)'
           ) &
           P_TEST=$!
           RC=0
           wait "$P_PY" || RC=1
           wait "$P_FMT" || RC=1
           wait "$P_TEST" || RC=1
-          # Phase 2: type-check workspace and native packages after P_TEST has warmed git deps and CAS.
+          # Phase 2: type-check showcase app on warm CAS.
+          OUT="$("$PIONC" check --json packages/arc_showcase_app)"
+          printf '%s' "$OUT" | grep -q '"ok":true' || { printf '%s\n' "$OUT"; RC=1; }
+          [ "$RC" -eq 0 ]
+
+      - name: Save Pion CAS and git dependencies (main only)
+        if: github.ref == 'refs/heads/main' && steps.pion-cas.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/pion/cas
+          key: ${{ steps.pion-cas.outputs.cache-primary-key }}
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job macos-components duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::macos-components took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
+
+  macos-blocks:
+    name: macOS ARM64 (blocks)
+    runs-on: macos-15
+    timeout-minutes: 3
+    steps:
+      - name: Record job start
+        run: |
+          echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+          touch "$RUNNER_TEMP/.metadata_never_index" 2>/dev/null || true
+          nohup sudo -n mdutil -a -i off </dev/null >/dev/null 2>&1 &
+          nohup bash -c '
+            launchctl bootout "gui/$(id -u)/com.apple.ReportCrash"
+            sudo -n launchctl bootout system/com.apple.ReportCrash.Root
+            launchctl bootout "gui/$(id -u)/com.apple.SoftwareUpdateNotificationManager"
+            sudo -n launchctl bootout system/com.apple.accessoryupdaterd
+            sudo -n launchctl bootout system/com.apple.softwareupdated
+            launchctl bootout "gui/$(id -u)/com.apple.mediaanalysisd"
+          ' </dev/null >/dev/null 2>&1 &
+
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Restore Pion toolchain
+        id: pion-toolchain
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/pion-toolchain
+          key: pion-toolchain-darwin-arm64-${{ env.PION_SHA }}
+
+      - name: Fetch prebuilt Pion toolchain (cache miss only)
+        id: pion-prebuilt
+        if: steps.pion-toolchain.outputs.cache-hit != 'true'
+        run: bash scripts/ci-fetch-pion-prebuilt.sh darwin-arm64 "$HOME/.cache/pion-toolchain"
+
+      - name: Checkout Pion (cache miss only)
+        if: steps.pion-toolchain.outputs.cache-hit != 'true' && steps.pion-prebuilt.outputs.hit != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: AFK-surf/pion
+          ref: ${{ env.PION_SHA }}
+          path: .pion
+          persist-credentials: false
+
+      - name: Bootstrap pionc (cache miss only)
+        if: steps.pion-toolchain.outputs.cache-hit != 'true' && steps.pion-prebuilt.outputs.hit != 'true'
+        run: |
+          set -euo pipefail
+          OUT="$HOME/.cache/pion-toolchain"
+          TMP="$(mktemp -d)"
+          mkdir -p "$OUT/out"
+          sh .pion/scripts/build-qbe.sh "$OUT/out/qbe" &
+          P1=$!
+          sh .pion/scripts/build-runtime.sh --out-dir "$OUT/out" --cli &
+          P2=$!
+          gzip -dc .pion/bootstrap/pionc-seed.ssa.gz > "$TMP/seed.ssa" &
+          P3=$!
+          wait "$P1"; wait "$P2"; wait "$P3"
+          rm -rf "$OUT/std"
+          cp -R .pion/std "$OUT/std"
+          "$OUT/out/qbe" -t arm64_apple --obj -o "$TMP/pionc0.o" "$TMP/seed.ssa"
+          cc "$TMP/pionc0.o" "$OUT/out/libpionrt_cli.a" -lm -lpthread -o "$TMP/pionc0"
+          PION_QBE="$OUT/out/qbe" PION_RT_LIB="$OUT/out/libpionrt_cli.a" PION_CACHE_DIR="$TMP/cas1" \
+            "$TMP/pionc0" build -o "$TMP/pionc1" .pion/compiler/src/core .pion/compiler/src/cli
+          PION_QBE="$OUT/out/qbe" PION_RT_LIB="$OUT/out/libpionrt_cli.a" PION_CACHE_DIR="$TMP/cas2" \
+            "$TMP/pionc1" build -o "$OUT/out/pionc" .pion/compiler/src/core .pion/compiler/src/cli
+          "$OUT/out/pionc" --version
+          rm -rf "$TMP" .pion
+
+      - name: Save Pion toolchain (main only)
+        if: github.ref == 'refs/heads/main' && steps.pion-toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/pion-toolchain
+          key: pion-toolchain-darwin-arm64-${{ env.PION_SHA }}
+
+      - name: Restore Pion CAS and git dependencies
+        id: pion-cas
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/pion/cas
+          key: pion-cas-darwin-arm64-blocks-${{ env.PION_SHA }}-${{ hashFiles('pion.toml', 'pion.lock', 'packages/**/pion.toml', 'packages/**/*.pion') }}
+          restore-keys: |
+            pion-cas-darwin-arm64-blocks-${{ env.PION_SHA }}-
+            pion-cas-darwin-arm64-${{ env.PION_SHA }}-
+
+      - name: Block tests, workspace check, and arc_shots check
+        run: |
+          set -euo pipefail
+          export PIONC="$HOME/.cache/pion-toolchain/out/pionc"
+          export PION_QBE="$HOME/.cache/pion-toolchain/out/qbe"
+          export PION_RT_LIB="$HOME/.cache/pion-toolchain/out/libpionrt.a"
+          export PION_CACHE_DIR="$HOME/.cache/pion/cas"
+          # Phase 1: run block & screen shard tests (warms git deps and CAS).
+          ARGS=()
+          for P in $BLOCKS_PKGS; do ARGS+=(-p "$P"); done
+          OUT="$("$PIONC" test --json "${ARGS[@]}")"
+          printf '%s\n' "$OUT" | tail -c 2000
+          printf '%s' "$OUT" | python3 -c 'import json, sys; d = json.load(sys.stdin); reruns = d.get("isolated_reruns", 0); tests = d.get("tests"); ok = d.get("ok") is True and type(d.get("passed")) is int and d["passed"] > 0 and type(d.get("failed")) is int and d["failed"] == 0 and type(reruns) is int and reruns == 0 and isinstance(tests, list) and len(tests) == d["passed"] and not any(isinstance(t, dict) and t.get("isolated_rerun") for t in tests); print("pionc test (blocks) ok: passed=%d failed=%d isolated_reruns=%d" % (d["passed"], d["failed"], reruns)) if ok else print("TEST GATE FAILED:", d, file=sys.stderr); sys.exit(0 if ok else 1)'
+          # Phase 2: type-check full workspace and arc_shots in parallel on warm CAS.
           (
             set -euo pipefail
             OUT="$("$PIONC" check --json)"
             printf '%s' "$OUT" | grep -q '"ok":true' || { printf '%s\n' "$OUT"; exit 1; }
           ) &
           P_CHK=$!
-          # The offscreen evidence package and the showcase app live outside the workspace (they link the native
-          # host): type-check them here.
           (
             set -euo pipefail
-            for P in packages/arc_shots packages/arc_showcase_app; do
-              OUT="$("$PIONC" check --json "$P")"
-              printf '%s' "$OUT" | grep -q '"ok":true' || { printf '%s\n' "$OUT"; exit 1; }
-            done
+            OUT="$("$PIONC" check --json packages/arc_shots)"
+            printf '%s' "$OUT" | grep -q '"ok":true' || { printf '%s\n' "$OUT"; exit 1; }
           ) &
           P_SHOTS=$!
+          RC=0
           wait "$P_CHK" || RC=1
           wait "$P_SHOTS" || RC=1
           [ "$RC" -eq 0 ]
@@ -324,9 +575,9 @@ jobs:
         if: always()
         run: |
           ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
-          echo "Job macos duration: ${ELAPSED}s"
+          echo "Job macos-blocks duration: ${ELAPSED}s"
           if [ "$ELAPSED" -gt 60 ]; then
-            echo "::warning title=CI duration > 60s::macos took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+            echo "::warning title=CI duration > 60s::macos-blocks took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
           fi
 
   # Org-wide static CI policy gate (pinned linter, 3-minute ceiling, no pull-request cache saves).
