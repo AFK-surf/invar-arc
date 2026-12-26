@@ -1,0 +1,858 @@
+// DeliveryTracker: where an order is on its way to the door. A marker glides from stop to stop while the time of arrival
+// rolls; under it who brings the order, what has happened so far, and what is in it. The courier is messaged or called in
+// a panel that grows out of its button. The order, the courier and their news are made up, a step at a time.
+
+import "arc_actions"
+import "arc_data"
+import "arc_parts"
+import "arc_tokens"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+/// What is known at one time: how far along the stops the order is (4 at the door), and the event that told it.
+struct TrackStep {
+  pos : Double
+  where_ : String
+  eta : String
+  mins : Int // to the arrival, or 0 where only a window is known
+  time : String
+  title : String
+  detail : String
+}
+
+/// The stops on the way.
+let track_stops : Array[String] = ["Ordered", "Packed", "Out for delivery", "Arriving", "Delivered"]
+
+fn track_steps() -> Array[TrackStep] {
+  [
+    TrackStep::{ pos: 0.0, where_: "Received at Halden Studio", eta: "14:45", mins: 0, time: "08:12", title: "Order confirmed", detail: "Halden Studio accepted your order" },
+    TrackStep::{ pos: 1.0, where_: "Waiting for pickup in Altstetten", eta: "14:45", mins: 0, time: "11:40", title: "Packed", detail: "Two items wrapped and labeled" },
+    TrackStep::{ pos: 2.0, where_: "Marcus is 6 stops away", eta: "14:44", mins: 46, time: "13:58", title: "Out for delivery", detail: "Marcus Keller loaded your order" },
+    TrackStep::{ pos: 2.28, where_: "Marcus is 4 stops away", eta: "14:41", mins: 32, time: "14:09", title: "4 stops away", detail: "Running 3 minutes ahead" },
+    TrackStep::{ pos: 2.6, where_: "Marcus is 2 stops away", eta: "14:43", mins: 23, time: "14:20", title: "2 stops away", detail: "Slow traffic on Bellerivestrasse" },
+    TrackStep::{ pos: 3.0, where_: "Marcus is on your street", eta: "14:36", mins: 7, time: "14:29", title: "Arriving", detail: "You are the next stop" },
+    TrackStep::{ pos: 3.52, where_: "Marcus is outside your building", eta: "14:36", mins: 2, time: "14:34", title: "Courier is outside", detail: "Parked at Seefeldstrasse 118" },
+    TrackStep::{ pos: 4.0, where_: "Placed in your living room", eta: "14:38", mins: 0, time: "14:38", title: "Delivered", detail: "Placed in the living room and signed for" },
+  ]
+}
+
+/// The step that first shows `stage` (0 Ordered to 4 Delivered) as the current stop.
+fn track_step_of(stage : Int) -> Int {
+  if stage <= 0 { 0 } else if stage == 1 { 1 } else if stage == 2 { 2 } else if stage == 3 { 5 } else { 7 }
+}
+
+/// What can be sent at a press: its icon, its words, and what comes back.
+let track_replies : Array[(String, String, String)] = [
+  ("map-pin", "Use the side entrance", "Noted, side entrance it is"),
+  ("arrow-down", "I'm on my way down", "Great, see you in a minute"),
+  ("phone", "Call me from the door", "Will do, calling when I'm there"),
+]
+
+/// How long the courier types.
+let track_types_ms : Double = 1400.0
+
+/// Narrower than this the card stacks for a phone; from `track_wide` on, the order stands beside the rest.
+let track_phone : Double = 560.0
+
+let track_wide : Double = 760.0
+
+/// How tall an event is, what stands between two, and what the picture under the last one adds.
+let track_row : Double = 39.69
+
+let track_gap : Double = 20.0
+
+let track_picture : Double = 211.0
+
+/// The most of the events that shows at once, and how far under them the list still shows what comes next.
+let track_most : Double = 320.0
+
+let track_under : Double = 20.0
+
+/// What the card holds, and what is done with it.
+struct TrackDesk {
+  steps : Array[TrackStep]
+  at : signals::Signal[Int]
+  open : signals::Signal[Bool] // the contact panel
+  sent : signals::Signal[Int] // the reply sent, or -1
+  answered : signals::Signal[Bool]
+  call : signals::Signal[String] // "" | "on" | "ended"
+  secs : signals::Signal[Int]
+  turn : signals::Ref[Int] // so that what was set off before a change does nothing after it
+  rings : signals::Ref[Int]
+  clock : signals::Ref[Option[view::View]]
+  contact : signals::Ref[Option[view::View]]
+  close : signals::Ref[Option[view::View]]
+  dial : signals::Ref[Option[view::View]]
+}
+
+fn TrackDesk::step(self : TrackDesk) -> TrackStep { self.steps[self.at.get()] }
+
+/// The stop it is at, or was last at.
+fn TrackDesk::stop(self : TrackDesk) -> Int { self.step().pos.floor().to_int() }
+
+fn TrackDesk::done(self : TrackDesk) -> Bool { self.at.get() == self.steps.length() - 1 }
+
+/// Whether someone is on the way with it.
+fn TrackDesk::carried(self : TrackDesk) -> Bool { self.at.get() >= 2 }
+
+fn TrackDesk::later(self : TrackDesk, ms : Double, f : () -> Unit) -> Unit {
+  match self.clock.v { Some(v) => { let _ = after(v, ms, f) }; None => () }
+}
+
+/// Give what `to` holds the focus once it is there, shown where the focus showed before.
+fn TrackDesk::focus(self : TrackDesk, to : signals::Ref[Option[view::View]], ms : Double) -> Unit {
+  let seen = match self.clock.v { Some(v) => signals::untracked(fn() -> Bool { arc_parts::focus_shown_in(v) }); None => false }
+  self.later(ms, fn() -> Unit {
+    match to.v { Some(v) => if v.alive() { let _ = v.ask_focus(visible=seen) }; None => () }
+  })
+}
+
+fn TrackDesk::go(self : TrackDesk, to : Int) -> Unit {
+  self.at.set(to)
+  if to < 2 {
+    self.new_message()
+    self.shut(false)
+  } else if to == self.steps.length() - 1 {
+    self.shut(false)
+  }
+}
+
+fn TrackDesk::next(self : TrackDesk) -> Unit {
+  let at = self.at.untracked()
+  self.go(if at >= self.steps.length() - 1 { 1 } else { at + 1 })
+}
+
+fn TrackDesk::reach(self : TrackDesk) -> Unit {
+  self.open.set(true)
+  self.focus(self.close, 32.0)
+}
+
+fn TrackDesk::shut(self : TrackDesk, back : Bool) -> Unit {
+  if !self.open.untracked() { return }
+  self.open.set(false)
+  self.rings.v = self.rings.v + 1
+  self.call.set("")
+  if back { self.focus(self.contact, 420.0) }
+}
+
+fn TrackDesk::send(self : TrackDesk, i : Int) -> Unit {
+  if self.sent.untracked() >= 0 { return }
+  self.turn.v = self.turn.v + 1
+  let mine = self.turn.v
+  self.answered.set(false)
+  self.sent.set(i)
+  self.focus(self.close, 16.0)
+  self.later(track_types_ms, fn() -> Unit { if self.turn.v == mine { self.answered.set(true) } })
+}
+
+fn TrackDesk::new_message(self : TrackDesk) -> Unit {
+  self.turn.v = self.turn.v + 1
+  self.sent.set(-1)
+  self.answered.set(false)
+}
+
+fn TrackDesk::ring(self : TrackDesk) -> Unit {
+  self.rings.v = self.rings.v + 1
+  if self.call.untracked() == "on" {
+    self.call.set("ended")
+  } else {
+    self.secs.set(0)
+    self.call.set("on")
+    self.ticks(self.rings.v)
+  }
+  self.focus(self.dial, 32.0)
+}
+
+/// A second at a time while the call `mine` lasts.
+fn TrackDesk::ticks(self : TrackDesk, mine : Int) -> Unit {
+  self.later(1000.0, fn() -> Unit {
+    if self.rings.v == mine {
+      self.secs.set(self.secs.untracked() + 1)
+      self.ticks(mine)
+    }
+  })
+}
+
+/// How long the call has been, or was: "0:05".
+fn TrackDesk::lasted(self : TrackDesk) -> String {
+  let s = self.secs.get()
+  "\{s / 60}:" + two_digits((s % 60).to_int64())
+}
+
+/// The arrival as it is said aloud.
+fn track_arrival(s : TrackStep) -> String {
+  if s.pos >= 4.0 { "Delivered at " + s.eta } else if s.mins > 0 { "Estimated arrival \{s.eta}, in \{s.mins} minutes" } else { "Estimated arrival \{s.eta}, delivery window 14:00 to 15:00" }
+}
+
+fn track_news(d : TrackDesk) -> String {
+  let s = d.step()
+  if d.done() { "Delivered at \{s.eta}. \{s.where_}." } else { "\{track_stops[d.stop()]}. \{s.where_}. Estimated arrival \{s.eta}." }
+}
+
+/// The spring everything on the card moves on.
+fn track_glide(m : arc_tokens::ArcMotion) -> motion::Spec {
+  if m.reduced { m.snappy } else { motion::motion_spring(0.3) }
+}
+
+/// Words, or what stands for them, that change in place: the old lift as they fade, the new come up from below them.
+fn track_turns(parent : view::View, key : () -> String, make : (view::View, String) -> Unit, right~ : Bool = false, middle~ : Bool = false) -> Unit {
+  arc_parts::words_in_turn(parent, key, fn(cell : view::View, k : String, way : arc_parts::WordsWay) -> Unit {
+    // (as wide on their way out as they were, and where they were, whatever the room of the new ones)
+    let own = ui::ref_new(0.0)
+    cell.reacts(fn() -> Double { match cell.laid_size_told() { Some((w, _)) => w; None => 0.0 } }, fn(w : Double) -> Unit { if w > 0.0 && !signals::untracked(fn() -> Bool { way.passed() }) { own.v = w } })
+    let aside = fn() -> Double {
+      if !middle || !way.passed() { return 0.0 }
+      match parent.laid_size_told() { Some((w, _)) => (w - own.v) / 2.0; None => 0.0 }
+    }
+    let _ = cell
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .min_width(view::Live::Is(Some(0.0)))
+    .shrink(view::Live::Is(if right { 0.0 } else { 1.0 }))
+    .width(view::Live::By(fn() -> Option[Double] { if way.passed() && own.v > 0.0 { Some(own.v) } else { None } }))
+    .over(view::Live::By(fn() -> Bool { way.passed() }), edges=if right { (None, Some(0.0), Some(0.0), None) } else { (Some(0.0), Some(0.0), None, None) })
+    .blur(view::Live::By(fn() -> Double { 2.0 * way.off().abs() }))
+    .offset(view::Live::By(fn() -> (Double, Double) { let k = way.off(); (aside(), if k > 0.0 { 4.0 * k } else { 1.5 * k }) }))
+    make(cell, k)
+  }, out_ms=100.0, ms=180.0)
+}
+
+/// A line that gives way before anything beside it does.
+fn track_line(parent : view::View, words : () -> String, size : Double, ink : () -> Int64, weight~ : Int = 400) -> view::View {
+  wallet_words(parent, words, size, ink, weight=weight).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+}
+
+/// A clock's figures, each rolling to the next; not read aloud (what holds them says the time).
+fn track_figures(parent : view::View, text : () -> String, size : Double, line : Double, ink : () -> Int64, weight~ : Int = 400, tracking~ : Double = arc_parts::text_tracking, lift~ : Double = 0.0) -> view::View {
+  parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(line))).shrink(view::Live::Is(0.0)).hides(view::Live::Is(true))
+    let count = signals::untracked(text).length()
+    for i in 0..<count {
+      if signals::untracked(text).code_unit_at(i) == 58 {
+        // (the colon stands a point up, between the figures)
+        let _ = txt(row, fn() -> String { ":" }, size, ink, weight=weight, tabular=true, tracking=tracking / size, line=line).margin(view::Live::Is((0.0, 0.0, 0.0, if lift > 0.0 { 1.0 } else { 2.0 })))
+      } else {
+        let figure = fn() -> Double { let s = text(); if i < s.length() { (s.code_unit_at(i) - 48).to_double() } else { 0.0 } }
+        let _ = arc_data::animated_counter_node(row, figure, size=size, weight=weight, ink=ink, tracking=tracking, slides=0.16).margin(view::Live::Is((0.0, 0.0, 0.0, 2.0 * lift)))
+      }
+    }
+  })
+}
+
+/// Where it is, when it comes, and how far along the stops that is.
+fn track_hero(card : view::View, d : TrackDesk, phone : () -> Bool) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  let _ = card.box(fn(hero : view::View) -> Unit {
+    let _ = hero.fills_across(across).shrink(still)
+    .padding(view::Live::By(fn() -> (Double, Double, Double, Double) { let s = if phone() { 20.0 } else { 24.0 }; (s, 24.0, s, 12.61) }))
+    let _ = hero.box(fn(head : view::View) -> Unit {
+      let _ = head
+      .row(view::Live::By(fn() -> Bool { !phone() }))
+      .lines_up(view::Live::By(fn() -> Option[view::Along] { Some(if phone() { view::Along::Start } else { view::Along::End }) }))
+      .gap(view::Live::By(fn() -> Double { if phone() { 12.0 } else { 16.0 } }))
+      .fills_across(across)
+      .shrink(still)
+      let _ = head.box(fn(col : view::View) -> Unit {
+        let _ = col.gap(view::Live::Is(10.0)).min_width(view::Live::Is(Some(0.0)))
+        .grow(view::Live::By(fn() -> Double { if phone() { 0.0 } else { 1.0 } }))
+        .shrink(view::Live::By(fn() -> Double { if phone() { 0.0 } else { 1.0 } }))
+        .fills_across(view::Live::By(phone))
+        let _ = col.box(fn(slot : view::View) -> Unit {
+          let _ = slot.height(view::Live::Is(Some(22.0))).fills_across(across).shrink(still)
+          .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Heading, label=track_stops[d.stop()])) }))
+          track_turns(slot, fn() -> String { track_stops[d.stop()] }, fn(cell : view::View, s : String) -> Unit {
+            let _ = txt(cell, fn() -> String { s }, 20.0, fg_of(cell), weight=500, tracking=-0.02, line=22.0).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          })
+        })
+        let _ = col.box(fn(slot : view::View) -> Unit {
+          let _ = slot.height(view::Live::Is(Some(20.3))).fills_across(across).shrink(still)
+          track_turns(slot, fn() -> String { d.step().where_ }, fn(cell : view::View, s : String) -> Unit { let _ = track_line(cell, fn() -> String { s }, 14.0, sec_of(cell)) })
+        })
+      })
+      let _ = head.box(fn(col : view::View) -> Unit {
+        let _ = col.gap(view::Live::Is(6.0)).shrink(still).lines_up(view::Live::By(fn() -> Option[view::Along] { Some(if phone() { view::Along::Start } else { view::Along::End }) }))
+        .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Text, label=track_arrival(d.step()))) }))
+        let _ = track_figures(col, fn() -> String { d.step().eta }, 20.0, 26.0, fg_of(col), weight=500, tracking=-0.4, lift=2.5)
+        let _ = col.box(fn(slot : view::View) -> Unit {
+          let told = arc_parts::follows(slot, fn() -> Bool { d.done() }, track_glide)
+          let _ = slot.height(view::Live::By(fn() -> Option[Double] { Some(18.85 + 3.45 * arc_parts::clamp01(told())) })).shrink(still).hides(across)
+          slot.pick(phone, fn(cell : view::View, small : Bool) -> Unit {
+            track_turns(cell, fn() -> String { if d.done() { "done" } else if d.step().mins > 0 { "in" } else { "window" } }, fn(row : view::View, k : String) -> Unit {
+              let _ = row.height(view::Live::Is(Some(18.85)))
+              if k == "done" {
+                let ink = fn() -> Int64 { arc_tokens::tokens(row).palette.success }
+                let _ = comm_icon(row, "check", 16.0, ink, width=1.6).margin(view::Live::Is((0.0, 0.0, 6.0, 0.0)))
+                let _ = wallet_words(row, fn() -> String { "Delivered" }, 13.0, ink)
+              } else if k == "in" {
+                let _ = row.gap(view::Live::Is(3.3))
+                let last = ui::ref_new(signals::untracked(fn() -> Int { d.step().mins }))
+                let mins = fn() -> Double {
+                  let now = d.step().mins
+                  if now > 0 { last.v = now }
+                  last.v.to_double()
+                }
+                let _ = wallet_words(row, fn() -> String { "Estimated arrival, in" }, 13.0, sec_of(row))
+                let _ = arc_data::animated_counter_node(row, mins, size=13.0, weight=400, ink=sec_of(row), slides=0.16)
+                let _ = wallet_words(row, fn() -> String { "min" }, 13.0, sec_of(row))
+              } else {
+                let _ = wallet_words(row, fn() -> String { "Delivery window 14:00" + en_dash + "15:00" }, 13.0, sec_of(row))
+              }
+            }, right=!small)
+          })
+        })
+      })
+    })
+    track_route(hero, d, phone)
+  })
+}
+
+/// The stops on their rail, and the marker that goes from one to the next.
+fn track_route(parent : view::View, d : TrackDesk, phone : () -> Bool) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  let nowhere = view::Live::Is(false)
+  let last = track_stops.length() - 1
+  let _ = parent.box(fn(track : view::View) -> Unit {
+    let wide = fn() -> Double { match track.laid_size_told() { Some((w, _)) => w; None => 0.0 } }
+    let there = arc_parts::springs(track, fn() -> Double { d.step().pos }, track_glide)
+    let done = arc_parts::follows(track, fn() -> Bool { d.done() }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { arc_parts::eased(m, 160.0) })
+    let accent = arc_parts::eased_ink(track, fn() -> Int64 { let p = arc_tokens::tokens(track).palette; if d.done() { p.success } else { p.accent } })
+    // (a stop stands 4 pt in from the ends at the first and at the last)
+    let stop_x = fn(i : Double) -> Double { 4.0 + (wide() - 8.0) * i / last.to_double() }
+    let _ = track
+    .height(view::Live::Is(Some(43.39)))
+    .margin(view::Live::Is((0.0, 18.0, 0.0, 0.0)))
+    .fills_across(across)
+    .shrink(still)
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::List, label="Delivery progress")) }))
+    let _ = track.box(fn(rail : view::View) -> Unit {
+      let _ = rail.over(across, edges=(Some(4.0), Some(6.0), Some(4.0), None)).height(view::Live::Is(Some(4.0))).radius(view::Live::Is(2.0)).points(nowhere)
+      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(rail).palette.border }))
+    })
+    let _ = track.box(fn(fill : view::View) -> Unit {
+      let _ = fill.over(across, edges=(Some(4.0), Some(6.0), None, None)).height(view::Live::Is(Some(4.0))).radius(view::Live::Is(2.0)).points(nowhere)
+      .width(view::Live::By(fn() -> Option[Double] { Some(arc_parts::dmax(stop_x(there()) - 4.0, 0.0)) }))
+      .ground(view::Live::By(accent))
+    })
+    for i in 0..=last {
+      let _ = track.box(fn(dot : view::View) -> Unit {
+        // (coloured as the marker comes to it, not as it sets out)
+        let past = arc_parts::eases_to(dot, fn() -> Bool { d.stop() >= i && there() >= i.to_double() - 0.15 }, ms=150.0)
+        let _ = dot.over(across, edges=(Some(0.0), Some(4.0), None, None)).size(8.0, 8.0).radius(view::Live::Is(4.0)).points(nowhere)
+        .offset(view::Live::By(fn() -> (Double, Double) { (stop_x(i.to_double()) - 4.0, 0.0) }))
+        .ground(view::Live::By(fn() -> Int64 { ui::blend(arc_tokens::tokens(dot).palette.surface, accent(), arc_parts::clamp01(past())) }))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (1.5, ui::blend(arc_tokens::tokens(dot).palette.border_strong, accent(), arc_parts::clamp01(past()))) }))
+      })
+      let _ = track.box(fn(name : view::View) -> Unit {
+        // For a phone, only the stop it is at has its name.
+        let shown = arc_parts::eases_to(name, fn() -> Bool { !phone() || d.stop() == i }, ms=120.0)
+        let ink = arc_parts::eased_ink(name, fn() -> Int64 {
+          let p = arc_tokens::tokens(name).palette
+          if d.stop() == i { p.foreground } else if d.stop() > i { p.text_secondary } else { p.text_muted }
+        })
+        let _ = name.over(across, edges=(Some(0.0), Some(26.0), None, None)).points(nowhere)
+        .offset(view::Live::By(fn() -> (Double, Double) {
+          let w = match name.laid_size_told() { Some((x, _)) => x; None => 0.0 }
+          (arc_parts::clampd(stop_x(i.to_double()) - w * 0.5, 0.0, arc_parts::dmax(wide() - w, 0.0)), 0.0)
+        }))
+        .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(shown()) }))
+        .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::ListItem, label=track_stops[i] + (if d.stop() == i { ", current" } else if d.stop() > i { ", complete" } else { "" }))) }))
+        let _ = wallet_words(name, fn() -> String { track_stops[i] }, 12.0, ink)
+      })
+    }
+    // The marker, with a ring of the card round it that cuts the rail; at the door it is a check.
+    let _ = track.box(fn(ring : view::View) -> Unit {
+      let _ = ring.over(across, edges=(Some(0.0), Some(-4.0), None, None)).size(24.0, 24.0).radius(view::Live::Is(12.0)).center().points(nowhere)
+      .offset(view::Live::By(fn() -> (Double, Double) { (stop_x(there()) - 12.0, 0.0) }))
+      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(ring).palette.surface }))
+      .alpha(view::Live::By(fn() -> Double { 1.0 - arc_parts::clamp01(done()) }))
+      let _ = ring.box(fn(core : view::View) -> Unit { let _ = core.size(16.0, 16.0).radius(view::Live::Is(8.0)).ground(view::Live::By(accent)) })
+    })
+    track.show(fn() -> Bool { d.done() }, fn(tick : view::View) -> Unit {
+      let _ = tick.over(across, edges=(None, Some(-2.0), Some(-6.0), None)).size(20.0, 20.0).center().points(nowhere)
+      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(tick).palette.surface }))
+      let _ = comm_icon(tick, "check", 18.0, fn() -> Int64 { arc_tokens::tokens(tick).palette.success }, width=1.6)
+      .alpha(view::Live::By(arc_parts::fades_in(tick, ms=160.0)))
+    })
+  })
+}
+
+/// Who brings it, and the panel to reach them in, which grows out of its button.
+fn track_courier(parent : view::View, d : TrackDesk, side : () -> Double) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  let there = arc_parts::follows(parent, fn() -> Bool { d.carried() }, track_glide)
+  arc_parts::uncovers(parent, there, fn(room : view::View) -> Unit {
+    let _ = room.padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (side(), 24.0, side(), 0.0) })).alpha(view::Live::By(fn() -> Double { arc_parts::clamp01((there() - 0.5) / 0.45) }))
+    let _ = room.box(fn(who : view::View) -> Unit {
+      let _ = who.fills_across(across).shrink(still).padding(view::Live::Is((0.0, 0.0, 0.0, 24.0)))
+      .says(view::Live::Is(Some(view::said(view::Role::Group, label="Courier"))))
+      let grown = arc_parts::follows(who, fn() -> Bool { d.open.get() }, track_glide)
+      let k = fn() -> Double { arc_parts::clamp01(grown()) }
+      let tall = motion::NodeWay::new(155.0)
+      let wide = fn() -> Double { match who.laid_size_told() { Some((w, _)) => w; None => 0.0 } }
+      let _ = who.box(fn(head : view::View) -> Unit {
+        let _ = head.row(across).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0)).height(view::Live::Is(Some(48.0))).fills_across(across).shrink(still)
+        let _ = head.box(fn(face : view::View) -> Unit {
+          let _ = face.size(48.0, 48.0).shrink(still)
+          let _ = arc_parts::glass_avatar(face, 48.0, 1)
+        })
+        let _ = head.box(fn(col : view::View) -> Unit {
+          let _ = col.gap(view::Live::Is(2.0)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = track_line(col, fn() -> String { "Marcus Keller" }, 13.0, fg_of(col), weight=500)
+          let _ = col.box(fn(slot : view::View) -> Unit {
+            let _ = slot.height(view::Live::Is(Some(17.4))).fills_across(across).shrink(still)
+            track_turns(slot, fn() -> String { if d.done() { "Delivered your order at 14:38" } else { "Electric van, ZH 482 113" } }, fn(cell : view::View, s : String) -> Unit { let _ = track_line(cell, fn() -> String { s }, 12.0, sec_of(cell)) })
+          })
+        })
+        // (gone while the panel is out of it, back once that is nearly in)
+        head.show(fn() -> Bool { !d.done() && !d.open.get() && grown() < 0.04 }, fn(slot : view::View) -> Unit {
+          let _ = slot.shrink(still).alpha(view::Live::By(arc_parts::fades_in(slot, ms=100.0)))
+          d.contact.v = Some(arc_actions::button_node(slot, fn() -> String { "Contact" }, fn() -> Unit { d.reach() }, variant=fn() -> arc_actions::ArcButtonVariant { .Secondary }, size=.Sm, leading="message", named=fn() -> String { "Contact Marcus" }))
+        }, at_once=true)
+      })
+      let _ = who.box(fn(room : view::View) -> Unit {
+        let _ = room.height(view::Live::By(fn() -> Option[Double] { Some(k() * (14.0 + tall.shown(room))) })).shrink(still)
+      })
+      who.show(fn() -> Bool { d.open.get() || grown() > 0.01 }, fn(panel : view::View) -> Unit {
+        let mix = fn(a : Double, b : Double) -> Double { a + (b - a) * k() }
+        let _ = panel
+        .over(across, edges=(Some(0.0), Some(0.0), None, None))
+        .offset(view::Live::By(fn() -> (Double, Double) { (mix(arc_parts::dmax(wide() - 99.0, 0.0), 0.0), mix(8.0, 62.0)) }))
+        .width(view::Live::By(fn() -> Option[Double] { Some(mix(99.0, wide())) }))
+        .height(view::Live::By(fn() -> Option[Double] { Some(mix(32.0, tall.shown(panel))) }))
+        .radius(view::Live::By(fn() -> Double { mix(13.0, 20.0) }))
+        .clips(across)
+        .ground(view::Live::By(fn() -> Int64 { let p = arc_tokens::tokens(panel).palette; ui::blend(p.surface, p.surface_muted, k()) }))
+        .edge(view::Live::By(fn() -> (Double, Int64) { let p = arc_tokens::tokens(panel).palette; (1.0, ui::blend(p.border_subtle, p.surface_muted, k())) }))
+        .points(view::Live::By(fn() -> Bool { d.open.get() }))
+        .says(view::Live::Is(Some(view::said(view::Role::Group, label="Contact Marcus"))))
+        let _ = panel.box(fn(body : view::View) -> Unit {
+          let _ = body
+          .over(across, edges=(Some(0.0), Some(0.0), None, None))
+          .width(view::Live::By(fn() -> Option[Double] { Some(wide()) }))
+          .padding(view::Live::Is((12.0, 12.0, 12.0, 12.0)))
+          .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01((k() - 0.35) / 0.5) }))
+          track_panel(body, d)
+          body.reacts(fn() -> Double { match body.laid_size_told() { Some((_, h)) => h; None => 0.0 } }, fn(h : Double) -> Unit {
+            if h <= 0.0 { return }
+            if signals::untracked(k) < 0.02 { tall.put(h) } else { tall.go(who, h, track_glide(arc_parts::tokens_now(who).motion)) }
+          })
+        })
+      }, at_once=true)
+    })
+    let _ = room.box(fn(l : view::View) -> Unit {
+      let _ = l.height(view::Live::Is(Some(1.0))).fills_across(across).shrink(still).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(l).palette.border_subtle }))
+    })
+  })
+}
+
+/// What the panel holds: something to send, or what was sent and what came back; and the call.
+fn track_panel(body : view::View, d : TrackDesk) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  let middle = view::Live::Is(Some(view::Along::Middle))
+  let _ = body.box(fn(head : view::View) -> Unit {
+    let _ = head.row(across).lines_up(middle).height(view::Live::Is(Some(32.0))).fills_across(across).shrink(still)
+    let _ = wallet_words(head, fn() -> String { "Message Marcus" }, 13.0, fg_of(head), weight=500)
+    spacer(head)
+    let _ = head.box(fn(slot : view::View) -> Unit {
+      let _ = slot.shrink(still).margin(view::Live::Is((0.0, -2.0, -2.0, -2.0)))
+      d.close.v = Some(arc_actions::button_node(slot, fn() -> String { "Close" }, fn() -> Unit { d.shut(true) }, variant=fn() -> arc_actions::ArcButtonVariant { .Ghost }, size=.Sm, leading="close", icon_only=true, glyph_size=16.0))
+    })
+  })
+  let _ = body.box(fn(talk : view::View) -> Unit {
+    let _ = talk.margin(view::Live::Is((0.0, 10.0, 0.0, 12.0))).fills_across(across).shrink(still)
+    arc_parts::words_in_turn(talk, fn() -> String { "\{d.sent.get()}" }, fn(cell : view::View, which : String, way : arc_parts::WordsWay) -> Unit {
+      let _ = cell.fills_across(across).shrink(still)
+      .over(view::Live::By(fn() -> Bool { way.passed() }), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+      .points(view::Live::By(fn() -> Bool { !way.passed() }))
+      .blur(view::Live::By(fn() -> Double { 2.0 * way.off().abs() }))
+      .offset(view::Live::By(fn() -> (Double, Double) { (0.0, 4.0 * arc_parts::dmax(way.off(), 0.0)) }))
+      if which == "-1" {
+        let _ = cell.row(across).wraps(view::Live::Is(Some(6.0))).gap(view::Live::Is(6.0)).says(view::Live::Is(Some(view::said(view::Role::Group, label="Quick replies"))))
+        for i in 0..<track_replies.length() {
+          let (icon, words, _) = track_replies[i]
+          let _ = arc_actions::button_node(cell, fn() -> String { words }, fn() -> Unit { d.send(i) }, variant=fn() -> arc_actions::ArcButtonVariant { .Secondary }, size=.Sm, leading=icon).margin(view::Live::Is((0.0, -2.0, 0.0, -2.0)))
+        }
+      } else {
+        track_talk(cell, d, signals::untracked(fn() -> Int { d.sent.get() }))
+      }
+    }, out_ms=100.0, ms=180.0)
+  })
+  let _ = body.box(fn(l : view::View) -> Unit { let _ = l.height(view::Live::Is(Some(1.0))).fills_across(across).shrink(still).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(l).palette.border })) })
+  let _ = body.box(fn(foot : view::View) -> Unit {
+    let _ = foot.row(across).lines_up(middle).height(view::Live::Is(Some(32.0))).margin(view::Live::Is((0.0, 12.0, 0.0, 0.0))).fills_across(across).shrink(still)
+    let _ = foot.box(fn(slot : view::View) -> Unit {
+      let _ = slot.height(view::Live::Is(Some(36.0))).margin(view::Live::Is((0.0, -2.0, 0.0, -2.0))).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      track_turns(slot, fn() -> String { if d.call.get() == "on" { "on" } else { "" } }, fn(cell : view::View, on : String) -> Unit {
+        let _ = cell.points(view::Live::By(fn() -> Bool { !cell.leaving() }))
+        let calling = on != ""
+        let b = arc_actions::button_node(cell, fn() -> String { if calling { "End call" } else { "Call Marcus" } }, fn() -> Unit { d.ring() }, variant=fn() -> arc_actions::ArcButtonVariant { .Secondary }, size=.Sm, label_content=fn(face : view::View, size : Double, ink : () -> Int64) -> Unit {
+          let own = fn() -> Int64 { if calling { arc_tokens::tokens(face).palette.danger } else { ink() } }
+          let _ = comm_icon(face, if calling { "phone-down" } else { "phone" }, 16.0, own, width=1.6).margin(view::Live::Is((0.0, 0.0, 8.0, 0.0)))
+          let _ = wallet_words(face, fn() -> String { if calling { "End call" } else { "Call Marcus" } }, size, own, weight=500, tracking=0.0)
+        })
+        d.dial.v = Some(b)
+      })
+    })
+    let _ = foot.box(fn(slot : view::View) -> Unit {
+      let _ = slot.height(view::Live::Is(Some(17.4))).shrink(still)
+      .says(view::Live::By(fn() -> Option[view::Said] {
+        Some(view::said(view::Role::Status, label=match d.call.get() { "on" => "Call in progress"; "ended" => "Call ended, " + d.lasted(); _ => "Private number" }))
+      }))
+      track_turns(slot, fn() -> String { d.call.get() }, fn(cell : view::View, state : String) -> Unit {
+        let _ = cell.height(view::Live::Is(Some(17.4))).hides(across)
+        if state == "on" {
+          let _ = wallet_words(cell, fn() -> String { "On call" }, 12.0, muted_of(cell)).margin(view::Live::Is((0.0, 0.0, 3.3, 0.0)))
+          let _ = track_figures(cell, fn() -> String { d.lasted() }, 12.0, 17.4, muted_of(cell))
+        } else {
+          let words = if state == "ended" { "Call ended, " + signals::untracked(fn() -> String { d.lasted() }) } else { "Private number" }
+          let _ = wallet_words(cell, fn() -> String { words }, 12.0, muted_of(cell), tabular=state == "ended")
+        }
+      }, right=true)
+    })
+  })
+}
+
+/// A message in its bubble.
+fn track_bubble(parent : view::View, words : String, radius : Double) -> view::View {
+  parent.box(fn(b : view::View) -> Unit {
+    let _ = b.shrink(view::Live::Is(0.0)).padding(view::Live::Is((13.0, 7.0, 13.0, 7.0))).radius(view::Live::Is(radius))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(b).palette.surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(b).palette.border) }))
+    let _ = txt(b, fn() -> String { words }, 13.0, fg_of(b), tracking=arc_parts::text_tracking / 13.0, line=18.2)
+  })
+}
+
+/// What was sent, and Marcus typing until the answer is there.
+fn track_talk(cell : view::View, d : TrackDesk, i : Int) -> Unit {
+  let still = view::Live::Is(0.0)
+  let (_, words, answer) = track_replies[i]
+  let _ = cell.box(fn(mine : view::View) -> Unit {
+    let _ = mine.fills_across(view::Live::Is(true)).shrink(still).lines_up(view::Live::Is(Some(view::Along::End))).padding(view::Live::Is((0.0, 0.0, 4.0, 0.0))).gap(view::Live::Is(6.0))
+    let _ = track_bubble(mine, words, 14.0)
+    let _ = wallet_words(mine, fn() -> String { "Sent" }, 12.0, muted_of(mine))
+  })
+  let _ = cell.box(fn(slot : view::View) -> Unit {
+    // (what is under it goes down on the panel's own spring, not at once)
+    let there = arc_parts::follows(slot, fn() -> Bool { d.answered.get() }, track_glide)
+    let _ = slot.margin(view::Live::Is((0.0, 6.0, 0.0, 0.0))).fills_across(view::Live::Is(true)).shrink(still)
+    .height(view::Live::By(fn() -> Option[Double] { Some(34.0 + 36.2 * arc_parts::clamp01(there())) }))
+    track_turns(slot, fn() -> String { if d.answered.get() { "there" } else { "" } }, fn(row : view::View, there : String) -> Unit {
+      let _ = row.row(view::Live::Is(false)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(6.0))
+      if there == "" {
+        let _ = row.box(fn(b : view::View) -> Unit {
+          let _ = b.row(view::Live::Is(true)).center().gap(view::Live::Is(4.0)).size(49.0, 32.0).margin(view::Live::Is((0.0, 0.0, 0.0, 2.0))).radius(view::Live::Is(16.0)).shrink(still)
+          .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(b).palette.surface }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(b).palette.border) }))
+          .says(view::Live::Is(Some(view::said(view::Role::Status, label="Marcus is typing"))))
+          for n in 0..<3 {
+            let _ = b.box(fn(dot : view::View) -> Unit {
+              let _ = dot.size(5.0, 5.0).radius(view::Live::Is(2.5)).shrink(still)
+              .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(dot).palette.text_muted }))
+              .alpha(view::Live::By(fn() -> Double {
+                if arc_tokens::tokens(dot).motion.reduced { return 0.6 }
+                let at = dot.cycle(1000.0) - n.to_double() * 0.15
+                let k = if at < 0.0 { at + 1.0 } else { at }
+                0.35 + 0.65 * (if k < 0.25 { k * 4.0 } else if k < 0.5 { 2.0 - k * 4.0 } else { 0.0 })
+              }))
+            })
+          }
+        })
+      } else {
+        let _ = track_bubble(row, answer, 16.0).says(view::Live::Is(Some(view::said(view::Role::Status, label="Marcus replied: " + answer))))
+        let _ = arc_actions::button_node(row, fn() -> String { "New message" }, fn() -> Unit { d.new_message(); d.focus(d.close, 32.0) }, variant=fn() -> arc_actions::ArcButtonVariant { .Ghost }, size=.Sm).margin(view::Live::Is((0.0, -2.0, 0.0, -2.0)))
+      }
+    })
+  })
+}
+
+/// What has happened, the latest first.
+fn track_updates(parent : view::View, d : TrackDesk, side : () -> Double, phone : () -> Bool, item_images~ : Array[String] = []) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  let _ = parent.box(fn(part : view::View) -> Unit {
+    let _ = part.fills_across(across).shrink(still).padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (side(), 24.0, side(), 24.0) }))
+    let _ = track_head(part, "Updates")
+    let _ = part.box(fn(port : view::View) -> Unit {
+      let whole = fn() -> Double {
+        let n = d.at.get()
+        arc_parts::dmin(track_most, track_row + (track_row + track_gap) * n.to_double() + (if d.done() { track_picture } else { 0.0 }))
+      }
+      let tall = arc_parts::springs(port, whole, track_glide)
+      let _ = port.margin(view::Live::Is((0.0, 18.0, 0.0, -track_under))).fills_across(across).shrink(still).height(view::Live::By(fn() -> Option[Double] { Some(tall() + track_under) })).clips(across)
+      .fades(view::Live::Is((0.0, 0.0, 0.0, 0.0)))
+      .says(view::Live::Is(Some(view::said(view::Role::List, label="Updates"))))
+      let _ = port.scrolls(view::Scroll::new(), slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), fill=false, fn(list : view::View) -> Unit {
+        let _ = list.fills_across(across).padding(view::Live::Is((0.0, 0.0, 0.0, track_under)))
+        let made = ui::ref_new(false)
+        let known = arc_parts::moves_by(list, fn() -> Array[Int] {
+          let out : Array[Int] = []
+          let n = d.at.get()
+          for i in 0..=n { out.push(n - i) }
+          out
+        })
+        list.each(known, fn(i : Int) -> String { "\{i}" }, fn(cell : view::View, sig : signals::Signal[Int]) -> Unit {
+          let i = sig.untracked()
+          let open = motion::NodeWay::new(if made.v { 0.0 } else { 1.0 })
+          let seen = motion::NodeWay::new(if made.v { 0.0 } else { 1.0 })
+          let to = fn(k : Double) -> Unit {
+            let m = arc_parts::tokens_now(cell).motion
+            open.go(cell, k, track_glide(m))
+            seen.go(cell, k, if k > 0.5 && !m.reduced { motion::tween_to(duration=180.0, ease=arc_tokens::ease_enter, delay=60.0) } else { arc_parts::eased(m, 120.0) })
+          }
+          if made.v { to(1.0) }
+          cell.reacts(fn() -> Bool { cell.leaving() }, fn(gone : Bool) -> Unit { to(if gone { 0.0 } else { 1.0 }) }, at_start=false)
+          let full = track_row + (if i > 0 { track_gap } else { 0.0 }) + (if i == d.steps.length() - 1 { track_picture } else { 0.0 })
+          let k = fn() -> Double { arc_parts::clamp01(open.shown(cell)) }
+          let _ = cell.fills_across(across).shrink(still)
+          .height(view::Live::By(fn() -> Option[Double] { Some(full * k()) }))
+          .clips(view::Live::By(fn() -> Bool { k() < 0.999 }))
+          .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(seen.shown(cell)) }))
+          .blur(view::Live::By(fn() -> Double { if arc_tokens::tokens(cell).motion.reduced { 0.0 } else { 2.0 * (1.0 - arc_parts::clamp01(seen.shown(cell))) } }))
+          track_event(cell, d, i, full, phone, item_images=item_images)
+        }, leave=400.0)
+        made.v = true
+      })
+    })
+  })
+}
+
+/// A part's small heading.
+fn track_head(parent : view::View, words : String) -> view::View {
+  parent.box(fn(h : view::View) -> Unit {
+    let _ = arc_parts::display(h)
+    .words(view::Live::Is(words), look=arc_parts::display_look(13.0, 14.3, tracking=-0.005))
+    .ink(view::Live::By(fg_of(h)))
+    .height(view::Live::Is(Some(14.3)))
+    .offset(view::Live::Is((0.0, -1.0)))
+    .shrink(view::Live::Is(0.0))
+    .says(view::Live::Is(Some(view::said(view::Role::Heading, label=words))))
+  })
+}
+
+/// One event: when, its dot on the line down to the one before it, and what it was.
+fn track_event(cell : view::View, d : TrackDesk, i : Int, full : Double, phone : () -> Bool, item_images~ : Array[String] = []) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  let e = d.steps[i]
+  let last = i == d.steps.length() - 1
+  // (still the latest as it goes, where the ones before it are the latest again)
+  let latest = fn() -> Bool { d.at.get() <= i }
+  let col = fn() -> Double { if phone() { 54.0 } else { 64.0 } }
+  let _ = cell.box(fn(row : view::View) -> Unit {
+    let _ = row.height(view::Live::Is(Some(full))).fills_across(across).shrink(still)
+    .says(view::Live::Is(Some(view::said(view::Role::ListItem, label="\{e.time}, \{e.title}. \{e.detail}"))))
+    let tone = fn() -> Int64 { let p = arc_tokens::tokens(row).palette; if last { p.success } else { p.accent } }
+    let lit = arc_parts::eases_to(row, latest, ms=150.0)
+    let _ = row.box(fn(when : view::View) -> Unit {
+      let _ = when.over(across, edges=(Some(0.0), Some(0.0), None, None))
+      let _ = txt(when, fn() -> String { e.time }, 12.0, muted_of(when), tabular=true, tracking=arc_parts::text_tracking / 12.0, line=18.85)
+    })
+    if i > 0 {
+      let _ = row.box(fn(stem : view::View) -> Unit {
+        let _ = stem.over(across, edges=(Some(0.0), Some(18.4), None, None)).size(1.0, full - 22.0).offset(view::Live::By(fn() -> (Double, Double) { (col() - 0.5, 0.0) }))
+        .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(stem).palette.border }))
+      })
+    }
+    let _ = row.box(fn(dot : view::View) -> Unit {
+      let _ = dot.over(across, edges=(Some(0.0), Some(5.0), None, None)).size(9.0, 9.0).radius(view::Live::Is(4.5)).offset(view::Live::By(fn() -> (Double, Double) { (col() - 4.5, 0.0) }))
+      .ground(view::Live::By(fn() -> Int64 { ui::blend(arc_tokens::tokens(dot).palette.surface, tone(), arc_parts::clamp01(lit())) }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.5, ui::blend(arc_tokens::tokens(dot).palette.border_strong, tone(), arc_parts::clamp01(lit()))) }))
+    })
+    let _ = row.box(fn(said : view::View) -> Unit {
+      let _ = said.margin(view::Live::By(fn() -> (Double, Double, Double, Double) { (if phone() { 70.0 } else { 84.0 }, 0.0, 0.0, 0.0) })).gap(view::Live::Is(2.0)).lines_up(view::Live::Is(Some(view::Along::Start)))
+      let named = arc_parts::eased_ink(said, fn() -> Int64 { let p = arc_tokens::tokens(said).palette; if latest() { p.foreground } else { p.text_secondary } })
+      let told = arc_parts::eased_ink(said, fn() -> Int64 { let p = arc_tokens::tokens(said).palette; if latest() { p.text_secondary } else { p.text_muted } })
+      let _ = wallet_words(said, fn() -> String { e.title }, 13.0, named, weight=500).shrink(still)
+      let _ = wallet_words(said, fn() -> String { e.detail }, 13.0, told).shrink(still)
+      if last {
+        let img = if item_images.length() > 0 { item_images[0] } else { "" }
+        let _ = product_art(said, "chair", 260.0, 195.0, 16.0, photo=img).margin(view::Live::Is((0.0, 12.0, 0.0, 0.0))).says(view::Live::Is(Some(view::said(view::Role::Image, label="The oak lounge chair in the living room"))))
+      }
+    })
+  })
+}
+
+/// What is in the order, and where it goes.
+fn track_order(parent : view::View, item_images~ : Array[String] = []) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  let middle = view::Live::Is(Some(view::Along::Middle))
+  let _ = parent.box(fn(head : view::View) -> Unit {
+    let _ = head.row(across).lines_up(middle).fills_across(across).shrink(still).height(view::Live::Is(Some(17.4)))
+    let _ = track_head(head, "Halden Studio")
+    spacer(head)
+    let _ = wallet_words(head, fn() -> String { "2 items" }, 12.0, muted_of(head))
+  })
+  let _ = parent.box(fn(list : view::View) -> Unit {
+    let _ = list.gap(view::Live::Is(12.0)).margin(view::Live::Is((0.0, 14.0, 0.0, 16.0))).fills_across(across).shrink(still).says(view::Live::Is(Some(view::said(view::Role::List, label="Items"))))
+    let items = [("chair", "Oak lounge chair", "Natural oak, blue boucl\u{00E9}"), ("carafe", "Glass carafe set", "Cobalt glass, two tumblers")]
+    for i in 0..<items.length() {
+      let item = items[i]
+      let img = if i < item_images.length() { item_images[i] } else { "" }
+      let _ = list.box(fn(row : view::View) -> Unit {
+        let _ = row.row(across).lines_up(middle).gap(view::Live::Is(12.0)).fills_across(across).shrink(still).says(view::Live::Is(Some(view::said(view::Role::ListItem, label=item.1 + ", " + item.2))))
+        let _ = product_art(row, item.0, 44.0, 44.0, 14.0, photo=img)
+        let _ = row.box(fn(col : view::View) -> Unit {
+          let _ = col.gap(view::Live::Is(2.0)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+          let _ = track_line(col, fn() -> String { item.1 }, 13.0, fg_of(col), weight=500)
+          let _ = track_line(col, fn() -> String { item.2 }, 12.0, sec_of(col))
+        })
+      })
+    }
+  })
+  let _ = parent.box(fn(l : view::View) -> Unit { let _ = l.height(view::Live::Is(Some(1.0))).fills_across(across).shrink(still).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(l).palette.border_subtle })) })
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(across).lines_up(middle).gap(view::Live::Is(8.0)).margin(view::Live::Is((0.0, 16.0, 0.0, 0.0))).fills_across(across).shrink(still)
+    let _ = comm_icon(row, "map-pin", 16.0, muted_of(row), width=1.6)
+    let _ = track_line(row, fn() -> String { "Seefeldstrasse 118, 8008 Z\u{00FC}rich" }, 13.0, sec_of(row))
+  })
+}
+
+/// When it was last heard of, and the demo's own buttons.
+fn track_foot(card : view::View, d : TrackDesk, phone : () -> Bool) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  let middle = view::Live::Is(Some(view::Along::Middle))
+  let _ = card.box(fn(foot : view::View) -> Unit {
+    let _ = foot
+    .row(view::Live::By(fn() -> Bool { !phone() }))
+    .lines_up(view::Live::By(fn() -> Option[view::Along] { Some(if phone() { view::Along::Start } else { view::Along::Middle }) }))
+    .gap(view::Live::By(fn() -> Double { if phone() { 8.0 } else { 16.0 } }))
+    .padding(view::Live::By(fn() -> (Double, Double, Double, Double) { let s = if phone() { 16.0 } else { 24.0 }; (s, 16.0, s, 16.0) }))
+    .fills_across(across)
+    .shrink(still)
+    let _ = foot.box(fn(told : view::View) -> Unit {
+      let _ = told.row(across).gap(view::Live::Is(3.2)).height(view::Live::Is(Some(17.4))).shrink(still)
+      let _ = wallet_words(told, fn() -> String { "Demo" + mid_dot + "Updated" }, 12.0, sec_of(told))
+      let _ = told.box(fn(slot : view::View) -> Unit {
+        let _ = slot.size(40.0, 17.4).shrink(still)
+        track_turns(slot, fn() -> String { d.step().time }, fn(cell : view::View, s : String) -> Unit { let _ = wallet_words(cell, fn() -> String { s }, 12.0, sec_of(cell), tabular=true) })
+      })
+    })
+    let _ = foot.box(fn(gap : view::View) -> Unit { let _ = gap.grow(view::Live::By(fn() -> Double { if phone() { 0.0 } else { 1.0 } })).laid_nowhere(view::Live::By(phone)) })
+    let _ = foot.box(fn(row : view::View) -> Unit {
+      let _ = row.row(across).lines_up(middle).shrink(still).height(view::Live::Is(Some(32.0))).fills_across(view::Live::By(phone))
+      let again = fn() -> Bool { d.carried() && !d.done() }
+      let there = arc_parts::follows(row, again, track_glide)
+      let seen = arc_parts::follows(row, again, fn(m : arc_tokens::ArcMotion) -> motion::Spec { arc_parts::eased(m, 140.0) })
+      let _ = row.box(fn(slot : view::View) -> Unit {
+        let _ = slot.height(view::Live::Is(Some(36.0))).shrink(still).width(view::Live::By(fn() -> Option[Double] { Some(94.9 * arc_parts::clamp01(there())) }))
+        slot.show(fn() -> Bool { again() || seen() > 0.01 }, fn(held : view::View) -> Unit {
+          let _ = held.over(across, edges=(None, Some(0.0), Some(8.0), None)).alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(seen()) }))
+          .blur(view::Live::By(fn() -> Double { 2.0 * (1.0 - arc_parts::clamp01(seen())) }))
+          .points(view::Live::By(again))
+          let _ = arc_actions::button_node(held, fn() -> String { "Start over" }, fn() -> Unit { d.go(1) }, variant=fn() -> arc_actions::ArcButtonVariant { .Ghost }, size=.Sm)
+        }, at_once=true)
+      })
+      let _ = row.box(fn(slot : view::View) -> Unit {
+        let _ = slot.min_width(view::Live::Is(Some(112.0))).shrink(still).grow(view::Live::By(fn() -> Double { if phone() { 1.0 } else { 0.0 } }))
+        let label = fn() -> String { if d.done() { "Start over" } else { "Next update" } }
+        let _ = arc_actions::button_node(slot, label, fn() -> Unit { d.next() }, size=.Sm, full_width=true, label_content=fn(face : view::View, size : Double, ink : () -> Int64) -> Unit {
+          track_turns(face, label, fn(cell : view::View, s : String) -> Unit {
+            if s == "Start over" { let _ = comm_icon(cell, "rotate-ccw", 16.0, ink, width=1.6).margin(view::Live::Is((0.0, 0.0, 8.0, 0.0))) }
+            let _ = wallet_words(cell, fn() -> String { s }, size, ink, weight=500, tracking=0.0)
+          }, middle=true)
+        })
+      })
+    })
+  })
+}
+
+/// `DeliveryTracker` in `parent`, its order at `default_stage` (0 Ordered to 4 Delivered).
+pub fn delivery_tracker_node(parent : view::View, default_stage~ : Int = 1, item_images~ : Array[String] = [], loc~ : String = "") -> view::View {
+  let d = TrackDesk::{
+    steps: track_steps(),
+    at: signals::signal(track_step_of(default_stage)),
+    open: signals::signal(false),
+    sent: signals::signal(-1),
+    answered: signals::signal(false),
+    call: signals::signal(""),
+    secs: signals::signal(0),
+    turn: ui::ref_new(0),
+    rings: ui::ref_new(0),
+    clock: ui::ref_new(None),
+    contact: ui::ref_new(None),
+    close: ui::ref_new(None),
+    dial: ui::ref_new(None),
+  }
+  d.at.set_broadcast(true)
+  d.open.set_broadcast(true)
+  d.sent.set_broadcast(true)
+  d.answered.set_broadcast(true)
+  d.call.set_broadcast(true)
+  d.secs.set_broadcast(true)
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  parent.box(loc=loc, fn(outer : view::View) -> Unit {
+    let _ = outer.row(across).fills_across(across).justify(view::Lies::Middle)
+    let _ = outer.box(fn(card : view::View) -> Unit {
+      d.clock.v = Some(card)
+      let phone_now = signals::broadcast_computed(fn(_was : Option[Bool]) -> Bool { is_narrow(card, track_phone) })
+      let wide_now = signals::broadcast_computed(fn(_was : Option[Bool]) -> Bool { match card.laid_size_told() { Some((w, _)) => w >= track_wide; None => false } })
+      let phone = fn() -> Bool { phone_now.get() }
+      let abreast = fn() -> Bool { wide_now.get() }
+      let side = fn() -> Double { if phone() { 20.0 } else { 24.0 } }
+      let _ = card
+      .grow(view::Live::Is(1.0))
+      .shrink(view::Live::Is(1.0))
+      .min_width(view::Live::Is(Some(0.0)))
+      .max_width(view::Live::Is(Some(960.0)))
+      .padding(view::Live::Is((1.0, 1.0, 1.0, 1.0)))
+      .radius(view::Live::Is(24.0))
+      .clips(across)
+      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(card).palette.surface }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(card).palette.border) }))
+      .says(view::Live::Is(Some(view::said(view::Role::Region, label="Delivery tracker"))))
+      .on_key_first(fn(k : view::Key) -> Bool {
+        if k.code != ui::key_escape || k.mods != 0 || !d.open.untracked() || !signals::untracked(fn() -> Bool { arc_parts::focus_in(card) }) { return false }
+        d.shut(true)
+        true
+      })
+      let line = fn() -> Unit {
+        let _ = card.box(fn(l : view::View) -> Unit { let _ = l.height(view::Live::Is(Some(1.0))).fills_across(across).shrink(still).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(l).palette.border_subtle })) })
+      }
+      track_hero(card, d, phone)
+      line()
+      let _ = card.box(fn(body : view::View) -> Unit {
+        let _ = body.row(view::Live::By(abreast)).fills_across(across).shrink(still)
+        let _ = body.box(fn(main : view::View) -> Unit {
+          let _ = main.min_width(view::Live::Is(Some(0.0))).fills_across(view::Live::By(fn() -> Bool { !abreast() }))
+          .grow(view::Live::By(fn() -> Double { if abreast() { 1.0 } else { 0.0 } }))
+          .shrink(view::Live::By(fn() -> Double { if abreast() { 1.0 } else { 0.0 } }))
+          track_courier(main, d, side)
+          track_updates(main, d, side, phone, item_images=item_images)
+        })
+        let _ = body.box(fn(order : view::View) -> Unit {
+          let _ = order.shrink(still)
+          .width(view::Live::By(fn() -> Option[Double] { if abreast() { Some(300.0) } else { None } }))
+          .fills_across(view::Live::By(fn() -> Bool { !abreast() }))
+          .padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (side(), if abreast() { 24.0 } else { 0.0 }, side(), 24.0) }))
+          .says(view::Live::Is(Some(view::said(view::Role::Region, label="Your order"))))
+          order.show(fn() -> Bool { !abreast() }, fn(l : view::View) -> Unit {
+            let _ = l.height(view::Live::Is(Some(1.0))).margin(view::Live::Is((0.0, 0.0, 0.0, 24.0))).fills_across(across).shrink(still).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(l).palette.border_subtle }))
+          })
+          order.show(abreast, fn(l : view::View) -> Unit {
+            let _ = l.over(across, edges=(Some(0.0), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(1.0))).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(l).palette.border_subtle }))
+          })
+          track_order(order, item_images=item_images)
+        })
+      })
+      line()
+      track_foot(card, d, phone)
+      let _ = card.box(fn(news : view::View) -> Unit {
+        let _ = news.over(across, edges=(Some(0.0), None, None, Some(0.0))).size(1.0, 1.0).points(view::Live::Is(false)).says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Status, label=track_news(d))) }))
+      })
+    })
+  })
+}
+
+/// `<DeliveryTracker default_stage=2 />`
+pub fn DeliveryTracker(parent : view::View, default_stage~ : Int = 1, item_images~ : Array[String] = [], loc~ : String = "") -> view::View {
+  delivery_tracker_node(parent, default_stage=default_stage, item_images=item_images, loc=loc)
+}

@@ -1,0 +1,747 @@
+// Invoice studio screen: a studio's invoices by what they are waiting for or by client, one of them written on its own
+// page, and beside it who it goes to, when it is due and how it can be paid.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+/// How an invoice is sent, as `on_send_task` is told.
+pub struct InvoiceSendDetails {
+  pub to : String
+  pub cc : String
+  pub message : String
+  pub attach_pdf : Bool
+  pub copy_me : Bool
+}
+
+/// What undoing puts back: an invoice as it was and where it stood, and what was shown.
+struct InvoiceWas {
+  invoice : StudioInvoice
+  at : Int
+  current : String
+  listing : Bool
+}
+
+/// What was just done or could not be.
+#derive(Eq)
+struct InvoiceToast {
+  text : String
+  bad : Bool
+  undo : Bool
+}
+
+/// What the parts of the screen share.
+struct InvoiceDesk {
+  studio : String
+  address : String
+  viewer : String
+  clients : Array[InvoiceClient]
+  list : signals::Signal[Array[StudioInvoice]]
+  /// The invoice on the page.
+  current : signals::Signal[String]
+  /// "all", a status, or a client as "client Lumen Optics".
+  shelf : signals::Signal[String]
+  /// Whether the list is shown, not the page.
+  listing : signals::Signal[Bool]
+  query : signals::Signal[String]
+  search : ui::Field
+  page : signals::Signal[Int]
+  /// The column the list goes by, or "" for its own order, and whether from its end.
+  sort : signals::Signal[(String, Bool)]
+  panel : signals::Signal[Bool]
+  rail : signals::Signal[Bool]
+  clients_open : signals::Signal[Bool]
+  /// "", "send", "pay", "remind" or "delete".
+  dialog : signals::Signal[String]
+  paid_with : signals::Signal[String]
+  to : ui::Field
+  to_now : signals::Signal[String]
+  message : ui::Field
+  message_now : signals::Signal[String]
+  pdf : signals::Signal[Bool]
+  copy_me : signals::Signal[Bool]
+  /// "", "on" or "done".
+  sending : signals::Signal[String]
+  send_error : signals::Signal[String]
+  send_turn : signals::Ref[Int]
+  /// The latest change of each invoice not known to be saved: its number, and whether saving it failed.
+  versions : signals::Signal[Array[(String, Int, Bool)]]
+  next_version : signals::Ref[Int]
+  /// Those to be saved once nothing is changed for a while.
+  queue : signals::Signal[Array[StudioInvoice]]
+  beat : signals::Signal[Int]
+  /// Those changed with a line that says nothing yet, which are not saved.
+  held : signals::Signal[Array[String]]
+  /// The invoice that could not be sent for such a line.
+  tried : signals::Signal[String]
+  reminded : signals::Signal[String]
+  toast : signals::Signal[Option[InvoiceToast]]
+  toasts : signals::Ref[Int]
+  was : signals::Ref[Option[InvoiceWas]]
+  /// What is told to who does not see it.
+  told : signals::Signal[String]
+  /// The line whose words are to be written next.
+  wants : signals::Ref[String]
+  /// The line held by its handle and how far it is from where it was taken.
+  lift : signals::Signal[(String, Double)]
+  /// The line last moved, over the others until all of them stand still.
+  raised : signals::Signal[String]
+  copied : signals::Signal[Bool]
+  copies : signals::Ref[Int]
+  counter : signals::Ref[Int]
+  /// The invoice on the page and those the list shows, worked out once for all that follow them.
+  seen : signals::Ref[Option[() -> Option[StudioInvoice]]]
+  listed : signals::Ref[Option[() -> Array[StudioInvoice]]]
+  root : signals::Ref[Option[view::View]]
+  wide : signals::Signal[Double]
+  on_save : (StudioInvoice) -> Unit
+  on_save_task : Option[(StudioInvoice, arc_parts::ArcTask) -> Unit]
+  on_send : (StudioInvoice) -> Unit
+  on_send_task : Option[(StudioInvoice, InvoiceSendDetails, arc_parts::ArcTask) -> Unit]
+  on_record_payment : (String) -> Unit
+  on_export : Option[(StudioInvoice, String) -> Unit]
+}
+
+let inv_today : String = "2026-11-12"
+
+fn InvoiceDesk::find(self : InvoiceDesk, id : String) -> Option[StudioInvoice] {
+  for inv in self.list.get() { if inv.id == id { return Some(inv) } }
+  None
+}
+
+fn InvoiceDesk::here(self : InvoiceDesk) -> Option[StudioInvoice] { match self.seen.v { Some(seen) => seen(); None => self.find(self.current.get()) } }
+
+/// The invoice on the page as it is now, unfollowed.
+fn InvoiceDesk::known(self : InvoiceDesk) -> Option[StudioInvoice] { signals::untracked(fn() -> Option[StudioInvoice] { self.here() }) }
+
+fn InvoiceDesk::on_shelf(self : InvoiceDesk, shelf : String, inv : StudioInvoice) -> Bool {
+  let _ = self
+  if shelf == "all" { return true }
+  if shelf.starts_with("client ") { return inv.client_name == shelf.slice(7, shelf.length()) }
+  inv.status == shelf
+}
+
+fn InvoiceDesk::count(self : InvoiceDesk, shelf : String) -> Int {
+  let mut n = 0
+  for inv in self.list.get() { if self.on_shelf(shelf, inv) { n = n + 1 } }
+  n
+}
+
+fn InvoiceDesk::shelf_name(self : InvoiceDesk) -> String {
+  let shelf = self.shelf.get()
+  match shelf {
+    "all" => "All invoices"
+    "draft" => "Drafts"
+    "open" => "Open"
+    "overdue" => "Overdue"
+    "paid" => "Paid"
+    _ => shelf.slice(7, shelf.length())
+  }
+}
+
+/// Where an invoice stands in the list's own order: the late ones first, then those waited for, the ones being written
+/// and the paid.
+fn inv_place(inv : StudioInvoice) -> Int { match inv.status { "overdue" => 0; "open" => 1; "draft" => 2; _ => 3 } }
+
+/// Whether `a` comes before `b`: by `key`, else those waited for by when they are due, the others the last one first.
+fn inv_before(key : String, a : StudioInvoice, b : StudioInvoice) -> Bool {
+  match key {
+    "client" => arc_parts::lower_ascii(a.client_name) < arc_parts::lower_ascii(b.client_name)
+    "invoice" => a.number < b.number
+    "issued" => a.issued < b.issued
+    "due" => a.due < b.due
+    "status" => inv_place(a) < inv_place(b)
+    "amount" => inv_total(a) < inv_total(b)
+    _ => {
+      let (x, y) = (inv_place(a), inv_place(b))
+      if x != y { return x < y }
+      match x { 2 => a.number > b.number; 3 => a.paid > b.paid; _ => a.due < b.due }
+    }
+  }
+}
+
+/// What the list shows, all its pages in its order.
+fn InvoiceDesk::shown(self : InvoiceDesk) -> Array[StudioInvoice] { match self.listed.v { Some(listed) => listed(); None => self.pick_shown() } }
+
+/// Whether a line of it says `q`.
+fn inv_says(inv : StudioInvoice, q : String) -> Bool {
+  for l in inv.lines { if ci_has(l.description, q) { return true } }
+  false
+}
+
+fn InvoiceDesk::pick_shown(self : InvoiceDesk) -> Array[StudioInvoice] {
+  let shelf = self.shelf.get()
+  let q = trim_s(self.query.get())
+  let (key, down) = self.sort.get()
+  let out : Array[StudioInvoice] = []
+  for inv in self.list.get() {
+    if !self.on_shelf(shelf, inv) { continue }
+    if q != "" && !ci_has(inv.number, q) && !ci_has(inv.client_name, q) && !ci_has(inv.contact_name, q) && !inv_says(inv, q) { continue }
+    let mut at = out.length()
+    while at > 0 && (if down { inv_before(key, out[at - 1], inv) } else { inv_before(key, inv, out[at - 1]) }) { at = at - 1 }
+    out.insert(at, inv)
+  }
+  out
+}
+
+let inv_page : Int = 6
+
+fn InvoiceDesk::pages(self : InvoiceDesk) -> Int { arc_parts::imax(1, (self.shown().length() + inv_page - 1) / inv_page) }
+
+/// Which page of the list is shown, from 0.
+fn InvoiceDesk::page_now(self : InvoiceDesk) -> Int { clamp_idx(self.page.get(), self.pages()) }
+
+fn InvoiceDesk::on_page(self : InvoiceDesk) -> Array[StudioInvoice] {
+  let all = self.shown()
+  let from = self.page_now() * inv_page
+  let out : Array[StudioInvoice] = []
+  for i, inv in all { if i >= from && i < from + inv_page { out.push(inv) } }
+  out
+}
+
+fn InvoiceDesk::client(self : InvoiceDesk, name : String) -> InvoiceClient {
+  for c in self.clients { if c.name == name { return c } }
+  InvoiceClient::{ name: name, contact: "", email: "", address_1: "", address_2: "" }
+}
+
+/// Whether there is room for no more than the page's own column.
+fn InvoiceDesk::single(self : InvoiceDesk) -> Bool { self.wide.get() <= 640.0 }
+
+// Saving: a change waits until nothing more is changed for a while. Only the latest change of an invoice says how saving
+// it went.
+
+fn InvoiceDesk::version_of(self : InvoiceDesk, id : String) -> Int {
+  for v in self.versions.untracked() { if v.0 == id { return v.1 } }
+  0
+}
+
+fn InvoiceDesk::set_version(self : InvoiceDesk, id : String, version : Int, failed : Bool) -> Unit {
+  let next : Array[(String, Int, Bool)] = []
+  for v in self.versions.untracked() { if v.0 != id { next.push(v) } }
+  if version != 0 { next.push((id, version, failed)) }
+  self.versions.set(next)
+}
+
+/// The number of the invoice that could not be saved, or "".
+fn InvoiceDesk::failed(self : InvoiceDesk) -> String {
+  for v in self.versions.get() { if v.2 { return match self.find(v.0) { Some(inv) => inv.number; None => v.0 } } }
+  ""
+}
+
+fn InvoiceDesk::hold(self : InvoiceDesk, id : String, on : Bool) -> Unit {
+  if str_list_has(self.held.untracked(), id) != on { self.held.set(toggle_str_id(self.held.untracked(), id)) }
+}
+
+/// Nothing of an invoice is waiting to be saved any more, and nothing is told of what was.
+fn InvoiceDesk::forget(self : InvoiceDesk, id : String) -> Unit {
+  let next : Array[StudioInvoice] = []
+  for q in self.queue.untracked() { if q.id != id { next.push(q) } }
+  self.queue.set(next)
+  self.hold(id, false)
+  self.set_version(id, 0, false)
+}
+
+fn InvoiceDesk::save_later(self : InvoiceDesk, inv : StudioInvoice) -> Unit {
+  self.forget(inv.id)
+  self.next_version.v += 1
+  self.set_version(inv.id, self.next_version.v, false)
+  let next = self.queue.untracked().copy()
+  next.push(inv)
+  self.queue.set(next)
+  self.beat.set(self.beat.untracked() + 1)
+}
+
+fn InvoiceDesk::save_now(self : InvoiceDesk) -> Unit {
+  let batch : Array[(StudioInvoice, Int)] = []
+  for inv in self.queue.untracked() { batch.push((inv, self.version_of(inv.id))) }
+  self.queue.set([])
+  for item in batch {
+    let (inv, version) = item
+    if self.version_of(inv.id) != version { continue }
+    match self.on_save_task {
+      Some(save) => save(inv, arc_parts::task_for(ui::ref_new(1), fn(ok : Bool) -> Unit {
+        if self.version_of(inv.id) == version { self.set_version(inv.id, if ok { 0 } else { version }, !ok) }
+      }))
+      None => {
+        (self.on_save)(inv)
+        if self.version_of(inv.id) == version { self.set_version(inv.id, 0, false) }
+      }
+    }
+  }
+}
+
+/// Puts an invoice in the place of the one with its id.
+fn InvoiceDesk::put(self : InvoiceDesk, up : StudioInvoice) -> Unit {
+  let next : Array[StudioInvoice] = []
+  for inv in self.list.untracked() { next.push(if inv.id == up.id { up } else { inv }) }
+  self.list.set(next)
+}
+
+fn InvoiceDesk::known_id(self : InvoiceDesk, id : String) -> Option[StudioInvoice] { signals::untracked(fn() -> Option[StudioInvoice] { self.find(id) }) }
+
+/// Changes an invoice that is still being written, to be saved unless one of its lines says nothing yet.
+fn InvoiceDesk::edit(self : InvoiceDesk, id : String, how : (StudioInvoice) -> StudioInvoice) -> Unit {
+  let inv = match self.known_id(id) { Some(inv) => inv; None => return }
+  if inv.status == "paid" { self.say("Paid invoices are locked", bad=true); return }
+  let up = how(inv)
+  if up == inv { return }
+  self.put(up)
+  if inv_blank(up) { self.forget(id); self.hold(id, true) } else { self.save_later(up); if self.tried.untracked() == id { self.tried.set("") } }
+}
+
+/// Keeps what `up` was, to undo it, and tells the host of it as it is now.
+fn InvoiceDesk::settle(self : InvoiceDesk, up : StudioInvoice) -> Unit {
+  self.keep(up.id)
+  self.put(up)
+  self.forget(up.id)
+  (self.on_save)(up)
+}
+
+fn InvoiceDesk::keep(self : InvoiceDesk, id : String) -> Unit {
+  for i, inv in self.list.untracked() {
+    if inv.id == id { self.was.v = Some(InvoiceWas::{ invoice: inv, at: i, current: self.current.untracked(), listing: self.listing.untracked() }) }
+  }
+}
+
+fn InvoiceDesk::undo(self : InvoiceDesk) -> Unit {
+  let was = match self.was.v { Some(w) => w; None => return }
+  self.was.v = None
+  match self.known_id(was.invoice.id) {
+    Some(_) => self.put(was.invoice)
+    None => {
+      let next = self.list.untracked().copy()
+      next.insert(clamp_idx(was.at, next.length() + 1), was.invoice)
+      self.list.set(next)
+    }
+  }
+  if inv_blank(was.invoice) { self.forget(was.invoice.id); self.hold(was.invoice.id, true) } else { self.save_later(was.invoice) }
+  self.current.set(was.current)
+  self.listing.set(was.listing)
+  self.hush()
+}
+
+fn InvoiceDesk::say(self : InvoiceDesk, text : String, bad~ : Bool = false, undo~ : Bool = false) -> Unit {
+  self.toasts.v += 1
+  let turn = self.toasts.v
+  let root = match self.root.v { Some(root) => root; None => return }
+  if !undo { self.was.v = None }
+  view::transition(fn() -> Unit { self.toast.set(Some(InvoiceToast::{ text: text, bad: bad, undo: undo })) }, within=root)
+  let _ = root.at_moment(root.cause_at() + 5000.0, fn() -> Unit { if self.toasts.v == turn { self.hush() } })
+}
+
+fn InvoiceDesk::hush(self : InvoiceDesk) -> Unit {
+  self.toasts.v += 1
+  match self.root.v { Some(root) => view::transition(fn() -> Unit { self.toast.set(None) }, within=root); None => () }
+}
+
+fn InvoiceDesk::go_shelf(self : InvoiceDesk, shelf : String) -> Unit {
+  self.shelf.set(shelf)
+  self.page.set(0)
+  self.listing.set(true)
+}
+
+fn InvoiceDesk::open(self : InvoiceDesk, id : String) -> Unit {
+  self.current.set(id)
+  self.listing.set(false)
+  self.told.set("")
+}
+
+/// The one before or after in the list, on the page it is on.
+fn InvoiceDesk::step(self : InvoiceDesk, by : Int) -> Unit {
+  let all = signals::untracked(fn() -> Array[StudioInvoice] { self.shown() })
+  if all.length() == 0 { return }
+  let mut at = -1
+  for i, inv in all { if inv.id == self.current.untracked() { at = i } }
+  let next = if at < 0 { 0 } else { clamp_idx(at + by, all.length()) }
+  self.current.set(all[next].id)
+  self.page.set(next / inv_page)
+}
+
+fn InvoiceDesk::ids(self : InvoiceDesk) -> Array[String] {
+  let out : Array[String] = []
+  for inv in self.list.untracked() { out.push(inv.id); for l in inv.lines { out.push(l.id) } }
+  out
+}
+
+fn InvoiceDesk::line_id(self : InvoiceDesk) -> String { alloc_unique_id(self.counter, "line", self.ids()) }
+
+/// The number after the last one given out.
+fn InvoiceDesk::next_number(self : InvoiceDesk) -> Int {
+  let mut top = 1000
+  for inv in self.list.untracked() { let parts = inv.number.split("-"); top = arc_parts::imax(top, parse_int_or(parts[parts.length() - 1], 0)) }
+  top + 1
+}
+
+fn InvoiceDesk::start(self : InvoiceDesk, made : StudioInvoice, said : String) -> Unit {
+  let next = [made]
+  for inv in self.list.untracked() { next.push(inv) }
+  self.list.set(next)
+  self.shelf.set("all")
+  self.open(made.id)
+  self.say(said)
+}
+
+/// A new invoice, for the client whose invoices are listed or the one on the page.
+fn InvoiceDesk::create(self : InvoiceDesk) -> Unit {
+  let shelf = self.shelf.untracked()
+  let name = if shelf.starts_with("client ") { shelf.slice(7, shelf.length()) } else { match self.known() { Some(inv) => inv.client_name; None => if self.clients.length() > 0 { self.clients[0].name } else { "" } } }
+  let c = self.client(name)
+  let no = self.next_number()
+  let line = self.line_id()
+  let made = StudioInvoice::{
+    id: alloc_unique_id(ui::ref_new(no - 1), "ns", self.ids()), number: "NS-\{no}", client_name: c.name, contact_name: c.contact, client_email: c.email, address_1: c.address_1, address_2: c.address_2,
+    status: "draft", issued: inv_today, due: add_days_iso(inv_today, 30), terms_label: "Net 30", tax_rate: 0.0, notes: inv_thanks, seed: no, lines: [InvoiceLine::{ id: line, description: "", quantity: 1, rate: 0.0 }],
+    methods: ["card", "apple", "google", "bank"], reminders: true, paid: "", paid_by: "", activity: [InvoiceEvent::{ kind: "made", who: self.viewer, text: "\{self.viewer} created this draft", at: "Today, 2:20 PM" }],
+  }
+  self.wants.v = line
+  self.start(made, "\{made.number} created")
+}
+
+fn InvoiceDesk::duplicate(self : InvoiceDesk) -> Unit {
+  let inv = match self.known() { Some(inv) => inv; None => return }
+  let no = self.next_number()
+  let lines : Array[InvoiceLine] = []
+  let taken = self.ids()
+  for l in inv.lines {
+    let id = alloc_unique_id(self.counter, "line", taken)
+    taken.push(id)
+    lines.push({ ..l, id: id })
+  }
+  let made = {
+    ..inv, id: alloc_unique_id(ui::ref_new(no - 1), "ns", taken), number: "NS-\{no}", status: "draft", issued: inv_today, due: add_days_iso(inv_today, diff_days_iso(inv.issued, inv.due)), lines: lines, paid: "", paid_by: "",
+    activity: [InvoiceEvent::{ kind: "made", who: self.viewer, text: "\{self.viewer} created this draft", at: "Today, 2:20 PM" }],
+  }
+  self.start(made, "\{made.number} created from \{inv.number}")
+  if inv_blank(made) { self.hold(made.id, true) } else { self.save_later(made) }
+}
+
+fn InvoiceDesk::delete(self : InvoiceDesk) -> Unit {
+  let inv = match self.known() { Some(inv) if inv.status == "draft" => inv; _ => return }
+  self.keep(inv.id)
+  self.forget(inv.id)
+  let next : Array[StudioInvoice] = []
+  for x in self.list.untracked() { if x.id != inv.id { next.push(x) } }
+  self.list.set(next)
+  // The next one like it is ready in the list.
+  let mut to = ""
+  for x in next { if to == "" && x.status == "draft" { to = x.id } }
+  self.current.set(if to != "" { to } else if next.length() > 0 { next[0].id } else { "" })
+  self.listing.set(true)
+  self.say("\{inv.number} deleted", undo=true)
+}
+
+fn InvoiceDesk::with(self : InvoiceDesk, inv : StudioInvoice, kind : String, text : String) -> Array[InvoiceEvent] {
+  let all = [InvoiceEvent::{ kind: kind, who: self.viewer, text: text, at: "Today, 2:20 PM" }]
+  for e in inv.activity { all.push(e) }
+  all
+}
+
+/// Whether an invoice may go out as it is. Where it may not, the lines that say nothing are marked.
+fn InvoiceDesk::can_send(self : InvoiceDesk, inv : StudioInvoice) -> Bool {
+  if inv.lines.length() == 0 { self.say("Add a line before sending", bad=true); return false }
+  if !inv_blank(inv) { return true }
+  self.tried.set(inv.id)
+  self.say("Describe every line before sending", bad=true)
+  false
+}
+
+fn InvoiceDesk::ask(self : InvoiceDesk, what : String) -> Unit {
+  let inv = match self.known() { Some(inv) => inv; None => return }
+  if what == "send" {
+    if !self.can_send(inv) { return }
+    let mut online = false
+    for m in inv.methods { if m != "bank" { online = true } }
+    let how = if online { "You can pay online from the link in this email." } else { "You can pay by bank transfer, as the invoice says." }
+    let text = "Hi \{sup_first(inv.contact_name)},\n\nHere is invoice \{inv.number} for \{fmt_usd(inv_total(inv))}, due \{fmt_med_iso(inv.due)}. \{how}\n\nThanks,\n\{sup_first(self.viewer)}"
+    self.to.set(inv.client_email)
+    self.to_now.set(inv.client_email)
+    self.message.set(text)
+    self.message_now.set(text)
+    self.pdf.set(true)
+    self.copy_me.set(false)
+    self.sending.set("")
+    self.send_error.set("")
+  }
+  if what == "pay" { self.paid_with.set("bank") }
+  view::transition(fn() -> Unit { self.dialog.set(what) })
+}
+
+fn InvoiceDesk::shut(self : InvoiceDesk) -> Unit {
+  if self.sending.untracked() == "on" { return }
+  self.send_turn.v += 1
+  view::transition(fn() -> Unit { self.dialog.set("") })
+}
+
+fn InvoiceDesk::send(self : InvoiceDesk) -> Unit {
+  let inv = match self.known() { Some(inv) => inv; None => return }
+  let to = trim_s(self.to_now.untracked())
+  if self.sending.untracked() != "" || self.dialog.untracked() != "send" { return }
+  if !to.contains("@") { self.send_error.set("Enter an email address"); return }
+  let details = InvoiceSendDetails::{ to: to, cc: "", message: self.message_now.untracked(), attach_pdf: self.pdf.untracked(), copy_me: self.copy_me.untracked() }
+  let sent = { ..inv, status: "open", activity: self.with(inv, "sent", "Sent to \{to}") }
+  self.send_error.set("")
+  self.sending.set("on")
+  self.send_turn.v += 1
+  let turn = self.send_turn.v
+  let gone = fn() -> Unit {
+    self.settle(sent)
+    self.sending.set("done")
+    self.after(700.0, fn() -> Unit {
+      if self.send_turn.v != turn { return }
+      self.shut()
+      self.say("\{inv.number} sent to \{to}", undo=true)
+    })
+  }
+  match self.on_send_task {
+    Some(send) => send(sent, details, arc_parts::task_for(self.send_turn, fn(ok : Bool) -> Unit {
+      if ok { gone() } else { self.sending.set(""); self.send_error.set("Could not send invoice. Try again.") }
+    }))
+    None => self.after(900.0, fn() -> Unit { if self.send_turn.v == turn { gone(); (self.on_send)(sent) } })
+  }
+}
+
+/// Does something `ms` from now.
+fn InvoiceDesk::after(self : InvoiceDesk, ms : Double, act : () -> Unit) -> Unit {
+  match self.root.v { Some(root) => { let _ = root.at_moment(root.cause_at() + ms, act) }; None => () }
+}
+
+let inv_ways : Array[(String, String)] = [("bank", "Bank transfer"), ("card", "Card"), ("check", "Check")]
+
+fn InvoiceDesk::pay(self : InvoiceDesk) -> Unit {
+  let inv = match self.known() { Some(inv) if inv.status == "open" || inv.status == "overdue" => inv; _ => return }
+  let way = match self.paid_with.untracked() { "card" => "card"; "check" => "check"; _ => "bank transfer" }
+  self.shut()
+  self.settle({ ..inv, status: "paid", paid: inv_today, paid_by: way, activity: self.with(inv, "paid", "\{self.viewer} recorded a \{way}\{if way == "bank transfer" { "" } else { " payment" }}") })
+  (self.on_record_payment)(inv.id)
+  self.say("\{fmt_usd(inv_total(inv))} recorded on \{inv.number}", undo=true)
+}
+
+fn InvoiceDesk::remind(self : InvoiceDesk) -> Unit {
+  let inv = match self.known() { Some(inv) => inv; None => return }
+  self.shut()
+  self.put({ ..inv, activity: self.with(inv, "sent", "Reminder sent to \{inv.client_email}") })
+  self.reminded.set(inv.id)
+  self.say("Reminder sent to \{inv.contact_name}. Sending is simulated.")
+}
+
+fn inv_link(inv : StudioInvoice) -> String { "pay.northstar.example.com/\{arc_parts::lower_ascii(inv.number)}" }
+
+fn InvoiceDesk::copy_link(self : InvoiceDesk) -> Unit {
+  let inv = match self.known() { Some(inv) => inv; None => return }
+  ui::clipboard_set_then("https://\{inv_link(inv)}", fn(ok : Bool) -> Unit {
+    if !ok { self.say("Could not copy the link", bad=true); return }
+    self.copied.set(true)
+    self.told.set("Payment link copied")
+    self.copies.v += 1
+    let turn = self.copies.v
+    self.after(1600.0, fn() -> Unit { if self.copies.v == turn { self.copied.set(false) } })
+  })
+}
+
+fn InvoiceDesk::export(self : InvoiceDesk) -> Unit {
+  let list = self.list.untracked()
+  let many = "\{list.length()} invoice\{if list.length() == 1 { "" } else { "s" }}"
+  match (self.on_export, self.known()) {
+    (Some(give), Some(inv)) => { give(inv, inv_csv(list)); self.say("Exported \{many} as CSV") }
+    _ => {
+      if list.length() == 0 { self.say("No invoices to export", bad=true); return }
+      ui::clipboard_set_then(inv_csv(list), fn(ok : Bool) -> Unit { if ok { self.say("Copied \{many} as CSV") } else { self.say("Could not copy the invoices", bad=true) } })
+    }
+  }
+}
+
+// The lines of the invoice on the page.
+
+fn InvoiceDesk::edit_line(self : InvoiceDesk, id : String, line : String, how : (InvoiceLine) -> InvoiceLine) -> Unit {
+  self.edit(id, fn(inv : StudioInvoice) -> StudioInvoice {
+    let lines : Array[InvoiceLine] = []
+    for l in inv.lines { lines.push(if l.id == line { how(l) } else { l }) }
+    { ..inv, lines: lines }
+  })
+}
+
+fn InvoiceDesk::add_line(self : InvoiceDesk, id : String) -> Unit {
+  let line = self.line_id()
+  self.wants.v = line
+  self.edit(id, fn(inv : StudioInvoice) -> StudioInvoice {
+    let lines = inv.lines.copy()
+    lines.push(InvoiceLine::{ id: line, description: "", quantity: 1, rate: 0.0 })
+    { ..inv, lines: lines }
+  })
+}
+
+fn InvoiceDesk::drop_line(self : InvoiceDesk, id : String, line : String) -> Unit {
+  let drop = fn() -> Unit {
+    self.edit(id, fn(inv : StudioInvoice) -> StudioInvoice {
+      let lines : Array[InvoiceLine] = []
+      for l in inv.lines { if l.id != line { lines.push(l) } }
+      { ..inv, lines: lines }
+    })
+  }
+  match self.root.v { Some(root) => view::transition(drop, within=root); None => drop() }
+  self.told.set("Line removed")
+}
+
+fn InvoiceDesk::line_at(self : InvoiceDesk, id : String, line : String) -> Int {
+  match self.find(id) { Some(inv) => { for i, l in inv.lines { if l.id == line { return i } } }; None => () }
+  -1
+}
+
+/// Puts a line at another place among them. Tells whether it could.
+fn InvoiceDesk::move_line(self : InvoiceDesk, id : String, line : String, to : Int) -> Bool {
+  let inv = match self.known_id(id) { Some(inv) => inv; None => return false }
+  let from = signals::untracked(fn() -> Int { self.line_at(id, line) })
+  let many = inv.lines.length()
+  if from < 0 || to < 0 || to >= many || to == from { return false }
+  let lines : Array[InvoiceLine] = []
+  for l in inv.lines { if l.id != line { lines.push(l) } }
+  lines.insert(to, inv.lines[from])
+  self.raised.set(line)
+  self.edit(id, fn(x : StudioInvoice) -> StudioInvoice { { ..x, lines: lines } })
+  self.told.set("Moved to line \{to + 1} of \{many}")
+  true
+}
+
+fn InvoiceDesk::key_pressed(self : InvoiceDesk, k : view::Key, root : view::View) -> Bool {
+  if self.dialog.untracked() != "" { return false }
+  let writing = ui::focused_editor_in_node(root)
+  if k.code == ui::key_escape && k.mods == 0 {
+    if self.search.focused() {
+      if self.query.untracked() != "" { self.search.set(""); self.look_for("") } else { self.search.let_go() }
+      return true
+    }
+    if writing { return false }
+    if self.listing.untracked() && self.query.untracked() != "" { self.search.set(""); self.look_for(""); return true }
+    return false
+  }
+  if writing || k.mods != 0 { return false }
+  if k.code == ui::key_of_char('n') { self.create(); return true }
+  if !self.listing.untracked() { return false }
+  if k.code == ui::key_of_char('/') { self.search.focus(); return true }
+  if k.code == ui::key_code_down { self.step(1); return true }
+  if k.code == ui::key_code_up { self.step(-1); return true }
+  if k.code == ui::key_code_enter && self.current.untracked() != "" { self.open(self.current.untracked()); return true }
+  false
+}
+
+fn InvoiceDesk::look_for(self : InvoiceDesk, text : String) -> Unit { self.query.set(text); self.page.set(0) }
+
+/// Build the full Invoice studio screen from `initial_invoices`. `clients` are the names new invoices may go to; those
+/// of the invoices given come with them.
+pub fn invoice_studio_node(
+  parent : view::View,
+  initial_invoices : Array[StudioInvoice],
+  clients? : Array[String],
+  studio_name~ : String = "Northstar Studio",
+  studio_address~ : String = "44 Hudson Street, New York, NY 10013",
+  default_invoice_id~ : String = "ns-1049",
+  on_save~ : (StudioInvoice) -> Unit = fn(_inv : StudioInvoice) -> Unit { () },
+  on_save_task? : (StudioInvoice, arc_parts::ArcTask) -> Unit,
+  on_send~ : (StudioInvoice) -> Unit = fn(_inv : StudioInvoice) -> Unit { () },
+  on_send_task? : (StudioInvoice, InvoiceSendDetails, arc_parts::ArcTask) -> Unit,
+  on_record_payment~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  on_export? : (StudioInvoice, String) -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  let mut first = if initial_invoices.length() > 0 { initial_invoices[0].id } else { "" }
+  for inv in initial_invoices { if inv.id == default_invoice_id { first = inv.id } }
+  let g = InvoiceDesk::{
+    studio: studio_name, address: studio_address, viewer: "Emma Collins", clients: inv_book(initial_invoices, match clients { Some(xs) => xs; None => [] }),
+    list: project_wide(signals::signal(initial_invoices)), current: project_wide(signals::signal(first)), shelf: project_wide(signals::signal("all")), listing: project_wide(signals::signal(initial_invoices.length() == 0)),
+    query: project_wide(signals::signal("")), search: ui::Field::new(), page: project_wide(signals::signal(0)), sort: project_wide(signals::signal(("", false))), panel: project_wide(signals::signal(false)), rail: project_wide(signals::signal(false)), clients_open: project_wide(signals::signal(true)),
+    dialog: project_wide(signals::signal("")), paid_with: project_wide(signals::signal("bank")), to: ui::Field::new(), to_now: project_wide(signals::signal("")), message: ui::Field::new(), message_now: project_wide(signals::signal("")), pdf: project_wide(signals::signal(true)), copy_me: project_wide(signals::signal(false)),
+    sending: project_wide(signals::signal("")), send_error: project_wide(signals::signal("")), send_turn: ui::ref_new(0),
+    versions: project_wide(signals::signal([])), next_version: ui::ref_new(0), queue: project_wide(signals::signal([])), beat: project_wide(signals::signal(0)), held: project_wide(signals::signal([])), tried: project_wide(signals::signal("")), reminded: project_wide(signals::signal("")),
+    toast: project_wide(signals::signal(None)), toasts: ui::ref_new(0), was: ui::ref_new(None), told: project_wide(signals::signal("")), wants: ui::ref_new(""), lift: project_wide(signals::signal(("", 0.0))), raised: project_wide(signals::signal("")),
+    copied: project_wide(signals::signal(false)), copies: ui::ref_new(0), counter: ui::ref_new(100), seen: ui::ref_new(None), listed: ui::ref_new(None), root: ui::ref_new(None), wide: project_wide(signals::signal(1182.0)),
+    on_save: on_save, on_save_task: on_save_task, on_send: on_send, on_send_task: on_send_task, on_record_payment: on_record_payment, on_export: on_export,
+  }
+  parent.box(loc=loc, fn(host : view::View) -> Unit {
+    let _ = host.fill().min_width(Some(0.0)).min_height(Some(0.0))
+    g.root.v = Some(host)
+    let seen = signals::computed(fn(_prev : Option[Option[StudioInvoice]]) -> Option[StudioInvoice] { g.find(g.current.get()) })
+    let listed = signals::computed(fn(_prev : Option[Array[StudioInvoice]]) -> Array[StudioInvoice] { g.pick_shown() })
+    g.seen.v = Some(fn() -> Option[StudioInvoice] { seen.get() })
+    g.listed.v = Some(fn() -> Array[StudioInvoice] { listed.get() })
+    // It stays while anything waits, whatever saving says meanwhile, and starts again with each change.
+    let _ = host.show(fn() -> Bool { g.queue.get().length() > 0 }, fn(clock : view::View) -> Unit {
+      let _ = clock.over(true).size(0.0, 0.0).points(false)
+      let _ = clock.pick(fn() -> Int { g.beat.get() }, fn(slot : view::View, _n : Int) -> Unit { let _ = slot.size(0.0, 0.0).while_active_every(700.0, fn() -> Unit { g.save_now() }, later=true) })
+    })
+    let _ = screen_shell(
+      host,
+      workspace=fn() -> String { studio_name },
+      mark_kind="corners",
+      header_height=64.0,
+      page_title=fn() -> String { "" },
+      header_body=fn(head : view::View, open_nav : () -> Unit, narrow : () -> Bool) -> Unit { g.header(head, open_nav, narrow) },
+      workspace_items=[],
+      workspace_menu_header=fn(menu : view::View, close : () -> Unit) -> Unit { g.workspace_menu(menu, close) },
+      account_name=g.viewer,
+      account_email="emma@example.com",
+      account_seed=0,
+      account_menu=fn(menu : view::View, close : () -> Unit) -> Unit { g.account_menu(menu, close) },
+      account_width=256.0,
+      sidebar_rail_sig=g.rail,
+      panel_open=g.panel,
+      panel_card=true,
+      panel_bare=true,
+      panel_btn=false,
+      panel_on=fn() -> Bool { g.here() is Some(_) },
+      panel_width=312.0,
+      panel_title=fn() -> String { "Invoice details" },
+      aria_label="Invoice studio",
+      on_key_screen=fn(k : view::Key, root : view::View) -> Bool { g.key_pressed(k, root) },
+      sidebar_body=fn(inner : view::View, rail : () -> Bool) -> Unit { g.sidebar(inner, rail) },
+      sidebar_footer=fn(sb : view::View, rail : () -> Bool) -> Unit { g.collected(sb, rail) },
+      main_body=fn(main : view::View) -> Unit { g.main(main) },
+      panel_body=fn(panel : view::View) -> Unit { g.panel_body(panel) },
+    )
+    s_live(host, fn() -> String { match g.toast.get() { Some(t) => t.text; None => g.told.get() } })
+  })
+}
+
+/// Everyone an invoice can go to: those named, in their order, then whoever else the invoices are for.
+fn inv_book(invoices : Array[StudioInvoice], names : Array[String]) -> Array[InvoiceClient] {
+  let out : Array[InvoiceClient] = []
+  let add = fn(c : InvoiceClient) -> Unit {
+    for x in out { if x.name == c.name { return } }
+    out.push(c)
+  }
+  let given = fn(name : String) -> InvoiceClient {
+    for inv in invoices { if inv.client_name == name { return InvoiceClient::{ name: name, contact: inv.contact_name, email: inv.client_email, address_1: inv.address_1, address_2: inv.address_2 } } }
+    for c in inv_clients() { if c.name == name { return c } }
+    InvoiceClient::{ name: name, contact: "", email: "", address_1: "", address_2: "" }
+  }
+  if names.length() > 0 { for n in names { add(given(n)) } } else { for c in inv_clients() { add(given(c.name)) } }
+  for inv in invoices { add(given(inv.client_name)) }
+  out
+}
+
+/// `<InvoiceStudio />`
+pub fn InvoiceStudio(
+  parent : view::View,
+  invoices? : Array[StudioInvoice],
+  invoices_by? : () -> Array[StudioInvoice],
+  clients? : Array[String],
+  studio_name~ : String = "Northstar Studio",
+  studio_address~ : String = "44 Hudson Street, New York, NY 10013",
+  default_invoice_id~ : String = "ns-1049",
+  on_save~ : (StudioInvoice) -> Unit = fn(_inv : StudioInvoice) -> Unit { () },
+  on_save_task? : (StudioInvoice, arc_parts::ArcTask) -> Unit,
+  on_send~ : (StudioInvoice) -> Unit = fn(_inv : StudioInvoice) -> Unit { () },
+  on_send_task? : (StudioInvoice, InvoiceSendDetails, arc_parts::ArcTask) -> Unit,
+  on_record_payment~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  on_export? : (StudioInvoice, String) -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  let given = match invoices_by { Some(f) => signals::untracked(f); None => match invoices { Some(xs) => xs; None => default_studio_invoices() } }
+  invoice_studio_node(
+    parent, given, clients?=clients, studio_name=studio_name, studio_address=studio_address, default_invoice_id=default_invoice_id, on_save=on_save, on_save_task?=on_save_task,
+    on_send=on_send, on_send_task?=on_send_task, on_record_payment=on_record_payment, on_export?=on_export, loc=loc,
+  )
+}

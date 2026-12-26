@@ -1,0 +1,1018 @@
+// UsageBilling: EUR usage-based billing dashboard featuring spend-so-far & projected chart with
+// live alert rules, plan card opening an Escape-dismissible upgrade confirm sheet, 5 metered
+// resources with warning states that clear on upgrade, editable spend alerts, and invoice history.
+
+import "arc_actions"
+import "arc_charts"
+import "arc_parts"
+import "arc_tokens"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// One metered resource row.
+#derive(Eq)
+pub struct BillingMeter {
+  pub id : String
+  pub name : String
+  pub icon : String
+  pub used : Double
+  pub pro_limit : Double
+  pub scale_limit : Double
+  pub unit : String
+  pub overage : String
+}
+
+/// One spend alert threshold rule.
+#derive(Eq)
+pub struct BillingAlert {
+  pub amount : Double
+  pub email : Bool
+  pub chat : Bool
+}
+
+#derive(Eq)
+struct AlertEntry {
+  id : Int
+  alert : BillingAlert
+}
+
+fn sort_alert_entries(xs : Array[AlertEntry]) -> Array[AlertEntry] {
+  let out : Array[AlertEntry] = []
+  for x in xs { out.push(x) }
+  for i in 1..<out.length() {
+    let key = out[i]
+    let mut j = i - 1
+    while j >= 0 && (out[j].alert.amount > key.alert.amount || ((out[j].alert.amount - key.alert.amount).abs() < 0.01 && out[j].id > key.id)) {
+      out[j + 1] = out[j]
+      j = j - 1
+    }
+    out[j + 1] = key
+  }
+  out
+}
+
+fn alert_channels_label(a : BillingAlert) -> String {
+  if a.email && a.chat {
+    "email, chat"
+  } else if a.email {
+    "email"
+  } else if a.chat {
+    "chat"
+  } else {
+    "no channels"
+  }
+}
+
+/// One invoice history row.
+#derive(Eq)
+pub struct BillingInvoice {
+  pub id : String
+  pub period : String
+  pub number : String
+  pub issued : String
+  pub amount : Double
+  pub status : String
+}
+
+fn default_daily_spend() -> Array[Double] {
+  [
+    37.0, 39.0, 38.0, 42.0, 41.0, 40.0, 44.0, 43.0,
+    46.0, 45.0, 49.0, 48.0, 50.0, 49.0, 52.0, 54.0,
+    55.39, 56.0, 57.5, 58.0, 59.0, 60.0, 60.5, 61.41,
+  ]
+}
+
+fn default_meters() -> Array[BillingMeter] {
+  [
+    BillingMeter::{ id: "api", name: "API requests", icon: "alert-triangle", used: 8.42, pro_limit: 10.0, scale_limit: 25.0, unit: "M", overage: "\u{20AC}2 per extra million" },
+    BillingMeter::{ id: "bw", name: "Bandwidth", icon: "alert-triangle", used: 1.84, pro_limit: 2.0, scale_limit: 5.0, unit: "TB", overage: "\u{20AC}0.08 per extra GB" },
+    BillingMeter::{ id: "build", name: "Build minutes", icon: "clock", used: 3120.0, pro_limit: 6000.0, scale_limit: 12000.0, unit: "min", overage: "\u{20AC}0.01 per extra minute" },
+    BillingMeter::{ id: "fn", name: "Function invocations", icon: "code", used: 21.4, pro_limit: 50.0, scale_limit: 100.0, unit: "M", overage: "\u{20AC}0.60 per extra million" },
+    BillingMeter::{ id: "seats", name: "Seats", icon: "alert-triangle", used: 18.0, pro_limit: 20.0, scale_limit: 50.0, unit: "seats", overage: "\u{20AC}19 per extra seat" },
+  ]
+}
+
+fn default_invoices() -> Array[BillingInvoice] {
+  [
+    BillingInvoice::{ id: "008", period: "August 2026", number: "NW-2026-008", issued: "Sep 1", amount: 1742.18, status: "Paid" },
+    BillingInvoice::{ id: "007", period: "July 2026", number: "NW-2026-007", issued: "Aug 1", amount: 1618.40, status: "Paid" },
+    BillingInvoice::{ id: "006", period: "June 2026", number: "NW-2026-006", issued: "Jul 1", amount: 1480.07, status: "Paid" },
+    BillingInvoice::{ id: "005", period: "May 2026", number: "NW-2026-005", issued: "Jun 1", amount: 1302.55, status: "Refunded" },
+    BillingInvoice::{ id: "004", period: "April 2026", number: "NW-2026-004", issued: "May 1", amount: 1211.90, status: "Paid" },
+  ]
+}
+
+/// Sort spend alerts ascending by threshold amount.
+pub fn sort_billing_alerts(xs : Array[BillingAlert]) -> Array[BillingAlert] {
+  let out : Array[BillingAlert] = []
+  for x in xs { out.push(x) }
+  for i in 1..<out.length() {
+    let key = out[i]
+    let mut j = i - 1
+    while j >= 0 && out[j].amount > key.amount {
+      out[j + 1] = out[j]
+      j = j - 1
+    }
+    out[j + 1] = key
+  }
+  out
+}
+
+/// Compute the 1-indexed billing day when cumulative spend reaches `target` from actual MTD spend.
+/// Returns `-1` if `rate <= 0` for future days or if crossing falls past `days`.
+pub fn billing_alert_crossing(daily : Array[Double], target : Double, rate : Double, days : Int) -> Int {
+  if target <= 0.0 { return 1 }
+  let mut run = 0.0
+  for i in 0..<daily.length() {
+    run = run + daily[i]
+    if run >= target {
+      return i + 1
+    }
+  }
+  if rate <= 0.0 { return -1 }
+  let rem = target - run
+  let extra = (rem / rate).ceil().to_int()
+  let d = daily.length() + imax(1, extra)
+  if d <= days { d } else { -1 }
+}
+
+/// Mount the UsageBilling dashboard block in `parent`.
+pub fn usage_billing_node(
+  parent : view::View,
+  budget~ : Double = 2000.0,
+  period_label~ : String = "Sep 1 to Sep 30",
+  period_short~ : String = "Sep",
+  days~ : Int = 30,
+  today_override~ : Int = -1,
+  daily? : Array[Double],
+  meters? : Array[BillingMeter],
+  plan_name~ : String = "Pro",
+  plan_price_label~ : String = "\u{20AC}249 a month",
+  upgrade_name~ : String = "Scale",
+  upgrade_price_label~ : String = "\u{20AC}599 a month",
+  default_alerts? : Array[BillingAlert],
+  invoices? : Array[BillingInvoice],
+  payment_label~ : String = "Visa ending 4242",
+  currency~ : String = "EUR",
+  on_alerts_change~ : (Array[BillingAlert]) -> Unit = fn(_a : Array[BillingAlert]) -> Unit { () },
+  on_upgrade~ : (String) -> Unit = fn(_plan : String) -> Unit { () },
+  on_upgrade_async? : (String, arc_parts::ArcTask) -> Unit,
+  on_download_invoice~ : (BillingInvoice) -> Unit = fn(_inv : BillingInvoice) -> Unit { () },
+  on_download_invoice_task? : (BillingInvoice, arc_parts::ArcTask) -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  let daily_vals = match daily {
+    Some(ds) => if ds.length() > 0 { ds } else { default_daily_spend() }
+    None => default_daily_spend()
+  }
+  let meter_list = match meters {
+    Some(ms) => ms
+    None => default_meters()
+  }
+  let inv_list = match invoices {
+    Some(invs) => invs
+    None => default_invoices()
+  }
+  let sym = match currency {
+    "USD" => "$"
+    "GBP" => "\u{00A3}"
+    _ => "\u{20AC}"
+  }
+  let today = if today_override > 0 { imin(today_override, daily_vals.length()) } else { daily_vals.length() }
+
+  let mut mtd = 0.0
+  for i in 0..<today { mtd = mtd + daily_vals[i] }
+  let tail_start = imax(0, today - 7)
+  let mut tail_sum = 0.0
+  for i in tail_start..<today { tail_sum = tail_sum + daily_vals[i] }
+  let rate = if today > tail_start { tail_sum / (today - tail_start).to_double() } else { 0.0 }
+  let projected = mtd + rate * imax(0, days - today).to_double()
+
+  let upgraded : signals::Signal[Bool] = signals::signal(false)
+  let sheet_open : signals::Signal[Bool] = signals::signal(false)
+  let sheet_way = motion::NodeWay::new(0.0)
+  let upgrade_pending : signals::Signal[Bool] = signals::signal(false)
+  let upgrade_error : signals::Signal[String] = signals::signal("")
+  let upgrade_epoch : signals::Ref[Int] = ui::ref_new(0)
+  let cursor_day : signals::Signal[Int] = signals::signal(-1)
+  let init_entries : Array[AlertEntry] = []
+  let seed_alerts = match default_alerts {
+    Some(al) => al
+    None => [
+      BillingAlert::{ amount: 1000.0, email: true, chat: true },
+      BillingAlert::{ amount: 1500.0, email: true, chat: true },
+    ]
+  }
+  for i in 0..<seed_alerts.length() {
+    init_entries.push(AlertEntry::{ id: i + 1, alert: seed_alerts[i] })
+  }
+  let next_alert_id : signals::Ref[Int] = ui::ref_new(seed_alerts.length() + 1)
+  let alert_entries : signals::Signal[Array[AlertEntry]] = signals::signal(sort_alert_entries(init_entries))
+  let alerts_list = fn() -> Array[BillingAlert] {
+    let out : Array[BillingAlert] = []
+    for e in alert_entries.get() { out.push(e.alert) }
+    sort_billing_alerts(out)
+  }
+  let emit_alerts = fn(entries : Array[AlertEntry]) -> Unit {
+    let sorted = sort_alert_entries(entries)
+    alert_entries.set(sorted)
+    let out : Array[BillingAlert] = []
+    for e in sorted { out.push(e.alert) }
+    on_alerts_change(out)
+  }
+  let downloaded : signals::Signal[Array[String]] = signals::signal([])
+  let downloading : signals::Signal[Array[String]] = signals::signal([])
+  let download_errors : signals::Signal[Array[(String, String)]] = signals::signal([])
+  let download_epoch : signals::Ref[Int] = ui::ref_new(0)
+
+  let has_downloaded = fn(id : String) -> Bool {
+    for x in downloaded.get() { if x == id { return true } }
+    false
+  }
+  let is_downloading = fn(id : String) -> Bool {
+    for x in downloading.get() { if x == id { return true } }
+    false
+  }
+  let download_err_of = fn(id : String) -> String {
+    for e in download_errors.get() { if e.0 == id { return e.1 } }
+    ""
+  }
+  let set_downloading = fn(id : String, flag : Bool) -> Unit {
+    let next : Array[String] = []
+    for x in signals::untracked(fn() -> Array[String] { downloading.get() }) {
+      if x != id { next.push(x) }
+    }
+    if flag { next.push(id) }
+    downloading.set(next)
+  }
+  let set_download_err = fn(id : String, msg : String) -> Unit {
+    let next : Array[(String, String)] = []
+    for e in signals::untracked(fn() -> Array[(String, String)] { download_errors.get() }) {
+      if e.0 != id { next.push(e) }
+    }
+    if msg != "" { next.push((id, msg)) }
+    download_errors.set(next)
+  }
+
+  let cum_spend_at = fn(day_num : Int) -> Double {
+    let d = arc_charts::clampi(day_num, days + 1)
+    if d <= 0 { return 0.0 }
+    if d <= today {
+      let mut s = 0.0
+      for i in 0..<d { s = s + daily_vals[i] }
+      s
+    } else {
+      mtd + rate * (d - today).to_double()
+    }
+  }
+
+  let mark_downloaded = fn(inv : BillingInvoice) -> Unit {
+    let next : Array[String] = []
+    let mut found = false
+    for x in signals::untracked(fn() -> Array[String] { downloaded.get() }) {
+      next.push(x)
+      if x == inv.id { found = true }
+    }
+    if !found { next.push(inv.id) }
+    downloaded.set(next)
+    set_download_err(inv.id, "")
+    on_download_invoice(inv)
+  }
+
+  let trigger_download = fn(inv : BillingInvoice) -> Unit {
+    if signals::untracked(fn() -> Bool { is_downloading(inv.id) }) { return }
+    match on_download_invoice_task {
+      Some(run_dl) => {
+        set_downloading(inv.id, true)
+        set_download_err(inv.id, "")
+        let task = arc_parts::task_for(download_epoch, fn(ok : Bool) -> Unit {
+          set_downloading(inv.id, false)
+          if ok {
+            mark_downloaded(inv)
+          } else {
+            set_download_err(inv.id, "Download failed — retry")
+          }
+        })
+        run_dl(inv, task)
+      }
+      None => mark_downloaded(inv)
+    }
+  }
+
+  parent.box(loc=loc, fn(root : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(root).palette }
+    let _ = root.owns(fn() -> Unit { download_epoch.v = download_epoch.v + 1 })
+    let _ = root.reacts(fn() -> Bool { sheet_open.get() }, fn(open : Bool) -> Unit {
+      let sp = arc_parts::tokens_now(root).motion
+      let target = if open { 1.0 } else { 0.0 }
+      if sp.reduced {
+        sheet_way.put(target)
+      } else {
+        sheet_way.go(root, target, sp.gentle, marks_turn=true)
+      }
+    })
+    let sheet_active = fn() -> Bool { sheet_open.get() || sheet_way.shown(root) > 0.01 }
+    let _ = root
+    .fills_across(view::Live::Is(true))
+    .gap(view::Live::Is(14.0))
+
+    // Header
+    let _ = root.box(fn(hdr : view::View) -> Unit {
+      let _ = hdr.gap(view::Live::Is(2.0))
+      let _ = stxt(hdr, "Usage and billing", 15.0, fn() -> Int64 { p().foreground }, weight=500)
+      let _ = stxt(hdr, period_label + " \u{00B7} day " + today.to_string() + " of " + days.to_string(), 13.0, fn() -> Int64 { p().text_muted })
+    })
+
+    // Top full-width 2-column Usage card (matches live v2 height ~312pt so Spend alerts sits cleanly below the 672pt fold)
+    let _ = surface_card(root, pad=22.0, gap=26.0, radius=16.0, fn(uc : view::View) -> Unit {
+      let _ = uc.fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(312.0)))
+      let _ = uc.box(fn(uh : view::View) -> Unit {
+        let _ = uh.row(view::Live::Is(true)).fills_across(view::Live::Is(true))
+        let _ = stxt(uh, "Usage", 13.0, fn() -> Int64 { p().foreground }, weight=500, grow=true)
+        let _ = stxt(uh, "Resets Oct 1", 12.0, fn() -> Int64 { p().text_muted })
+      })
+      let fmt_mv = fn(v : Double, unit : String, is_limit : Bool) -> String {
+        let dec = if unit == "min" || unit == "seats" || is_limit { 0 } else { 2 }
+        let sep = if unit == "M" { "" } else { " " }
+        arc_charts::fmt_grouped(v, decimals=dec, keep_zeros=false) + sep + unit
+      }
+      let rows_n = (meter_list.length() + 1) / 2
+      for ri in 0..<rows_n {
+        let _ = uc.box(fn(ur : view::View) -> Unit {
+          let _ = ur.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(24.0))
+          for ci in 0..<2 {
+            let idx = ri * 2 + ci
+            if idx < meter_list.length() {
+              let m = meter_list[idx]
+              let lim_of = fn() -> Double { if upgraded.get() { m.scale_limit } else { m.pro_limit } }
+              let proj_of = fn() -> Double { if m.unit == "seats" { return m.used }; m.used * (days.to_double() / arc_parts::dmax(1.0, today.to_double())) }
+              let near_lim = fn() -> Bool { m.used / lim_of() >= 0.9 }
+              let over_proj = fn() -> Bool { proj_of() > lim_of() }
+              let _ = ur.box(fn(mr : view::View) -> Unit {
+                let _ = mr.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(9.0))
+                let _ = mr.box(fn(ml : view::View) -> Unit {
+                  let _ = ml.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+                  let _ = data_icon(ml, m.icon, 13.5, fn() -> Int64 { if near_lim() { p().danger } else if over_proj() { p().warning } else { p().text_muted } }, width=1.9)
+                  let _ = stxt(ml, m.name, 13.0, fn() -> Int64 { p().foreground }, weight=500, grow=true)
+                  let _ = ml.box(fn(rv : view::View) -> Unit {
+                    let _ = rv.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).shrink(view::Live::Is(0.0))
+                    let _ = txt(rv, fn() -> String { fmt_mv(m.used, m.unit, false) }, 12.0, fn() -> Int64 { p().foreground }, weight=500, tabular=true)
+                    let _ = txt(rv, fn() -> String { " of " + fmt_mv(lim_of(), m.unit, true) }, 12.0, fn() -> Int64 { p().text_muted }, tabular=true)
+                  })
+                })
+                let _ = mr.box(fn(tr : view::View) -> Unit {
+                  let bar_col = fn() -> Int64 { if near_lim() { p().danger } else if over_proj() { p().warning } else { p().series_1 } }
+                  let _ = tr.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(8.0))).radius(view::Live::Is(999.0)).ground(view::Live::By(fn() -> Int64 {
+                    if near_lim() || over_proj() { arc_charts::with_alpha(bar_col(), 0.14) } else { p().surface_muted }
+                  }))
+                  let _ = tr.box(fn(pf : view::View) -> Unit {
+                    let _ = pf.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).radius(view::Live::Is(999.0)).width_share(view::Live::By(fn() -> Double {
+                      arc_parts::clamp01(proj_of() / lim_of())
+                    })).ground(view::Live::By(fn() -> Int64 { arc_charts::with_alpha(bar_col(), 0.28) }))
+                  })
+                  let _ = tr.box(fn(f : view::View) -> Unit {
+                    let _ = f.height(view::Live::Is(Some(8.0))).radius(view::Live::Is(999.0)).width_share(view::Live::By(fn() -> Double {
+                      arc_parts::clamp01(m.used / lim_of())
+                    })).ground(view::Live::By(bar_col))
+                  })
+                })
+                let _ = txt(mr, fn() -> String {
+                  if m.unit == "seats" && near_lim() && !over_proj() {
+                    let left = iround(lim_of() - m.used)
+                    return "Near limit. " + left.to_string() + (if left == 1 { " seat left" } else { " seats left" })
+                  }
+                  let base = "Projected " + fmt_mv(proj_of(), m.unit, false)
+                  if over_proj() && lim_of() > 0.0 {
+                    base + ", " + iround((proj_of() / lim_of() - 1.0) * 100.0).to_string() + "% over"
+                  } else { base }
+                }, 12.0, fn() -> Int64 { p().text_muted })
+              })
+            } else {
+              let _ = ur.box(fn(sp : view::View) -> Unit {
+                let _ = sp.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+              })
+            }
+          }
+        })
+      }
+    })
+
+    // Second row: Spend chart + Plan card
+    let _ = root.box(fn(top_row : view::View) -> Unit {
+      let _ = top_row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(16.0)).lines_up(view::Live::Is(Some(view::Along::Start)))
+
+      // Spend chart card
+      let _ = surface_card(top_row, pad=18.0, gap=10.0, radius=16.0, fn(cc : view::View) -> Unit {
+        let _ = cc.grow(view::Live::Is(1.65)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(268.0)))
+        let _ = cc.box(fn(chdr : view::View) -> Unit {
+          let _ = chdr.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(24.0))
+          let _ = chdr.box(fn(l : view::View) -> Unit {
+            let _ = l.grow(view::Live::Is(1.0)).gap(view::Live::Is(2.0))
+            let _ = stxt(l, "Spend so far", 13.0, fn() -> Int64 { p().text_secondary })
+            let _ = stxt(l, fmt_money(mtd, symbol=sym, decimals=2), 20.0, fn() -> Int64 { p().foreground }, weight=500, tabular=true, tracking=-0.02)
+          })
+          let _ = chdr.box(fn(pr : view::View) -> Unit {
+            let _ = pr.gap(view::Live::Is(2.0))
+            let _ = stxt(pr, "Projected", 12.0, fn() -> Int64 { p().text_muted }, weight=500)
+            let _ = stxt(pr, fmt_money(projected, symbol=sym, decimals=2), 13.0, fn() -> Int64 { p().foreground }, weight=500, tabular=true)
+          })
+          let _ = chdr.box(fn(bd : view::View) -> Unit {
+            let _ = bd.gap(view::Live::Is(2.0))
+            let _ = stxt(bd, "Budget", 12.0, fn() -> Int64 { p().text_muted }, weight=500)
+            let _ = stxt(bd, fmt_money(budget, symbol=sym, decimals=2), 13.0, fn() -> Int64 { p().foreground }, weight=500, tabular=true)
+          })
+        })
+
+        let ch = 168.0
+        let pad_r = 58.0
+        let max_alert = fn() -> Double {
+          let mut m = budget
+          for al in alerts_list() { if al.amount > m { m = al.amount } }
+          m
+        }
+        let y_max = fn() -> Double { arc_parts::dmax(2200.0, max_alert() * 1.1) }
+        let y_of = fn(v : Double) -> Double { 12.0 + (1.0 - arc_parts::clamp01(v / y_max())) * (ch - 36.0) }
+
+        let _ = cc.box(fn(plot : view::View) -> Unit {
+          let plot_w = fn() -> Double { match plot.laid_size_told() { Some((lw, _)) => arc_parts::dmax(lw, 240.0), None => 670.0 } }
+          let data_w = fn() -> Double { arc_parts::dmax(plot_w() - pad_r, 120.0) }
+          let x_of = fn(d : Int) -> Double { d.to_double() / days.to_double() * data_w() }
+          let day_pick = fn(px : Double, _py : Double) -> Int {
+            let dw = data_w()
+            if dw <= 0.0 || px < 0.0 || px > dw + 6.0 { return -1 }
+            let d = iround(arc_parts::clamp01(px / dw) * days.to_double())
+            imax(1, imin(days, d))
+          }
+          let _ = plot.reacts(fn() -> Int { plot.pointer_piece(day_pick) }, fn(d : Int) -> Unit {
+            cursor_day.set(d)
+          })
+          let _ = plot
+          .height(view::Live::Is(Some(ch)))
+          .fills_across(view::Live::Is(true))
+          .focusable(view::Live::Is(true), keys=0)
+          .presses(view::Live::Is(true))
+          .on_press(fn() -> Unit { let _ = plot.ask_focus(visible=true) })
+          .says(view::Live::By(fn() -> Option[view::Said] {
+            let cd = cursor_day.get()
+            let label = if cd >= 1 {
+              "Spend chart, Sep " + cd.to_string() + " " + fmt_money(cum_spend_at(cd), symbol="\u{20AC}", decimals=2)
+            } else {
+              "Spend chart, use left and right arrows to inspect days"
+            }
+            Some(view::said(view::Role::Group, label=label))
+          }))
+          .on_key(fn(k : view::Key) -> Bool {
+            if !arc_parts::focus_in(plot) { return false }
+            let cur = cursor_day.untracked()
+            if k.code == ui::key_code_left {
+              cursor_day.set(if cur < 1 { today } else { imax(1, cur - 1) })
+              true
+            } else if k.code == ui::key_code_right {
+              cursor_day.set(if cur < 1 { today } else { imin(days, cur + 1) })
+              true
+            } else if k.code == ui::key_code_home {
+              cursor_day.set(1)
+              true
+            } else if k.code == ui::key_code_end {
+              cursor_day.set(days)
+              true
+            } else if k.code == ui::key_escape {
+              cursor_day.set(-1)
+              true
+            } else {
+              false
+            }
+          })
+          arc_parts::focus_outline(plot, fn() -> Bool { plot.focus_shown() }, fn() -> Double { 8.0 }, inset=true)
+          let _ = plot
+          .lines(view::Live::By(fn() -> Array[paint::Line] {
+            let dw = data_w()
+            let ls : Array[paint::Line] = []
+            let cd = cursor_day.get()
+            if cd >= 1 && cd <= days {
+              let cx = x_of(cd)
+              ls.push(seg_line(cx, 8.0, cx, ch - 24.0, color=arc_charts::with_alpha(p().foreground, 0.35), width=1.0))
+            }
+            ls
+          }))
+          .shapes(view::Live::By(fn() -> Array[paint::Shape] {
+            let dw = data_w()
+            let lpts : Array[(Double, Double)] = [(x_of(0), y_of(0.0))]
+            let apts : Array[(Double, Double)] = [(x_of(0), y_of(0.0))]
+            let mut run = 0.0
+            for i in 0..<today {
+              run = run + daily_vals[i]
+              let pt = (x_of(i + 1), y_of(run))
+              lpts.push(pt)
+              apts.push(pt)
+            }
+            apts.push((x_of(today), y_of(0.0)))
+            apts.push((x_of(0), y_of(0.0)))
+            let ppts = [(x_of(today), y_of(mtd)), (x_of(days), y_of(projected))]
+            let out = [
+              dash_shape([(0.0, y_of(budget)), (dw, y_of(budget))], 4.0, 3.0, stroke=p().border, width=1.0),
+              ring_shape(apts, fill=arc_charts::with_alpha(p().series_1, 0.12)),
+              open_shape(lpts, stroke=p().series_1, width=1.9),
+              dash_shape(ppts, 4.0, 3.0, stroke=p().text_secondary, width=1.5),
+            ]
+            let cd = cursor_day.get()
+            if cd >= 1 && cd <= days {
+              let cv = cum_spend_at(cd)
+              out.push(arc_charts::disc(x_of(cd), y_of(cv), 4.5, p().series_1, edge=p().surface, edge_w=1.5))
+            }
+            out
+          }))
+          let _ = plot.box(fn(yl : view::View) -> Unit {
+            let _ = place_xy(yl, fn() -> Double { data_w() + 8.0 }, fn() -> Double { y_of(budget) - 7.0 }).points(view::Live::Is(false))
+            let _ = stxt(yl, fmt_money(budget, symbol=sym, decimals=0), 12.0, fn() -> Int64 { p().text_muted }, tabular=true)
+          })
+          for d_tick in [1, 8, 15, 22, 30] {
+            let _ = plot.box(fn(xl : view::View) -> Unit {
+              let _ = place_xy(xl, fn() -> Double { arc_parts::dmax(0.0, x_of(d_tick) - 18.0) }, fn() -> Double { ch - 18.0 }).points(view::Live::Is(false))
+              let _ = stxt(xl, period_short + " " + d_tick.to_string(), 11.0, fn() -> Int64 { p().text_muted })
+            })
+          }
+          let _ = plot.show(fn() -> Bool { cursor_day.get() >= 1 }, fn(tip : view::View) -> Unit {
+            let _ = place_xy(tip, fn() -> Double { 8.0 }, fn() -> Double { 6.0 })
+            .points(view::Live::Is(false))
+            .padding(view::Live::Is((8.0, 4.0, 8.0, 4.0)))
+            .radius(view::Live::Is(6.0))
+            .ground(view::Live::By(fn() -> Int64 { p().surface_raised }))
+            .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) }))
+            let _ = txt(tip, fn() -> String {
+              let cd = imax(1, cursor_day.get())
+              let v = cum_spend_at(cd)
+              let kind = if cd <= today { "actual" } else { "projected" }
+              let diff = v - budget
+              let d_txt = if diff >= 0.0 { "+" + fmt_money(diff, symbol="\u{20AC}") + " over budget" } else { fmt_money(-diff, symbol="\u{20AC}") + " under budget" }
+              "Sep " + cd.to_string() + ": " + fmt_money(v, symbol="\u{20AC}", decimals=2) + " " + kind + " (" + d_txt + ")"
+            }, 11.5, fn() -> Int64 { p().foreground }, weight=500, tabular=true)
+          })
+        })
+      })
+
+      // Plan upgrade card
+      let _ = surface_card(top_row, pad=18.0, gap=10.0, radius=16.0, fn(pc : view::View) -> Unit {
+        let _ = pc.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(268.0))).lies_along(view::Live::Is(view::Lies::Between))
+        let _ = pc.box(fn(ph : view::View) -> Unit {
+          let _ = ph.gap(view::Live::Is(3.0))
+          let _ = stxt(ph, "Plan", 13.0, fn() -> Int64 { p().text_secondary })
+          let _ = ph.box(fn(pr : view::View) -> Unit {
+            let _ = pr.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(8.0))
+            let _ = txt(pr, fn() -> String { if upgraded.get() { upgrade_name } else { plan_name } }, 18.0, fn() -> Int64 { p().foreground }, weight=500)
+            let _ = txt(pr, fn() -> String { if upgraded.get() { upgrade_price_label } else { plan_price_label } }, 13.0, fn() -> Int64 { p().text_secondary })
+          })
+          let _ = stxt(ph, "Renews Oct 1 \u{00B7} " + payment_label, 12.0, fn() -> Int64 { p().text_muted })
+        })
+        if upgrade_name != "" {
+          let _ = hairline(pc)
+          for perk in ["25M API requests", "5 TB bandwidth", "12,000 build minutes", "Priority support"] {
+            let _ = pc.box(fn(pk : view::View) -> Unit {
+              let _ = pk.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+              let _ = data_icon(pk, "check", 13.0, fn() -> Int64 { p().series_1 }, width=2.0)
+              let _ = stxt(pk, perk, 13.0, fn() -> Int64 { p().foreground })
+            })
+          }
+          let _ = pc.box(fn(ub_row : view::View) -> Unit {
+            let _ = ub_row.row(view::Live::Is(true)).fills_across(view::Live::Is(true))
+            let _ = ub_row.box(fn(ub : view::View) -> Unit {
+              let _ = ub
+              .height(view::Live::Is(Some(34.0)))
+              .padding(view::Live::Is((18.0, 0.0, 18.0, 0.0)))
+              .radius(view::Live::Is(999.0))
+              .center()
+              .ground(view::Live::By(fn() -> Int64 { if upgraded.get() { p().surface_muted } else { p().series_1 } }))
+              .focusable(view::Live::Is(true))
+              .says(view::Live::By(fn() -> Option[view::Said] {
+                let lbl = if upgraded.get() { "On " + upgrade_name + " plan" } else { "Upgrade to " + upgrade_name }
+                Some(view::said(view::Role::Button, label=lbl, disabled=upgraded.get()))
+              }))
+              .presses(view::Live::Is(true))
+              .on_press(fn() -> Unit {
+                if !upgraded.untracked() {
+                  upgrade_error.set("")
+                  sheet_open.set(true)
+                }
+              })
+              let _ = txt(
+                ub,
+                fn() -> String { if upgraded.get() { "On " + upgrade_name + " plan" } else { "Upgrade to " + upgrade_name } },
+                13.0,
+                fn() -> Int64 { if upgraded.get() { p().text_muted } else { 0xFFFFFFFFL } },
+                weight=500,
+              )
+            })
+          })
+        }
+      })
+    })
+
+    // Confirm upgrade overlay modal sheet (Escape guarded, blocks close while pending, animated fade+scale)
+    let _ = root.show(sheet_active, fn(backdrop : view::View) -> Unit {
+      let close_sheet = fn() -> Unit {
+        if upgrade_pending.untracked() { return }
+        upgrade_epoch.v = upgrade_epoch.v + 1
+        upgrade_error.set("")
+        sheet_open.set(false)
+      }
+      let confirm_upgrade = fn() -> Unit {
+        if upgrade_pending.untracked() || upgraded.untracked() { return }
+        match on_upgrade_async {
+          Some(run_async) => {
+            upgrade_pending.set(true)
+            upgrade_error.set("")
+            upgrade_epoch.v = upgrade_epoch.v + 1
+            let task = arc_parts::task_for(upgrade_epoch, fn(ok : Bool) -> Unit {
+              upgrade_pending.set(false)
+              if ok {
+                upgraded.set(true)
+                upgrade_error.set("")
+                sheet_open.set(false)
+                on_upgrade(upgrade_name)
+              } else {
+                upgrade_error.set("Upgrade declined. Check your payment method and try again.")
+              }
+            })
+            run_async(upgrade_name, task)
+          }
+          None => {
+            upgraded.set(true)
+            upgrade_error.set("")
+            sheet_open.set(false)
+            on_upgrade(upgrade_name)
+          }
+        }
+      }
+      let k_of = fn() -> Double { arc_parts::clamp01(sheet_way.shown(backdrop)) }
+      let text_alpha_of = fn() -> Double { arc_parts::clamp01((k_of() - 0.15) / 0.85) }
+      let _ = backdrop
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      .lies_along(view::Live::Is(view::Lies::Start))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .padding(view::Live::Is((24.0, 128.0, 24.0, 24.0)))
+      .ground(view::Live::By(fn() -> Int64 { arc_charts::with_alpha(p().surface, 0.78 * k_of()) }))
+      let _ = backdrop.box(fn(sheet : view::View) -> Unit {
+        let _ = sheet
+        .fills_across(view::Live::Is(true))
+        .max_width(view::Live::Is(Some(420.0)))
+        .scale(view::Live::By(fn() -> Double { 0.94 + 0.06 * k_of() }))
+        .pad_all(20.0)
+        .radius(view::Live::Is(16.0))
+        .ground(view::Live::By(fn() -> Int64 { p().surface }))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, if upgrade_error.get() != "" { p().danger } else { p().border }) }))
+        .focusable(view::Live::Is(true))
+        .presses(view::Live::Is(true))
+        .on_press(fn() -> Unit { let _ = sheet.ask_focus(visible=true) })
+        .says(view::Live::Is(Some(view::said(view::Role::Group, label="Confirm upgrade dialog"))))
+        .on_key(fn(k : view::Key) -> Bool {
+          if !arc_parts::focus_in(sheet) { return false }
+          if k.code == ui::key_escape {
+            if !upgrade_pending.untracked() { close_sheet() }
+            true
+          } else {
+            false
+          }
+        })
+        let _ = sheet.box(fn(body : view::View) -> Unit {
+          let _ = body.fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0)).alpha(view::Live::By(text_alpha_of))
+          let _ = body.box(fn(sh : view::View) -> Unit {
+            let _ = sh.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+            let _ = stxt(sh, "Upgrade to " + upgrade_name, 15.0, fn() -> Int64 { p().foreground }, weight=600, grow=true)
+            let _ = sh.box(fn(xb : view::View) -> Unit {
+              let _ = xb.size(26.0, 26.0).center().radius(view::Live::Is(6.0)).focusable(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Button, label="Cancel")))).presses(view::Live::Is(true)).on_press(close_sheet)
+              let _ = data_icon(xb, "x", 14.0, fn() -> Int64 { p().text_muted }, width=1.8)
+            })
+          })
+          let _ = hairline(body, subtle=true)
+          let fmt_lim = fn(v : Double, unit : String) -> String {
+            let sep = if unit == "M" { "" } else { " " }
+            arc_charts::fmt_grouped(v, decimals=0, keep_zeros=false) + sep + unit
+          }
+          let _ = body.box(fn(cmp : view::View) -> Unit {
+            let _ = cmp.fills_across(view::Live::Is(true)).gap(view::Live::Is(7.0))
+            for m in meter_list {
+              let _ = cmp.box(fn(cr : view::View) -> Unit {
+                let _ = cr.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+                let _ = stxt(cr, m.name, 12.5, fn() -> Int64 { p().text_secondary }, grow=true)
+                let _ = stxt(cr, fmt_lim(m.pro_limit, m.unit), 12.0, fn() -> Int64 { p().text_muted }, tabular=true)
+                let _ = stxt(cr, "\u{2192}", 11.5, fn() -> Int64 { p().text_muted })
+                let _ = stxt(cr, fmt_lim(m.scale_limit, m.unit), 12.5, fn() -> Int64 { p().series_1 }, weight=600, tabular=true)
+              })
+            }
+          })
+          let _ = hairline(body, subtle=true)
+          let _ = body.box(fn(pr : view::View) -> Unit {
+            let _ = pr.fills_across(view::Live::Is(true)).gap(view::Live::Is(5.0))
+            let line_row = fn(lbl : String, amount_s : String, bold : Bool) -> Unit {
+              let _ = pr.box(fn(lr : view::View) -> Unit {
+                let _ = lr.row(view::Live::Is(true)).fills_across(view::Live::Is(true))
+                let _ = stxt(lr, lbl, 12.5, fn() -> Int64 { if bold { p().foreground } else { p().text_secondary } }, weight=if bold { 600 } else { 400 }, grow=true)
+                let _ = stxt(lr, amount_s, 12.5, fn() -> Int64 { p().foreground }, weight=if bold { 600 } else { 500 }, tabular=true)
+              })
+            }
+            line_row(upgrade_name + ", 7 days", sym + "163.10", false)
+            line_row("Unused " + plan_name + " time", "\u{2212}" + sym + "58.10", false)
+            line_row("Due today", sym + "105.00", true)
+          })
+          let _ = txt(
+            body,
+            fn() -> String {
+              let err = upgrade_error.get()
+              if err != "" { err }
+              else if upgrade_pending.get() { "Processing upgrade with payment provider..." }
+              else {
+                match on_upgrade_async {
+                  Some(_) => "Your payment method on file (" + payment_label + ") will be charged."
+                  None => "Preview only — no payment is charged."
+                }
+              }
+            },
+            11.5,
+            fn() -> Int64 { if upgrade_error.get() != "" { p().danger } else { p().text_muted } },
+            wrap=true,
+          )
+          let _ = body.box(fn(acts : view::View) -> Unit {
+            let _ = acts.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0))
+            let _ = acts.box(fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+            let _ = arc_actions::button_node(
+              acts,
+              fn() -> String { "Cancel" },
+              close_sheet,
+              variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Ghost },
+              size=arc_actions::ArcButtonSize::Sm,
+              disabled=fn() -> Bool { upgrade_pending.get() },
+            )
+            let _ = arc_actions::button_node(
+              acts,
+              fn() -> String { if upgrade_pending.get() { "Upgrading..." } else { "Confirm" } },
+              confirm_upgrade,
+              variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Primary },
+              size=arc_actions::ArcButtonSize::Sm,
+              disabled=fn() -> Bool { upgrade_pending.get() },
+            )
+          })
+        })
+      })
+    })
+
+    // Spend alerts editor card
+    let _ = root.box(fn(mid_row : view::View) -> Unit {
+      let _ = mid_row.fills_across(view::Live::Is(true))
+
+      let _ = surface_card(mid_row, pad=20.0, gap=14.0, radius=16.0, fn(ac : view::View) -> Unit {
+        let _ = ac.fills_across(view::Live::Is(true))
+        let _ = ac.box(fn(ah : view::View) -> Unit {
+          let _ = ah.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0))
+          let _ = stxt(ah, "Spend alerts", 14.0, fn() -> Int64 { p().foreground }, weight=600, grow=true)
+          let _ = stxt(ah, "Email", 11.5, fn() -> Int64 { p().text_muted })
+          let _ = stxt(ah, "Chat", 11.5, fn() -> Int64 { p().text_muted })
+        })
+        let alert_entries_sorted = fn() -> Array[AlertEntry] {
+          sort_alert_entries(alert_entries.get())
+        }
+        let alert_disambig = fn(e : AlertEntry) -> String {
+          let all = alert_entries.get()
+          let mut same_amt = 0
+          let mut same_chan = 0
+          let mut rank = 0
+          for x in all {
+            if (x.alert.amount - e.alert.amount).abs() < 0.01 {
+              same_amt = same_amt + 1
+              if x.alert.email == e.alert.email && x.alert.chat == e.alert.chat {
+                same_chan = same_chan + 1
+                if x.id <= e.id { rank = rank + 1 }
+              }
+            }
+          }
+          if same_amt <= 1 {
+            ""
+          } else if same_chan <= 1 {
+            " (" + alert_channels_label(e.alert) + ")"
+          } else {
+            " (" + alert_channels_label(e.alert) + " #" + rank.to_string() + ")"
+          }
+        }
+        let update_entry_by_id = fn(target_id : Int, f : (BillingAlert) -> BillingAlert) -> Unit {
+          let cur = alert_entries.untracked()
+          let next : Array[AlertEntry] = []
+          for x in cur {
+            if x.id == target_id {
+              next.push(AlertEntry::{ id: x.id, alert: f(x.alert) })
+            } else {
+              next.push(x)
+            }
+          }
+          emit_alerts(next)
+        }
+        let remove_entry_by_id = fn(target_id : Int) -> Unit {
+          let cur = alert_entries.untracked()
+          let next : Array[AlertEntry] = []
+          for x in cur {
+            if x.id != target_id {
+              next.push(x)
+            }
+          }
+          emit_alerts(next)
+        }
+        ac.each(alert_entries_sorted, fn(e : AlertEntry) -> String { e.id.to_string() }, fn(ar : view::View, es : signals::Signal[AlertEntry]) -> Unit {
+          let _ = ar.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+          let a_of = fn() -> BillingAlert { es.get().alert }
+          let lbl_tail = fn() -> String {
+            let e = es.get()
+            fmt_money(e.alert.amount, symbol="\u{20AC}") + " alert" + alert_disambig(e)
+          }
+          let _ = ar.box(fn(dec : view::View) -> Unit {
+            let _ = dec.size(22.0, 22.0).radius(view::Live::Is(6.0)).center().edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) }))
+            .focusable(view::Live::Is(true))
+            .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Button, label="Decrease " + lbl_tail())) }))
+            .presses(view::Live::Is(true)).on_press(fn() -> Unit {
+              let e = es.untracked()
+              update_entry_by_id(e.id, fn(x : BillingAlert) -> BillingAlert {
+                BillingAlert::{ amount: arc_parts::dmax(100.0, x.amount - 100.0), email: x.email, chat: x.chat }
+              })
+            })
+            let _ = stxt(dec, minus_sign, 12.0, fn() -> Int64 { p().text_secondary }, weight=600)
+          })
+          let _ = ar.box(fn(amt : view::View) -> Unit {
+            let _ = amt.padding(view::Live::Is((8.0, 5.0, 8.0, 5.0))).radius(view::Live::Is(8.0)).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) }))
+            let _ = txt(amt, fn() -> String { fmt_money(a_of().amount, symbol="\u{20AC}") }, 12.5, fn() -> Int64 { p().foreground }, weight=600, tabular=true)
+          })
+          let _ = ar.box(fn(inc : view::View) -> Unit {
+            let _ = inc.size(22.0, 22.0).radius(view::Live::Is(6.0)).center().edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) }))
+            .focusable(view::Live::Is(true))
+            .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Button, label="Increase " + lbl_tail())) }))
+            .presses(view::Live::Is(true)).on_press(fn() -> Unit {
+              let e = es.untracked()
+              update_entry_by_id(e.id, fn(x : BillingAlert) -> BillingAlert {
+                BillingAlert::{ amount: arc_parts::dmin(budget * 2.0, x.amount + 100.0), email: x.email, chat: x.chat }
+              })
+            })
+            let _ = stxt(inc, "+", 12.0, fn() -> Int64 { p().text_secondary }, weight=600)
+          })
+          let _ = txt(ar, fn() -> String {
+            iround(arc_charts::safe_div(a_of().amount, budget) * 100.0).to_string() + "%"
+          }, 12.0, fn() -> Int64 { p().text_muted }, grow=true, tabular=true)
+          let _ = ar.box(fn(em : view::View) -> Unit {
+            let _ = em.size(24.0, 24.0).radius(view::Live::Is(6.0)).center()
+            .ground(view::Live::By(fn() -> Int64 { if a_of().email { p().surface_muted } else { 0L } }))
+            .alpha(view::Live::By(fn() -> Double { if a_of().email { 1.0 } else { 0.35 } }))
+            .focusable(view::Live::Is(true))
+            .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Button, label="Toggle email for " + lbl_tail())) }))
+            .presses(view::Live::Is(true)).on_press(fn() -> Unit {
+              let e = es.untracked()
+              update_entry_by_id(e.id, fn(x : BillingAlert) -> BillingAlert {
+                BillingAlert::{ amount: x.amount, email: !x.email, chat: x.chat }
+              })
+            })
+            let _ = channel_mark(em, "email", size=14.0)
+          })
+          let _ = ar.box(fn(chb : view::View) -> Unit {
+            let _ = chb.size(24.0, 24.0).radius(view::Live::Is(6.0)).center()
+            .ground(view::Live::By(fn() -> Int64 { if a_of().chat { p().surface_muted } else { 0L } }))
+            .alpha(view::Live::By(fn() -> Double { if a_of().chat { 1.0 } else { 0.35 } }))
+            .focusable(view::Live::Is(true))
+            .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Button, label="Toggle chat for " + lbl_tail())) }))
+            .presses(view::Live::Is(true)).on_press(fn() -> Unit {
+              let e = es.untracked()
+              update_entry_by_id(e.id, fn(x : BillingAlert) -> BillingAlert {
+                BillingAlert::{ amount: x.amount, email: x.email, chat: !x.chat }
+              })
+            })
+            let _ = channel_mark(chb, "chat", size=14.0)
+          })
+          let _ = ar.box(fn(rm : view::View) -> Unit {
+            let _ = rm.size(22.0, 22.0).center().focusable(view::Live::Is(true))
+            .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Button, label="Remove " + lbl_tail())) }))
+            .presses(view::Live::Is(true)).on_press(fn() -> Unit {
+              remove_entry_by_id(es.untracked().id)
+            })
+            let _ = data_icon(rm, "close", 12.0, fn() -> Int64 { p().text_muted })
+          })
+        })
+        let _ = arc_actions::button_node(
+          ac,
+          fn() -> String { "+ Add alert" },
+          fn() -> Unit {
+            let cur = sort_alert_entries(alert_entries.untracked())
+            if cur.length() < 6 {
+              let next_amt = if cur.length() == 0 {
+                1000.0
+              } else {
+                arc_parts::dmin(budget * 2.0, cur[cur.length() - 1].alert.amount + 300.0)
+              }
+              let id = next_alert_id.v
+              next_alert_id.v = id + 1
+              let next : Array[AlertEntry] = []
+              for x in cur { next.push(x) }
+              next.push(AlertEntry::{ id: id, alert: BillingAlert::{ amount: next_amt, email: true, chat: false } })
+              emit_alerts(next)
+            }
+          },
+          variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Secondary },
+          size=arc_actions::ArcButtonSize::Sm,
+        )
+      })
+    })
+
+    // Invoices history card
+    let _ = surface_card(root, pad=20.0, gap=10.0, radius=16.0, fn(ic : view::View) -> Unit {
+      let _ = ic.fills_across(view::Live::Is(true))
+      let _ = ic.box(fn(ih : view::View) -> Unit {
+        let _ = ih.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        let _ = stxt(ih, "Invoices", 14.0, fn() -> Int64 { p().foreground }, weight=600, grow=true)
+        let _ = stxt(ih, payment_label, 12.0, fn() -> Int64 { p().text_muted })
+      })
+      let _ = hairline(ic)
+      for inv in inv_list {
+        let _ = ic.box(fn(rw : view::View) -> Unit {
+          let _ = rw.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, 8.0, 0.0, 8.0))).gap(view::Live::Is(12.0))
+          let _ = rw.box(fn(col1 : view::View) -> Unit {
+            let _ = col1.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(1.0))
+            let _ = stxt(col1, inv.period, 13.0, fn() -> Int64 { p().foreground }, weight=500)
+            let _ = stxt(col1, inv.number, 11.5, fn() -> Int64 { p().text_muted }, tabular=true)
+            let _ = col1.show(fn() -> Bool { download_err_of(inv.id) != "" }, fn(eb : view::View) -> Unit {
+              let _ = txt(eb, fn() -> String { download_err_of(inv.id) }, 11.0, fn() -> Int64 { p().danger }, weight=500)
+            })
+          })
+          let _ = rw.box(fn(ci : view::View) -> Unit {
+            let _ = ci.width(view::Live::Is(Some(76.0))).shrink(view::Live::Is(0.0))
+            let _ = stxt(ci, inv.issued, 12.5, fn() -> Int64 { p().text_muted })
+          })
+          let _ = rw.box(fn(ca : view::View) -> Unit {
+            let _ = ca.width(view::Live::Is(Some(96.0))).shrink(view::Live::Is(0.0)).row(view::Live::Is(true)).lies_along(view::Live::Is(view::Lies::End))
+            let _ = stxt(ca, fmt_money(inv.amount, symbol=sym, decimals=2), 13.0, fn() -> Int64 { p().foreground }, weight=600, tabular=true)
+          })
+          let _ = rw.box(fn(cs : view::View) -> Unit {
+            let _ = cs.width(view::Live::Is(Some(68.0))).shrink(view::Live::Is(0.0))
+            let _ = stxt(cs, inv.status, 12.0, fn() -> Int64 { if inv.status == "Paid" { p().success } else { p().text_muted } }, weight=500)
+          })
+          let _ = rw.box(fn(dl : view::View) -> Unit {
+            let _ = dl.size(28.0, 28.0).radius(view::Live::Is(6.0)).center().focusable(view::Live::Is(true)).says(view::Live::By(fn() -> Option[view::Said] {
+              let lbl = if download_err_of(inv.id) != "" { "Retry invoice " + inv.number } else { "Download invoice " + inv.number }
+              Some(view::said(view::Role::Button, label=lbl))
+            })).presses(view::Live::Is(true)).on_press(fn() -> Unit { trigger_download(inv) })
+            let _ = dl.show(fn() -> Bool { has_downloaded(inv.id) && !is_downloading(inv.id) }, fn(ic : view::View) -> Unit { let _ = data_icon(ic, "check", 14.0, fn() -> Int64 { p().success }) })
+            let _ = dl.show(fn() -> Bool { is_downloading(inv.id) }, fn(ic : view::View) -> Unit { let _ = arc_parts::spinner(ic, 12.0, fn() -> Int64 { p().text_muted }) })
+            let _ = dl.show(fn() -> Bool { !has_downloaded(inv.id) && !is_downloading(inv.id) && download_err_of(inv.id) != "" }, fn(ic : view::View) -> Unit { let _ = data_icon(ic, "refresh", 14.0, fn() -> Int64 { p().danger }) })
+            let _ = dl.show(fn() -> Bool { !has_downloaded(inv.id) && !is_downloading(inv.id) && download_err_of(inv.id) == "" }, fn(ic : view::View) -> Unit { let _ = data_icon(ic, "download", 14.0, fn() -> Int64 { p().text_muted }) })
+          })
+        })
+        let _ = hairline(ic)
+      }
+    })
+  })
+}
+
+/// JSX tag wrapper for `usage_billing_node`.
+pub fn UsageBilling(
+  parent : view::View,
+  budget~ : Double = 2000.0,
+  period_label~ : String = "Sep 1 to Sep 30",
+  period_short~ : String = "Sep",
+  days~ : Int = 30,
+  today_override~ : Int = -1,
+  daily? : Array[Double],
+  meters? : Array[BillingMeter],
+  plan_name~ : String = "Pro",
+  plan_price_label~ : String = "\u{20AC}249 a month",
+  upgrade_name~ : String = "Scale",
+  upgrade_price_label~ : String = "\u{20AC}599 a month",
+  default_alerts? : Array[BillingAlert],
+  invoices? : Array[BillingInvoice],
+  payment_label~ : String = "Visa ending 4242",
+  currency~ : String = "EUR",
+  on_alerts_change~ : (Array[BillingAlert]) -> Unit = fn(_a : Array[BillingAlert]) -> Unit { () },
+  on_upgrade~ : (String) -> Unit = fn(_plan : String) -> Unit { () },
+  on_upgrade_async? : (String, arc_parts::ArcTask) -> Unit,
+  on_download_invoice~ : (BillingInvoice) -> Unit = fn(_inv : BillingInvoice) -> Unit { () },
+  on_download_invoice_task? : (BillingInvoice, arc_parts::ArcTask) -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  usage_billing_node(
+    parent,
+    budget=budget,
+    period_label=period_label,
+    period_short=period_short,
+    days=days,
+    today_override=today_override,
+    daily?=daily,
+    meters?=meters,
+    plan_name=plan_name,
+    plan_price_label=plan_price_label,
+    upgrade_name=upgrade_name,
+    upgrade_price_label=upgrade_price_label,
+    default_alerts?=default_alerts,
+    invoices?=invoices,
+    payment_label=payment_label,
+    currency=currency,
+    on_alerts_change=on_alerts_change,
+    on_upgrade=on_upgrade,
+    on_upgrade_async?=on_upgrade_async,
+    on_download_invoice=on_download_invoice,
+    on_download_invoice_task?=on_download_invoice_task,
+    loc=loc,
+  )
+}

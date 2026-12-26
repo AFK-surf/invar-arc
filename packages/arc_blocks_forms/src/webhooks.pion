@@ -1,0 +1,1348 @@
+// Webhooks console: selectable endpoints list with an expanding add-endpoint form and one-time
+// signing secret view, a 48-bucket 24-hour delivery volume chart, recent deliveries with retries
+// that roll the delivery rate, a Payload/Headers inspector, and keyboard navigation.
+
+import "arc_actions"
+import "arc_data"
+import "arc_inputs"
+import "arc_parts"
+import "arc_pickers"
+import "arc_tokens"
+import "hostapi"
+import "motion"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+#derive(Eq)
+struct WebhookDelivery {
+  id : String
+  event_id : String
+  delivery_id : String
+  event : String
+  attempt : Int
+  status : Int
+  status_text : String
+  latency : String
+  time : String
+  response_body : String
+  payload_lines : Array[(String, String, String)] // (indent_key, colon_or_punct, val_and_kind: "s:..." | "n:..." | "p:...")
+  raw_payload : String
+  signature : String
+  resolved : Bool
+  retrying : Bool
+  lit : Int
+}
+
+#derive(Eq)
+struct WebhookEndpoint {
+  id : String
+  name : String
+  host : String
+  path : String
+  events : Array[String]
+  added_by : String
+  added_date : String
+  secret_tail : String
+  api_version : String
+  volume : Array[(Int, Int)]
+  deliveries : Array[WebhookDelivery]
+  lit : Int
+}
+
+let webhook_event_choices : Array[(String, String)] = [
+  ("order.paid", "An order is paid in full"),
+  ("order.refunded", "An order is refunded, fully or in part"),
+  ("invoice.paid", "A subscription invoice is paid"),
+  ("invoice.payment_failed", "A renewal charge is declined"),
+  ("payout.paid", "A payout reaches your bank"),
+  ("dispute.created", "A customer disputes a charge"),
+]
+
+fn wh_payload_json(
+  evt_id : String,
+  evt_type : String,
+  created : String,
+  api_ver : String,
+  obj_id : String,
+  obj_kind : String,
+  extra : Array[(String, String, Bool)],
+) -> (Array[(String, String, String)], String) {
+  let lines : Array[(String, String, String)] = []
+  let raw = StringBuilder::new()
+  lines.push(("", "{", ""))
+  raw.write_string("{\n")
+  let add_kv = fn(indent : String, k : String, v : String, is_num_or_bool : Bool, comma : Bool) -> Unit {
+    let tail = if comma { "," } else { "" }
+    let kind = if is_num_or_bool { "n:" + v + tail } else { "s:\"" + v + "\"" + tail }
+    lines.push((indent + "\"" + k + "\"", ": ", kind))
+    raw.write_string(indent + "\"" + k + "\": " + (if is_num_or_bool { v } else { "\"" + v + "\"" }) + tail + "\n")
+  }
+  add_kv("  ", "id", evt_id, false, true)
+  add_kv("  ", "type", evt_type, false, true)
+  add_kv("  ", "created", created, true, true)
+  add_kv("  ", "api_version", api_ver, false, true)
+  add_kv("  ", "livemode", "true", true, true)
+  lines.push(("  \"data\"", ": {", ""))
+  raw.write_string("  \"data\": {\n")
+  lines.push(("    \"object\"", ": {", ""))
+  raw.write_string("    \"object\": {\n")
+  add_kv("      ", "id", obj_id, false, true)
+  add_kv("      ", "object", obj_kind, false, extra.length() > 0)
+  for i in 0..<extra.length() {
+    let (ek, ev, is_nb) = extra[i]
+    add_kv("      ", ek, ev, is_nb, i + 1 < extra.length())
+  }
+  lines.push(("", "    }", ""))
+  raw.write_string("    }\n")
+  lines.push(("", "  }", ""))
+  raw.write_string("  }\n")
+  lines.push(("", "}", ""))
+  raw.write_string("}")
+  (lines, raw.to_string())
+}
+
+fn wh_headers_text(d : WebhookDelivery, api_ver : String) -> String {
+  "Content-Type: application/json; charset=utf-8\nUser-Agent: Halden-Webhooks/\{api_ver.slice(0, 7)}\nHalden-Event-Id: \{d.event_id}\nHalden-Delivery-Id: \{d.delivery_id}\nHalden-Attempt: \{d.attempt}\nHalden-Signature: \{d.signature}"
+}
+
+fn wh_headers_rows(d : WebhookDelivery, api_ver : String) -> Array[(String, String)] {
+  let ua_ver = if api_ver.length() >= 7 { api_ver.slice(0, 7) } else { api_ver }
+  [
+    ("Content-Type", "application/json; charset=utf-8"),
+    ("User-Agent", "Halden-Webhooks/\{ua_ver}"),
+    ("Halden-Event-Id", d.event_id),
+    ("Halden-Delivery-Id", d.delivery_id),
+    ("Halden-Attempt", "\{d.attempt}"),
+    ("Halden-Signature", d.signature),
+  ]
+}
+
+fn default_endpoints() -> Array[WebhookEndpoint] {
+  let (p_d1, r_d1) = wh_payload_json("evt_01JXp9LmQ2", "invoice.paid", "1790087468", "2026-08-01", "in_1Q8uZf2", "invoice", [("number", "FW-2026-1180", false), ("customer", "cus_M4kLp9", false), ("amount_paid", "4900", true), ("currency", "usd", false)])
+  let (p_d2, r_d2) = wh_payload_json("evt_GAYU3UijOD", "invoice.payment_failed", "1790086364", "2026-08-01", "in_1Q8uXe7", "invoice", [("number", "FW-2026-1179", false), ("customer", "cus_P2mZr6", false), ("amount_due", "129900", true), ("currency", "usd", false), ("attempt_count", "2", true), ("next_payment_attempt", "1790265600", true)])
+  let (p_d3, r_d3) = wh_payload_json("evt_01JVm4RxK8", "payout.paid", "1790084822", "2026-08-01", "po_4Km9Wq1", "payout", [("amount", "182400", true), ("currency", "usd", false), ("arrival_date", "1790121600", true)])
+  let (p_d4, r_d4) = wh_payload_json("evt_uorQbbYsED", "invoice.paid", "1790075119", "2026-08-01", "in_1Q8pLk3", "invoice", [("number", "FW-2026-1164", false), ("customer", "cus_K9dQe2", false), ("amount_paid", "8400", true), ("currency", "usd", false)])
+  let (p_d5, r_d5) = wh_payload_json("evt_01JTk2WnP5", "refund.created", "1790072571", "2026-08-01", "re_7Np2Vt4", "refund", [("amount", "2400", true), ("currency", "usd", false), ("reason", "requested_by_customer", false)])
+  let (p_d6, r_d6) = wh_payload_json("evt_01JSq7HjM3", "invoice.paid", "1790068476", "2026-08-01", "in_1Q8mBv8", "invoice", [("number", "FW-2026-1158", false), ("customer", "cus_R3vTn7", false), ("amount_paid", "19900", true), ("currency", "usd", false)])
+  let (p_d7, r_d7) = wh_payload_json("evt_01JRn5GfL1", "invoice.paid", "1790067550", "2026-08-01", "in_1Q8kCx1", "invoice", [("number", "FW-2026-1155", false), ("customer", "cus_B8wYp4", false), ("amount_paid", "4900", true), ("currency", "usd", false)])
+
+  let (p_o1, r_o1) = wh_payload_json("evt_GnKVCUeRi6", "order.paid", "1790087452", "2026-08-01", "ord_7Qm2Ks", "order", [("customer", "cus_T7wQx1", false), ("amount_total", "21400", true), ("currency", "usd", false), ("items", "3", true), ("shipping", "standard", false)])
+  let (p_o2, r_o2) = wh_payload_json("evt_HmLWDVfSj7", "customer.created", "1790087449", "2026-08-01", "cus_T7wQx1", "customer", [("email", "alex@northwind.example", false), ("country", "US", false)])
+  let (p_o3, r_o3) = wh_payload_json("evt_JnMXEWgTk8", "order.paid", "1790087173", "2026-08-01", "ord_7Qm1Jr", "order", [("customer", "cus_L2pMn5", false), ("amount_total", "8900", true), ("currency", "usd", false)])
+  let (p_o4, r_o4) = wh_payload_json("evt_KpNYFXhUl9", "order.refunded", "1790085757", "2026-08-01", "ord_7Ql9Hq", "order", [("customer", "cus_D6rKs8", false), ("amount_refunded", "4200", true), ("currency", "usd", false)])
+  let (p_o5, r_o5) = wh_payload_json("evt_LqOZGYiVm0", "order.paid", "1790085484", "2026-08-01", "ord_7Ql8Gp", "order", [("customer", "cus_F9tWv3", false), ("amount_total", "15600", true), ("currency", "usd", false)])
+
+  let (p_a1, r_a1) = wh_payload_json("evt_mkNG5NHdfK", "dispute.created", "1790080818", "2026-05-12", "dp_9Wq4Lm", "dispute", [("amount", "2400", true), ("currency", "usd", false), ("reason", "fraudulent", false)])
+  let (p_a2, r_a2) = wh_payload_json("evt_nlOH6OIegL", "payout.failed", "1790061175", "2026-05-12", "po_2Zx8Kn", "payout", [("amount", "95000", true), ("currency", "usd", false), ("failure_code", "account_closed", false)])
+
+  [
+    WebhookEndpoint::{
+      id: "ep1",
+      name: "Ledger sync",
+      host: "ledger.fernway.example",
+      path: "/v1/halden/events",
+      events: ["invoice.paid", "invoice.payment_failed", "payout.paid", "refund.created"],
+      added_by: "Emma Collins",
+      added_date: "Mar 4, 2026",
+      secret_tail: "7f3a",
+      api_version: "2026-08-01",
+      volume: [
+        (16, 0), (12, 0), (12, 0), (11, 0), (9, 0), (12, 0), (10, 0), (12, 0),
+        (8, 0), (7, 0), (6, 0), (4, 0), (4, 0), (3, 0), (1, 0), (1, 0),
+        (1, 0), (1, 0), (2, 0), (1, 0), (2, 0), (2, 0), (1, 0), (1, 0),
+        (1, 0), (1, 0), (2, 0), (2, 0), (1, 0), (1, 0), (1, 0), (3, 0),
+        (3, 0), (4, 0), (5, 0), (6, 0), (7, 1), (9, 0), (8, 0), (11, 0),
+        (13, 1), (16, 0), (14, 0), (11, 0), (12, 0), (14, 0), (11, 1), (2, 0),
+      ],
+      deliveries: [
+        WebhookDelivery::{ id: "d1", event_id: "evt_01JXp9LmQ2", delivery_id: "dlv_8Km4Np2", event: "invoice.paid", attempt: 1, status: 200, status_text: "OK", latency: "142 ms", time: "14:31:08", response_body: "{\"received\":true}", payload_lines: p_d1, raw_payload: r_d1, signature: "t=1790087468,v1=a4c9f812b0e73d5619a2c84e7f1b902d3c4e5a6f8b1d2e3f4a5b6c7d8e9f0a1b", resolved: false, retrying: false, lit: 0 },
+        WebhookDelivery::{ id: "d2", event_id: "evt_GAYU3UijOD", delivery_id: "dlv_7Hn1Pc9", event: "invoice.payment_failed", attempt: 1, status: 500, status_text: "Internal Server Error", latency: "2,318 ms", time: "14:12:44", response_body: "{\"error\":\"ledger_write_failed\",\"message\":\"connection pool exhausted\"}", payload_lines: p_d2, raw_payload: r_d2, signature: "t=1790086364,v1=c5e6a4d414f8475781d9753246cc8dac044d08c777373f4ceef3c6cce2267f18", resolved: false, retrying: false, lit: 0 },
+        WebhookDelivery::{ id: "d3", event_id: "evt_01JVm4RxK8", delivery_id: "dlv_6Fg2Vb4", event: "payout.paid", attempt: 1, status: 200, status_text: "OK", latency: "98 ms", time: "13:47:02", response_body: "{\"received\":true}", payload_lines: p_d3, raw_payload: r_d3, signature: "t=1790084822,v1=b7d1e3f5a9c2468013579bdf2468ace0192837465564738291a0b1c2d3e4f5a6", resolved: false, retrying: false, lit: 0 },
+        WebhookDelivery::{ id: "d4", event_id: "evt_uorQbbYsED", delivery_id: "dlv_5De8Xc1", event: "invoice.paid", attempt: 1, status: 504, status_text: "Gateway Timeout", latency: "30.0 s", time: "11:05:19", response_body: "upstream request timeout", payload_lines: p_d4, raw_payload: r_d4, signature: "t=1790075119,v1=9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d9c8b7a6f5e4d3c2b1a0f9e8d", resolved: false, retrying: false, lit: 0 },
+        WebhookDelivery::{ id: "d5", event_id: "evt_01JTk2WnP5", delivery_id: "dlv_4Bc9Za7", event: "refund.created", attempt: 1, status: 200, status_text: "OK", latency: "121 ms", time: "10:22:51", response_body: "{\"received\":true}", payload_lines: p_d5, raw_payload: r_d5, signature: "t=1790072571,v1=1f2e3d4c5b6a79887766554433221100ffeeddccbbaa99887766554433221100", resolved: false, retrying: false, lit: 0 },
+        WebhookDelivery::{ id: "d6", event_id: "evt_01JSq7HjM3", delivery_id: "dlv_3Ab6Yw2", event: "invoice.paid", attempt: 1, status: 500, status_text: "Internal Server Error", latency: "1,904 ms", time: "09:14:36", response_body: "{\"error\":\"ledger_write_timeout\",\"message\":\"statement timeout\"}", payload_lines: p_d6, raw_payload: r_d6, signature: "t=1790068476,v1=3a4b5c6d7e8f90123456789abcdef0123456789abcdef0123456789abcdef012", resolved: false, retrying: false, lit: 0 },
+        WebhookDelivery::{ id: "d7", event_id: "evt_01JRn5GfL1", delivery_id: "dlv_2Za1Xv8", event: "invoice.paid", attempt: 1, status: 200, status_text: "OK", latency: "133 ms", time: "08:59:10", response_body: "{\"received\":true}", payload_lines: p_d7, raw_payload: r_d7, signature: "t=1790067550,v1=7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d", resolved: false, retrying: false, lit: 0 },
+      ],
+      lit: 0,
+    },
+    WebhookEndpoint::{
+      id: "ep2",
+      name: "Order fulfilment",
+      host: "api.fernway.example",
+      path: "/webhooks/halden",
+      events: ["order.paid", "order.refunded", "customer.created"],
+      added_by: "Marcus Johnson",
+      added_date: "Jan 18, 2026",
+      secret_tail: "c21e",
+      api_version: "2026-08-01",
+      volume: [
+        (46, 0), (44, 0), (43, 0), (41, 0), (37, 0), (28, 0), (31, 0), (26, 0),
+        (18, 0), (15, 0), (15, 0), (15, 0), (11, 0), (6, 0), (3, 0), (2, 0),
+        (3, 0), (3, 0), (3, 0), (3, 0), (3, 0), (2, 0), (2, 0), (3, 0),
+        (3, 0), (2, 0), (3, 0), (3, 0), (2, 0), (2, 0), (3, 0), (5, 0),
+        (11, 0), (11, 0), (18, 0), (20, 0), (18, 0), (20, 0), (31, 0), (27, 0),
+        (34, 0), (25, 0), (37, 0), (26, 0), (26, 0), (32, 0), (29, 0), (3, 0),
+      ],
+      deliveries: [
+        WebhookDelivery::{ id: "o1", event_id: "evt_GnKVCUeRi6", delivery_id: "dlv_9Pq3Rs1", event: "order.paid", attempt: 1, status: 200, status_text: "OK", latency: "87 ms", time: "14:30:52", response_body: "{\"received\":true}", payload_lines: p_o1, raw_payload: r_o1, signature: "t=1790087452,v1=d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5", resolved: false, retrying: false, lit: 0 },
+        WebhookDelivery::{ id: "o2", event_id: "evt_HmLWDVfSj7", delivery_id: "dlv_8Op2Qr0", event: "customer.created", attempt: 1, status: 200, status_text: "OK", latency: "64 ms", time: "14:30:49", response_body: "{\"received\":true}", payload_lines: p_o2, raw_payload: r_o2, signature: "t=1790087449,v1=e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6", resolved: false, retrying: false, lit: 0 },
+        WebhookDelivery::{ id: "o3", event_id: "evt_JnMXEWgTk8", delivery_id: "dlv_7No1Pq9", event: "order.paid", attempt: 1, status: 200, status_text: "OK", latency: "112 ms", time: "14:26:13", response_body: "{\"received\":true}", payload_lines: p_o3, raw_payload: r_o3, signature: "t=1790087173,v1=f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7", resolved: false, retrying: false, lit: 0 },
+        WebhookDelivery::{ id: "o4", event_id: "evt_KpNYFXhUl9", delivery_id: "dlv_6Mn0Op8", event: "order.refunded", attempt: 1, status: 200, status_text: "OK", latency: "95 ms", time: "14:02:37", response_body: "{\"received\":true}", payload_lines: p_o4, raw_payload: r_o4, signature: "t=1790085757,v1=a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8", resolved: false, retrying: false, lit: 0 },
+        WebhookDelivery::{ id: "o5", event_id: "evt_LqOZGYiVm0", delivery_id: "dlv_5Lm9No7", event: "order.paid", attempt: 1, status: 200, status_text: "OK", latency: "238 ms", time: "13:58:04", response_body: "{\"received\":true}", payload_lines: p_o5, raw_payload: r_o5, signature: "t=1790085484,v1=b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9", resolved: false, retrying: false, lit: 0 },
+      ],
+      lit: 0,
+    },
+    WebhookEndpoint::{
+      id: "ep3",
+      name: "Ops alerts",
+      host: "hooks.fernway.example",
+      path: "/ops/halden",
+      events: ["dispute.created", "payout.failed"],
+      added_by: "Ava Mitchell",
+      added_date: "Jun 9, 2026",
+      secret_tail: "90bd",
+      api_version: "2026-05-12",
+      volume: [
+        (0, 0), (0, 0), (0, 0), (0, 0), (1, 0), (0, 0), (0, 0), (0, 0),
+        (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0),
+        (0, 0), (1, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0),
+        (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0),
+        (1, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0), (0, 0),
+        (0, 0), (0, 0), (0, 0), (2, 0), (0, 0), (0, 0), (0, 0), (0, 0),
+      ],
+      deliveries: [
+        WebhookDelivery::{ id: "a1", event_id: "evt_mkNG5NHdfK", delivery_id: "dlv_4Kl8Mn6", event: "dispute.created", attempt: 1, status: 200, status_text: "OK", latency: "311 ms", time: "12:40:18", response_body: "{\"received\":true}", payload_lines: p_a1, raw_payload: r_a1, signature: "t=1790080818,v1=c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0", resolved: false, retrying: false, lit: 0 },
+        WebhookDelivery::{ id: "a2", event_id: "evt_nlOH6OIegL", delivery_id: "dlv_3Jk7Lm5", event: "payout.failed", attempt: 1, status: 200, status_text: "OK", latency: "276 ms", time: "07:12:55", response_body: "{\"received\":true}", payload_lines: p_a2, raw_payload: r_a2, signature: "t=1790061175,v1=d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1", resolved: false, retrying: false, lit: 0 },
+      ],
+      lit: 0,
+    },
+  ]
+}
+
+fn wh_total_events(vol : Array[(Int, Int)]) -> Int {
+  let mut s = 0
+  for p in vol { s = s + p.0 }
+  s
+}
+
+fn wh_total_failed(vol : Array[(Int, Int)]) -> Int {
+  let mut s = 0
+  for p in vol { s = s + p.1 }
+  s
+}
+
+fn wh_unresolved_failing(ds : Array[WebhookDelivery]) -> Int {
+  let mut n = 0
+  for d in ds {
+    if (d.status >= 400 || d.status == 0) && !d.resolved { n = n + 1 }
+  }
+  n
+}
+
+fn wh_success_rate(vol : Array[(Int, Int)]) -> Double {
+  let total = wh_total_events(vol)
+  if total <= 0 { return -1.0 }
+  let failed = wh_total_failed(vol)
+  let ok = if total > failed { total - failed } else { 0 }
+  ((ok.to_double() / total.to_double()) * 1000.0).floor() / 10.0
+}
+
+fn wh_split_url(raw : String) -> (String, String) {
+  let s = trim_all(raw)
+  let rest = if s.starts_with("https://") {
+    s.slice(8, s.length())
+  } else if s.starts_with("http://") {
+    s.slice(7, s.length())
+  } else {
+    s
+  }
+  let mut slash = -1
+  for i in 0..<rest.length() {
+    if rest.code_unit_at(i).to_int() == 47 {
+      slash = i
+      break
+    }
+  }
+  if slash < 0 { (rest, "") } else { (rest.slice(0, slash), rest.slice(slash, rest.length())) }
+}
+
+fn wh_valid_public_https(raw : String) -> Bool {
+  let s = trim_all(raw)
+  if !s.starts_with("https://") { return false }
+  let (host, _) = wh_split_url(s)
+  if host.length() < 4 || !host.contains(".") { return false }
+  let low = arc_parts::lower_ascii(host)
+  if low == "localhost" || low.starts_with("localhost:") || low.starts_with("127.") || low.starts_with("10.") || low.starts_with("192.168.") {
+    return false
+  }
+  !s.contains(" ")
+}
+
+fn wh_dot(parent : view::View) -> Unit {
+  let _ = parent.box(fn(d : view::View) -> Unit {
+    let _ = d.size(3.0, 3.0).radius(view::Live::Is(1.5)).shrink(view::Live::Is(0.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(d).palette.border }))
+  })
+}
+
+fn wh_tray_ground(p : arc_tokens::ArcPalette) -> Int64 {
+  arc_tokens::mix(p.border_subtle, 0.30, p.surface_muted)
+}
+
+fn wh_code_ground(p : arc_tokens::ArcPalette) -> Int64 {
+  arc_tokens::mix(p.surface_muted, 0.85, p.surface)
+}
+
+fn wh_bar_ok_ground(p : arc_tokens::ArcPalette) -> Int64 {
+  arc_tokens::mix(p.accent, 0.55, p.surface)
+}
+
+fn wh_sel_ground(t : arc_tokens::ArcTokens) -> Int64 {
+  arc_tokens::mix(t.palette.accent, if t.dark() { 0.12 } else { 0.06 }, t.palette.surface)
+}
+
+/// Build a `<Webhooks>` console block inside `parent`.
+pub fn webhooks_node(parent : view::View, loc~ : String = "") -> view::View {
+  let endpoints = signals::signal(default_endpoints())
+  let selected_ep_id = signals::signal("ep1")
+  let selected_del_id = signals::signal("d2")
+  let inspector_tab = signals::signal("payload")
+  let adding = signals::signal(false)
+  let created_secret = signals::signal("")
+  let new_url = signals::signal("")
+  let new_desc = signals::signal("")
+  let url_err = signals::signal("")
+  let events_err = signals::signal("")
+  let selected_events = signals::signal(["order.paid"])
+  let copied_secret = signals::signal(false)
+  let copied_panel = signals::signal(false)
+  let copy_secret_due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+  let copy_panel_due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+  let retry_due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+  let test_due : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+  let root_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  let schedule = fn(slot : signals::Ref[() -> Unit], ms : Double, go : () -> Unit) -> Unit {
+    (slot.v)()
+    match root_ref.v {
+      Some(r) => slot.v = r.at_moment(r.cause_at() + ms, go)
+      None => ()
+    }
+  }
+  let sending_test = signals::signal(false)
+
+  let ep_refs : signals::Ref[Array[(String, view::View)]] = ui::ref_new([])
+  let del_refs : signals::Ref[Array[(String, view::View)]] = ui::ref_new([])
+  let next_ep = ui::ref_new(4)
+  let next_del = ui::ref_new(100)
+
+  let current_ep = fn() -> WebhookEndpoint {
+    let list = endpoints.get()
+    let id = selected_ep_id.get()
+    for ep in list {
+      if ep.id == id { return ep }
+    }
+    list[0]
+  }
+
+  let current_del = fn() -> Option[WebhookDelivery] {
+    let ep = current_ep()
+    let did = selected_del_id.get()
+    for d in ep.deliveries {
+      if d.id == did { return Some(d) }
+    }
+    if ep.deliveries.length() > 0 { Some(ep.deliveries[0]) } else { None }
+  }
+
+  let select_ep = fn(ep : WebhookEndpoint) -> Unit {
+    selected_ep_id.set(ep.id)
+    selected_del_id.set(if ep.deliveries.length() > 0 { ep.deliveries[0].id } else { "" })
+  }
+
+  let reset_add = fn() -> Unit {
+    adding.set(false)
+    created_secret.set("")
+    new_url.set("")
+    new_desc.set("")
+    url_err.set("")
+    events_err.set("")
+    selected_events.set(["order.paid"])
+    copied_secret.set(false)
+  }
+
+  let finish_retry = fn(ep_id : String, del_id : String) -> Unit {
+    let next_eps : Array[WebhookEndpoint] = []
+    let mut new_id = ""
+    for ep in endpoints.untracked() {
+      if ep.id == ep_id {
+        let mut target : Option[WebhookDelivery] = None
+        let ds : Array[WebhookDelivery] = []
+        let mut resolved_one = false
+        for d in ep.deliveries {
+          if d.id == del_id {
+            if (d.status >= 400 || d.status == 0) && !d.resolved {
+              resolved_one = true
+            }
+            target = Some(d)
+            ds.push(WebhookDelivery::{ ..d, resolved: true, retrying: false })
+          } else {
+            ds.push(d)
+          }
+        }
+        let final_ds : Array[WebhookDelivery] = []
+        match target {
+          Some(t) => {
+            next_del.v = next_del.v + 1
+            let nid = "r\{next_del.v}"
+            new_id = nid
+            let fresh = WebhookDelivery::{
+              ..t,
+              id: nid,
+              delivery_id: "dlv_91b50e6",
+              attempt: t.attempt + 1,
+              status: 200,
+              status_text: "OK",
+              latency: "146 ms",
+              time: "14:32:14",
+              response_body: "{\"received\":true}",
+              signature: "t=1790087534,v1=50f85596604f2fda8fd20b2a9f18cbe006024afbd497e34d1720ffcd2e92425b",
+              resolved: false,
+              retrying: false,
+              lit: t.lit + 1,
+            }
+            final_ds.push(fresh)
+          }
+          None => ()
+        }
+        for d in ds { final_ds.push(d) }
+        let next_vol = if resolved_one {
+          let v = ep.volume.copy()
+          let mut i = v.length() - 1
+          while i >= 0 {
+            if v[i].1 > 0 {
+              v[i] = (v[i].0, v[i].1 - 1)
+              break
+            }
+            i = i - 1
+          }
+          v
+        } else {
+          ep.volume
+        }
+        next_eps.push(WebhookEndpoint::{ ..ep, volume: next_vol, deliveries: final_ds })
+      } else {
+        next_eps.push(ep)
+      }
+    }
+    endpoints.set(next_eps)
+    if new_id != "" {
+      selected_del_id.set(new_id)
+    }
+  }
+
+  let start_retry = fn(ep_id : String, del_id : String) -> Unit {
+    let next_eps : Array[WebhookEndpoint] = []
+    for ep in endpoints.untracked() {
+      if ep.id == ep_id {
+        let ds : Array[WebhookDelivery] = []
+        for d in ep.deliveries {
+          if d.id == del_id {
+            ds.push(WebhookDelivery::{ ..d, retrying: true })
+          } else {
+            ds.push(d)
+          }
+        }
+        next_eps.push(WebhookEndpoint::{ ..ep, deliveries: ds })
+      } else {
+        next_eps.push(ep)
+      }
+    }
+    endpoints.set(next_eps)
+    schedule(retry_due, 420.0, fn() -> Unit { finish_retry(ep_id, del_id) })
+  }
+
+  let send_test_event = fn(ep_id : String) -> Unit {
+    if sending_test.untracked() { return }
+    sending_test.set(true)
+    schedule(test_due, 320.0, fn() -> Unit {
+      sending_test.set(false)
+      let next_eps : Array[WebhookEndpoint] = []
+      let mut new_did = ""
+      for ep in endpoints.untracked() {
+        if ep.id == ep_id {
+          let ev_name = if ep.events.length() > 0 { ep.events[0] } else { "order.paid" }
+          next_del.v = next_del.v + 1
+          let did = "t\{next_del.v}"
+          new_did = did
+          let (pl, raw) = wh_payload_json("evt_test_\{next_del.v}", ev_name, "1790087600", ep.api_version, "obj_test_1", "test_event", [("endpoint", ep.host, false)])
+          let d = WebhookDelivery::{
+            id: did,
+            event_id: "evt_test_\{next_del.v}",
+            delivery_id: "dlv_test_\{next_del.v}",
+            event: ev_name,
+            attempt: 1,
+            status: 200,
+            status_text: "OK",
+            latency: "94 ms",
+            time: "Now",
+            response_body: "{\"received\":true}",
+            payload_lines: pl,
+            raw_payload: raw,
+            signature: "t=1790087600,v1=8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a7b",
+            resolved: false,
+            retrying: false,
+            lit: 1,
+          }
+          let next_vol = ep.volume.copy()
+          if next_vol.length() > 0 {
+            let last = next_vol.length() - 1
+            next_vol[last] = (next_vol[last].0 + 1, next_vol[last].1)
+          }
+          let ds : Array[WebhookDelivery] = [d]
+          for old in ep.deliveries { ds.push(old) }
+          next_eps.push(WebhookEndpoint::{ ..ep, volume: next_vol, deliveries: ds })
+        } else {
+          next_eps.push(ep)
+        }
+      }
+      endpoints.set(next_eps)
+      if new_did != "" { selected_del_id.set(new_did) }
+    })
+  }
+
+  let move_ep = fn(delta : Int) -> Unit {
+    let list = endpoints.untracked()
+    if list.length() == 0 { return }
+    let cur = selected_ep_id.untracked()
+    let mut idx = 0
+    for i in 0..<list.length() {
+      if list[i].id == cur { idx = i }
+    }
+    let next_i = if delta == -999 { 0 } else if delta == 999 { list.length() - 1 } else { ((idx + delta) % list.length() + list.length()) % list.length() }
+    select_ep(list[next_i])
+    for pair in ep_refs.v {
+      if pair.0 == list[next_i].id { let _ = pair.1.ask_focus(visible=true) }
+    }
+  }
+
+  let move_del = fn(delta : Int) -> Unit {
+    let ep = signals::untracked(current_ep)
+    let ds = ep.deliveries
+    if ds.length() == 0 { return }
+    let cur = selected_del_id.untracked()
+    let mut idx = 0
+    for i in 0..<ds.length() {
+      if ds[i].id == cur { idx = i }
+    }
+    let next_i = if delta == -999 { 0 } else if delta == 999 { ds.length() - 1 } else { ((idx + delta) % ds.length() + ds.length()) % ds.length() }
+    selected_del_id.set(ds[next_i].id)
+    for pair in del_refs.v {
+      if pair.0 == ds[next_i].id { let _ = pair.1.ask_focus(visible=true) }
+    }
+  }
+
+  parent.box(loc=loc, fn(host : view::View) -> Unit {
+    let _ = host.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+    let _ = centered_card(host, 960.0, fn(root : view::View) -> Unit {
+      root_ref.v = Some(root)
+      let _ = root.owns(fn() -> Unit {
+        (copy_secret_due.v)()
+        (copy_panel_due.v)()
+        (retry_due.v)()
+        (test_due.v)()
+      })
+      let _ = root.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+      let is_stacked = fn() -> Bool {
+        match root.laid_size_told() {
+          Some((w, _)) => w <= 0.0 || w < 880.0
+          None => true
+        }
+      }
+      let is_compact = fn() -> Bool {
+        match root.laid_size_told() {
+          Some((w, _)) => w > 0.0 && w < 540.0
+          None => false
+        }
+      }
+      let side_pad = fn() -> Double { if is_compact() { 16.0 } else { 20.0 } }
+      let _ = root.on_key_first(fn(k : view::Key) -> Bool {
+        if !arc_parts::focus_in(root) { return false }
+        if (adding.untracked() || created_secret.untracked() != "") && k.code == ui::key_escape {
+          reset_add()
+          return true
+        }
+        false
+      })
+
+      let _ = block_card(root, radius=24.0, pad=0.0, fn(card : view::View) -> Unit {
+        // 1. Top header + summary bar OR expanding Add endpoint / Signing secret tray
+        let _ = card.box(fn(hdr : view::View) -> Unit {
+          let _ = hdr.fills_across(view::Live::Is(true)).padding(view::Live::By(fn() -> (Double, Double, Double, Double) {
+            let sp = side_pad()
+            (sp, 16.0, sp, 16.0)
+          }))
+          let _ = hdr.box(fn(h_title : view::View) -> Unit {
+            let _ = h_title
+            .words(view::Live::Is("Webhooks"), look=view::WordsLook::of(15.0, weight=500, line=16.5, wrap=false, tracking=view::Spacing::Points(-0.075)))
+            .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(h_title).palette.foreground }))
+            .fills_across(view::Live::Is(true))
+          })
+          let _ = hdr.box(fn(h_sub : view::View) -> Unit {
+            let _ = h_sub
+            .margin(view::Live::Is((0.0, 2.0, 0.0, 0.0)))
+            .words(view::Live::Is("Failed deliveries retry automatically for three days."), look=view::WordsLook::of(13.0, weight=400, line=18.85, wrap=true, tracking=view::Spacing::Points(-0.065)))
+            .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(h_sub).palette.text_secondary }))
+            .fills_across(view::Live::Is(true))
+          })
+
+          // Summary row or expanded tray (16pt below subtitle)
+          let _ = hdr.box(fn(top_slot : view::View) -> Unit {
+            let _ = top_slot.fills_across(view::Live::Is(true)).margin(view::Live::Is((0.0, 16.0, 0.0, 0.0)))
+            let _ = top_slot.pick(fn() -> Int {
+              if created_secret.get() != "" { 2 } else if adding.get() { 1 } else { 0 }
+            }, fn(slot : view::View, phase : Int) -> Unit {
+              let _ = slot.fills_across(view::Live::Is(true))
+              if phase == 0 {
+                // Resting summary + Add endpoint pill button
+                let _ = slot.box(fn(bar : view::View) -> Unit {
+                  let _ = bar.fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0))
+                  let _ = bar.row(view::Live::By(fn() -> Bool { !is_compact() })).lines_up(view::Live::By(fn() -> Option[view::Along] { if is_compact() { None } else { Some(view::Along::Middle) } }))
+                  let _ = bar.box(fn(meta : view::View) -> Unit {
+                    let _ = meta.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0))
+                    let _ = arc_data::animated_counter_node(meta, fn() -> Double { endpoints.get().length().to_double() }, decimals=0, size=13.0, weight=500)
+                    let _ = line_text(meta, fn() -> String { if endpoints.get().length() == 1 { "endpoint" } else { "endpoints" } }, size=13.0, ink=fn() -> Int64 { arc_tokens::tokens(meta).palette.text_secondary })
+                    let _ = meta.box(fn(d : view::View) -> Unit {
+                      let _ = d.margin(view::Live::Is((6.0, 0.0, 6.0, 0.0)))
+                      wh_dot(d)
+                    })
+                    let _ = line_text(meta, fn() -> String {
+                      let mut bad = 0
+                      for ep in endpoints.get() {
+                        if wh_unresolved_failing(ep.deliveries) > 0 { bad = bad + 1 }
+                      }
+                      if bad == 0 { "all healthy" } else { "\{bad} with failed deliveries" }
+                    }, size=13.0, ink=fn() -> Int64 { arc_tokens::tokens(meta).palette.text_muted })
+                  })
+                  let _ = bar.show(fn() -> Bool { !is_compact() }, fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+                  let _ = bar.box(fn(btn : view::View) -> Unit {
+                    let _ = btn
+                    .row(view::Live::Is(true))
+                    .height(view::Live::Is(Some(36.0)))
+                    .padding(view::Live::Is((12.0, 0.0, 14.0, 0.0)))
+                    .gap(view::Live::Is(8.0))
+                    .radius(view::Live::Is(14.0))
+                    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                    .ground(view::Live::By(fn() -> Int64 {
+                      let p = arc_tokens::tokens(btn).palette
+                      let base = wh_tray_ground(p)
+                      if btn.pointed_in() { arc_tokens::mix(p.foreground, 0.04, base) } else { base }
+                    }))
+                    .presses(view::Live::Is(true))
+                    .focusable(view::Live::Is(true), keys=0)
+                    .on_press(fn() -> Unit { adding.set(true) })
+                    .says(view::Live::Is(Some(view::said(view::Role::Button, label="Add endpoint"))))
+                    arc_parts::focus_outline(btn, fn() -> Bool { btn.focus_shown() }, fn() -> Double { 14.0 })
+                    let _ = arc_parts::icon_node(btn, "plus", size=16.0, ink=fn() -> Int64 { arc_tokens::tokens(btn).palette.foreground })
+                    let _ = btn.box(fn(lbl : view::View) -> Unit {
+                      let _ = lbl
+                      .words(view::Live::Is("Add endpoint"), look=view::WordsLook::of(13.0, weight=500, line=18.85, wrap=false, tracking=view::Spacing::Points(-0.065)))
+                      .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(lbl).palette.foreground }))
+                    })
+                  })
+                })
+              } else if phase == 1 {
+                // New endpoint form tray
+                let _ = slot.box(fn(tray : view::View) -> Unit {
+                  let _ = tray
+                  .fills_across(view::Live::Is(true))
+                  .radius(view::Live::Is(14.0))
+                  .ground(view::Live::By(fn() -> Int64 { wh_tray_ground(arc_tokens::tokens(tray).palette) }))
+                  .padding(view::Live::Is((14.0, 10.0, 14.0, 14.0)))
+                  .gap(view::Live::Is(14.0))
+                  // Tray top bar: x + New endpoint
+                  let _ = tray.box(fn(th : view::View) -> Unit {
+                    let _ = th.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0))
+                    let _ = arc_actions::button_node(th, fn() -> String { "Close" }, fn() -> Unit { reset_add() }, variant=fn() -> arc_actions::ArcButtonVariant { .Ghost }, size=.Sm, leading="x", glyph_size=16.0, icon_only=true)
+                    let _ = line_text(th, fn() -> String { "New endpoint" }, size=13.0, weight=500)
+                  })
+                  // URL + Description inputs
+                  let _ = tray.box(fn(fields : view::View) -> Unit {
+                    let _ = fields.fills_across(view::Live::Is(true)).gap(view::Live::Is(16.0))
+                    let _ = fields.row(view::Live::By(fn() -> Bool { !is_compact() })).lines_up(view::Live::By(fn() -> Option[view::Along] { if is_compact() { None } else { Some(view::Along::Start) } }))
+                    let _ = fields.box(fn(uf : view::View) -> Unit {
+                      let _ = uf.fills_across(view::Live::By(is_compact)).grow(view::Live::By(fn() -> Double { if is_compact() { 0.0 } else { 1.5 } })).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                      let _ = arc_inputs::input_node(uf, fn() -> String { "Endpoint URL" }, value=fn() -> String { new_url.get() }, on_value_change=fn(s : String) -> Unit { new_url.set(s); if url_err.untracked() != "" { url_err.set("") } }, error=fn() -> String { url_err.get() }, placeholder=fn() -> String { "https://api.fernway.example/webhooks" })
+                    })
+                    let _ = fields.box(fn(df : view::View) -> Unit {
+                      let _ = df.fills_across(view::Live::By(is_compact)).grow(view::Live::By(fn() -> Double { if is_compact() { 0.0 } else { 1.0 } })).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                      let _ = arc_inputs::input_node(df, fn() -> String { "Description" }, value=fn() -> String { new_desc.get() }, on_value_change=fn(s : String) -> Unit { new_desc.set(s) }, description=fn() -> String { "Optional" }, placeholder=fn() -> String { "Warehouse sync" })
+                    })
+                  })
+                  // Events to send checkboxes
+                  let _ = tray.box(fn(ev_sec : view::View) -> Unit {
+                    let _ = ev_sec.fills_across(view::Live::Is(true)).gap(view::Live::Is(10.0))
+                    let _ = line_text(ev_sec, fn() -> String { "Events to send" }, size=13.0, weight=500)
+                    let render_ev = fn(box : view::View, idx : Int) -> Unit {
+                      let (ev_name, ev_desc) = webhook_event_choices[idx]
+                      let checked = fn() -> arc_pickers::ArcCheck {
+                        for x in selected_events.get() { if x == ev_name { return arc_pickers::ArcCheck::On } }
+                        arc_pickers::ArcCheck::Off
+                      }
+                      let toggle = fn(c : arc_pickers::ArcCheck) -> Unit {
+                        let on = c == arc_pickers::ArcCheck::On
+                        let cur = selected_events.untracked()
+                        let next : Array[String] = []
+                        let mut seen = false
+                        for x in cur {
+                          if x == ev_name {
+                            seen = true
+                            if on { next.push(x) }
+                          } else {
+                            next.push(x)
+                          }
+                        }
+                        if on && !seen { next.push(ev_name) }
+                        selected_events.set(next)
+                        if next.length() > 0 && events_err.untracked() != "" { events_err.set("") }
+                      }
+                      let _ = box.box(fn(item : view::View) -> Unit {
+                        let _ = item.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                        let _ = arc_pickers::checkbox_node(item, label=fn() -> String { ev_name }, description=fn() -> String { ev_desc }, checked=checked, on_checked_change=toggle)
+                      })
+                    }
+                    let _ = ev_sec.pick(is_compact, fn(ev_box : view::View, compact : Bool) -> Unit {
+                      let _ = ev_box.fills_across(view::Live::Is(true))
+                      if compact {
+                        let _ = ev_box.box(fn(col : view::View) -> Unit {
+                          let _ = col.fills_across(view::Live::Is(true)).gap(view::Live::Is(10.0))
+                          for i in 0..<webhook_event_choices.length() { render_ev(col, i) }
+                        })
+                      } else {
+                        let _ = ev_box.box(fn(grid : view::View) -> Unit {
+                          let _ = grid.fills_across(view::Live::Is(true)).gap(view::Live::Is(10.0))
+                          for r in 0..<3 {
+                            let _ = grid.box(fn(row : view::View) -> Unit {
+                              let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(16.0)).lines_up(view::Live::Is(Some(view::Along::Start)))
+                              render_ev(row, r * 2)
+                              render_ev(row, r * 2 + 1)
+                            })
+                          }
+                        })
+                      }
+                    })
+                    let _ = ev_sec.show(fn() -> Bool { events_err.get() != "" }, fn(eb : view::View) -> Unit {
+                      let _ = eb.fills_across(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Status, label="Event selection error"))))
+                      let _ = line_text(eb, fn() -> String { events_err.get() }, size=12.0, ink=fn() -> Int64 { arc_tokens::tokens(eb).palette.danger })
+                    })
+                  })
+                  // Footer: count + Cancel + Add endpoint
+                  let _ = tray.box(fn(foot : view::View) -> Unit {
+                    let _ = foot.fills_across(view::Live::Is(true)).gap(view::Live::Is(10.0))
+                    let _ = foot.row(view::Live::By(fn() -> Bool { !is_compact() })).lines_up(view::Live::By(fn() -> Option[view::Along] { if is_compact() { None } else { Some(view::Along::Middle) } }))
+                    let _ = line_text(foot, fn() -> String {
+                      let n = selected_events.get().length()
+                      if n == 1 { "1 event selected" } else { "\{n} events selected" }
+                    }, size=12.0, ink=fn() -> Int64 { arc_tokens::tokens(foot).palette.text_muted })
+                    let _ = foot.show(fn() -> Bool { !is_compact() }, fn(sp : view::View) -> Unit { let _ = sp.grow(view::Live::Is(1.0)) })
+                    let _ = foot.box(fn(acts : view::View) -> Unit {
+                      let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                      let _ = arc_actions::button_node(acts, fn() -> String { "Cancel" }, fn() -> Unit { reset_add() }, variant=fn() -> arc_actions::ArcButtonVariant { .Ghost })
+                      let _ = arc_actions::button_node(acts, fn() -> String { "Add endpoint" }, fn() -> Unit {
+                        let u = trim_all(new_url.untracked())
+                        let evs = selected_events.untracked()
+                        let mut bad = false
+                        if u == "" {
+                          url_err.set("Enter the URL Halden should post events to")
+                          bad = true
+                        } else if !wh_valid_public_https(u) {
+                          url_err.set("Use a public HTTPS URL, such as https://api.fernway.example/webhooks")
+                          bad = true
+                        } else {
+                          url_err.set("")
+                        }
+                        if evs.length() == 0 {
+                          events_err.set("Choose at least one event")
+                          bad = true
+                        } else {
+                          events_err.set("")
+                        }
+                        if bad { return }
+                        let (host, path) = wh_split_url(u)
+                        let desc = trim_all(new_desc.untracked())
+                        let nm = if desc != "" { desc } else { host }
+                        let id = "ep\{next_ep.v}"
+                        next_ep.v = next_ep.v + 1
+                        let sec = "whsec_NjzrL7CEKkI1BEB00Pnlg2UbhCd07sMM"
+                        let zero_vol : Array[(Int, Int)] = []
+                        for _i in 0..<48 { zero_vol.push((0, 0)) }
+                        let ep = WebhookEndpoint::{
+                          id,
+                          name: nm,
+                          host,
+                          path,
+                          events: evs,
+                          added_by: "Sofia Ramirez",
+                          added_date: "Sep 22, 2026",
+                          secret_tail: "7sMM",
+                          api_version: "2026-08-01",
+                          volume: zero_vol,
+                          deliveries: [],
+                          lit: 1,
+                        }
+                        let next : Array[WebhookEndpoint] = [ep]
+                        for old in endpoints.untracked() { next.push(old) }
+                        endpoints.set(next)
+                        select_ep(ep)
+                        created_secret.set(sec)
+                        adding.set(false)
+                      })
+                    })
+                  })
+                })
+              } else {
+                // Phase 2: Endpoint added — one-time signing secret
+                let _ = slot.box(fn(tray : view::View) -> Unit {
+                  let _ = tray
+                  .fills_across(view::Live::Is(true))
+                  .radius(view::Live::Is(14.0))
+                  .ground(view::Live::By(fn() -> Int64 { wh_tray_ground(arc_tokens::tokens(tray).palette) }))
+                  .padding(view::Live::Is((14.0, 10.0, 14.0, 14.0)))
+                  .gap(view::Live::Is(12.0))
+                  let _ = tray.box(fn(th : view::View) -> Unit {
+                    let _ = th.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0))
+                    let _ = arc_actions::button_node(th, fn() -> String { "Close" }, fn() -> Unit { reset_add() }, variant=fn() -> arc_actions::ArcButtonVariant { .Ghost }, size=.Sm, leading="x", glyph_size=16.0, icon_only=true)
+                    let _ = line_text(th, fn() -> String { "Endpoint added" }, size=13.0, weight=500)
+                  })
+                  let _ = tray.box(fn(sb : view::View) -> Unit {
+                    let _ = sb.fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0))
+                    let _ = line_text(sb, fn() -> String { "Signing secret" }, size=13.0, weight=500)
+                    let _ = sb.box(fn(code_box : view::View) -> Unit {
+                      let _ = code_box
+                      .row(view::Live::Is(true))
+                      .fills_across(view::Live::Is(true))
+                      .min_height(view::Live::Is(Some(48.0)))
+                      .padding(view::Live::Is((14.0, 8.0, 8.0, 8.0)))
+                      .gap(view::Live::Is(10.0))
+                      .radius(view::Live::Is(12.0))
+                      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(code_box).palette.surface }))
+                      .edge(view::Live::By(fn() -> (Double, Int64) {
+                        let p = arc_tokens::tokens(code_box).palette
+                        (1.0, arc_tokens::mix(p.accent, 0.45, p.border_subtle))
+                      }))
+                      let _ = code_box.box(fn(st : view::View) -> Unit {
+                        let _ = st.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                        let _ = line_text(st, fn() -> String { created_secret.get() }, size=13.0, mono=true, cut=true)
+                      })
+                      let _ = arc_actions::button_node(code_box, fn() -> String { if copied_secret.get() { "Copied" } else { "Copy" } }, fn() -> Unit {
+                        hostapi::clip_set_text(created_secret.untracked(), "Copy")
+                        copied_secret.set(true)
+                        schedule(copy_secret_due, 1400.0, fn() -> Unit { copied_secret.set(false) })
+                      }, variant=fn() -> arc_actions::ArcButtonVariant { .Secondary }, size=.Sm, leading="copy", glyph_size=16.0)
+                    })
+                  })
+                  let _ = tray.box(fn(warn : view::View) -> Unit {
+                    let _ = warn.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::Start)))
+                    let _ = warn.box(fn(ic : view::View) -> Unit {
+                      let _ = ic.margin(view::Live::Is((0.0, 1.5, 0.0, 0.0))).shrink(view::Live::Is(0.0))
+                      let _ = arc_parts::icon_node(ic, "alert-triangle", size=16.0, ink=fn() -> Int64 { arc_tokens::tokens(ic).palette.warning })
+                    })
+                    let _ = warn.box(fn(wt : view::View) -> Unit {
+                      let _ = wt.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                      let _ = wrap_text(wt, fn() -> String { "Shown once. Use it to check the Halden-Signature header on every request. You can roll it later, but you cannot view it again." }, size=13.0, line_mult=1.45, ink=fn() -> Int64 { arc_tokens::tokens(wt).palette.text_secondary })
+                    })
+                  })
+                  let _ = tray.box(fn(done_row : view::View) -> Unit {
+                    let _ = done_row.row(view::Live::Is(true)).fills_across(view::Live::Is(true))
+                    spacer(done_row)
+                    let _ = arc_actions::button_node(done_row, fn() -> String { "Done" }, fn() -> Unit { reset_add() })
+                  })
+                })
+              }
+            })
+          })
+        })
+
+        block_hairline(card)
+        // 2. Selectable Endpoints list
+        let _ = card.pick(fn() -> String {
+          let sb = StringBuilder::new()
+          for ep in endpoints.get() {
+            sb.write_string(ep.id)
+            sb.write_string(":\{wh_unresolved_failing(ep.deliveries)}:\{wh_total_events(ep.volume)}:\{wh_total_failed(ep.volume)},")
+          }
+          sb.to_string()
+        }, fn(ep_tbl : view::View, _k : String) -> Unit {
+          ep_refs.v = []
+          let list = signals::untracked(fn() -> Array[WebhookEndpoint] { endpoints.get() })
+          let _ = ep_tbl
+          .fills_across(view::Live::Is(true))
+          .padding(view::Live::Is((8.0, 7.0, 8.0, 7.0)))
+          .gap(view::Live::Is(4.0))
+          .says(view::Live::Is(Some(view::said(view::Role::List, label="Endpoints"))))
+          let _ = ep_tbl.on_key_first(fn(k : view::Key) -> Bool {
+            if !arc_parts::focus_in(ep_tbl) { return false }
+            if k.code == ui::key_code_down { move_ep(1); return true }
+            if k.code == ui::key_code_up { move_ep(-1); return true }
+            if k.code == ui::key_code_home { move_ep(-999); return true }
+            if k.code == ui::key_code_end { move_ep(999); return true }
+            false
+          })
+          for ep in list {
+            let is_sel = fn() -> Bool { selected_ep_id.get() == ep.id }
+            let fails = wh_unresolved_failing(ep.deliveries)
+            let rate = wh_success_rate(ep.volume)
+            let _ = ep_tbl.box(fn(row : view::View) -> Unit {
+              ep_refs.v.push((ep.id, row))
+              let _ = row
+              .row(view::Live::Is(true))
+              .fills_across(view::Live::Is(true))
+              .min_height(view::Live::Is(Some(58.0)))
+              .padding(view::Live::Is((12.0, 8.0, 12.0, 8.0)))
+              .gap(view::Live::Is(12.0))
+              .radius(view::Live::Is(10.0))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .ground(view::Live::By(fn() -> Int64 {
+                let t = arc_tokens::tokens(row)
+                let p = t.palette
+                if is_sel() { wh_sel_ground(t) } else if row.pointed_in() { arc_tokens::mix(p.surface_muted, 0.65, p.surface) } else { 0L }
+              }))
+              .presses(view::Live::Is(true))
+              .focusable(view::Live::Is(true), keys=0)
+              .on_press(fn() -> Unit { select_ep(ep); let _ = row.ask_focus(visible=false) })
+              .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Button, label="\{ep.name} \{ep.host}\{ep.path}", selected=is_sel())) }))
+              arc_parts::focus_outline(row, fn() -> Bool { row.focus_shown() }, fn() -> Double { 10.0 }, inset=true)
+              let _ = row.box(fn(info : view::View) -> Unit {
+                let _ = info.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+                let _ = line_text(info, fn() -> String { ep.name }, size=13.0, weight=500, cut=true)
+                let _ = info.box(fn(url_row : view::View) -> Unit {
+                  let _ = url_row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                  let _ = line_text(url_row, fn() -> String { ep.host }, size=12.0, mono=true, ink=fn() -> Int64 { arc_tokens::tokens(url_row).palette.text_secondary })
+                  if ep.path != "" {
+                    let _ = url_row.box(fn(pt : view::View) -> Unit {
+                      let _ = pt.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                      let _ = line_text(pt, fn() -> String { ep.path }, size=12.0, mono=true, cut=true, ink=fn() -> Int64 { arc_tokens::tokens(pt).palette.text_muted })
+                    })
+                  }
+                })
+              })
+              let _ = row.box(fn(right : view::View) -> Unit {
+                let _ = right.shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::End))).gap(view::Live::Is(4.0))
+                if rate < 0.0 {
+                  let _ = line_text(right, fn() -> String { "\u{2013}" }, size=13.0, weight=500)
+                } else {
+                  let _ = arc_data::animated_counter_node(right, fn() -> Double { rate }, suffix="%", decimals=1, size=13.0, weight=500)
+                }
+                let _ = arc_data::badge_node(
+                  right,
+                  fn() -> String {
+                    if rate < 0.0 { "No events" } else if fails > 0 { "\{fails} failing" } else { "Healthy" }
+                  },
+                  tone=fn() -> arc_data::ArcTone {
+                    if rate < 0.0 { .Neutral } else if fails > 0 { .Warning } else { .Success }
+                  },
+                  size=.Sm,
+                  icon=fn() -> String {
+                    if rate < 0.0 { "" } else if fails > 0 { "alert-triangle" } else { "check" }
+                  },
+                )
+              })
+            })
+          }
+        })
+
+        block_hairline(card)
+        // 3. Selected endpoint detail + 48-bar 24h volume chart
+        let _ = card.box(fn(det : view::View) -> Unit {
+          let _ = det.fills_across(view::Live::Is(true)).padding(view::Live::By(fn() -> (Double, Double, Double, Double) {
+            let sp = side_pad()
+            (sp, 16.0, sp, 16.0)
+          })).gap(view::Live::Is(14.0))
+          // Title + avatar meta line
+          let _ = det.box(fn(meta : view::View) -> Unit {
+            let _ = meta.fills_across(view::Live::Is(true)).gap(view::Live::Is(6.0))
+            let _ = meta.box(fn(nm : view::View) -> Unit {
+              let _ = nm
+              .words(view::Live::By(fn() -> String { current_ep().name }), look=view::WordsLook::of(13.0, weight=500, line=14.3, wrap=false, tracking=view::Spacing::Points(-0.065)))
+              .ink(view::Live::By(fn() -> Int64 { arc_tokens::tokens(nm).palette.foreground }))
+            })
+            let _ = meta.pick(fn() -> String {
+              let ep = current_ep()
+              "\{ep.id}:\{ep.added_by}:\{ep.secret_tail}"
+            }, fn(mrow : view::View, _mk : String) -> Unit {
+              let ep = signals::untracked(current_ep)
+              let _ = mrow.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+              let _ = arc_parts::portrait_avatar(mrow, 20.0, arc_parts::portrait_slug(ep.added_by))
+              let _ = line_text(mrow, fn() -> String { "Added by \{ep.added_by} on \{ep.added_date}" }, size=12.0, ink=fn() -> Int64 { arc_tokens::tokens(mrow).palette.text_muted })
+              wh_dot(mrow)
+              let _ = line_text(mrow, fn() -> String { "whsec_\u{2022}\u{2022}\u{2022}\u{2022}\{ep.secret_tail}" }, size=12.0, mono=true, ink=fn() -> Int64 { arc_tokens::tokens(mrow).palette.text_muted })
+              wh_dot(mrow)
+              let _ = line_text(mrow, fn() -> String { "API \{ep.api_version}" }, size=12.0, ink=fn() -> Int64 { arc_tokens::tokens(mrow).palette.text_muted })
+            })
+          })
+
+          // Legend + 48-bar volume chart + 5 time ticks
+          let _ = det.pick(fn() -> String {
+            let ep = current_ep()
+            "\{ep.id}:\{wh_total_events(ep.volume)}:\{wh_total_failed(ep.volume)}"
+          }, fn(chart : view::View, _ck : String) -> Unit {
+            let ep = signals::untracked(current_ep)
+            let vol = ep.volume
+            let total = wh_total_events(vol)
+            let failed = wh_total_failed(vol)
+            let mut max_v = 1
+            for p in vol {
+              if p.0 > max_v { max_v = p.0 }
+            }
+            let _ = chart.fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0))
+            // Legend row
+            let _ = chart.box(fn(leg : view::View) -> Unit {
+              let _ = leg.row(view::Live::Is(true)).gap(view::Live::Is(12.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+              if total == 0 {
+                let _ = line_text(leg, fn() -> String { "No events yet" }, size=12.0, ink=fn() -> Int64 { arc_tokens::tokens(leg).palette.text_secondary })
+              } else {
+                let _ = line_text(leg, fn() -> String { "\{total} events" }, size=12.0, tabular=true, ink=fn() -> Int64 { arc_tokens::tokens(leg).palette.text_secondary })
+                if failed > 0 {
+                  let _ = leg.box(fn(fl : view::View) -> Unit {
+                    let _ = fl.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                    let _ = fl.box(fn(sw : view::View) -> Unit {
+                      let _ = sw.size(8.0, 8.0).radius(view::Live::Is(2.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(sw).palette.danger }))
+                    })
+                    let _ = line_text(fl, fn() -> String { "\{failed} failed" }, size=12.0, tabular=true, ink=fn() -> Int64 { arc_tokens::tokens(fl).palette.text_secondary })
+                  })
+                } else {
+                  let _ = line_text(leg, fn() -> String { "all delivered" }, size=12.0, ink=fn() -> Int64 { arc_tokens::tokens(leg).palette.text_muted })
+                }
+              }
+            })
+            // 48-bar plot
+            let _ = chart.box(fn(plot : view::View) -> Unit {
+              let _ = plot.fills_across(view::Live::Is(true)).gap(view::Live::Is(6.0))
+              let _ = plot.box(fn(bars : view::View) -> Unit {
+                let _ = bars.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(56.0))).gap(view::Live::Is(3.5)).lines_up(view::Live::Is(Some(view::Along::End)))
+                for pair in vol {
+                  let ok_n = if pair.0 > pair.1 { pair.0 - pair.1 } else { 0 }
+                  let ok_h = if total > 0 && ok_n > 0 { arc_parts::dmax((ok_n.to_double() / max_v.to_double()) * 55.0, 3.0) } else { 0.0 }
+                  let bad_h = if pair.1 > 0 { arc_parts::dmax((pair.1.to_double() / max_v.to_double()) * 55.0, 5.0) } else { 0.0 }
+                  let _ = bars.box(fn(col : view::View) -> Unit {
+                    let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).lines_up(view::Live::Is(Some(view::Along::Start)))
+                    if bad_h > 0.0 {
+                      let _ = col.box(fn(seg : view::View) -> Unit {
+                        let _ = seg.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(bad_h))).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(seg).palette.danger }))
+                      })
+                    }
+                    if ok_h > 0.0 {
+                      let _ = col.box(fn(seg : view::View) -> Unit {
+                        let _ = seg.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(ok_h))).ground(view::Live::By(fn() -> Int64 { wh_bar_ok_ground(arc_tokens::tokens(seg).palette) }))
+                      })
+                    }
+                  })
+                }
+              })
+              block_hairline(plot)
+              // Time axis ticks
+              let _ = plot.box(fn(axis : view::View) -> Unit {
+                let _ = axis.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                let ticks = ["15:00", "21:00", "03:00", "09:00", "Now"]
+                for i in 0..<ticks.length() {
+                  if i > 0 { spacer(axis) }
+                  let t = ticks[i]
+                  let _ = line_text(axis, fn() -> String { t }, size=12.0, tabular=true, ink=fn() -> Int64 { arc_tokens::tokens(axis).palette.text_muted })
+                }
+              })
+            })
+          })
+        })
+
+        block_hairline(card)
+        // 4. Recent deliveries + Payload/Headers inspector (stacks below 880pt)
+        let _ = card.box(fn(split : view::View) -> Unit {
+          let _ = split.row(view::Live::By(fn() -> Bool { !is_stacked() })).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start)))
+          // Left / Top: Recent deliveries
+          let _ = split.box(fn(left : view::View) -> Unit {
+            let _ = left
+            .fills_across(view::Live::By(is_stacked))
+            .width(view::Live::By(fn() -> Option[Double] { if is_stacked() { None } else { Some(420.0) } }))
+            .shrink(view::Live::Is(0.0))
+            .padding(view::Live::Is((0.0, 12.0, 0.0, 8.0)))
+            .gap(view::Live::Is(8.0))
+            let _ = left.on_key_first(fn(k : view::Key) -> Bool {
+              if !arc_parts::focus_in(left) { return false }
+              if k.code == ui::key_code_down { move_del(1); return true }
+              if k.code == ui::key_code_up { move_del(-1); return true }
+              if k.code == ui::key_code_home { move_del(-999); return true }
+              if k.code == ui::key_code_end { move_del(999); return true }
+              false
+            })
+            let _ = left.box(fn(lh : view::View) -> Unit {
+              let _ = lh.fills_across(view::Live::Is(true)).padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (side_pad(), 0.0, side_pad(), 0.0) }))
+              let _ = line_text(lh, fn() -> String { "Recent deliveries" }, size=12.0, weight=500, ink=fn() -> Int64 { arc_tokens::tokens(lh).palette.text_muted })
+            })
+            let _ = left.pick(fn() -> String {
+              let ep = current_ep()
+              let sb = StringBuilder::new()
+              sb.write_string(ep.id)
+              sb.write_string("|")
+              for d in ep.deliveries {
+                sb.write_string("\{d.id}:\{d.status}:\{d.resolved}:\{d.retrying},")
+              }
+              sb.to_string()
+            }, fn(list_host : view::View, _k : String) -> Unit {
+              del_refs.v = []
+              let ep = signals::untracked(current_ep)
+              let _ = list_host.fills_across(view::Live::Is(true))
+              if ep.deliveries.length() == 0 {
+                let _ = list_host.box(fn(empty : view::View) -> Unit {
+                  let _ = empty.fills_across(view::Live::Is(true)).padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (side_pad(), 8.0, side_pad(), 12.0) })).gap(view::Live::Is(6.0))
+                  let _ = line_text(empty, fn() -> String { "No deliveries yet" }, size=13.0, weight=500)
+                  let _ = wrap_text(empty, fn() -> String { "Send a test event to check that \{ep.host} answers with a 2xx status." }, size=12.0, line_mult=1.45, ink=fn() -> Int64 { arc_tokens::tokens(empty).palette.text_muted })
+                  let _ = empty.box(fn(btn_w : view::View) -> Unit {
+                    let _ = btn_w.margin(view::Live::Is((0.0, 8.0, 0.0, 0.0)))
+                    let _ = arc_actions::button_node(btn_w, fn() -> String { if sending_test.get() { "Sending..." } else { "Send test event" } }, fn() -> Unit { send_test_event(ep.id) }, variant=fn() -> arc_actions::ArcButtonVariant { .Secondary }, size=.Sm, disabled=fn() -> Bool { sending_test.get() })
+                  })
+                })
+                return
+              }
+              let del_scroll = view::Scroll::new()
+              let _ = list_host.box(fn(port : view::View) -> Unit {
+                let _ = port.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(204.0))).says(view::Live::Is(Some(view::said(view::Role::List, label="Recent deliveries to \{ep.name}"))))
+                let _ = port.scrolls(del_scroll, slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), fill=false, fades=false, fn(sc_content : view::View) -> Unit {
+                  let _ = sc_content.fills_across(view::Live::Is(true)).padding(view::Live::Is((8.0, 0.0, 8.0, 4.0))).gap(view::Live::Is(4.0))
+                  for d in ep.deliveries {
+                    let active = fn() -> Bool { selected_del_id.get() == d.id }
+                    let _ = sc_content.box(fn(row : view::View) -> Unit {
+                      del_refs.v.push((d.id, row))
+                      let sel_a = arc_parts::eases_to(row, active, ms=140.0)
+                      let _ = row
+                      .row(view::Live::Is(true))
+                      .fills_across(view::Live::Is(true))
+                      .height(view::Live::Is(Some(36.0)))
+                      .padding(view::Live::Is((12.0, 0.0, 8.0, 0.0)))
+                      .gap(view::Live::Is(10.0))
+                      .radius(view::Live::Is(10.0))
+                      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+                      .ground(view::Live::By(fn() -> Int64 {
+                        let t = arc_tokens::tokens(row)
+                        let p = t.palette
+                        let a = sel_a()
+                        if a > 0.01 {
+                          arc_tokens::mix(wh_sel_ground(t), a, p.surface)
+                        } else if row.pointed_in() {
+                          arc_tokens::mix(p.surface_muted, 0.65, p.surface)
+                        } else {
+                          0L
+                        }
+                      }))
+                      .presses(view::Live::Is(true))
+                      .focusable(view::Live::Is(true), keys=0)
+                      .on_press(fn() -> Unit { selected_del_id.set(d.id); let _ = row.ask_focus(visible=false) })
+                      .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Button, label="\{d.status} \{d.status_text}, \{d.event}, \{d.latency}, sent at \{d.time}", selected=active())) }))
+                      arc_parts::focus_outline(row, fn() -> Bool { row.focus_shown() }, fn() -> Double { 10.0 }, inset=true)
+                      let _ = row.box(fn(st_w : view::View) -> Unit {
+                        let _ = st_w.width(view::Live::Is(Some(42.0))).shrink(view::Live::Is(0.0))
+                        let _ = arc_data::badge_node(st_w, fn() -> String { "\{d.status}" }, tone=fn() -> arc_data::ArcTone { if d.status >= 200 && d.status < 300 { .Success } else { .Danger } }, size=.Sm)
+                      })
+                      let _ = row.box(fn(ev_w : view::View) -> Unit {
+                        let _ = ev_w.row(view::Live::Is(true)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                        let _ = line_text(ev_w, fn() -> String { d.event }, size=12.0, mono=true, cut=true)
+                        if d.attempt > 1 {
+                          let _ = line_text(ev_w, fn() -> String { "Attempt \{d.attempt}" }, size=12.0, ink=fn() -> Int64 { arc_tokens::tokens(ev_w).palette.text_muted })
+                        }
+                      })
+                      let _ = row.box(fn(lat_w : view::View) -> Unit {
+                        let _ = lat_w.width(view::Live::Is(Some(58.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::End)))
+                        let _ = line_text(lat_w, fn() -> String { d.latency }, size=12.0, tabular=true, ink=fn() -> Int64 { arc_tokens::tokens(lat_w).palette.text_secondary })
+                      })
+                      let _ = row.box(fn(tm_w : view::View) -> Unit {
+                        let _ = tm_w.width(view::Live::Is(Some(60.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::End)))
+                        let _ = line_text(tm_w, fn() -> String { d.time }, size=12.0, tabular=true, ink=fn() -> Int64 { arc_tokens::tokens(tm_w).palette.text_muted })
+                      })
+                      let _ = row.box(fn(act_w : view::View) -> Unit {
+                        let _ = act_w.width(view::Live::Is(Some(72.0))).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::End)))
+                        if (d.status >= 400 || d.status == 0) && d.resolved {
+                          let _ = act_w.box(fn(res : view::View) -> Unit {
+                            let _ = res.row(view::Live::Is(true)).gap(view::Live::Is(5.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                            let _ = arc_parts::icon_node(res, "check", size=13.0, ink=fn() -> Int64 { arc_tokens::tokens(res).palette.text_muted })
+                            let _ = line_text(res, fn() -> String { "Resolved" }, size=12.0, ink=fn() -> Int64 { arc_tokens::tokens(res).palette.text_muted })
+                          })
+                        } else if d.status >= 400 || d.status == 0 {
+                          let _ = arc_actions::button_node(act_w, fn() -> String { "Retry" }, fn() -> Unit { start_retry(ep.id, d.id) }, variant=fn() -> arc_actions::ArcButtonVariant { .Secondary }, size=.Sm, leading="rotate-cw", glyph_size=14.0, loading=fn() -> Bool { d.retrying }, named=fn() -> String { "Retry \{d.event} at \{d.time}" })
+                        }
+                      })
+                    })
+                  }
+                })
+              })
+            })
+          })
+
+          // Divider between deliveries and inspector
+          let _ = split.box(fn(sep : view::View) -> Unit {
+            let _ = sep
+            .width(view::Live::By(fn() -> Option[Double] { if is_stacked() { None } else { Some(1.0) } }))
+            .height(view::Live::By(fn() -> Option[Double] { if is_stacked() { Some(1.0) } else { None } }))
+            .min_height(view::Live::By(fn() -> Option[Double] { if is_stacked() { None } else { Some(320.0) } }))
+            .fills_across(view::Live::By(is_stacked))
+            .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(sep).palette.border_subtle }))
+          })
+
+          // Right / Bottom: Payload & Headers inspector
+          let _ = split.box(fn(right : view::View) -> Unit {
+            let _ = right
+            .fills_across(view::Live::By(is_stacked))
+            .grow(view::Live::By(fn() -> Double { if is_stacked() { 0.0 } else { 1.0 } }))
+            .shrink(view::Live::Is(1.0))
+            .min_width(view::Live::Is(Some(0.0)))
+            .padding(view::Live::By(fn() -> (Double, Double, Double, Double) {
+              let sp = side_pad()
+              (sp, 16.0, sp, 18.0)
+            }))
+            .gap(view::Live::Is(12.0))
+            let _ = right.box(fn(insp_host : view::View) -> Unit {
+              let _ = insp_host.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+              let _ = insp_host.pick(fn() -> String {
+                match current_del() {
+                  Some(d) => "\{d.id}:\{d.attempt}:\{d.status}"
+                  None => "none"
+                }
+              }, fn(insp : view::View, _ik : String) -> Unit {
+                let seen = arc_parts::presence(
+                  insp,
+                  enter=fn(_m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween_to(duration=150.0, ease=arc_tokens::ease_enter) },
+                  exit_ms=120.0,
+                )
+                let _ = insp
+                .fills_across(view::Live::Is(true))
+                .gap(view::Live::Is(12.0))
+                .over(view::Live::By(fn() -> Bool { insp.leaving() }), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+                .points(view::Live::By(fn() -> Bool { !insp.leaving() }))
+                .alpha(view::Live::By(seen))
+                let del_opt = signals::untracked(current_del)
+                let ep = signals::untracked(current_ep)
+                match del_opt {
+                  None => {
+                    let _ = line_text(insp, fn() -> String { "The request body and headers of each delivery show up here." }, size=13.0, ink=fn() -> Int64 { arc_tokens::tokens(insp).palette.text_muted })
+                  }
+                  Some(d) => {
+                    // Top row: event + evt_id, attempt N + Copy button
+                    let _ = insp.box(fn(ih : view::View) -> Unit {
+                      let _ = ih.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(12.0))
+                      let _ = ih.box(fn(il : view::View) -> Unit {
+                        let _ = il.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+                        let _ = line_text(il, fn() -> String { d.event }, size=13.0, weight=500, mono=true, cut=true)
+                        let _ = line_text(il, fn() -> String { "\{d.event_id}, attempt \{d.attempt}" }, size=12.0, mono=true, cut=true, ink=fn() -> Int64 { arc_tokens::tokens(il).palette.text_muted })
+                      })
+                      let _ = arc_actions::button_node(ih, fn() -> String { if copied_panel.get() { "Copied" } else { "Copy" } }, fn() -> Unit {
+                        let txt = if inspector_tab.untracked() == "headers" { wh_headers_text(d, ep.api_version) } else { d.raw_payload }
+                        hostapi::clip_set_text(txt, "Copy")
+                        copied_panel.set(true)
+                        schedule(copy_panel_due, 1400.0, fn() -> Unit { copied_panel.set(false) })
+                      }, variant=fn() -> arc_actions::ArcButtonVariant { .Secondary }, size=.Sm, leading="copy", glyph_size=16.0)
+                    })
+
+                    // Response status + body
+                    let _ = insp.box(fn(rb : view::View) -> Unit {
+                      let _ = rb.fills_across(view::Live::Is(true)).gap(view::Live::Is(6.0))
+                      let _ = rb.box(fn(rs : view::View) -> Unit {
+                        let _ = rs.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+                        let _ = line_text(rs, fn() -> String { "Response" }, size=12.0, ink=fn() -> Int64 { arc_tokens::tokens(rs).palette.text_muted })
+                        let _ = arc_data::badge_node(rs, fn() -> String { "\{d.status}" }, tone=fn() -> arc_data::ArcTone { if d.status >= 200 && d.status < 300 { .Success } else { .Danger } }, size=.Sm)
+                        let _ = line_text(rs, fn() -> String { "\{d.status_text} in \{d.latency}" }, size=12.0, tabular=true, ink=fn() -> Int64 { arc_tokens::tokens(rs).palette.text_secondary })
+                      })
+                      let _ = line_text(rb, fn() -> String { d.response_body }, size=12.0, mono=true, cut=true, ink=fn() -> Int64 { arc_tokens::tokens(rb).palette.text_secondary })
+                    })
+
+                    // Payload / Headers capsule tabs
+                    let _ = insp.box(fn(tab_row : view::View) -> Unit {
+                      let _ = tab_row.row(view::Live::Is(true)).fills_across(view::Live::Is(true))
+                      let _ = arc_pickers::segmented_control_node(
+                        tab_row,
+                        [arc_pickers::ArcSegment::new("payload", "Payload"), arc_pickers::ArcSegment::new("headers", "Headers")],
+                        value=fn() -> String { inspector_tab.get() },
+                        on_value_change=fn(v : String) -> Unit { inspector_tab.set(v) },
+                        label=fn() -> String { "Request" },
+                        capsule=true,
+                        tinted=true,
+                        pad=2.0,
+                        segment_height=28.0,
+                      )
+                    })
+
+                    // Code / Headers panel
+                    let _ = insp.box(fn(panel : view::View) -> Unit {
+                      let _ = panel
+                      .fills_across(view::Live::Is(true))
+                      .height(view::Live::Is(Some(256.0)))
+                      .radius(view::Live::Is(14.0))
+                      .ground(view::Live::By(fn() -> Int64 { wh_code_ground(arc_tokens::tokens(panel).palette) }))
+                      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(panel).palette.border_subtle) }))
+                      .clips(view::Live::Is(true))
+                      .says(view::Live::Is(Some(view::said(view::Role::Region, label="Request panel"))))
+                      let _ = panel.pick(fn() -> String { inspector_tab.get() }, fn(body : view::View, tab : String) -> Unit {
+                        let insp_scroll = view::Scroll::new()
+                        let _ = body.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(254.0)))
+                        let _ = body.scrolls(insp_scroll, slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), fill=false, fades=false, fn(sc_content : view::View) -> Unit {
+                          if tab == "headers" {
+                            let _ = sc_content.fills_across(view::Live::Is(true)).padding(view::Live::Is((16.0, 14.0, 16.0, 14.0))).gap(view::Live::Is(10.0))
+                            for h in wh_headers_rows(d, ep.api_version) {
+                              let (hk, hv) = h
+                              let _ = sc_content.box(fn(hrow : view::View) -> Unit {
+                                let _ = hrow.fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0))
+                                let _ = hrow.row(view::Live::By(fn() -> Bool { !is_compact() })).lines_up(view::Live::Is(Some(view::Along::Start)))
+                                let _ = hrow.box(fn(kl : view::View) -> Unit {
+                                  let _ = kl.width(view::Live::By(fn() -> Option[Double] { if is_compact() { None } else { Some(136.0) } })).shrink(view::Live::Is(0.0))
+                                  let _ = line_text(kl, fn() -> String { hk }, size=12.0, ink=fn() -> Int64 { arc_tokens::tokens(kl).palette.text_muted })
+                                })
+                                let _ = hrow.box(fn(vl : view::View) -> Unit {
+                                  let _ = vl.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                                  let _ = wrap_text(vl, fn() -> String { hv }, size=12.0, line_mult=1.5, mono=true, ink=fn() -> Int64 { arc_tokens::tokens(vl).palette.foreground })
+                                })
+                              })
+                            }
+                          } else {
+                            let _ = sc_content.fills_across(view::Live::Is(true)).padding(view::Live::Is((0.0, 12.0, 14.0, 12.0)))
+                            for li in 0..<d.payload_lines.length() {
+                              let (lk, lp, lv) = d.payload_lines[li]
+                              let _ = sc_content.box(fn(crow : view::View) -> Unit {
+                                let _ = crow.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(20.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                                let _ = crow.box(fn(num : view::View) -> Unit {
+                                  let _ = num.width(view::Live::Is(Some(40.0))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 0.0, 12.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::End)))
+                                  let _ = line_text(num, fn() -> String { "\{li + 1}" }, size=12.0, mono=true, ink=fn() -> Int64 { arc_tokens::tokens(num).palette.text_muted })
+                                })
+                                let _ = crow.box(fn(code : view::View) -> Unit {
+                                  let _ = code.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+                                  let look = view::WordsLook::of(12.0, weight=400, line=20.0, wrap=false)
+                                  let _ = code.words_runs(view::Live::By(fn() -> Array[text::Run] {
+                                    let p = arc_tokens::tokens(code).palette
+                                    let runs : Array[text::Run] = []
+                                    if lk != "" { runs.push(text::span(lk, mono=true, weight=400, color=p.foreground)) }
+                                    if lp != "" { runs.push(text::span(lp, mono=true, weight=400, color=p.text_muted)) }
+                                    if lv != "" {
+                                      let is_num = lv.starts_with("n:")
+                                      let txt = lv.slice(2, lv.length())
+                                      runs.push(text::span(txt, mono=true, weight=400, color=if is_num { p.accent } else { p.text_secondary }))
+                                    }
+                                    runs
+                                  }), look=look).cut()
+                                })
+                              })
+                            }
+                          }
+                        })
+                      })
+                    })
+                  }
+                }
+              }, leave=120.0)
+            })
+          })
+        })
+      })
+    })
+  })
+}
+
+/// `<Webhooks />`
+pub fn Webhooks(parent : view::View, loc~ : String = "") -> view::View {
+  webhooks_node(parent, loc=loc)
+}

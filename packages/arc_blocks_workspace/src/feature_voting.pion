@@ -1,0 +1,561 @@
+// FeatureVoting: a public feature request board with rolling upvote buttons, Top / New / Trending sort control,
+// single-line horizontal status chips, integration brand marks, persisted Details in composer submissions,
+// idempotent duplicate-suggestion voting, disabled state, failure rollback, and Escape to close composer.
+
+import "arc_data"
+import "arc_inputs"
+import "arc_parts"
+import "arc_pickers"
+import "arc_tokens"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+#derive(Eq)
+pub struct FeatureVoter {
+  name : String
+}
+
+#derive(Eq)
+pub struct FeatureTag {
+  label : String
+  brand : String
+}
+
+#derive(Eq)
+pub struct FeatureRequest {
+  id : String
+  title : String
+  details : String
+  status : String
+  votes : Int
+  comments : Int
+  created : Int
+  trend : Int
+  tag : String
+  brand : String
+  voted : Bool
+}
+
+fn vote_status_meta(st : String, p : arc_tokens::ArcPalette) -> (String, String, Int64) {
+  match st {
+    "planned" => ("calendar", "Planned", p.warning)
+    "progress" => ("circle-dashed", "In progress", p.accent)
+    "shipped" => ("check", "Shipped", p.success)
+    _ => ("clock", "Under review", p.text_muted)
+  }
+}
+
+pub fn feature_voting_node(
+  parent : view::View,
+  title~ : String = "Feature requests",
+  description~ : String = "Vote on what's next.",
+  requests? : Array[FeatureRequest],
+  default_sort~ : String = "top",
+  on_sort_change~ : (String) -> Unit = fn(_sort : String) -> Unit { () },
+  find_similar? : (String) -> Array[FeatureRequest],
+  on_open_request? : (String) -> Unit,
+  current_user? : FeatureVoter,
+  live~ : Bool = false,
+  loading~ : Bool = false,
+  disabled~ : () -> Bool = fn() -> Bool { false },
+  on_vote~ : (String, Bool) -> Unit = fn(_id : String, _voted : Bool) -> Unit { () },
+  on_vote_result~ : Option[(String, Bool) -> Bool] = None,
+  on_submit~ : Option[(String, String) -> Bool] = None,
+  loc~ : String = "",
+) -> view::View {
+  let voter_name = match current_user {
+    Some(u) => if u.name != "" { u.name } else { "Nathan Cole" }
+    None => "Nathan Cole"
+  }
+  let has_custom_user = match current_user {
+    Some(u) => u.name != ""
+    None => false
+  }
+  let sort_by = signals::signal(default_sort)
+  let composing = signals::signal(false)
+  let draft_title = signals::signal("")
+  let draft_details = signals::signal("")
+  let submit_err = signals::signal("")
+  let notice = signals::signal(
+    if has_custom_user {
+      "Voting as \{voter_name} · Each request gets one vote per person."
+    } else {
+      "Each request gets one vote per person."
+    },
+  )
+  let alive : signals::Ref[Bool] = signals::ref_new(true)
+  let live_seq : signals::Ref[Int] = signals::ref_new(0)
+  let live_cancel : signals::Ref[() -> Unit] = signals::ref_new(fn() -> Unit { () })
+  let seed_list : Array[FeatureRequest] = match requests {
+    Some(list) => list
+    None => [
+      FeatureRequest::{ id: "fv1", title: "Two-way sync with Linear issues", details: "", status: "planned", votes: 412, comments: 38, created: 4, trend: 64, tag: "Linear", brand: "linear", voted: false },
+      FeatureRequest::{ id: "fv2", title: "SAML single sign-on with Okta", details: "", status: "progress", votes: 351, comments: 44, created: 3, trend: 89, tag: "Okta", brand: "okta", voted: false },
+      FeatureRequest::{ id: "fv3", title: "Post to Slack when a request ships", details: "", status: "shipped", votes: 286, comments: 21, created: 1, trend: 22, tag: "Slack", brand: "slack", voted: false },
+      FeatureRequest::{ id: "fv4", title: "Embed the public roadmap in Notion", details: "", status: "planned", votes: 158, comments: 17, created: 2, trend: 41, tag: "Notion", brand: "notion", voted: false },
+      FeatureRequest::{ id: "fv5", title: "Import ideas from GitHub Discussions", details: "", status: "review", votes: 97, comments: 12, created: 5, trend: 53, tag: "GitHub", brand: "github", voted: false },
+    ]
+  }
+  let items = signals::signal(seed_list)
+  let item_kl : signals::KeyedList[String, FeatureRequest] = signals::keyed_list(same=fn(a : FeatureRequest, b : FeatureRequest) -> Bool { a == b })
+  let seed_items : Array[(String, FeatureRequest)] = []
+  for it in signals::untracked(fn() -> Array[FeatureRequest] { items.get() }) { seed_items.push((it.id, it)) }
+  item_kl.put_many(seed_items)
+  let set_items = fn(next : Array[FeatureRequest]) -> Unit {
+    items.set(next)
+    let keep : Array[String] = []
+    let pairs : Array[(String, FeatureRequest)] = []
+    for it in next {
+      keep.push(it.id)
+      pairs.push((it.id, it))
+    }
+    for k in item_kl.peek_keys().copy() {
+      if !keep.contains(k) { item_kl.drop(k) }
+    }
+    item_kl.put_many(pairs)
+  }
+  let total_votes = fn() -> Int {
+    let mut sum = 0
+    for it in items.get() {
+      sum = sum + it.votes
+    }
+    sum
+  }
+  let apply_vote = fn(id : String, target_voted : Bool) -> Unit {
+    if signals::untracked(disabled) {
+      return ()
+    }
+    let prev = signals::untracked(fn() -> Array[FeatureRequest] { items.get() })
+    let mut changed = false
+    let mut title_hit = ""
+    let next : Array[FeatureRequest] = []
+    for it in prev {
+      if it.id == id && it.voted != target_voted {
+        changed = true
+        title_hit = it.title
+        next.push({ ..it, voted: target_voted, votes: if target_voted { it.votes + 1 } else { it.votes - 1 } })
+      } else {
+        next.push(it)
+      }
+    }
+    if !changed {
+      return ()
+    }
+    set_items(next)
+    let ok = match on_vote_result {
+      Some(cb) => cb(id, target_voted)
+      None => {
+        on_vote(id, target_voted)
+        true
+      }
+    }
+    if ok {
+      notice.set(if target_voted { "Voted for " + title_hit + " as " + voter_name } else { "Removed vote from " + title_hit })
+    } else {
+      set_items(prev)
+      notice.set("Vote could not be saved. Restored previous count.")
+    }
+  }
+  let toggle_vote = fn(id : String) -> Unit {
+    let cur = signals::untracked(fn() -> Array[FeatureRequest] { items.get() })
+    for it in cur {
+      if it.id == id {
+        apply_vote(id, !it.voted)
+        return ()
+      }
+    }
+  }
+  let vote_once = fn(id : String) -> Unit {
+    let cur = signals::untracked(fn() -> Array[FeatureRequest] { items.get() })
+    for it in cur {
+      if it.id == id {
+        if it.voted {
+          notice.set("Already voted for " + it.title)
+        } else {
+          apply_vote(id, true)
+        }
+        return ()
+      }
+    }
+  }
+  let sorted_ids = fn() -> Array[String] {
+    let cur = items.get()
+    let mode = sort_by.get()
+    let idxs : Array[Int] = []
+    for i in 0..<cur.length() { idxs.push(i) }
+    for i in 0..<idxs.length() {
+      for j in (i + 1)..<idxs.length() {
+        let a = cur[idxs[i]]
+        let b = cur[idxs[j]]
+        let ka = if mode == "new" { a.created } else if mode == "trending" { a.trend } else { a.votes }
+        let kb = if mode == "new" { b.created } else if mode == "trending" { b.trend } else { b.votes }
+        if kb > ka {
+          let tmp = idxs[i]
+          idxs[i] = idxs[j]
+          idxs[j] = tmp
+        }
+      }
+    }
+    let out : Array[String] = []
+    for i in idxs { out.push(cur[i].id) }
+    out
+  }
+  let submit_draft = fn() -> Unit {
+    if signals::untracked(disabled) {
+      return ()
+    }
+    let t = arc_parts::trim_spaces(signals::untracked(fn() -> String { draft_title.get() }))
+    if t == "" {
+      submit_err.set("Enter a feature title.")
+      return ()
+    }
+    let d = arc_parts::trim_spaces(signals::untracked(fn() -> String { draft_details.get() }))
+    let ok = match on_submit {
+      Some(cb) => cb(t, d)
+      None => true
+    }
+    if !ok {
+      submit_err.set("Could not post suggestion. Try again.")
+      return ()
+    }
+    let cur = signals::untracked(fn() -> Array[FeatureRequest] { items.get() })
+    let next : Array[FeatureRequest] = [
+      FeatureRequest::{ id: "fv-" + (cur.length() + 1).to_string(), title: t, details: d, status: "review", votes: 1, comments: 0, created: cur.length() + 10, trend: 10, tag: "Idea", brand: "linear", voted: true },
+    ]
+    for it in cur { next.push(it) }
+    set_items(next)
+    draft_title.set("")
+    draft_details.set("")
+    submit_err.set("")
+    composing.set(false)
+    notice.set("Posted suggestion as " + voter_name + ": " + t)
+  }
+  parent.box(loc=loc, fn(outer : view::View) -> Unit {
+    let stop_live = fn() -> Unit {
+      live_seq.v = live_seq.v + 1
+      let c = live_cancel.v
+      live_cancel.v = fn() -> Unit { () }
+      c()
+    }
+    let _ = outer.fills_across(view::Live::Is(true)).row(view::Live::Is(true)).justify(view::Lies::Middle).on_leaving(fn() -> Unit {
+      alive.v = false
+      stop_live()
+    })
+    let schedule_live : signals::Ref[() -> Unit] = signals::ref_new(fn() -> Unit { () })
+    let live_cursor : signals::Ref[Int] = signals::ref_new(0)
+    schedule_live.v = fn() -> Unit {
+      if !alive.v || !live || arc_parts::tokens_now(outer).motion.reduced {
+        return ()
+      }
+      let my_seq = live_seq.v + 1
+      live_seq.v = my_seq
+      let cancel = outer.at_moment(outer.cause_at() + 2800.0, fn() -> Unit {
+        if !alive.v || live_seq.v != my_seq || arc_parts::tokens_now(outer).motion.reduced {
+          return ()
+        }
+        if !signals::untracked(disabled) {
+          let cur = signals::untracked(fn() -> Array[FeatureRequest] { items.get() })
+          if cur.length() > 0 {
+            let pick = live_cursor.v % cur.length()
+            live_cursor.v = live_cursor.v + 1
+            let next : Array[FeatureRequest] = []
+            for i in 0..<cur.length() {
+              let it = cur[i]
+              if i == pick {
+                next.push({ ..it, votes: it.votes + 1 })
+              } else {
+                next.push(it)
+              }
+            }
+            set_items(next)
+          }
+        }
+        (schedule_live.v)()
+      })
+      live_cancel.v = cancel
+    }
+    if live && !arc_parts::tokens_now(outer).motion.reduced {
+      (schedule_live.v)()
+    }
+    let _ = ws_card(outer, radius=20.0, pad=24.0, fn(card : view::View) -> Unit {
+      let _ = card.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).max_width(view::Live::Is(Some(640.0))).gap(view::Live::Is(16.0))
+      // Header.
+      let _ = card.box(fn(head : view::View) -> Unit {
+        let _ = head.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0))
+        let _ = head.box(fn(tl : view::View) -> Unit {
+          let _ = tl.grow(view::Live::Is(1.0)).gap(view::Live::Is(2.0))
+          let _ = ws_label(tl, fn() -> String { title }, size=16.5, weight=600)
+          let _ = ws_label(tl, fn() -> String { description }, size=13.0, weight=400, muted=true)
+        })
+        let _ = ws_small_btn(head, fn() -> String { "Suggest a feature" }, fn() -> Unit {
+          submit_err.set("")
+          composing.set(!signals::untracked(fn() -> Bool { composing.get() }))
+        }, leading="plus", primary=true, disabled=disabled, h=38.0)
+      })
+      // Inline composer with duplicate suggestions (Escape closes).
+      card.show(fn() -> Bool { composing.get() }, fn(comp : view::View) -> Unit {
+        let _ = comp
+        .fills_across(view::Live::Is(true))
+        .padding(view::Live::Is((14.0, 12.0, 14.0, 12.0)))
+        .gap(view::Live::Is(10.0))
+        .radius(view::Live::Is(12.0))
+        .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(comp).palette.background }))
+        .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(comp).palette.border) }))
+        .on_key(fn(k : view::Key) -> Bool {
+          if !arc_parts::focus_in(comp) {
+            return false
+          }
+          if ws_key_is(k, "Escape") {
+            composing.set(false)
+            submit_err.set("")
+            return true
+          }
+          false
+        })
+        let similar_list = fn(q_raw : String) -> Array[FeatureRequest] {
+          let q = arc_parts::trim_spaces(q_raw)
+          if q.length() < 3 {
+            return []
+          }
+          match find_similar {
+            Some(cb) => cb(q)
+            None => {
+              let out : Array[FeatureRequest] = []
+              for it in items.get() {
+                if contains_ci(it.title, q) { out.push(it) }
+              }
+              out
+            }
+          }
+        }
+        let similar_hits : signals::Signal[Array[FeatureRequest]] = signals::signal([])
+        let _ = arc_inputs::input_node(comp, fn() -> String { "Feature title" }, value=fn() -> String { draft_title.get() }, on_value_change=fn(s : String) -> Unit {
+          draft_title.set(s)
+          submit_err.set("")
+          similar_hits.set(similar_list(s))
+        }, on_submit=fn(_s : String) -> Unit { submit_draft() }, error=fn() -> String { submit_err.get() }, placeholder=fn() -> String { "What should we build next?" }, hide_label=true)
+        comp.show(
+          fn() -> Bool { similar_hits.get().length() > 0 },
+          fn(sim : view::View) -> Unit {
+            let _ = sim.fills_across(view::Live::Is(true)).gap(view::Live::Is(4.0))
+            let _ = ws_label(sim, fn() -> String { "Similar requests" }, size=12.0, weight=500, muted=true)
+            sim.each(
+              fn() -> Array[String] {
+                let out : Array[String] = []
+                for it in similar_hits.get() { out.push(it.id) }
+                out
+              },
+              fn(id : String) -> String { id },
+              fn(sr_host : view::View, iid_sig : signals::Signal[String]) -> Unit {
+                let iid = iid_sig.untracked()
+                let ititle = match signals::untracked(fn() -> Option[FeatureRequest] {
+                  for x in similar_hits.get() {
+                    if x.id == iid { return Some(x) }
+                  }
+                  None
+                }) {
+                  Some(x) => x.title
+                  None => iid
+                }
+                let already_voted = fn() -> Bool {
+                  for cur_it in items.get() {
+                    if cur_it.id == iid { return cur_it.voted }
+                  }
+                  false
+                }
+                let _ = sr_host.box(fn(sr : view::View) -> Unit {
+                  let _ = sr.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+                  let _ = sr.box(fn(l : view::View) -> Unit {
+                    let _ = l.grow(view::Live::Is(1.0))
+                    let _ = ws_label(l, fn() -> String { ititle }, size=12.5, weight=500, secondary=true)
+                  })
+                  let _ = ws_small_btn(
+                    sr,
+                    fn() -> String { if already_voted() { "Voted" } else { "Vote" } },
+                    fn() -> Unit { vote_once(iid) },
+                    disabled=fn() -> Bool { disabled() || already_voted() },
+                    h=36.0,
+                  )
+                })
+              },
+            )
+          },
+        )
+        let _ = arc_inputs::input_node(comp, fn() -> String { "Details" }, value=fn() -> String { draft_details.get() }, on_value_change=fn(s : String) -> Unit { draft_details.set(s) }, on_submit=fn(_s : String) -> Unit { submit_draft() }, placeholder=fn() -> String { "Optional details" }, hide_label=true)
+        let _ = comp.box(fn(acts : view::View) -> Unit {
+          let _ = acts.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::End)))
+          let _ = ws_small_btn(acts, fn() -> String { "Cancel" }, fn() -> Unit {
+            composing.set(false)
+            submit_err.set("")
+          }, h=36.0)
+          let _ = ws_small_btn(acts, fn() -> String { "Post" }, submit_draft, primary=true, disabled=disabled, h=36.0)
+        })
+      })
+      // Sort bar + total vote count.
+      let _ = card.box(fn(bar : view::View) -> Unit {
+        let _ = bar.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        let _ = bar.box(fn(sg : view::View) -> Unit {
+          let _ = sg.grow(view::Live::Is(1.0))
+          let _ = arc_pickers::segmented_control_node(
+            sg,
+            [
+              arc_pickers::ArcSegment::new("top", "Top"),
+              arc_pickers::ArcSegment::new("new", "New"),
+              arc_pickers::ArcSegment::new("trending", "Trending"),
+            ],
+            value=fn() -> String { sort_by.get() },
+            on_value_change=fn(v : String) -> Unit {
+              sort_by.set(v)
+              on_sort_change(v)
+            },
+            label=fn() -> String { "Sort requests" },
+          )
+        })
+        let _ = ws_label(bar, fn() -> String { fmt_count(total_votes()) + " votes" }, size=12.5, weight=400, muted=true)
+      })
+      // Request rows or loading skeletons.
+      let _ = card.box(fn(list : view::View) -> Unit {
+        let _ = list.fills_across(view::Live::Is(true))
+        if loading {
+          for _ in 0..4 {
+            let _ = list.box(fn(sk : view::View) -> Unit {
+              let _ = sk.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(14.0)).padding(view::Live::Is((0.0, 12.0, 0.0, 12.0)))
+              let _ = sk.box(fn(b1 : view::View) -> Unit {
+                let _ = b1.size(48.0, 50.0).radius(view::Live::Is(12.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(b1).palette.surface_muted })).points(view::Live::Is(false))
+              })
+              let _ = sk.box(fn(b2 : view::View) -> Unit {
+                let _ = b2.grow(view::Live::Is(1.0)).gap(view::Live::Is(8.0))
+                let _ = b2.box(fn(l1 : view::View) -> Unit {
+                  let _ = l1.width(view::Live::Is(Some(260.0))).height(view::Live::Is(Some(14.0))).radius(view::Live::Is(6.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(l1).palette.surface_muted })).points(view::Live::Is(false))
+                })
+                let _ = b2.box(fn(l2 : view::View) -> Unit {
+                  let _ = l2.width(view::Live::Is(Some(160.0))).height(view::Live::Is(Some(12.0))).radius(view::Live::Is(6.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(l2).palette.surface_muted })).points(view::Live::Is(false))
+                })
+              })
+            })
+            ws_hairline(list)
+          }
+          return ()
+        }
+        list.each(sorted_ids, fn(id : String) -> String { id }, fn(rh : view::View, id_sig : signals::Signal[String]) -> Unit {
+          let id = id_sig.untracked()
+          let get_it = fn() -> Option[FeatureRequest] { item_kl.get(id) }
+          let _ = rh.box(fn(row : view::View) -> Unit {
+            let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(14.0)).padding(view::Live::Is((0.0, 12.0, 0.0, 12.0)))
+            // Tall upvote box.
+            let _ = headless::button(row, fn() -> String { match get_it() { Some(it) => "Vote for \{it.title}, \{it.votes} votes"; None => "Vote" } }, fn(_b : view::View) -> Unit { toggle_vote(id) }, disabled=disabled, fn(vb : view::View, _hb : headless::Button) -> Unit {
+              let _ = vb
+              .width(view::Live::Is(Some(48.0)))
+              .height(view::Live::Is(Some(50.0)))
+              .shrink(view::Live::Is(0.0))
+              .center()
+              .gap(view::Live::Is(2.0))
+              .radius(view::Live::Is(12.0))
+              .alpha(view::Live::By(fn() -> Double { if disabled() { 0.45 } else { 1.0 } }))
+              .ground(view::Live::By(fn() -> Int64 {
+                let p = arc_tokens::tokens(vb).palette
+                match get_it() { Some(it) => if it.voted { p.accent } else { p.surface }; None => p.surface }
+              }))
+              .edge(view::Live::By(fn() -> (Double, Int64) {
+                let p = arc_tokens::tokens(vb).palette
+                match get_it() { Some(it) => if it.voted { (0.0, 0L) } else { (1.0, p.border) }; None => (1.0, p.border) }
+              }))
+              .says(view::Live::By(fn() -> Option[view::Said] {
+                match get_it() {
+                  Some(it) => Some(view::said(view::Role::Button, label="Vote for \{it.title}, \{it.votes} votes", pressed=it.voted))
+                  None => None
+                }
+              }))
+              let ink = fn() -> Int64 {
+                let p = arc_tokens::tokens(vb).palette
+                match get_it() { Some(it) => if it.voted { p.accent_foreground } else { p.foreground }; None => p.foreground }
+              }
+              let _ = ws_icon(vb, "chevron-up", 13.0, ink, stroke=2.1)
+              let _ = arc_data::animated_counter_node(vb, fn() -> Double { match get_it() { Some(it) => it.votes.to_double(); None => 0.0 } }, size=13.0, roll=0.1, weight=600, ink=ink)
+              arc_parts::focus_outline(vb, fn() -> Bool { arc_parts::focus_shown_in(vb) }, fn() -> Double { 12.0 })
+            })
+            // Title + optional details + single-row metadata.
+            let _ = row.box(fn(info : view::View) -> Unit {
+              let _ = info.grow(view::Live::Is(1.0)).gap(view::Live::Is(5.0))
+              match on_open_request {
+                Some(open_cb) => {
+                  let _ = headless::button(info, fn() -> String { match get_it() { Some(it) => it.title; None => "" } }, fn(_b : view::View) -> Unit { open_cb(id) }, fn(tb : view::View, _hb : headless::Button) -> Unit {
+                    let _ = tb.lines_up(view::Live::Is(Some(view::Along::Start)))
+                    let _ = ws_label(tb, fn() -> String { match get_it() { Some(it) => it.title; None => "" } }, size=14.0, weight=600)
+                    arc_parts::focus_outline(tb, fn() -> Bool { arc_parts::focus_shown_in(tb) }, fn() -> Double { 6.0 })
+                  })
+                }
+                None => {
+                  let _ = ws_label(info, fn() -> String { match get_it() { Some(it) => it.title; None => "" } }, size=14.0, weight=600)
+                }
+              }
+              info.show(fn() -> Bool { match get_it() { Some(it) => it.details != ""; None => false } }, fn(dt : view::View) -> Unit {
+                let _ = ws_body(dt, fn() -> String { match get_it() { Some(it) => it.details; None => "" } }, size=12.5, muted=true)
+              })
+              let _ = info.box(fn(meta : view::View) -> Unit {
+                let _ = meta.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(14.0))
+                let st_now = match signals::untracked(get_it) { Some(it) => it.status; None => "review" }
+                let (st_ic, st_lbl, _) = vote_status_meta(st_now, arc_parts::tokens_now(meta).palette)
+                let _ = ws_status_chip(meta, st_ic, fn() -> String { st_lbl }, fn() -> Int64 {
+                  vote_status_meta(st_now, arc_tokens::tokens(meta).palette).2
+                }, pill=true)
+                let _ = meta.box(fn(tg : view::View) -> Unit {
+                  let _ = tg.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+                  let _ = brand_mark(tg, match signals::untracked(get_it) { Some(it) => it.brand; None => "" }, 15.0)
+                  let _ = ws_label(tg, fn() -> String { match get_it() { Some(it) => it.tag; None => "" } }, size=12.5, weight=400, secondary=true)
+                })
+                let _ = meta.box(fn(cm : view::View) -> Unit {
+                  let _ = cm.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(5.0))
+                  let _ = ws_icon(cm, "message-square", 13.0, fn() -> Int64 { arc_tokens::tokens(cm).palette.text_muted })
+                  let _ = ws_label(cm, fn() -> String { match get_it() { Some(it) => it.comments.to_string(); None => "0" } }, size=12.5, weight=400, muted=true)
+                })
+              })
+            })
+          })
+          ws_hairline(rh)
+        })
+      })
+      let _ = ws_label(card, fn() -> String { notice.get() }, size=12.5, weight=400, muted=true)
+    })
+  })
+}
+
+pub fn FeatureVoting(
+  parent : view::View,
+  title~ : String = "Feature requests",
+  description~ : String = "Vote on what's next.",
+  requests? : Array[FeatureRequest],
+  default_sort~ : String = "top",
+  on_sort_change~ : (String) -> Unit = fn(_sort : String) -> Unit { () },
+  find_similar? : (String) -> Array[FeatureRequest],
+  on_open_request? : (String) -> Unit,
+  current_user? : FeatureVoter,
+  live~ : Bool = false,
+  loading~ : Bool = false,
+  disabled~ : () -> Bool = fn() -> Bool { false },
+  on_vote~ : (String, Bool) -> Unit = fn(_id : String, _voted : Bool) -> Unit { () },
+  on_vote_result~ : Option[(String, Bool) -> Bool] = None,
+  on_submit~ : Option[(String, String) -> Bool] = None,
+  loc~ : String = "",
+) -> view::View {
+  feature_voting_node(
+    parent,
+    title=title,
+    description=description,
+    requests?=requests,
+    default_sort=default_sort,
+    on_sort_change=on_sort_change,
+    find_similar?=find_similar,
+    on_open_request?=on_open_request,
+    current_user?=current_user,
+    live=live,
+    loading=loading,
+    disabled=disabled,
+    on_vote=on_vote,
+    on_vote_result=on_vote_result,
+    on_submit=on_submit,
+    loc=loc,
+  )
+}

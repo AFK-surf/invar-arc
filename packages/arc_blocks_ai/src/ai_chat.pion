@@ -1,0 +1,724 @@
+// AiChat: full-screen multi-turn AI chat with header chat-history menu, model switcher, New chat button, unboxed
+// assistant turns (tool chips, markdown lists, SQL code block with Copy, citations, ratings), user bubbles with edit,
+// shimmering Thinking state, and docked composer with Stop/Send control.
+
+import "arc_actions"
+import "arc_data"
+import "arc_inputs"
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "hostapi"
+import "signals"
+import "ui"
+import "view"
+
+/// One turn in an `AiChat` conversation.
+#derive(Eq)
+pub struct AiChatMessage {
+  pub id : String
+  pub role : String // "user" | "assistant"
+  pub content : String
+  pub tool_label : String
+  pub tool_summary : String
+  pub code : String
+  pub code_lang : String
+  pub note : String
+  pub thinking : Bool
+  pub provider : String
+}
+
+fn chat_sample_messages() -> Array[AiChatMessage] {
+  [
+    AiChatMessage::{
+      id: "m0",
+      role: "user",
+      content: "How can we add a non-null `region` to 40M Postgres orders without blocking writes?",
+      tool_label: "",
+      tool_summary: "",
+      code: "",
+      code_lang: "",
+      note: "",
+      thinking: false,
+      provider: "",
+    },
+    AiChatMessage::{
+      id: "m1",
+      role: "assistant",
+      content: "Use a staged migration.\n\n1. **Add a nullable column** without a default.\n2. **Backfill** about 5,000 rows per transaction.\n3. **Validate a staged check** while reads and writes continue. [1] [2]\n4. **Set `NOT NULL`.** The validated check lets Postgres skip the scan. [1] [3]",
+      tool_label: "Searched the web",
+      tool_summary: "4 sources",
+      code: "ALTER TABLE orders ADD COLUMN region text;\n\nALTER TABLE orders ADD CONSTRAINT orders_region_not_null\n  CHECK (region IS NOT NULL) NOT VALID;\n\nALTER TABLE orders VALIDATE CONSTRAINT orders_region_not_null;\nALTER TABLE orders ALTER COLUMN region SET NOT NULL;\nALTER TABLE orders DROP CONSTRAINT orders_region_not_null;",
+      code_lang: "sql",
+      note: "Run each `ALTER` with a short `lock_timeout`, such as `2s`, so a statement stuck behind a long query gives up instead of queueing every write behind it. [4]",
+      thinking: false,
+      provider: "anthropic",
+    },
+    AiChatMessage::{
+      id: "m2",
+      role: "user",
+      content: "How long will the backfill take at 5,000 rows per batch?",
+      tool_label: "",
+      tool_summary: "",
+      code: "",
+      code_lang: "",
+      note: "",
+      thinking: false,
+      provider: "",
+    },
+    AiChatMessage::{
+      id: "m3",
+      role: "assistant",
+      content: "About 23 minutes. The table has 40,213,880 rows, so 5,000 rows per batch makes 8,043 batches.\n\n- **Per batch:** about 120 ms for the update and a 50 ms pause so replicas keep up\n- **Total:** 8,043 × 170 ms ≈ 1,367 s, or just under 23 minutes\n- **Lag:** if replication lag passes 5 s, double the pause instead of shrinking the batch\n\nWalk the primary key in ranges, so every batch uses the index and never rescans finished rows:",
+      tool_label: "Queried orders",
+      tool_summary: "40,213,880 rows",
+      code: "UPDATE orders o\nSET region = c.region\nFROM customers c\nWHERE c.id = o.customer_id\n  AND o.id >= $1 AND o.id < $1 + 5000\n  AND o.region IS NULL;",
+      code_lang: "sql",
+      note: "",
+      thinking: false,
+      provider: "anthropic",
+    },
+  ]
+}
+
+/// One starter suggestion chip rendered in the empty state of `AiChat`.
+#derive(Eq)
+pub struct AiChatSuggestion {
+  pub label : String
+  pub prompt : String
+  pub icon : String
+}
+
+/// One history entry shown in the `AiChat` title switcher menu.
+#derive(Eq)
+pub struct AiChatHistoryItem {
+  pub id : String
+  pub title : String
+}
+
+pub fn ai_chat_node(
+  parent : view::View,
+  title~ : String = "Add region to orders",
+  default_model~ : String = "Claude Opus 5.5",
+  models~ : Array[String] = [],
+  initial_messages~ : Array[AiChatMessage] = [],
+  history~ : Array[AiChatHistoryItem] = [],
+  suggestions~ : Array[AiChatSuggestion] = [],
+  greeting~ : String = "What are we working on?",
+  placeholder~ : String = "Ask anything",
+  auto_play~ : Bool = false,
+  respond? : (String, String) -> String,
+  on_send_task? : (String, String, (String) -> Unit, (Result[String, String]) -> Unit) -> () -> Unit,
+  on_send~ : (String, String) -> Unit = fn(_msg : String, _model : String) -> Unit { () },
+  on_feedback~ : (String, String) -> Unit = fn(_id : String, _val : String) -> Unit { () },
+  on_model_change~ : (String) -> Unit = fn(_model : String) -> Unit { () },
+  on_new_chat~ : () -> Unit = fn() -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let model_list = if models.length() > 0 { models } else { ["Claude Opus 5.5", "Claude Sonnet 5.5", "GPT-6.1 Sol", "Gemini 4 Argon"] }
+  let hist_list = if history.length() > 0 {
+    history
+  } else {
+    [
+      AiChatHistoryItem::{ id: "h1", title: "Add region to orders" },
+      AiChatHistoryItem::{ id: "h2", title: "Webhook backoff tuning" },
+      AiChatHistoryItem::{ id: "h3", title: "Partial index for invoices" },
+    ]
+  }
+  let sugg_list = if suggestions.length() > 0 {
+    suggestions
+  } else {
+    [
+      AiChatSuggestion::{ label: "Zero-downtime migration", prompt: "Plan a zero-downtime column migration", icon: "layers" },
+      AiChatSuggestion::{ label: "Tune Postgres indexes", prompt: "Review slow query indexes", icon: "gauge" },
+    ]
+  }
+  let init_msgs = if initial_messages.length() > 0 { initial_messages } else { chat_sample_messages() }
+  let messages = signals::signal(init_msgs)
+  let cur_title = signals::signal(title)
+  let cur_model = signals::signal(default_model)
+  let draft = signals::signal("")
+  let streaming = signals::signal({
+    let mut active = false
+    for m in init_msgs {
+      if m.thinking { active = true }
+    }
+    active
+  })
+  let tool_open_id = signals::signal("")
+  let rated : signals::Signal[Array[(String, String)]] = signals::signal([])
+  let attachments : signals::Signal[Array[String]] = signals::signal([])
+  let next_seq = ui::ref_new(init_msgs.length() + 1)
+  let root_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  let tok_ref : signals::Ref[Option[AiTaskToken]] = ui::ref_new(None)
+  let req_gen = ui::ref_new(0)
+  let alive = ui::ref_new(true)
+  let cancel_ref : signals::Ref[Option[() -> Unit]] = ui::ref_new(None)
+  let failed_ids : signals::Signal[Array[String]] = signals::signal([])
+  let copied_code_id = signals::signal("")
+  let copied_msg_id = signals::signal("")
+  let retry_ctx : signals::Ref[Array[(String, String, String)]] = ui::ref_new([])
+  let forget_retry = fn(id : String) -> Unit {
+    let next : Array[(String, String, String)] = []
+    for rc in retry_ctx.v { if rc.0 != id { next.push(rc) } }
+    retry_ctx.v = next
+  }
+
+  let cancel_active = fn() -> Unit {
+    req_gen.v = req_gen.v + 1
+    match cancel_ref.v {
+      Some(stop) => {
+        cancel_ref.v = None
+        stop()
+      }
+      None => ()
+    }
+  }
+
+  let has_failed = fn(id : String) -> Bool {
+    failed_ids.get().contains(id)
+  }
+  let set_failed = fn(id : String, flag : Bool) -> Unit {
+    let next : Array[String] = []
+    for x in signals::untracked(fn() -> Array[String] { failed_ids.get() }) {
+      if x != id { next.push(x) }
+    }
+    if flag { next.push(id) }
+    failed_ids.set(next)
+  }
+
+  let add_attachment = fn(name : String) -> Unit {
+    let cur = signals::untracked(fn() -> Array[String] { attachments.get() })
+    for existing in cur {
+      if existing == name { return }
+    }
+    let next : Array[String] = []
+    for existing in cur { next.push(existing) }
+    next.push(name)
+    attachments.set(next)
+  }
+  let remove_attachment = fn(name : String) -> Unit {
+    let next : Array[String] = []
+    for existing in signals::untracked(fn() -> Array[String] { attachments.get() }) {
+      if existing != name { next.push(existing) }
+    }
+    attachments.set(next)
+  }
+
+  let rating_of = fn(id : String) -> String {
+    for e in rated.get() {
+      if e.0 == id { return e.1 }
+    }
+    ""
+  }
+  let toggle_rating = fn(id : String, rating : String) -> Unit {
+    let cur = signals::untracked(fn() -> Array[(String, String)] { rated.get() })
+    let mut prev = ""
+    let next : Array[(String, String)] = []
+    for e in cur {
+      if e.0 == id { prev = e.1 } else { next.push(e) }
+    }
+    let final_v = if prev == rating { "" } else { rating }
+    if final_v != "" { next.push((id, final_v)) }
+    rated.set(next)
+    on_feedback(id, final_v)
+  }
+
+  let update_msg = fn(id : String, f : (AiChatMessage) -> AiChatMessage) -> Unit {
+    let next : Array[AiChatMessage] = []
+    for m in signals::untracked(fn() -> Array[AiChatMessage] { messages.get() }) {
+      next.push(if m.id == id { f(m) } else { m })
+    }
+    messages.set(next)
+  }
+
+  let stop_reply = fn() -> Unit {
+    cancel_active()
+    match tok_ref.v {
+      Some(t) => t.cancel()
+      None => ()
+    }
+    streaming.set(false)
+    let next : Array[AiChatMessage] = []
+    for m in signals::untracked(fn() -> Array[AiChatMessage] { messages.get() }) {
+      if m.thinking {
+        let partial = if m.content != "" { "\{m.content} (stopped)" } else { "Stopped before finishing." }
+        for rc in retry_ctx.v {
+          if rc.0 == m.id { set_failed(m.id, true) }
+        }
+        next.push(AiChatMessage::{ ..m, thinking: false, content: partial })
+      } else {
+        next.push(m)
+      }
+    }
+    messages.set(next)
+  }
+
+  let run_async_reply = fn(a_id : String, text : String, mod_name : String) -> Unit {
+    match on_send_task {
+      Some(task_fn) => {
+        cancel_active()
+        let g = req_gen.v
+        let finished = ui::ref_new(false)
+        forget_retry(a_id)
+        retry_ctx.v.push((a_id, text, mod_name))
+        set_failed(a_id, false)
+        update_msg(a_id, fn(m : AiChatMessage) -> AiChatMessage { AiChatMessage::{ ..m, thinking: true, content: "" } })
+        streaming.set(true)
+        let on_chunk = fn(chunk : String) -> Unit {
+          if finished.v || !alive.v || req_gen.v != g { return }
+          update_msg(a_id, fn(m : AiChatMessage) -> AiChatMessage { AiChatMessage::{ ..m, thinking: true, content: chunk } })
+        }
+        let finish = fn(res : Result[String, String]) -> Unit {
+          if finished.v || !alive.v || req_gen.v != g { return }
+          finished.v = true
+          cancel_ref.v = None
+          streaming.set(false)
+          match res {
+            Ok(reply) => {
+              set_failed(a_id, false)
+              forget_retry(a_id)
+              update_msg(a_id, fn(m : AiChatMessage) -> AiChatMessage { AiChatMessage::{ ..m, thinking: false, content: reply } })
+            }
+            Err(err) => {
+              let msg = if err == "" { "Reply failed." } else { err }
+              set_failed(a_id, true)
+              update_msg(a_id, fn(m : AiChatMessage) -> AiChatMessage { AiChatMessage::{ ..m, thinking: false, content: msg } })
+            }
+          }
+        }
+        let stop = task_fn(text, mod_name, on_chunk, finish)
+        if !finished.v && req_gen.v == g && signals::untracked(fn() -> Bool { streaming.get() }) {
+          cancel_ref.v = Some(stop)
+        }
+      }
+      None => ()
+    }
+  }
+
+  let send_msg = fn() -> Unit {
+    let raw_text = arc_parts::trim_spaces(signals::untracked(fn() -> String { draft.get() }))
+    let atts = signals::untracked(fn() -> Array[String] { attachments.get() })
+    if raw_text == "" && atts.length() == 0 { return }
+    let text = if atts.length() > 0 {
+      let mut names = ""
+      for i in 0..<atts.length() {
+        names = if i == 0 { atts[i] } else { "\{names}, \{atts[i]}" }
+      }
+      if raw_text == "" { "Attached: \{names}" } else { "\{raw_text}\n\n[Attached: \{names}]" }
+    } else {
+      raw_text
+    }
+    let mod_name = signals::untracked(fn() -> String { cur_model.get() })
+    on_send(text, mod_name)
+    let u_id = "m-\{next_seq.v}"
+    next_seq.v = next_seq.v + 1
+    let a_id = "m-\{next_seq.v}"
+    next_seq.v = next_seq.v + 1
+    let provider = if mod_name.contains("GPT") { "openai" } else if mod_name.contains("Gemini") { "google" } else { "anthropic" }
+    let next : Array[AiChatMessage] = []
+    for m in signals::untracked(fn() -> Array[AiChatMessage] { messages.get() }) {
+      if !m.thinking { next.push(m) }
+    }
+    next.push(AiChatMessage::{
+      id: u_id, role: "user", content: text, tool_label: "", tool_summary: "",
+      code: "", code_lang: "", note: "", thinking: false, provider: "",
+    })
+    next.push(AiChatMessage::{
+      id: a_id, role: "assistant", content: "", tool_label: "", tool_summary: "",
+      code: "", code_lang: "", note: "", thinking: true, provider,
+    })
+    messages.set(next)
+    draft.set("")
+    attachments.set([])
+    if on_send_task is Some(_) {
+      run_async_reply(a_id, text, mod_name)
+      return
+    }
+    let chunks = match respond {
+      Some(resp_fn) => [resp_fn(text, mod_name)]
+      None => [
+        "Checking your request",
+        "Checking your request with \{mod_name}: ",
+        "Checking your request with \{mod_name}: analyzed \"\{raw_text}\".",
+        "Simulated reply from \{mod_name}: received \"\{raw_text}\" (\{atts.length()} attachment(s)).",
+      ]
+    }
+    let host = match root_ref.v {
+      Some(h) => h
+      None => {
+        update_msg(a_id, fn(m : AiChatMessage) -> AiChatMessage { AiChatMessage::{ ..m, thinking: false, content: chunks[chunks.length() - 1] } })
+        streaming.set(false)
+        return
+      }
+    }
+    let tok = match tok_ref.v {
+      Some(t) => t
+      None => return
+    }
+    let g = tok.next()
+    let reduced = arc_parts::tokens_now(host).motion.reduced
+    if reduced {
+      update_msg(a_id, fn(m : AiChatMessage) -> AiChatMessage { AiChatMessage::{ ..m, thinking: false, content: chunks[chunks.length() - 1] } })
+      streaming.set(false)
+      return
+    }
+    streaming.set(true)
+    for ci in 0..<chunks.length() {
+      let chunk_text = chunks[ci]
+      let is_last = ci + 1 >= chunks.length()
+      tok.later(host, g, (ci + 1).to_double() * 45.0, fn() -> Unit {
+        update_msg(a_id, fn(m : AiChatMessage) -> AiChatMessage {
+          AiChatMessage::{ ..m, thinking: !is_last, content: chunk_text }
+        })
+        if is_last {
+          streaming.set(false)
+        }
+      })
+    }
+  }
+
+  let narrow_sig = signals::signal(false)
+  narrow_sig.set_broadcast(true)
+  let narrow = fn() -> Bool { narrow_sig.get() }
+  let root = parent.box(loc=loc, fn(page : view::View) -> Unit {
+    let _ = page.owns(fn() -> Unit {
+      alive.v = false
+      cancel_active()
+    })
+    root_ref.v = Some(page)
+    tok_ref.v = Some(AiTaskToken::new(page))
+    if auto_play && !arc_parts::tokens_now(page).motion.reduced {
+      let _ = ai_watch_in_view(page, 0.4, fn() -> Unit {
+        if signals::untracked(fn() -> Bool { streaming.get() }) && !arc_parts::tokens_now(page).motion.reduced {
+          match tok_ref.v {
+            Some(tok) => {
+              let g = tok.next()
+              tok.later(page, g, 320.0, fn() -> Unit {
+                for m in signals::untracked(fn() -> Array[AiChatMessage] { messages.get() }) {
+                  if m.thinking {
+                    let mid = m.id
+                    update_msg(mid, fn(old : AiChatMessage) -> AiChatMessage {
+                      AiChatMessage::{ ..old, thinking: false, content: "About 23 minutes. At 5,000 rows per batch across 40,213,880 rows that is 8,043 batches (~170 ms each)." }
+                    })
+                    break
+                  }
+                }
+                streaming.set(false)
+              })
+            }
+            None => ()
+          }
+        }
+      })
+    }
+    let _ = page.fills_across(view::Live::Is(true)).grow(view::Live::Is(1.0)).min_height(view::Live::Is(Some(800.0))).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(page).palette.background }))
+    let _ = page.on_layout(fn(_x : Double, _y : Double, w : Double, _h : Double) -> Unit {
+      let is_n = w > 0.0 && w < 520.0
+      if is_n != signals::untracked(fn() -> Bool { narrow_sig.get() }) {
+        narrow_sig.set(is_n)
+      }
+    })
+    // Header bar
+    let _ = page.box(fn(head : view::View) -> Unit {
+      let _ = head.row(view::Live::By(fn() -> Bool { !narrow() })).fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(54.0))).padding(view::Live::By(fn() -> (Double, Double, Double, Double) { if narrow() { (12.0, 8.0, 12.0, 8.0) } else { (20.0, 0.0, 20.0, 0.0) } })).lines_up(view::Live::By(fn() -> Option[view::Along] { Some(if narrow() { view::Along::Start } else { view::Along::Middle }) })).gap(view::Live::Is(8.0))
+      let _ = arc_actions::dropdown_menu_node(head, fn() -> String { cur_title.get() }, fn() -> Array[arc_actions::ArcMenuEntry] {
+        let entries : Array[arc_actions::ArcMenuEntry] = []
+        for hi in hist_list {
+          let ht = hi.title
+          entries.push(arc_actions::menu_item(ht, on_select=fn() -> Unit { cur_title.set(ht) }))
+        }
+        entries
+      }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Ghost })
+      let _ = head.box(fn(sp : view::View) -> Unit {
+        let _ = sp.grow(view::Live::By(fn() -> Double { if narrow() { 0.0 } else { 1.0 } })).height(view::Live::Is(Some(1.0)))
+      })
+      let _ = head.box(fn(hright : view::View) -> Unit {
+        let _ = hright.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+        hright.switch_by(fn() -> String {
+          let m = cur_model.get()
+          if m.contains("GPT") { "openai" } else if m.contains("Gemini") { "google" } else { "anthropic" }
+        }, fn(mk : view::View, prov : String) -> Unit {
+          let _ = ai_model_mark(mk, prov, size=14.0)
+        })
+        let _ = arc_actions::dropdown_menu_node(hright, fn() -> String { cur_model.get() }, fn() -> Array[arc_actions::ArcMenuEntry] {
+          let entries : Array[arc_actions::ArcMenuEntry] = []
+          for mn in model_list {
+            entries.push(arc_actions::menu_item(mn, on_select=fn() -> Unit { cur_model.set(mn); on_model_change(mn) }))
+          }
+          entries
+        }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Ghost })
+        let _ = ai_icon_btn(hright, "compose", "New chat", fn() -> Unit {
+          cancel_active()
+          match tok_ref.v {
+            Some(t) => t.cancel()
+            None => ()
+          }
+          on_new_chat()
+          messages.set([])
+          attachments.set([])
+          failed_ids.set([])
+          retry_ctx.v = []
+          cur_title.set("New chat")
+          streaming.set(false)
+        }, size=34.0, icon_size=15.0)
+      })
+    })
+    ai_hairline(page)
+    // Conversation column
+    let _ = page.box(fn(scroll : view::View) -> Unit {
+      let _ = scroll.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0))).shrink(view::Live::Is(1.0)).clips(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::By(fn() -> (Double, Double, Double, Double) { if narrow() { (12.0, 16.0, 12.0, 10.0) } else { (24.0, 22.0, 24.0, 12.0) } }))
+      let _ = scroll.box(fn(col : view::View) -> Unit {
+        let _ = col.fills_across(view::Live::Is(true)).max_width(view::Live::Is(Some(760.0))).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(20.0))
+        col.show(fn() -> Bool { messages.get().length() == 0 }, fn(em : view::View) -> Unit {
+          let _ = em.fills_across(view::Live::Is(true)).padding(view::Live::Is((0.0, 48.0, 0.0, 24.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(12.0))
+          let _ = ai_label(em, fn() -> String { greeting }, size=22.0, weight=600)
+          let _ = em.box(fn(chips : view::View) -> Unit {
+            let _ = chips.row(view::Live::By(fn() -> Bool { !narrow() })).gap(view::Live::Is(8.0))
+            for sg in sugg_list {
+              let sp = sg.prompt
+              let _ = ai_chip_btn(chips, fn() -> String { sg.label }, fn() -> Unit { draft.set(sp) }, icon=sg.icon)
+            }
+          })
+        })
+        col.each(fn() -> Array[AiChatMessage] { messages.get() }, fn(m : AiChatMessage) -> String { m.id }, fn(mh : view::View, msig : signals::Signal[AiChatMessage]) -> Unit {
+          let msg = msig.untracked()
+          if msg.role == "user" {
+            let _ = mh.row(view::Live::Is(true)).fills_across(view::Live::Is(true))
+            ai_spacer(mh)
+            let _ = mh.box(fn(bub : view::View) -> Unit {
+              let _ = bub.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).max_width(view::Live::Is(Some(480.0))).padding(view::Live::Is((16.0, 11.0, 16.0, 11.0))).radius(view::Live::Is(18.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(bub).palette.surface_muted }))
+              let _ = ai_rich_text(bub, fn() -> String { msig.get().content }, size=14.0, mono_pill=true, keep_cite=false)
+            })
+          } else {
+            let _ = mh.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(10.0))
+            mh.switch_by(fn() -> Bool { msig.get().thinking }, fn(bh : view::View, is_thinking : Bool) -> Unit {
+              let _ = bh.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(10.0))
+              if is_thinking {
+                let _ = bh.box(fn(th : view::View) -> Unit {
+                  let _ = th.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0))
+                  let _ = ai_model_mark(th, msg.provider, size=14.0)
+                  let _ = ai_shimmer(th, fn() -> String {
+                    let c = msig.get().content
+                    if c != "" { c } else { "Thinking" }
+                  }, fn() -> Bool { true }, size=13.5, weight=500)
+                  let _ = ai_icon(th, "chevron-right", 13.0, fn() -> Int64 { arc_tokens::tokens(th).palette.text_muted })
+                })
+              } else {
+                if msg.tool_label != "" {
+                  let _ = bh.box(fn(tr : view::View) -> Unit {
+                    let _ = tr.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+                    let _ = ai_model_mark(tr, msg.provider, size=13.5)
+                    let _ = ai_label(tr, fn() -> String { if msg.id == "m1" { "Thought for 4s" } else { "Thought for 2s" } }, size=12.5, weight=500, muted=true)
+                    let _ = ai_icon(tr, "chevron-right", 12.0, fn() -> Int64 { arc_tokens::tokens(tr).palette.text_muted })
+                  })
+                  let _ = bh.box(fn(pw : view::View) -> Unit {
+                    let _ = pw.fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Start)))
+                    let _ = headless::button(pw, fn() -> String { "\{msg.tool_label} \{msg.tool_summary}" }, fn(_b : view::View) -> Unit {
+                      let cur = signals::untracked(fn() -> String { tool_open_id.get() })
+                      tool_open_id.set(if cur == msg.id { "" } else { msg.id })
+                    }, fn(b : view::View, _hb : headless::Button) -> Unit {
+                      let _ = b.row(view::Live::Is(true)).min_height(view::Live::Is(Some(30.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((10.0, 0.0, 10.0, 0.0))).gap(view::Live::Is(6.0)).radius(view::Live::Is(999.0))
+                      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(b).palette.surface_muted }))
+                      let _ = ai_icon(b, "globe", 13.0, fn() -> Int64 { arc_tokens::tokens(b).palette.text_secondary })
+                      let _ = ai_label(b, fn() -> String { msg.tool_label }, size=12.5, weight=500, secondary=true)
+                      let _ = ai_label(b, fn() -> String { msg.tool_summary }, size=12.0, weight=400, muted=true)
+                      arc_parts::focus_outline(b, fn() -> Bool { arc_parts::focus_shown_in(b) }, fn() -> Double { 999.0 }, inset=true)
+                    })
+                  })
+                  bh.show(fn() -> Bool { tool_open_id.get() == msg.id }, fn(td : view::View) -> Unit {
+                    let _ = td.padding(view::Live::Is((12.0, 8.0, 12.0, 8.0))).radius(view::Live::Is(8.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(td).palette.surface })).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(td).palette.border) }))
+                    let _ = ai_label(td, fn() -> String { "postgresql.org · cybertec-postgresql.com · pganalyze.com · crunchydata.com" }, size=12.0, weight=400, muted=true)
+                  })
+                }
+                let _ = ai_rich_text(bh, fn() -> String { msig.get().content }, size=14.0, mono_pill=true)
+                if msg.code != "" {
+                  let _ = bh.box(fn(cb : view::View) -> Unit {
+                    let _ = cb.fills_across(view::Live::Is(true)).radius(view::Live::Is(12.0))
+                    .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(cb).palette.surface_muted }))
+                    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(cb).palette.border_subtle) }))
+                    let _ = cb.box(fn(ch : view::View) -> Unit {
+                      let _ = ch.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((14.0, 8.0, 10.0, 6.0)))
+                      let _ = ai_label(ch, fn() -> String { msg.code_lang }, size=12.0, weight=500, muted=true)
+                      ai_spacer(ch)
+                      let _ = headless::button(ch, fn() -> String { if copied_code_id.get() == msg.id { "Copied" } else { "Copy" } }, fn(_b : view::View) -> Unit {
+                        hostapi::clip_set_text(msg.code, "Code")
+                        copied_code_id.set(msg.id)
+                      }, fn(b : view::View, hb : headless::Button) -> Unit {
+                        let is_cp = fn() -> Bool { copied_code_id.get() == msg.id }
+                        let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(5.0)).padding(view::Live::Is((8.0, 3.0, 8.0, 3.0))).radius(view::Live::Is(6.0))
+                        .ground(view::Live::By(fn() -> Int64 { if hb.hovered() { arc_tokens::tokens(b).palette.surface } else { 0L } }))
+                        b.switch_by(is_cp, fn(ic : view::View, ok : Bool) -> Unit {
+                          let _ = ai_icon(ic, if ok { "check" } else { "copy" }, 12.5, fn() -> Int64 {
+                            let p = arc_tokens::tokens(ic).palette
+                            if ok { p.accent } else { p.text_secondary }
+                          })
+                        })
+                        let _ = ai_label(b, fn() -> String { if is_cp() { "Copied" } else { "Copy" } }, size=12.0, weight=500, ink=fn() -> Int64 {
+                          let p = arc_tokens::tokens(b).palette
+                          if is_cp() { p.accent } else { p.text_secondary }
+                        })
+                      })
+                    })
+                    let _ = cb.box(fn(body : view::View) -> Unit {
+                      let _ = body.fills_across(view::Live::Is(true)).padding(view::Live::Is((14.0, 4.0, 14.0, 14.0)))
+                      let _ = ai_body(body, fn() -> String { msg.code }, size=12.5, mono=true, line_ratio=1.55)
+                    })
+                  })
+                }
+                if msg.note != "" {
+                  let _ = ai_rich_text(bh, fn() -> String { msg.note }, size=13.5, secondary=true)
+                }
+                let _ = bh.box(fn(acts : view::View) -> Unit {
+                  let _ = acts.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(2.0))
+                  let _ = headless::button(acts, fn() -> String { if copied_msg_id.get() == msg.id { "Copied response" } else { "Copy response" } }, fn(_b : view::View) -> Unit {
+                    let txt = signals::untracked(fn() -> String { msig.get().content })
+                    hostapi::clip_set_text(txt, "Response")
+                    copied_msg_id.set(msg.id)
+                  }, fn(b : view::View, hb : headless::Button) -> Unit {
+                    let is_cp = fn() -> Bool { copied_msg_id.get() == msg.id }
+                    let _ = b.row(view::Live::Is(true)).min_height(view::Live::Is(Some(28.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, 0.0, 8.0, 0.0))).radius(view::Live::Is(6.0))
+                    .ground(view::Live::By(fn() -> Int64 { if hb.hovered() { arc_tokens::tokens(b).palette.surface_muted } else { 0L } }))
+                    b.switch_by(is_cp, fn(ic : view::View, ok : Bool) -> Unit {
+                      let _ = ai_icon(ic, if ok { "check" } else { "copy" }, 14.0, fn() -> Int64 {
+                        let p = arc_tokens::tokens(ic).palette
+                        if ok { p.accent } else { p.text_muted }
+                      })
+                    })
+                    arc_parts::focus_outline(b, fn() -> Bool { arc_parts::focus_shown_in(b) }, fn() -> Double { 6.0 }, inset=true)
+                  })
+                  let _ = ai_icon_btn(acts, "thumbs-up", "Good response", fn() -> Unit { toggle_rating(msg.id, "up") }, size=28.0, icon_size=14.0, active=fn() -> Bool { rating_of(msg.id) == "up" })
+                  let _ = ai_icon_btn(acts, "thumbs-down", "Bad response", fn() -> Unit { toggle_rating(msg.id, "down") }, size=28.0, icon_size=14.0, active=fn() -> Bool { rating_of(msg.id) == "down" })
+                  acts.show(fn() -> Bool { has_failed(msg.id) }, fn(rb : view::View) -> Unit {
+                    let _ = arc_actions::button_node(rb, fn() -> String { "Retry" }, fn() -> Unit {
+                      if streaming.untracked() { return }
+                      for rc in retry_ctx.v {
+                        if rc.0 == msg.id { run_async_reply(rc.0, rc.1, rc.2); break }
+                      }
+                    }, variant=fn() -> arc_actions::ArcButtonVariant { arc_actions::ArcButtonVariant::Secondary }, size=arc_actions::ArcButtonSize::Sm)
+                  })
+                })
+              }
+            })
+          }
+        })
+      })
+    })
+    // Docked composer
+    let _ = page.box(fn(dock : view::View) -> Unit {
+      let _ = dock.fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::By(fn() -> (Double, Double, Double, Double) { if narrow() { (12.0, 8.0, 12.0, 16.0) } else { (24.0, 8.0, 24.0, 22.0) } }))
+      let _ = ai_card(dock, radius=20.0, fn(bar : view::View) -> Unit {
+        let _ = bar.min_width(view::Live::Is(Some(0.0))).max_width(view::Live::Is(Some(760.0))).padding(view::Live::Is((0.0, 0.0, 0.0, 0.0)))
+        bar.show(fn() -> Bool { attachments.get().length() > 0 }, fn(arow : view::View) -> Unit {
+          let _ = arow.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).padding(view::Live::Is((12.0, 8.0, 12.0, 0.0))).gap(view::Live::Is(6.0))
+          arow.each(fn() -> Array[String] { attachments.get() }, fn(n : String) -> String { n }, fn(ah : view::View, nsig : signals::Signal[String]) -> Unit {
+            let nm = nsig.untracked()
+            let _ = ah.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(26.0))).padding(view::Live::Is((8.0, 0.0, 4.0, 0.0))).gap(view::Live::Is(5.0)).radius(view::Live::Is(7.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(ah).palette.surface_muted }))
+            let _ = ai_icon(ah, "paperclip", 11.5, fn() -> Int64 { arc_tokens::tokens(ah).palette.text_secondary })
+            let _ = ai_label(ah, fn() -> String { nm }, size=12.0, weight=500)
+            let _ = ai_icon_btn(ah, "x", "Remove \{nm}", fn() -> Unit { remove_attachment(nm) }, size=20.0, icon_size=10.5, radius=999.0)
+          })
+        })
+        let _ = bar.box(fn(row_in : view::View) -> Unit {
+          let _ = row_in.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(48.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((12.0, 6.0, 8.0, 6.0))).gap(view::Live::Is(8.0))
+          let att_open = signals::signal(false)
+          let apop = headless::Popover::new(fn() -> Bool { att_open.get() }, fn(o : Bool) -> Unit { att_open.set(o) })
+          let _ = apop.trigger(row_in, fn() -> String { "Attach" }, fn(b : view::View, _d : headless::Disclosure) -> Unit {
+            let _ = b.size(30.0, 30.0).center().radius(view::Live::Is(999.0))
+            .ground(view::Live::By(fn() -> Int64 { if att_open.get() { arc_tokens::tokens(b).palette.surface_muted } else { 0L } }))
+            let _ = ai_icon(b, "paperclip", 15.0, fn() -> Int64 { arc_tokens::tokens(b).palette.text_secondary })
+            arc_parts::focus_outline(b, fn() -> Bool { arc_parts::focus_shown_in(b) }, fn() -> Double { 999.0 }, inset=true)
+          })
+          let _ = apop.layer(arc_parts::top_host(page), fn() -> String { "Attach file" }, fn(pop : view::View, opener : Option[view::View]) -> Unit {
+            arc_parts::carry_tokens(pop, page)
+            let _ = pop.float_beside(opener, side=view::Side::Top, along=view::Along::Start, offset=8.0, padding=8.0)
+            let _ = pop.width(view::Live::Is(Some(190.0))).pad_all(5.0).radius(view::Live::Is(12.0))
+            .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(pop).palette.surface }))
+            .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(pop).palette.border) }))
+            .gap(view::Live::Is(2.0))
+            for fnm in ["schema.sql", "orders-metrics.csv", "runbook.md"] {
+              let _ = headless::button(pop, fn() -> String { fnm }, fn(_b : view::View) -> Unit {
+                add_attachment(fnm)
+                att_open.set(false)
+              }, fn(b : view::View, hb : headless::Button) -> Unit {
+                let _ = b.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(32.0))).padding(view::Live::Is((10.0, 0.0, 10.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).radius(view::Live::Is(8.0))
+                .ground(view::Live::By(fn() -> Int64 { if hb.hovered() { arc_tokens::tokens(b).palette.surface_muted } else { 0L } }))
+                let _ = ai_label(b, fn() -> String { fnm }, size=12.5, weight=400)
+              })
+            }
+          })
+          let df = ui::Field::new()
+          let (_get_d, edited_d) = arc_inputs::text_value(row_in, df, Some(fn() -> String { draft.get() }), "", fn(s : String) -> Unit { draft.set(s) })
+          let _ = arc_inputs::text_slot(
+            row_in,
+            df,
+            label=placeholder,
+            placeholder=fn() -> String { placeholder },
+            size=14.0,
+            edited=edited_d,
+            submitted=fn(_s : String) -> Unit { send_msg() },
+          )
+          let _ = ai_send_stop_btn(
+            row_in,
+            fn() -> Bool { streaming.get() },
+            fn() -> Bool { arc_parts::trim_spaces(draft.get()) != "" || attachments.get().length() > 0 },
+            send_msg,
+            stop_reply,
+          )
+        })
+        let _ = bar.on_key_first(fn(k : view::Key) -> Bool {
+          if !signals::untracked(fn() -> Bool { arc_parts::focus_in(bar) }) {
+            return false
+          }
+          if k.code == ui::key_escape && signals::untracked(fn() -> Bool { streaming.get() }) {
+            stop_reply()
+            true
+          } else {
+            false
+          }
+        })
+      })
+    })
+  })
+  root
+}
+
+pub fn AiChat(
+  parent : view::View,
+  title~ : String = "Add region to orders",
+  default_model~ : String = "Claude Opus 5.5",
+  models~ : Array[String] = [],
+  initial_messages~ : Array[AiChatMessage] = [],
+  history~ : Array[AiChatHistoryItem] = [],
+  suggestions~ : Array[AiChatSuggestion] = [],
+  greeting~ : String = "What are we working on?",
+  placeholder~ : String = "Ask anything",
+  auto_play~ : Bool = false,
+  respond? : (String, String) -> String,
+  on_send_task? : (String, String, (String) -> Unit, (Result[String, String]) -> Unit) -> () -> Unit,
+  on_send~ : (String, String) -> Unit = fn(_msg : String, _model : String) -> Unit { () },
+  on_feedback~ : (String, String) -> Unit = fn(_id : String, _val : String) -> Unit { () },
+  on_model_change~ : (String) -> Unit = fn(_model : String) -> Unit { () },
+  on_new_chat~ : () -> Unit = fn() -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  ai_chat_node(
+    parent,
+    title=title,
+    default_model=default_model,
+    models=models,
+    initial_messages=initial_messages,
+    history=history,
+    suggestions=suggestions,
+    greeting=greeting,
+    placeholder=placeholder,
+    auto_play=auto_play,
+    respond?=respond,
+    on_send_task?=on_send_task,
+    on_send=on_send,
+    on_feedback=on_feedback,
+    on_model_change=on_model_change,
+    on_new_chat=on_new_chat,
+    loc=loc,
+  )
+}

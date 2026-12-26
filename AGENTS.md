@@ -1,8 +1,8 @@
 # Working on `invar-arc` (for agents)
 
 Invar Arc rebuilds the Arc v2 component catalogue (synced to `2026-12-23T14:03:37Z`; target 222 components + 125
-blocks/screens = 347 items, currently 222 / 222 components migrated to v2) in pure Pion on Invar. Read this before
-adding or changing a component.
+blocks/screens = 347 items, currently 222 / 222 components and 125 / 125 blocks/screens migrated to v2) in pure Pion
+on Invar. Read this before adding or changing a component.
 
 ## 1. What a component is
 
@@ -11,7 +11,7 @@ adding or changing a component.
   published specification disagree, the specification wins; say so in the PR. Never copy React, CSS or any other
   source: rebuild the behaviour from the specification.
 - **Reuse before writing.** Behaviour comes from `invar/headless` (`headless::button`, toggles, menus, ...), icons
-  from `invar/icons` (`icons::icon_node`, names in `icons::icon_names()`), motion from `invar/motion`
+  from `invar-ui/invar_icons` (Invar style, via `arc_parts::icon_node` or `arc_parts::glyph_node`), motion from `invar/motion`
   (`NodeWay`, `motion_spring`, `tween`), tokens from `arc_tokens`. Parts two or more micro-packages share (number
   helpers, `live_getter`, `tokens_now`, focus outline, press scale, spinner, drawn check, fades, width springs, label
   text and its measure, `ArcTask`) live in `packages/arc_parts` and nowhere else; what one package alone needs stays
@@ -24,6 +24,7 @@ adding or changing a component.
   `view::Live::By` bindings) or `tokens_now(v)` (a creation-time snapshot). Reading a reactive value while building a
   node without tracking it fails Invar's `STRICT_READ_UNTRACKED` gate: read it inside a binding or untracked.
 - **Room and focus.** Pointer targets are at least 36 pt (draw a smaller visual inside a transparent hit area).
+  Drag controls such as sliders, rulers, window ranges and signature pads retain pointer emphasis when the reference does.
   Keyboard focus draws the outline (`focus_outline`, keyboard focus only, never on a pointer press); controls inside a
   clipping container use `inset=true`. Hosts report key presses, their auto-repeats and their releases: a hold or a
   pressed look follows its key from down to up with `ui::on_key_up` (paired by the host to the node that took the
@@ -47,8 +48,9 @@ adding or changing a component.
   `t.assert_ui_craft(label=...)` in each state that settles (rest, focused, each face), light and dark.
 - `pionc fmt --check`, `pionc check`, `pionc test` on the workspace; iterate on one package
   (`pionc test --package <pkg>`) and run the whole workspace before pushing.
-- `python3 scripts/gen_catalog.py --check`: mark a component `done` in `catalog/components.json` only when its
-  package exports the tag and a test renders it (the script verifies both).
+- `python3 scripts/gen_catalog.py --check`: mark an entry `done` in `catalog/components.json` or `catalog/blocks.json`
+  only when its package (and `arc_blocks` for blocks/screens) exports the tag and a test renders it (the script verifies
+  both).
 - Offscreen evidence: extend `packages/arc_shots` with the new components, run
   `ARC_SHOTS_OUT=shots $PIONC run packages/arc_shots`, and look at `shots/w0-light.png` and `shots/w0-dark.png`
   yourself before asking for review: sharp text, labels on one baseline, readable contrast, nothing clipped or

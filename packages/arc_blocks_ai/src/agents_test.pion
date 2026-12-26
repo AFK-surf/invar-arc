@@ -1,0 +1,523 @@
+// Interactive, security-regression, narrow-viewport, and light/dark UI craft tests for the 8 `agent_*` blocks.
+
+import "signals"
+import "ui"
+import "view"
+
+test "agent_approvals_rule_id_security_and_empty_queue" {
+  let req_a = AiApprovalRequest::{
+    id: "r-a", agent_id: "agent-a", agent_name: "Deploy agent", model: "Claude Opus 5.5", provider: "anthropic",
+    tool_id: "vercel", tool_name: "Vercel", tool_action: "deploy", brand: "vercel",
+    title: "Deploy prod", summary: "Deploy prod", reason: "Release", args: [], risk: "high", age_label: "1m",
+  }
+  let req_b = AiApprovalRequest::{ ..req_a, id: "r-b", agent_id: "agent-b", agent_name: "Deploy agent" }
+  let req_renamed = AiApprovalRequest::{ ..req_a, id: "r-c", agent_id: "agent-a", agent_name: "Renamed Release Bot" }
+  let req_spoof = AiApprovalRequest::{ ..req_a, id: "r-d", agent_id: "agent-x", agent_name: "agent-a" }
+  let req_missing = AiApprovalRequest::{ ..req_a, id: "r-e", agent_id: "", agent_name: "Deploy agent" }
+
+  let agent_rule = AiApprovalRule::{
+    id: "rule-1", tool_id: "vercel", action: "deploy", rule_scope: "agent", agent_id: "agent-a", scope_label: "Deploy agent",
+  }
+  let ws_rule = AiApprovalRule::{
+    id: "rule-ws", tool_id: "vercel", action: "deploy", rule_scope: "workspace", agent_id: "", scope_label: "Workspace",
+  }
+  // P0 #1: strict agent_id matching
+  debug_assert(appr_rule_covers(agent_rule, req_a), "same agent_id matches")
+  debug_assert(!appr_rule_covers(agent_rule, req_b), "same name with different agent_id MUST NOT match")
+  debug_assert(appr_rule_covers(agent_rule, req_renamed), "same agent_id after rename still matches")
+  debug_assert(!appr_rule_covers(agent_rule, req_spoof), "agent whose name equals rule agent_id MUST NOT match")
+  debug_assert(!appr_rule_covers(agent_rule, req_missing), "missing agent_id rejected by agent rule")
+  debug_assert(appr_rule_covers(ws_rule, req_b), "explicit workspace scope allows cross-ID")
+
+  // Explicit empty array stays empty (never backfills sample items)
+  let te = arc_tree(false, fn(p : view::View) -> Unit {
+    let _ = AgentApprovals(p, requests=[], rules=[], resolved=[])
+  }, w=760.0, h=600.0)
+  debug_assert(shows_any(te, "All clear"), "explicit empty queue does not backfill")
+  te.dispose()
+}
+
+test "agent_approvals_key_isolation_and_async_submit_retry" {
+  let outcomes : signals::Signal[Array[String]] = signals::signal([])
+  let attempt = ui::ref_new(0)
+  let t = arc_tree(false, fn(p : view::View) -> Unit {
+    let _ = AgentApprovals(
+      p,
+      on_decision=fn(d : AiApprovalDecision) -> Unit {
+        let next : Array[String] = []
+        for x in signals::untracked(fn() -> Array[String] { outcomes.get() }) { next.push(x) }
+        next.push(d.outcome)
+        outcomes.set(next)
+      },
+      on_submit=fn(_d : AiApprovalDecision, done : (Result[Unit, String]) -> Unit) -> Unit {
+        attempt.v = attempt.v + 1
+        if attempt.v == 1 {
+          done(Err("Network timeout"))
+        } else {
+          done(Ok(()))
+        }
+      },
+    )
+  }, w=760.0, h=900.0)
+  t.assert_ui_craft(label="agent_approvals light")
+  debug_assert(shows_any(t, "5 pending"), "initial queue count")
+
+  // P0 #2: Ctrl+A on Deny must NOT trigger Approve; Enter on Deny only denies (not approve)
+  let _ = t.get(view::Role::Button, label="Deny")
+  for d in t.drawn() {
+    if d.words == "Deny" {
+      t.move_to(d.x + 8.0, d.y + 8.0)
+      break
+    }
+  }
+  t.key(1000 + 97, mods=ui::mod_ctrl)
+  run_ms(t, 24.0)
+  debug_assert(outcomes.untracked().length() == 0, "Ctrl+A never approves")
+  t.click(view::Role::Button, label="Deny")
+  run_ms(t, 48.0)
+  // First submit fails -> item MUST remain in queue and Retry appears
+  debug_assert(shows_any(t, "5 pending"), "failed submit keeps request in queue")
+  debug_assert(shows_any(t, "Network timeout"), "failure banner displayed")
+  press_button(t, "Retry")
+  debug_assert(shows_any(t, "4 pending"), "retry succeeds and removes request")
+  let got = outcomes.untracked()
+  debug_assert(got.length() == 1 && got[0] == "denied", "only denied outcome emitted")
+  t.dispose()
+
+  let td = arc_tree(true, fn(p : view::View) -> Unit {
+    let _ = agent_approvals_node(p)
+  }, w=760.0, h=900.0)
+  td.assert_ui_craft(label="agent_approvals dark")
+  td.dispose()
+}
+
+test "agent_approvals_always_allow_rule_id_and_cross_request_retry" {
+  // End-to-end Always allow menu -> saved edits on auto-allowed sibling preserved + rule ID matches both decisions.
+  let added_ids : signals::Signal[Array[String]] = signals::signal([])
+  let decision_log : signals::Signal[Array[(String, String, String, Bool, String)]] = signals::signal([])
+  let tm = arc_tree(false, fn(p : view::View) -> Unit {
+    let _ = AgentApprovals(
+      p,
+      on_rule_change=fn(kind : String, r : AiApprovalRule) -> Unit {
+        if kind == "added" {
+          let next : Array[String] = []
+          for x in signals::untracked(fn() -> Array[String] { added_ids.get() }) { next.push(x) }
+          next.push(r.id)
+          added_ids.set(next)
+        }
+      },
+      on_decision=fn(d : AiApprovalDecision) -> Unit {
+        let mut target_val = ""
+        for a in d.args {
+          if a.key == "target" { target_val = a.value }
+        }
+        let next : Array[(String, String, String, Bool, String)] = []
+        for x in signals::untracked(fn() -> Array[(String, String, String, Bool, String)] { decision_log.get() }) { next.push(x) }
+        next.push((d.request_id, d.outcome, d.rule_id, d.edited, target_val))
+        decision_log.set(next)
+      },
+    )
+  }, w=760.0, h=900.0)
+  // First select sibling req-deploy-docs, edit Target from "production" to "staging", and Save.
+  press_button(tm, "Deploy agent: Publish northwind-docs")
+  press_button(tm, "Edit Target")
+  tm.click(view::Role::TextField, label="Target")
+  tm.key(ui::key_code_select_all)
+  tm.type_text("staging")
+  press_button(tm, "Save")
+  debug_assert(shows_any(tm, "staging"), "northwind-docs target saved as staging")
+  // Switch back to req-deploy-web and create agent-scoped Always allow rule.
+  press_button(tm, "Deploy agent: Deploy northwind-web to production")
+  press_button(tm, "Always allow")
+  tm.click(view::Role::MenuItem, label="For Deploy agent")
+  run_ms(tm, 48.0)
+  let rids = added_ids.untracked()
+  let dlog = decision_log.untracked()
+  debug_assert(rids.length() == 1 && rids[0] != "", "rule created with non-empty id")
+  debug_assert(dlog.length() == 2, "primary + matching req-deploy-docs auto-allowed: \{dlog.length()}")
+  debug_assert(dlog[0].0 == "req-deploy-web" && dlog[0].1 == "approved" && dlog[0].2 == rids[0] && !dlog[0].3 && dlog[0].4 == "production", "primary decision carries rule_id and original args")
+  debug_assert(dlog[1].0 == "req-deploy-docs" && dlog[1].1 == "allowed" && dlog[1].2 == rids[0] && dlog[1].3 && dlog[1].4 == "staging", "auto-allowed sibling preserves saved staging target with edited=true and rule_id")
+  tm.dispose()
+
+  // P0: Request A fails -> switch to B (banner hidden, B never submitted) -> back to A -> edit arg clears Retry.
+  let submitted : signals::Signal[Array[(String, String)]] = signals::signal([])
+  let decided : signals::Signal[Array[(String, String, Bool)]] = signals::signal([])
+  let rules_added = ui::ref_new(0)
+  let fail_first = ui::ref_new(true)
+  let tc = arc_tree(false, fn(p : view::View) -> Unit {
+    let _ = AgentApprovals(
+      p,
+      on_rule_change=fn(kind : String, _r : AiApprovalRule) -> Unit {
+        if kind == "added" { rules_added.v = rules_added.v + 1 }
+      },
+      on_decision=fn(d : AiApprovalDecision) -> Unit {
+        let next : Array[(String, String, Bool)] = []
+        for x in signals::untracked(fn() -> Array[(String, String, Bool)] { decided.get() }) { next.push(x) }
+        next.push((d.request_id, d.outcome, d.edited))
+        decided.set(next)
+      },
+      on_submit=fn(d : AiApprovalDecision, done : (Result[Unit, String]) -> Unit) -> Unit {
+        let next : Array[(String, String)] = []
+        for x in signals::untracked(fn() -> Array[(String, String)] { submitted.get() }) { next.push(x) }
+        let mut proj = ""
+        for a in d.args { if a.key == "project" { proj = a.value } }
+        next.push((d.request_id, proj))
+        submitted.set(next)
+        if fail_first.v {
+          fail_first.v = false
+          done(Err("Timeout on A"))
+        } else {
+          done(Ok(()))
+        }
+      },
+    )
+  }, w=760.0, h=900.0)
+  press_button(tc, "Approve")
+  debug_assert(shows_any(tc, "Timeout on A"), "failure banner visible on A")
+  debug_assert(tc.try_get(view::Role::Button, label="Retry") is Ok(_), "Retry visible on A")
+  // Switch to B: error and Retry MUST vanish; B MUST NOT be submitted or decided.
+  press_button(tc, "Support agent: Email Dana about her refund")
+  debug_assert(!shows_any(tc, "Timeout on A"), "error banner hidden on B")
+  debug_assert(tc.try_get(view::Role::Button, label="Retry") is Err(_), "Retry hidden on B")
+  debug_assert(submitted.untracked().length() == 1 && submitted.untracked()[0].0 == "req-deploy-web", "B never submitted")
+  debug_assert(decided.untracked().length() == 0 && rules_added.v == 0, "no decision or rule emitted on switch")
+  // Switch back to A -> banner & Retry reappear
+  press_button(tc, "Deploy agent: Deploy northwind-web to production")
+  debug_assert(shows_any(tc, "Timeout on A") && tc.try_get(view::Role::Button, label="Retry") is Ok(_), "Retry restored when returning to A")
+  // Edit A's argument and Save -> invalidates stale Retry snapshot
+  press_button(tc, "Edit Project")
+  tc.click(view::Role::TextField, label="Project")
+  tc.type_text("-v2")
+  press_button(tc, "Save")
+  debug_assert(tc.try_get(view::Role::Button, label="Retry") is Err(_), "editing argument clears Retry")
+  press_button(tc, "Approve")
+  let subs = submitted.untracked()
+  let decs = decided.untracked()
+  debug_assert(subs.length() == 2 && subs[1].0 == "req-deploy-web" && subs[1].1.contains("-v2"), "re-approved A carries edited project")
+  debug_assert(decs.length() == 1 && decs[0].0 == "req-deploy-web" && decs[0].1 == "approved" && decs[0].2, "decision marks edited=true")
+  tc.dispose()
+}
+
+fn appr_focus_until(t : ui::Tester, match_fn : (String) -> Bool, desc : String) -> Unit {
+  for _ in 0..<24 {
+    t.tab()
+    run_ms(t, 16.0)
+    if match_fn(t.focus_said()) {
+      return
+    }
+  }
+  debug_assert(false, "could not focus \{desc}; last focus: " + t.focus_said())
+}
+
+fn appr_is_card_self(s : String) -> Bool {
+  s.contains("Approvals")
+  && !s.contains("Rules")
+  && !s.contains("Deny")
+  && !s.contains("Approve")
+  && !s.contains("Always allow")
+  && !s.contains("Resolved")
+  && !s.contains("Edit")
+  && !s.contains("Deploy agent")
+  && !s.contains("Support agent")
+  && !s.contains("Data agent")
+  && !s.contains("Triage agent")
+}
+
+test "agent_approvals_real_focus_keys_and_overlapping_hold" {
+  let events : signals::Signal[Array[(String, String)]] = signals::signal([])
+  let tk = arc_tree(false, fn(p : view::View) -> Unit {
+    let _ = AgentApprovals(
+      p,
+      on_decision=fn(d : AiApprovalDecision) -> Unit {
+        let next : Array[(String, String)] = []
+        for x in signals::untracked(fn() -> Array[(String, String)] { events.get() }) { next.push(x) }
+        next.push((d.request_id, d.outcome))
+        events.set(next)
+      },
+    )
+  }, w=760.0, h=900.0)
+  // 1) Card self-focused: Enter approves req-deploy-web with sending -> approved -> in-place cross-fade (card stays full height) -> advance
+  appr_focus_until(tk, appr_is_card_self, "approval card itself")
+  let mut h_before = 0.0
+  match tk.try_get(view::Role::Region, label="Approvals") {
+    Ok(reg) => h_before = reg.rect.3
+    Err(_) => debug_assert(false, "Approvals region present")
+  }
+  tk.press("Enter")
+  tk.key_release(ui::key_enter)
+  run_ms(tk, 32.0)
+  debug_assert(shows_any(tk, "Sending your approval to Deploy agent"), "sending transition shown on Enter")
+  debug_assert(events.untracked().length() == 0, "decision awaits transition completion")
+  run_ms(tk, 450.0)
+  debug_assert(shows_any(tk, "Approved") && shows_any(tk, "Simulated, nothing ran"), "approved confirmation shown at ~480ms")
+  run_ms(tk, 560.0)
+  debug_assert(events.untracked().length() == 0, "approved card stays full height until ~1100ms")
+  run_ms(tk, 160.0)
+  debug_assert(events.untracked().length() == 1 && events.untracked()[0] == ("req-deploy-web", "approved"), "card Enter approves req-deploy-web at ~1100ms")
+  debug_assert(shows_any(tk, "Send an email with Gmail"), "in-place switch reveals next request")
+  match tk.try_get(view::Role::Region, label="Approvals") {
+    Ok(reg) => debug_assert(reg.rect.3 > h_before - 80.0, "card never collapses below queue-row delta during transition: \{reg.rect.3} vs \{h_before}")
+    Err(_) => debug_assert(false, "Approvals region present during transition")
+  }
+  run_ms(tk, 250.0)
+  debug_assert(shows_any(tk, "Resolved") && shows_any(tk, "7"), "resolved count incremented after advance")
+  // 2) Deny button focused: Enter denies req-gmail-refund (never approves)
+  appr_focus_until(tk, fn(s : String) -> Bool { s.contains("Deny") }, "Deny button")
+  tk.press("Enter")
+  tk.key_release(ui::key_enter)
+  run_ms(tk, 32.0)
+  debug_assert(events.untracked().length() == 2 && events.untracked()[1] == ("req-gmail-refund", "denied"), "Deny Enter denies req-gmail-refund")
+  // 3) Rules button focused: Enter opens Rules popover without deciding
+  appr_focus_until(tk, fn(s : String) -> Bool { s.contains("Rules") }, "Rules button")
+  tk.press("Enter")
+  tk.key_release(ui::key_enter)
+  run_ms(tk, 48.0)
+  debug_assert(shows_any(tk, "Always-allow rules") && events.untracked().length() == 2, "Rules Enter opens popover without deciding")
+  tk.press("Escape")
+  tk.key_release(ui::key_escape)
+  run_ms(tk, 48.0)
+  // 4) Queue row focused: Enter switches to req-deploy-docs without deciding
+  appr_focus_until(tk, fn(s : String) -> Bool { s.contains("Publish northwind-docs") }, "queue row for deploy-docs")
+  tk.press("Enter")
+  tk.key_release(ui::key_enter)
+  run_ms(tk, 32.0)
+  debug_assert(events.untracked().length() == 2 && shows_any(tk, "northwind-docs"), "queue row Enter switches request without deciding")
+  // 5) Input focused: Enter saves argument without deciding
+  press_button(tk, "Edit Project")
+  tk.click(view::Role::TextField, label="Project")
+  tk.type_text("-edit")
+  tk.key(ui::key_code_enter)
+  tk.key_release(ui::key_code_enter)
+  run_ms(tk, 48.0)
+  debug_assert(events.untracked().length() == 2, "input Enter never approves/denies")
+  debug_assert(shows_any(tk, "-edit"), "input Enter saves arg without deciding")
+  // 6) Card self-focused: Cmd+A never approves
+  appr_focus_until(tk, appr_is_card_self, "approval card itself before Cmd+A")
+  tk.key(1000 + 97, mods=ui::mod_cmd)
+  tk.key_release(1000 + 97)
+  run_ms(tk, 32.0)
+  debug_assert(events.untracked().length() == 2, "Cmd+A on card never approves")
+  tk.dispose()
+
+  // 7) Overlapping hold: A down -> D down -> D up -> A repeat while still held -> A up.
+  let hold_evs : signals::Signal[Array[(String, String)]] = signals::signal([])
+  let th = arc_tree(false, fn(p : view::View) -> Unit {
+    let _ = AgentApprovals(
+      p,
+      on_decision=fn(d : AiApprovalDecision) -> Unit {
+        let next : Array[(String, String)] = []
+        for x in signals::untracked(fn() -> Array[(String, String)] { hold_evs.get() }) { next.push(x) }
+        next.push((d.request_id, d.outcome))
+        hold_evs.set(next)
+      },
+      on_submit=fn(_d : AiApprovalDecision, done : (Result[Unit, String]) -> Unit) -> Unit {
+        done(Ok(()))
+      },
+    )
+  }, w=760.0, h=900.0)
+  appr_focus_until(th, appr_is_card_self, "approval card itself for overlap test")
+  th.key(1000 + 97, mods=0)
+  run_ms(th, 16.0)
+  th.key(1000 + 100, mods=0)
+  run_ms(th, 16.0)
+  th.key_release(1000 + 100)
+  run_ms(th, 16.0)
+  th.key(1000 + 97, mods=0)
+  run_ms(th, 16.0)
+  th.key_release(1000 + 97)
+  run_ms(th, 16.0)
+  let hlog = hold_evs.untracked()
+  debug_assert(hlog.length() == 2, "overlapping hold submits exactly 2 decisions (A repeat swallowed): \{hlog.length()}")
+  debug_assert(hlog[0] == ("req-deploy-web", "approved") && hlog[1] == ("req-gmail-refund", "denied"), "exact overlapping hold request IDs")
+  th.dispose()
+}
+
+test "agent_orchestrator_craft_and_interactions" {
+  // AgentOrchestrator: Run again -> stop mid-run marks stopped (not done), retry completes
+  let to = arc_tree(false, fn(p : view::View) -> Unit { let _ = AgentOrchestrator(p, default_concurrency=2, auto_start=false) }, w=920.0, h=880.0)
+  to.assert_ui_craft(label="agent_orchestrator light")
+  press_button(to, "Run")
+  debug_assert(to.try_get(view::Role::Button, label="Stop") is Ok(_), "run again exposes Stop")
+  press_button(to, "Stop")
+  debug_assert(shows_any(to, "Stopped"), "orchestrator stop marks stopped, not done")
+  debug_assert(to.try_get(view::Role::Button, label="Retry") is Ok(_), "retry button appears after stop")
+  press_button(to, "Retry")
+  run_ms(to, 640.0)
+  debug_assert(shows_any(to, "Summary"), "retry finishes run")
+  to.dispose()
+
+  // Dynamic concurrency: start at 1 (1 running, 3 queued), raise to 4 mid-run -> queued lanes wake immediately.
+  let toc = arc_tree(false, fn(p : view::View) -> Unit { let _ = AgentOrchestrator(p, default_concurrency=1, auto_start=false) }, w=920.0, h=880.0)
+  press_button(toc, "Run")
+  run_ms(toc, 16.0)
+  debug_assert(shows_any(toc, "Running tools...") && shows_any(toc, "Waiting for slot"), "conc=1 starts 1 and queues 3")
+  toc.click(view::Role::Button, label="4")
+  run_ms(toc, 16.0)
+  debug_assert(!shows_any(toc, "Waiting for slot"), "raising conc to 4 wakes queued lanes immediately")
+  run_ms(toc, 640.0)
+  debug_assert(shows_any(toc, "Summary"), "dynamic conc run completes into summary")
+  toc.dispose()
+
+  // Per-lane retry preserves already-completed lanes.
+  let tof = arc_tree(false, fn(p : view::View) -> Unit {
+    let _ = AgentOrchestrator(p, initial_failed_ids=["paperlane"])
+  }, w=920.0, h=880.0)
+  debug_assert(shows_any(tof, "Lane failed") && shows_any(tof, "Notewise undercuts"), "failed lane coexists with completed lanes")
+  debug_assert(tof.try_get(view::Role::Button, label="Retry Paperlane free tier") is Ok(_), "per-lane retry button visible")
+  press_button(tof, "Retry Paperlane free tier")
+  debug_assert(shows_any(tof, "Notewise undercuts"), "other done lanes stay done during single-lane retry")
+  run_ms(tof, 200.0)
+  debug_assert(!shows_any(tof, "Lane failed") && shows_any(tof, "Summary"), "single-lane retry finishes and merges summary")
+  tof.dispose()
+
+  let tod = arc_tree(true, fn(p : view::View) -> Unit { let _ = AgentOrchestrator(p) }, w=920.0, h=880.0)
+  tod.assert_ui_craft(label="agent_orchestrator dark")
+  tod.dispose()
+}
+
+test "agent_routines_run_tasks_craft_and_interactions" {
+  // AgentRoutines: expand, async run + stop cancels without appending
+  let t1 = arc_tree(false, fn(p : view::View) -> Unit { let _ = AgentRoutines(p) }, w=800.0, h=860.0)
+  t1.assert_ui_craft(label="agent_routines light")
+  press_button(t1, "Morning triage")
+  debug_assert(shows_any(t1, "Latest run"), "expanding routine reveals latest run")
+  press_button(t1, "Run Morning triage now")
+  debug_assert(t1.try_get(view::Role::Button, label="Stop Morning triage") is Ok(_), "running routine exposes Stop")
+  press_button(t1, "Stop Morning triage")
+  debug_assert(shows_any(t1, "Stopped Morning triage"), "stop cancels active routine run")
+  t1.dispose()
+  // History at 14-item cap produces strictly unique run IDs on subsequent runs
+  let full_hist : Array[AiRoutineRun] = []
+  for i in 0..<14 {
+    full_hist.push(AiRoutineRun::{ id: "run-\{i + 1}", status: "success", at_label: "\{14 - i} runs ago", duration_ms: 1000, summary: "Ok" })
+  }
+  full_hist[13] = AiRoutineRun::{ id: "run-15", status: "success", at_label: "1 run ago", duration_ms: 1000, summary: "Ok" }
+  let custom_r = [
+    AiRoutine::{
+      id: "cap-r", name: "Cap routine", instruction: "Run cap check",
+      schedule: AiRoutineSchedule::new("daily", "09:00"), sources: ["linear"],
+      destination: "#ops", model: "Claude Sonnet 5.5", enabled: true, steps: ["Check"],
+      history: full_hist, report: "Prev", accent: 0, next_in_secs: 60, last_label: "1m ago", last_status: "success",
+    },
+  ]
+  let saved_ids : signals::Signal[Array[String]] = signals::signal([])
+  let tr_cap = arc_tree(false, fn(p : view::View) -> Unit {
+    let _ = AgentRoutines(p, routines=custom_r, default_open_id="cap-r", on_run=fn(r : AiRoutine) -> Unit {
+      let next : Array[String] = []
+      for x in r.history { next.push(x.id) }
+      saved_ids.set(next)
+    })
+  }, w=800.0, h=860.0)
+  press_button(tr_cap, "Run Cap routine now")
+  run_ms(tr_cap, 450.0)
+  press_button(tr_cap, "Run Cap routine now")
+  run_ms(tr_cap, 450.0)
+  press_button(tr_cap, "Run Cap routine now")
+  run_ms(tr_cap, 450.0)
+  let ids_after = saved_ids.untracked()
+  debug_assert(ids_after.length() == 14, "history stays capped at 14")
+  for i in 0..<ids_after.length() {
+    for j in (i + 1)..<ids_after.length() {
+      debug_assert(ids_after[i] != ids_after[j], "duplicate routine run id: \{ids_after[i]}")
+    }
+  }
+  tr_cap.dispose()
+  let t1d = arc_tree(true, fn(p : view::View) -> Unit { let _ = agent_routines_node(p) }, w=800.0, h=860.0)
+  t1d.assert_ui_craft(label="agent_routines dark")
+  t1d.dispose()
+
+  // AgentRun: 3+ files show distinct diffs + working progresses to waiting -> approve
+  let three_steps = [
+    AiAgentRunStep::{
+      id: "review3", mark: "shield-alert", label: "Review changes to", target: "3 files", duration: "", status: "waiting",
+      io_input: "", io_output: "",
+      files: [
+        AiDiffFile::{ path: "src/a.ts", added: 1, removed: 0, lines: [AiDiffLine::{ kind: "add", num: 1, text: "const ALPHA_MARKER = 1" }] },
+        AiDiffFile::{ path: "src/b.ts", added: 1, removed: 0, lines: [AiDiffLine::{ kind: "add", num: 1, text: "const BETA_MARKER = 2" }] },
+        AiDiffFile::{ path: "src/c.ts", added: 1, removed: 0, lines: [AiDiffLine::{ kind: "add", num: 1, text: "const GAMMA_MARKER = 3" }] },
+      ],
+    },
+  ]
+  let t2_3 = arc_tree(false, fn(p : view::View) -> Unit {
+    let _ = AgentRun(p, steps=three_steps, initial_status="waiting")
+  }, w=820.0, h=760.0)
+  debug_assert(shows_any(t2_3, "ALPHA_MARKER"), "first file diff initially shown")
+  t2_3.click(view::Role::Button, label="src/c.ts")
+  run_ms(t2_3, 32.0)
+  debug_assert(shows_any(t2_3, "GAMMA_MARKER") && !shows_any(t2_3, "ALPHA_MARKER"), "third file tab displays its own diff")
+  t2_3.dispose()
+
+  let approved = signals::signal(false)
+  let t2 = arc_tree(false, fn(p : view::View) -> Unit {
+    let _ = AgentRun(p, initial_status="working", on_approve=fn() -> Unit { approved.set(true) })
+  }, w=820.0, h=920.0)
+  run_ms(t2, 220.0)
+  t2.assert_ui_craft(label="agent_run light")
+  press_button(t2, "Approve")
+  debug_assert(approved.untracked(), "agent run approve callback")
+  debug_assert(shows_any(t2, "Open pull request"), "approve transitions to PR result")
+  t2.dispose()
+  let t2d = arc_tree(true, fn(p : view::View) -> Unit { let _ = agent_run_node(p) }, w=820.0, h=920.0)
+  t2d.assert_ui_craft(label="agent_run dark")
+  t2d.dispose()
+
+  // AgentTasks: custom on_execute lifecycle + PR creation + narrow 360pt
+  let exec_calls = ui::ref_new(0)
+  let t3 = arc_tree(false, fn(p : view::View) -> Unit {
+    let _ = AgentTasks(
+      p,
+      on_execute=Some(fn(_task : AiAgentTask, prog : (String) -> Unit, finish : (Result[Array[AiTaskFile], String]) -> Unit) -> Unit {
+        exec_calls.v = exec_calls.v + 1
+        prog("Running checks...")
+        finish(Ok([AiTaskFile::{ path: "src/app.pion", added: 8, removed: 2 }]))
+      }),
+    )
+  }, w=860.0, h=900.0)
+  t3.assert_ui_craft(label="agent_tasks light")
+  press_button(t3, "Create pull request")
+  debug_assert(shows_any(t3, "PR #482 open"), "task PR creation updates badge")
+  t3.dispose()
+
+  // Out-of-order callback sealing: first finish() seals handle; late progress() and finish(Err) are ignored.
+  let late_prog : signals::Ref[Option[(String) -> Unit]] = ui::ref_new(None)
+  let late_fin : signals::Ref[Option[(Result[Array[AiTaskFile], String]) -> Unit]] = ui::ref_new(None)
+  let t3o = arc_tree(false, fn(p : view::View) -> Unit {
+    let _ = AgentTasks(
+      p,
+      tasks=[],
+      on_execute=Some(fn(_task : AiAgentTask, prog : (String) -> Unit, finish : (Result[Array[AiTaskFile], String]) -> Unit) -> Unit {
+        late_prog.v = Some(prog)
+        late_fin.v = Some(finish)
+      }),
+    )
+  }, w=860.0, h=900.0)
+  t3o.click(view::Role::TextField, label="Describe a task")
+  t3o.type_text("Check out-of-order guard")
+  t3o.key(ui::key_enter, mods=ui::mod_ctrl)
+  run_ms(t3o, 32.0)
+  match late_fin.v {
+    Some(f) => f(Ok([AiTaskFile::{ path: "src/ok.pion", added: 5, removed: 1 }]))
+    None => debug_assert(false, "on_execute finish callback captured")
+  }
+  run_ms(t3o, 32.0)
+  debug_assert(shows_any(t3o, "Checks passed"), "first finish transitions to ready")
+  match late_prog.v {
+    Some(pr) => pr("Late step")
+    None => ()
+  }
+  match late_fin.v {
+    Some(f) => f(Err("Late error"))
+    None => ()
+  }
+  run_ms(t3o, 32.0)
+  debug_assert(shows_any(t3o, "Checks passed"), "late callbacks keep task in ready state")
+  debug_assert(!shows_any(t3o, "Late step") && !shows_any(t3o, "Late error"), "late progress/error completely ignored")
+  t3o.dispose()
+
+  let t3n = arc_tree(false, fn(p : view::View) -> Unit { let _ = AgentTasks(p) }, w=360.0, h=900.0)
+  run_ms(t3n, 48.0)
+  t3n.dispose()
+  let t3d = arc_tree(true, fn(p : view::View) -> Unit { let _ = agent_tasks_node(p) }, w=860.0, h=900.0)
+  t3d.assert_ui_craft(label="agent_tasks dark")
+  t3d.dispose()
+}

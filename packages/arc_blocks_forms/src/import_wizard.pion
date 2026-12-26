@@ -1,0 +1,1616 @@
+// Import wizard: a CSV brought in over four steps in one card (a file and a look at it, its columns matched to fields
+// with how sure each match is, the rows that need a hand put right in place, then the import batch by batch).
+
+import "arc_actions"
+import "arc_data"
+import "arc_inputs"
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "hostapi"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// What an import came to, as `on_complete` is told it.
+pub struct ArcImportResult {
+  pub created : Int
+  pub updated : Int
+  pub skipped : Int
+}
+
+/// One row as it is imported: its line in the file, and each mapped field with its value.
+pub struct ArcImportRecord {
+  pub row : Int
+  pub values : Array[(String, String)]
+}
+
+/// What the record says for the field `key`, nothing where no column was matched to it.
+pub fn ArcImportRecord::value(self : ArcImportRecord, key : String) -> String {
+  for v in self.values { if v.0 == key { return v.1 } }
+  ""
+}
+
+/// A field to import into. `names` are the headers that are it for sure, `synonyms` those that most likely are.
+/// `check` says what is wrong with a value in a few words, nothing where it is right; `fix` gives back a clean value
+/// where that is safe, and the value itself where it is not; `sniff` whether a value looks like one of this field's,
+/// which makes a synonym surer.
+pub struct ArcImportTarget {
+  pub key : String
+  pub label : String
+  pub required : Bool
+  pub names : Array[String]
+  pub synonyms : Array[String]
+  pub check : (String) -> String
+  pub fix : (String) -> String
+  pub sniff : Option[(String) -> Bool]
+}
+
+pub fn ArcImportTarget::new(
+  key : String,
+  label : String,
+  required~ : Bool = false,
+  names~ : Array[String] = [],
+  synonyms~ : Array[String] = [],
+  check~ : (String) -> String = fn(_v : String) -> String { "" },
+  fix~ : (String) -> String = fn(v : String) -> String { v },
+  sniff? : (String) -> Bool,
+) -> ArcImportTarget {
+  ArcImportTarget::{ key, label, required, names: if names.length() > 0 { names } else { [label] }, synonyms, check, fix, sniff }
+}
+
+/// Whether what is wrong with `v` can be put right safely.
+fn ArcImportTarget::mends(self : ArcImportTarget, v : String) -> Bool { (self.check)(v) != "" && (self.check)((self.fix)(v)) == "" }
+
+fn looks_like_phone(v : String) -> Bool {
+  let mut digits = 0
+  for i in 0..<v.length() {
+    let c = v.code_unit_at(i).to_int()
+    if c >= 48 && c <= 57 { digits = digits + 1 } else if c != 32 && c != 43 && c != 45 && c != 40 && c != 41 && c != 46 { return false }
+  }
+  digits >= 7
+}
+
+let import_plans : Array[String] = ["Free", "Pro", "Business"]
+
+/// The fields of a contact, which the sample imports into.
+pub fn default_import_targets() -> Array[ArcImportTarget] {
+  let clean = fn(v : String) -> String { arc_parts::lower_ascii(trim_all(v)) }
+  let country = fn(v : String) -> String {
+    match clean(v).replace(".", "") {
+      "usa" | "us" => "United States"
+      "uk" | "gb" => "United Kingdom"
+      "uae" => "United Arab Emirates"
+      _ => v
+    }
+  }
+  let plan = fn(v : String) -> String {
+    for p in import_plans { if clean(p) == clean(v) { return p } }
+    v
+  }
+  [
+    ArcImportTarget::new("name", "Full name", required=true, names=["name", "full name"], synonyms=["contact", "person"], check=fn(v : String) -> String { if trim_all(v) == "" { "Name is missing" } else { "" } }),
+    ArcImportTarget::new(
+      "email",
+      "Email",
+      required=true,
+      names=["email", "e-mail", "email address", "e-mail address"],
+      synonyms=["mail", "login"],
+      check=fn(v : String) -> String {
+        if trim_all(v) == "" { "Email is missing" } else if !is_valid_email(clean(v)) { "Not a valid email" } else if v != clean(v) { "Has spaces or capitals" } else { "" }
+      },
+      fix=clean,
+      sniff=fn(v : String) -> Bool { v.contains("@") },
+    ),
+    ArcImportTarget::new("company", "Company", synonyms=["org", "organization", "organisation", "account", "employer"]),
+    ArcImportTarget::new("title", "Job title", synonyms=["role", "position"]),
+    ArcImportTarget::new("phone", "Phone", names=["phone", "phone number"], synonyms=["mobile", "cell", "telephone", "tel"], check=fn(v : String) -> String { if v == "" || looks_like_phone(v) { "" } else { "Not a phone number" } }, sniff=looks_like_phone),
+    ArcImportTarget::new("country", "Country", synonyms=["nation", "region", "location"], check=fn(v : String) -> String { if country(v) == v { "" } else { "Use the full country name" } }, fix=country),
+    ArcImportTarget::new("plan", "Plan", synonyms=["plan tier", "tier", "subscription"], check=fn(v : String) -> String { if v == "" || import_plans.contains(v) { "" } else if plan(v) != v { "Plan names are capitalized" } else { "Not a plan" } }, fix=plan),
+  ]
+}
+
+/// The contacts of the sample file.
+pub fn sample_csv_text() -> String {
+  let rows = [
+    "Emma Collins,emma@northwind.example,Northwind Studio,Product designer,+49 30 1234 5678,Germany,Business,Renewal in March",
+    "Olivia Bennett,olivia@lumen.example,Lumen,Platform engineer,+1 415 555 0142,United States,Pro,",
+    "Priya Shah,priya.shah@@lumen.example,Lumen,Data lead,+1 415 555 0178,United States,Pro,Asked about SSO",
+    "Daniel Kim,d.kim@parcel.example,Parcel,Backend engineer,+81 3 5550 0199,Japan,Free,",
+    "Sofia Ramirez,sofia@alto.example,Alto,Operations lead,+34 91 555 0101,Spain,Pro,",
+    "Ryan Sullivan,ryan@fieldwork.example,Fieldwork,Account executive,+1 646 555 0110,United States,Business,",
+    "Marco Rossi, Marco.Rossi@fieldwork.example ,Fieldwork,Sales engineer,+39 02 555 0133,Italy,Pro,",
+    "Hannah Walsh,hannah@brightline.example,Brightline,Customer success,+44 20 5550 1234,United Kingdom,Pro,",
+    ",chloe@brightline.example,Brightline,Data analyst,+44 20 5550 9876,United Kingdom,Free,",
+    "Ava Mitchell,ava@brightline.example,Brightline,Marketing manager,+44 20 5550 4567,United Kingdom,Business,",
+    "Jordan Reyes,jordan@kestrel.example,Kestrel,Support specialist,+1 512 555 0166,USA,Pro,",
+    "Mateo Alvarez,mateo@alto.example,Alto,Mobile engineer,+34 93 555 0122,Spain,Free,",
+    "Tyler Hayes,tyler@kestrel.example,Kestrel,Sales lead,call me,United States,Pro,",
+    "Andre Williams,andre@parcel.example,Parcel,Finance partner,+1 312 555 0188,United States,pro,",
+    "Nathan Cole,nathan@kestrel.example,Kestrel,Engineering manager,+1 512 555 0144,United States,Business,",
+    "Diane Foster,diane@lumen.example,Lumen,Chief operating officer,+1 415 555 0111,United States,Business,",
+    "Hana Sato,hana.sato@kumo,Kumo,Designer,+81 3 5550 1212,Japan,Pro,",
+    "Lukas Weber,lukas@feld.example,Feld,Frontend engineer,+49 89 5550 2211,Germany,Free,",
+    "Chloe Martin,chloe@maison.example,Maison,Product manager,+33 1 5550 3344,France,Pro,",
+    "Oliver Grant,oliver@harbor.example,Harbor,Head of data,+44 161 555 0100,U.K.,Business,",
+    "Leo Park,LEO@northwind.example,Northwind Studio,Engineer,+49 30 1234 9999,Germany,Pro,",
+    "Isabel Costa,isabel@praia.example,Praia,Founder,+351 21 555 0123,Portugal,Business,",
+  ]
+  let sb = StringBuilder::new()
+  let _ = sb.write_string("Name,E-mail address,Org,Title,Mobile,Country,Plan tier,Notes\n")
+  for r in rows { let _ = sb.write_string(r + "\n") }
+  sb.to_string()
+}
+
+fn parse_csv_line(line : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut buf = StringBuilder::new()
+  let mut in_quotes = false
+  let mut i = 0
+  let mut seg_start = 0
+  let n = line.length()
+  while i < n {
+    let cu = line.code_unit_at(i).to_int()
+    if in_quotes {
+      if cu == 34 {
+        if i > seg_start {
+          buf.write_string(line.view(seg_start, i).to_string())
+        }
+        if i + 1 < n && line.code_unit_at(i + 1).to_int() == 34 {
+          buf.write_char('"')
+          i = i + 2
+        } else {
+          in_quotes = false
+          i = i + 1
+        }
+        seg_start = i
+      } else {
+        i = i + 1
+      }
+    } else if cu == 34 {
+      if i > seg_start {
+        buf.write_string(line.view(seg_start, i).to_string())
+      }
+      in_quotes = true
+      i = i + 1
+      seg_start = i
+    } else if cu == 44 {
+      if i > seg_start {
+        buf.write_string(line.view(seg_start, i).to_string())
+      }
+      out.push(buf.to_string())
+      buf = StringBuilder::new()
+      i = i + 1
+      seg_start = i
+    } else if cu == 13 {
+      if i > seg_start {
+        buf.write_string(line.view(seg_start, i).to_string())
+      }
+      i = i + 1
+      seg_start = i
+    } else {
+      i = i + 1
+    }
+  }
+  if n > seg_start {
+    buf.write_string(line.view(seg_start, n).to_string())
+  }
+  out.push(buf.to_string())
+  out
+}
+
+/// Parse RFC 4180 CSV text into `(headers, rows)`.
+pub fn parse_csv_text(text : String) -> (Array[String], Array[Array[String]]) {
+  let lines : Array[String] = []
+  let mut cur = StringBuilder::new()
+  let mut in_quotes = false
+  let n = text.length()
+  let mut i = 0
+  let mut seg_start = 0
+  while i < n {
+    let cu = text.code_unit_at(i).to_int()
+    if cu == 34 {
+      if in_quotes && i + 1 < n && text.code_unit_at(i + 1).to_int() == 34 {
+        if i > seg_start {
+          cur.write_string(text.view(seg_start, i).to_string())
+        }
+        cur.write_string("\"\"")
+        i = i + 2
+        seg_start = i
+        continue
+      }
+      if i > seg_start {
+        cur.write_string(text.view(seg_start, i).to_string())
+      }
+      in_quotes = !in_quotes
+      cur.write_char('"')
+      i = i + 1
+      seg_start = i
+    } else if !in_quotes && cu == 10 {
+      if i > seg_start {
+        cur.write_string(text.view(seg_start, i).to_string())
+      }
+      let s = cur.to_string()
+      if trim_all(s) != "" {
+        lines.push(s)
+      }
+      cur = StringBuilder::new()
+      i = i + 1
+      seg_start = i
+    } else {
+      i = i + 1
+    }
+  }
+  if n > seg_start {
+    cur.write_string(text.view(seg_start, n).to_string())
+  }
+  let tail = cur.to_string()
+  if trim_all(tail) != "" {
+    lines.push(tail)
+  }
+  if lines.length() == 0 {
+    return ([], [])
+  }
+  let raw_hdr = parse_csv_line(lines[0])
+  let headers : Array[String] = []
+  for h in raw_hdr {
+    headers.push(trim_all(h))
+  }
+  let rows : Array[Array[String]] = []
+  for li in 1..<lines.length() {
+    rows.push(parse_csv_line(lines[li]))
+  }
+  (headers, rows)
+}
+
+/// A header as it is compared: its letters small, its dashes gone, one word from the next by a space.
+fn header_key(s : String) -> String { arc_parts::lower_ascii(trim_all(s)).replace("-", "").replace("_", " ").replace(".", " ") }
+
+/// How sure it is, in percent, that a column headed `header` holds `target`; 0 where nothing says so.
+fn ArcImportTarget::match_of(self : ArcImportTarget, header : String, samples : Array[String]) -> Int {
+  let h = header_key(header)
+  for n in self.names { if header_key(n) == h { return 99 } }
+  let seems = match self.sniff {
+    Some(f) => {
+      let mut seen = 0
+      let mut like = 0
+      for s in samples { if trim_all(s) != "" { seen = seen + 1; if f(s) { like = like + 1 } } }
+      seen > 0 && like * 2 > seen
+    }
+    None => false
+  }
+  for n in self.synonyms { if header_key(n) == h { return if seems { 95 } else { 88 } } }
+  if seems { return 72 }
+  let mine = split_words(arc_parts::lower_ascii(self.label))
+  for w in split_words(h) { if w.length() > 2 && mine.contains(w) { return 64 } }
+  0
+}
+
+/// Which target each column goes to (-1: none), the surest match first and each target once.
+fn match_columns(targets : Array[ArcImportTarget], headers : Array[String], rows : Array[ImportRow]) -> Array[Int] {
+  let out : Array[Int] = []
+  for _h in headers { out.push(-1) }
+  let sure : Array[Array[Int]] = []
+  for c in 0..<headers.length() {
+    let samples = column_samples(rows, c, 20)
+    let line : Array[Int] = []
+    for t in targets { line.push(t.match_of(headers[c], samples)) }
+    sure.push(line)
+  }
+  let taken : Array[Int] = []
+  while true {
+    let mut best = 0
+    let mut at = (-1, -1)
+    for c in 0..<headers.length() {
+      if out[c] >= 0 { continue }
+      for t in 0..<targets.length() { if !taken.contains(t) && sure[c][t] > best { best = sure[c][t]; at = (c, t) } }
+    }
+    if best == 0 { break }
+    out[at.0] = at.1
+    taken.push(at.1)
+  }
+  out
+}
+
+/// The first `n` values column `c` holds.
+fn column_samples(rows : Array[ImportRow], c : Int, n : Int) -> Array[String] {
+  let out : Array[String] = []
+  for r in rows {
+    if out.length() >= n { break }
+    let v = r.cell(c)
+    if trim_all(v) != "" { out.push(v) }
+  }
+  out
+}
+
+/// One line of the file, `row` its number there.
+#derive(Eq)
+struct ImportRow {
+  row : Int
+  cells : Array[String]
+}
+
+fn ImportRow::cell(self : ImportRow, c : Int) -> String { if c >= 0 && c < self.cells.length() { self.cells[c] } else { "" } }
+
+#derive(Eq)
+struct ImportFile {
+  name : String
+  size : Double
+  headers : Array[String]
+  rows : Array[ImportRow]
+}
+
+/// How a run stands: under way, stopped at a batch that did not go through, or done.
+#derive(Eq)
+enum ImportRun {
+  Going
+  Stopped
+  Done
+}
+
+/// How long the sample takes to read a file and to import a batch, and how far apart the fixes come.
+let import_read_ms : Double = 280.0
+
+let import_batch_ms : Double = 400.0
+
+let import_fix_ms : Double = 90.0
+
+/// How long a row takes to leave the table.
+let import_row_leaves_ms : Double = 420.0
+
+/// How long a cell put right stays lit.
+let import_glow_ms : Double = 1050.0
+
+/// The most rows a file may have, and the most the review draws at once.
+let import_most : Int = 5000
+
+let import_listed : Int = 100
+
+let import_head : Double = 33.9
+
+struct Importer {
+  targets : Array[ArcImportTarget]
+  existing : Array[String]
+  batch : Int
+  noun : (String, String)
+  send : Option[(Array[ArcImportRecord], arc_parts::ArcTask) -> Unit]
+  on_complete : (ArcImportResult) -> Unit
+  step : signals::Signal[Int]
+  /// The file's name while it is read, and the file once it is.
+  reading : signals::Signal[String]
+  file : signals::Signal[Option[ImportFile]]
+  trouble : signals::Signal[String]
+  map : signals::Signal[Array[Int]]
+  /// The rows still to be imported, with what was changed in them.
+  rows : signals::Signal[Array[ImportRow]]
+  issues_only : signals::Signal[Bool]
+  /// The cell being edited, and those just put right: (row, column).
+  edit : signals::Signal[Option[(Int, Int)]]
+  lit : signals::Signal[Array[(Int, Int)]]
+  fixing : signals::Signal[Bool]
+  run : signals::Signal[ImportRun]
+  /// Rows to import and imported; the batch under way of how many.
+  total : signals::Signal[Int]
+  through : signals::Signal[Int]
+  at : signals::Signal[Int]
+  batches : signals::Signal[Int]
+  came_to : signals::Signal[(Int, Int, Int)]
+  said : signals::Signal[String]
+  runs : signals::Ref[Int]
+  forward : signals::Ref[Bool]
+  small : () -> Bool
+}
+
+fn Importer::goes(self : Importer, to : Int) -> Unit {
+  let from = self.step.untracked()
+  if to == from { return () }
+  self.forward.v = to > from
+  self.edit.set(None)
+  self.step.set(to)
+}
+
+/// Takes the file away again.
+fn Importer::clears(self : Importer) -> Unit {
+  self.runs.v = self.runs.v + 1
+  self.reading.set("")
+  self.trouble.set("")
+  self.file.set(None)
+  self.rows.set([])
+  self.lit.set([])
+  self.fixing.set(false)
+}
+
+fn Importer::reads(self : Importer, owner : view::View, name : String, size : Double, text : Option[String]) -> Unit {
+  self.clears()
+  let mine = self.runs.v
+  self.reading.set(name)
+  self.said.set("Reading \{name}")
+  let _ = owner.at_moment(owner.cause_at() + import_read_ms, fn() -> Unit {
+    if self.runs.v != mine { return () }
+    let (headers, lines) = match text { Some(t) => parse_csv_text(t); None => ([], []) }
+    let wrong = if text is None { "\{name} can’t be read as text." } else if lines.length() == 0 { "\{name} has no rows under its headers." } else if lines.length() > import_most { "\{name} has \{grouped(lines.length())} rows. Files up to \{grouped(import_most)} rows can be imported." } else { "" }
+    if wrong != "" {
+      self.reading.set("")
+      self.trouble.set(wrong)
+      self.said.set(wrong)
+      return ()
+    }
+    let rows : Array[ImportRow] = []
+    for i in 0..<lines.length() { rows.push(ImportRow::{ row: i + 2, cells: lines[i] }) }
+    self.map.set(match_columns(self.targets, headers, rows))
+    self.rows.set(rows)
+    self.issues_only.set(true)
+    self.file.set(Some(ImportFile::{ name, size, headers, rows }))
+    self.said.set("\{name}, \{rows.length()} rows and \{headers.length()} columns")
+  })
+}
+
+/// Files let go on it or chosen: the first one counts.
+fn Importer::takes(self : Importer, owner : view::View, files : Array[hostapi::Picked]) -> Unit {
+  if files.length() == 0 { return () }
+  let f = files[0]
+  let lower = arc_parts::lower_ascii(f.name)
+  if !lower.ends_with(".csv") && !lower.ends_with(".txt") {
+    self.trouble.set("Choose a CSV file. \{f.name} isn’t one.")
+    self.said.set(self.trouble.untracked())
+    return ()
+  }
+  let (words, written) = hostapi::decode_text(f.bytes)
+  let text = if written == "UTF-8 (lossy)" { None } else { Some(words) }
+  self.reads(owner, f.name, if f.size > 0.0 { f.size } else { f.bytes.length().to_double() }, text)
+}
+
+/// "5,000".
+fn grouped(n : Int) -> String { if n < 1000 { "\{n}" } else { let r = n % 1000; "\{n / 1000}," + (if r < 10 { "00" } else if r < 100 { "0" } else { "" }) + "\{r}" } }
+
+/// The targets a column is matched to, in their order, each with its column.
+fn Importer::columns(self : Importer) -> Array[(Int, Int)] {
+  let map = self.map.get()
+  let out : Array[(Int, Int)] = []
+  for t in 0..<self.targets.length() { for c in 0..<map.length() { if map[c] == t { out.push((t, c)) } } }
+  out
+}
+
+/// The required fields no column goes to.
+fn Importer::missing(self : Importer) -> Array[String] {
+  let map = self.map.get()
+  let out : Array[String] = []
+  for t in 0..<self.targets.length() { if self.targets[t].required && !map.contains(t) { out.push(self.targets[t].label) } }
+  out
+}
+
+fn Importer::wrong_in(self : Importer, r : ImportRow, columns : Array[(Int, Int)]) -> Bool {
+  for x in columns { if (self.targets[x.0].check)(r.cell(x.1)) != "" { return true } }
+  false
+}
+
+/// (rows with something wrong, cells that can be put right safely)
+fn Importer::counts(self : Importer) -> (Int, Int) {
+  let columns = self.columns()
+  let mut bad = 0
+  let mut safe = 0
+  for r in self.rows.get() {
+    if !self.wrong_in(r, columns) { continue }
+    bad = bad + 1
+    for x in columns { if self.targets[x.0].mends(r.cell(x.1)) { safe = safe + 1 } }
+  }
+  (bad, safe)
+}
+
+/// `v` in a cell. A cell that was wrong and is right now lights up for a while, its row with it.
+fn Importer::sets(self : Importer, owner : view::View, row : Int, column : Int, v : String) -> Unit {
+  let map = self.map.untracked()
+  let t = if column < map.length() { map[column] } else { -1 }
+  let mut mended = false
+  let rows : Array[ImportRow] = []
+  for r in self.rows.untracked() {
+    if r.row != row || r.cell(column) == v { rows.push(r); continue }
+    let cells : Array[String] = []
+    for i in 0..<arc_parts::imax(r.cells.length(), column + 1) { cells.push(if i == column { v } else { r.cell(i) }) }
+    mended = t >= 0 && (self.targets[t].check)(r.cell(column)) != "" && (self.targets[t].check)(v) == ""
+    rows.push(ImportRow::{ row: r.row, cells })
+  }
+  if mended {
+    let lit = self.lit.untracked().copy()
+    lit.push((row, column))
+    self.lit.set(lit)
+    let mine = self.runs.v
+    let _ = owner.at_moment(owner.cause_at() + import_glow_ms, fn() -> Unit {
+      if self.runs.v != mine { return () }
+      let left : Array[(Int, Int)] = []
+      for x in self.lit.untracked() { if x.0 != row || x.1 != column { left.push(x) } }
+      view::transition(fn() -> Unit { self.lit.set(left) })
+    })
+  }
+  self.rows.set(rows)
+}
+
+/// Puts right all that can be, one cell after the other.
+fn Importer::fixes(self : Importer, owner : view::View) -> Unit {
+  if self.fixing.untracked() { return () }
+  let columns = signals::untracked(fn() -> Array[(Int, Int)] { self.columns() })
+  let todo : Array[(Int, Int, String)] = []
+  for r in self.rows.untracked() {
+    for x in columns { let t = self.targets[x.0]; if t.mends(r.cell(x.1)) { todo.push((r.row, x.1, (t.fix)(r.cell(x.1)))) } }
+  }
+  if todo.length() == 0 { return () }
+  self.edit.set(None)
+  self.fixing.set(true)
+  let mine = self.runs.v
+  for i in 0..<todo.length() {
+    let _ = owner.at_moment(owner.cause_at() + import_fix_ms * i.to_double(), fn() -> Unit {
+      if self.runs.v != mine { return () }
+      self.sets(owner, todo[i].0, todo[i].1, todo[i].2)
+      if i == todo.length() - 1 {
+        self.fixing.set(false)
+        self.said.set("\{todo.length()} fixed. " + signals::untracked(fn() -> String { self.standing() }))
+      }
+    })
+  }
+}
+
+/// "9 rows need attention, 13 ready".
+fn Importer::standing(self : Importer) -> String {
+  let bad = self.counts().0
+  let good = self.rows.get().length() - bad
+  if bad == 0 { if good == 1 { "The row is ready" } else { "All \{good} rows are ready" } } else { "\{bad} \{if bad == 1 { "row needs" } else { "rows need" }} attention, \{good} ready" }
+}
+
+fn Importer::skips(self : Importer, row : Int) -> Unit {
+  let left : Array[ImportRow] = []
+  for r in self.rows.untracked() { if r.row != row { left.push(r) } }
+  view::transition(fn() -> Unit { self.rows.set(left) })
+  self.said.set("Row \{row} skipped. " + signals::untracked(fn() -> String { self.standing() }))
+}
+
+fn Importer::records(self : Importer) -> Array[ArcImportRecord] {
+  let columns = self.columns()
+  let out : Array[ArcImportRecord] = []
+  for r in self.rows.get() {
+    if self.wrong_in(r, columns) { continue }
+    let values : Array[(String, String)] = []
+    for x in columns { values.push((self.targets[x.0].key, trim_all(r.cell(x.1)))) }
+    out.push(ArcImportRecord::{ row: r.row, values })
+  }
+  out
+}
+
+/// Imports the rows that are ready.
+fn Importer::imports(self : Importer, owner : view::View) -> Unit {
+  let all = signals::untracked(fn() -> Array[ArcImportRecord] { self.records() })
+  if all.length() == 0 || self.fixing.untracked() { return () }
+  self.runs.v = self.runs.v + 1
+  self.lit.set([])
+  self.total.set(all.length())
+  self.through.set(0)
+  self.at.set(0)
+  self.batches.set((all.length() + self.batch - 1) / self.batch)
+  self.came_to.set((0, 0, self.rows.untracked().length() - all.length()))
+  self.goes(3)
+  self.sends(owner, all)
+}
+
+/// The next batch of `all`, and those after it.
+fn Importer::sends(self : Importer, owner : view::View, all : Array[ArcImportRecord]) -> Unit {
+  let from = self.through.untracked()
+  let part : Array[ArcImportRecord] = []
+  for i in from..<all.length() { if part.length() < self.batch { part.push(all[i]) } }
+  self.run.set(Going)
+  self.at.set(from / self.batch + 1)
+  self.said.set("Batch \{self.at.untracked()} of \{self.batches.untracked()}")
+  let task = arc_parts::task_for(self.runs, fn(ok : Bool) -> Unit {
+    if !ok {
+      self.run.set(Stopped)
+      self.said.set("Batch \{self.at.untracked()} didn’t go through.")
+      return ()
+    }
+    let was = self.came_to.untracked()
+    let mut created = was.0
+    let mut updated = was.1
+    let skipped = was.2
+    for r in part { if self.existing.contains(arc_parts::lower_ascii(r.value("email"))) { updated = updated + 1 } else { created = created + 1 } }
+    self.came_to.set((created, updated, skipped))
+    let now = from + part.length()
+    self.through.set(now)
+    if now < all.length() { self.sends(owner, all); return () }
+    // (seen full before it is said to be done)
+    let mine = self.runs.v
+    let _ = owner.at_moment(owner.cause_at() + import_batch_ms, fn() -> Unit {
+      if self.runs.v != mine { return () }
+      self.run.set(Done)
+      self.said.set("\{now} \{self.named(now)} imported. \{created} created, \{updated} updated, \{skipped} skipped.")
+      (self.on_complete)(ArcImportResult::{ created, updated, skipped })
+    })
+  })
+  match self.send {
+    Some(f) => f(part, task)
+    None => { let _ = owner.at_moment(owner.cause_at() + import_batch_ms, fn() -> Unit { task.resolve() }) }
+  }
+}
+
+fn Importer::named(self : Importer, n : Int) -> String { if n == 1 { self.noun.0 } else { self.noun.1 } }
+
+/// Back to the rows, nothing more sent.
+fn Importer::cancels(self : Importer) -> Unit {
+  self.runs.v = self.runs.v + 1
+  self.said.set("Import canceled")
+  self.goes(2)
+}
+
+/// The rows left out, as a file like the one that came.
+fn Importer::skipped_csv(self : Importer) -> String {
+  let file = match self.file.get() { Some(f) => f; None => return "" }
+  let columns = self.columns()
+  let sent : Array[Int] = []
+  for r in self.rows.get() { if !self.wrong_in(r, columns) { sent.push(r.row) } }
+  let sb = StringBuilder::new()
+  let line = fn(cells : Array[String]) -> Unit {
+    for i in 0..<cells.length() {
+      if i > 0 { sb.write_string(",") }
+      let v = cells[i]
+      sb.write_string(if v.contains(",") || v.contains("\"") || v.contains("\n") { "\"" + v.replace("\"", "\"\"") + "\"" } else { v })
+    }
+    sb.write_string("\n")
+  }
+  line(file.headers)
+  for r in file.rows { if !sent.contains(r.row) { line(r.cells) } }
+  sb.to_string()
+}
+
+/// A number that turns over as it changes, in the line of the words beside it.
+fn import_number(parent : view::View, value : () -> Int, size~ : Double = 13.0, weight~ : Int = 400, tracking~ : Double = arc_parts::text_tracking, ink~ : () -> Int64) -> Unit {
+  let _ = arc_data::animated_counter_node(parent, fn() -> Double { value().to_double() }, size=size, weight=weight, tracking=tracking, ink=ink, held=true)
+}
+
+/// Words and numbers on one line.
+fn import_line(parent : view::View, said : () -> String, make : (view::View) -> Unit) -> view::View {
+  parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(18.85))).gap(view::Live::Is(3.6)).shrink(view::Live::Is(0.0)).says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Text, label=said())) }))
+    make(row)
+  })
+}
+
+/// How wide a table draws `s`: its figures are all as wide as one another.
+fn import_w(s : String, size~ : Double = 13.0, weight~ : Int = 400) -> Double {
+  let sb = StringBuilder::new()
+  let mut figures = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i).to_int()
+    if c >= 48 && c <= 57 { figures = figures + 1 } else { sb.write_string(s.view(i, i + 1).to_string()) }
+  }
+  arc_parts::text_w(sb.to_string(), size, weight=weight) + figures.to_double() * (size * 0.6485 + arc_parts::text_tracking)
+}
+
+/// The line under a part of a table, inside what holds it.
+fn import_rule(parent : view::View, on~ : () -> Bool = fn() -> Bool { true }, top~ : Bool = false, strong~ : Bool = false) -> Unit {
+  let _ = parent.box(fn(rule : view::View) -> Unit {
+    let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), if top { Some(0.0) } else { None }, Some(0.0), if top { None } else { Some(0.0) })).height(view::Live::Is(Some(1.0))).points(view::Live::Is(false)).ground(view::Live::By(fn() -> Int64 { let p = arc_tokens::tokens(rule).palette; if !on() { 0L } else if strong { p.border } else { p.border_subtle } }))
+  })
+}
+
+/// A step's title and the line under it.
+fn import_heading(body : view::View, title : (view::View) -> Unit, line : (view::View) -> Unit) -> Unit {
+  let _ = body.box(fn(v : view::View) -> Unit { let _ = v.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(16.5))).shrink(view::Live::Is(0.0)); title(v) })
+  form_gap(body, 4.0)
+  let _ = body.box(fn(v : view::View) -> Unit { let _ = v.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(18.85))).shrink(view::Live::Is(0.0)); line(v) })
+  form_gap(body, 18.0)
+}
+
+fn import_title(parent : view::View, words : () -> String) -> Unit {
+  let _ = line_text(parent, words, size=15.0, line=16.5, weight=500, tracking=-0.075).says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Heading, label=words())) }))
+}
+
+/// What stands in the way, under what it is about; its room opens with it.
+fn import_alert(parent : view::View, words : () -> String) -> Unit {
+  parent.show(fn() -> Bool { words() != "" }, fn(v : view::View) -> Unit {
+    let seen = arc_parts::presence(v, enter=fn(_m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween_to(duration=160.0, ease=arc_tokens::ease_enter) }, exit_ms=80.0)
+    let kept = signals::signal(signals::untracked(words))
+    v.reacts(words, fn(s : String) -> Unit { if s != "" { kept.set(s) } }, at_start=false)
+    let _ = v.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 18.0, 0.0, 0.0))).alpha(view::Live::By(seen)).says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Alert, label=kept.get())) }))
+    let _ = wrap_text(v, fn() -> String { kept.get() }, ink=fn() -> Int64 { arc_tokens::tokens(v).palette.danger })
+  }, leave=80.0)
+}
+
+/// A button of the wizard, drawn 32 tall; `wide`: across all of its cell.
+fn import_button(cell : view::View, label : () -> String, press : () -> Unit, variant~ : arc_actions::ArcButtonVariant = .Primary, wide~ : Bool = false, leading? : String, trailing? : String, disabled~ : () -> Bool = fn() -> Bool { false }, content? : (view::View, Double, () -> Int64) -> Unit) -> Unit {
+  let _ = cell.height(view::Live::Is(Some(32.0))).shrink(view::Live::Is(0.0)).center()
+  let _ = arc_actions::button_node(cell, label, press, variant=fn() -> arc_actions::ArcButtonVariant { variant }, size=.Sm, side_pad=12.0, glyph_size=16.0, full_width=wide, leading?=leading, trailing?=trailing, disabled=disabled, label_content?=content)
+}
+
+/// The buttons under a step: at the two ends of a line, or where it is narrow over one another (`shares`: side by side,
+/// the first in what the second leaves; `even`: both as wide).
+fn Importer::foot(self : Importer, body : view::View, first : Option[(view::View, Bool) -> Unit], second : Option[(view::View, Bool) -> Unit], shares~ : Bool = false, even~ : Bool = false) -> Unit {
+  let _ = body.box(fn(room : view::View) -> Unit {
+    let _ = room.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 26.0, 0.0, 0.0)))
+    room.pick(self.small, fn(foot : view::View, narrow : Bool) -> Unit {
+      let _ = foot.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).gap(view::Live::Is(8.0))
+      if !narrow || shares { let _ = foot.row(view::Live::Is(true)) }
+      match first {
+        Some(make) => { let _ = foot.box(fn(cell : view::View) -> Unit { if narrow && shares { let _ = cell.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))) } else if narrow { let _ = cell.fills_across(view::Live::Is(true)) }; make(cell, narrow) }) }
+        None => ()
+      }
+      if !narrow { spacer(foot) }
+      match second {
+        Some(make) => { let _ = foot.box(fn(cell : view::View) -> Unit { if narrow && shares { if even { let _ = cell.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))) } } else if narrow { let _ = cell.fills_across(view::Live::Is(true)) }; make(cell, narrow && (!shares || even)) }) }
+        None => ()
+      }
+    })
+  })
+}
+
+let import_steps : Array[(String, String)] = [("Upload", "upload"), ("Map columns", "table"), ("Review", "search"), ("Import", "download")]
+
+/// Where the import stands, over the steps.
+fn Importer::stepper(self : Importer, card : view::View) -> Unit {
+  let _ = card.box(fn(bar : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(bar).palette }
+    let _ = bar.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(32.0))).shrink(view::Live::Is(0.0)).says(view::Live::Is(Some(view::said(view::Role::List, label="Import steps"))))
+    let side = fn() -> Double { if (self.small)() { 17.0 } else { 21.0 } }
+    let wide = fn() -> Double { match bar.laid_size_told() { Some((w, _)) => w - side() * 2.0; None => 0.0 } }
+    let names : Array[Double] = []
+    let mut all = 0.0
+    for s in import_steps { let w = arc_parts::text_w(s.0, 13.0, weight=500); names.push(w); all = all + w }
+    // How long a line between two steps is, and where each step starts.
+    let line = fn() -> Double { if (self.small)() { 16.0 } else { arc_parts::dmax((wide() - all - 4.0 * 32.0 - 6.0 * 12.0) / 3.0, 0.0) } }
+    let x = fn(i : Int) -> Double {
+      if (self.small)() { return side() + wide() - 180.0 + 52.0 * i.to_double() }
+      let mut at = side()
+      for k in 0..<i { at = at + 32.0 + names[k] + 24.0 + line() }
+      at
+    }
+    // (3 of them behind and the import done: all four are)
+    let past = fn() -> Int { if self.step.get() == 3 && self.run.get() == Done { 4 } else { self.step.get() } }
+    // Nothing is seen before the card has told its width.
+    let seen = motion::NodeWay::new(0.0)
+    seen.go(bar, 1.0, motion::tween_to(duration=120.0, ease=arc_tokens::ease_enter, delay=30.0))
+    let _ = bar.alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(seen.shown(bar)) }))
+    bar.show(self.small, fn(v : view::View) -> Unit {
+      let _ = v.over(view::Live::Is(true), edges=(None, Some(8.0), None, None)).offset(view::Live::By(fn() -> (Double, Double) { (side(), 0.0) }))
+      let ink = fn() -> Int64 { p().text_secondary }
+      let _ = import_line(v, fn() -> String { "Step \{self.step.get() + 1} of 4" }, fn(row : view::View) -> Unit {
+        let _ = row.height(view::Live::Is(Some(15.6)))
+        let _ = line_text(row, fn() -> String { "Step" }, line=15.6, weight=500, ink=ink).says(view::Live::Is(None))
+        import_number(row, fn() -> Int { self.step.get() + 1 }, weight=500, ink=ink)
+        let _ = line_text(row, fn() -> String { "of 4" }, line=15.6, weight=500, tabular=true, ink=ink).says(view::Live::Is(None))
+      })
+    })
+    for i in 0..<3 {
+      let _ = form_at(bar, Some(0.0), 15.0, fn(track : view::View) -> Unit {
+        let full = arc_parts::springs(track, fn() -> Double { if past() > i { 1.0 } else { 0.0 } }, arc_parts::step_glide)
+        let _ = track
+        .offset(view::Live::By(fn() -> (Double, Double) { (x(i) + (if (self.small)() { 30.0 } else { 44.0 + names[i] }), 0.0) }))
+        .size(1.0, 2.0)
+        .points(view::Live::Is(false))
+        .rects(view::Live::By(fn() -> Array[paint::Rect] {
+          let w = line()
+          let round = (1.0, 1.0, 1.0, 1.0)
+          let out = [paint::rect(0.0, 0.0, w, 2.0, color=p().border, corners=round)]
+          let k = arc_parts::clamp01(full())
+          if k > 0.001 { out.push(paint::rect(0.0, 0.0, w * k, 2.0, color=p().accent, corners=round)) }
+          out
+        }))
+      })
+    }
+    // The disc under the step it stands on.
+    let _ = form_at(bar, Some(0.0), 4.0, fn(disc : view::View) -> Unit {
+      let at = arc_parts::springs(disc, fn() -> Double { self.step.get().to_double() }, arc_parts::step_glide)
+      let on = arc_parts::eases_to(disc, fn() -> Bool { past() < 4 }, ms=150.0)
+      let _ = disc
+      .size(24.0, 24.0)
+      .points(view::Live::Is(false))
+      .radius(view::Live::Is(12.0))
+      .ground(view::Live::By(fn() -> Int64 { p().accent }))
+      .alpha(view::Live::By(on))
+      .offset(view::Live::By(fn() -> (Double, Double) {
+        let k = arc_parts::clampd(at(), 0.0, 3.0)
+        let i = arc_parts::dmin(k.floor(), 2.0).to_int()
+        (x(i) + (x(i + 1) - x(i)) * (k - i.to_double()), 0.0)
+      }))
+    })
+    for i in 0..<4 {
+      let now = fn() -> Bool { past() == i }
+      let _ = headless::button(bar, fn() -> String { "\{import_steps[i].0}, step \{i + 1} of 4" + (if past() > i { ", done" } else { "" }) }, fn(_v : view::View) -> Unit { if i < self.step.untracked() { self.goes(i) } }, fn(v : view::View, b : headless::Button) -> Unit {
+        let _ = v
+        .over(view::Live::Is(true), edges=(Some(0.0), Some(-2.0), None, None))
+        .offset(view::Live::By(fn() -> (Double, Double) { (x(i) - 6.0, 0.0) }))
+        .height(view::Live::Is(Some(36.0)))
+        .width(view::Live::By(fn() -> Option[Double] { Some(if (self.small)() { 36.0 } else { 44.0 + names[i] }) }))
+        .radius(view::Live::Is(12.0))
+        arc_parts::focus_outline(v, fn() -> Bool { b.focus_shown() }, fn() -> Double { 12.0 })
+        let _ = form_at(v, Some(6.0), 6.0, fn(ring : view::View) -> Unit {
+          let ink = arc_parts::eased_ink(ring, fn() -> Int64 { if now() { p().accent_foreground } else if past() > i { p().success } else { p().text_muted } })
+          let edge = arc_parts::eased_ink(ring, fn() -> Int64 { if past() < i { p().border_strong } else { arc_tokens::faded(p().accent, 0.0) } })
+          let _ = ring.size(24.0, 24.0).radius(view::Live::Is(12.0)).points(view::Live::Is(false)).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, edge()) }))
+          form_turns(ring, fn() -> String { if past() > i { "check" } else { import_steps[i].1 } }, fn(cell : view::View, icon : String) -> Unit {
+            let _ = cell.height(view::Live::Is(Some(24.0))).center()
+            let _ = arc_parts::glyph_node(cell, icon, 14.0, ink, stroke=1.6)
+          })
+        })
+        v.show(fn() -> Bool { !(self.small)() }, fn(words : view::View) -> Unit {
+          let ink = arc_parts::eased_ink(words, fn() -> Int64 { if now() { p().link_accent } else if past() > i { p().text_secondary } else { p().text_muted } })
+          let _ = words.over(view::Live::Is(true), edges=(Some(38.0), Some(8.6), None, None)).points(view::Live::Is(false))
+          let _ = line_text(words, fn() -> String { import_steps[i].0 }, line=18.85, weight=500, ink=ink).says(view::Live::Is(None))
+        })
+      }, disabled=fn() -> Bool { past() < i || self.step.get() == 3 && i < 3 })
+    }
+  })
+}
+
+/// First step: a file, and the first rows of it.
+fn Importer::upload(self : Importer, body : view::View, owner : view::View) -> Unit {
+  let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(body).palette }
+  import_heading(body, fn(v : view::View) -> Unit { import_title(v, fn() -> String { "Upload a file" }) }, fn(v : view::View) -> Unit { let _ = line_text(v, fn() -> String { "CSV with headers, up to 5,000 rows." }, line=18.85, cut=true, ink=fn() -> Int64 { p().text_secondary }) })
+  let has = fn() -> Bool { self.file.get() is Some(_) }
+  form_room(body, fn(room : view::View) -> Unit {
+    form_turns(room, fn() -> String { if self.reading.get() == "" { "" } else { "\{self.runs.v} \{self.reading.get()}" } }, fn(v : view::View, now : String) -> Unit {
+      if now == "" { self.zone(v, owner) } else { self.preview(v) }
+    })
+    import_alert(room, fn() -> String { self.trouble.get() })
+  })
+  // (the sample's button goes with the empty zone; the row stays)
+  self.foot(body, Some(fn(cell : view::View, narrow : Bool) -> Unit {
+    let none = fn() -> Bool { self.reading.get() == "" }
+    if narrow {
+      // Over the other button, which moves up once this one is gone and makes way before it is back.
+      let open = motion::NodeWay::new(if signals::untracked(none) { 1.0 } else { 0.0 })
+      cell.reacts(none, fn(on : Bool) -> Unit { open.go(cell, if on { 1.0 } else { 0.0 }, motion::tween_to(duration=160.0, ease=arc_tokens::ease_standard, delay=if on { 0.0 } else { 80.0 })) }, at_start=false)
+      let _ = cell.height(view::Live::By(fn() -> Option[Double] { Some(40.0 * arc_parts::clamp01(open.shown(cell))) })).margin(view::Live::Is((0.0, 0.0, 0.0, -8.0)))
+    }
+    cell.show(none, fn(at : view::View) -> Unit {
+      let seen = arc_parts::presence(at, enter=fn(_m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween_to(duration=140.0, ease=arc_tokens::ease_enter, delay=if narrow { 130.0 } else { 0.0 }) }, exit_ms=80.0)
+      let _ = at.fills_across(view::Live::Is(true)).alpha(view::Live::By(seen)).over(view::Live::By(fn() -> Bool { at.leaving() }), edges=(Some(0.0), Some(0.0), None, None))
+      import_button(at, fn() -> String { "Use sample file" }, fn() -> Unit { let text = sample_csv_text(); self.reads(owner, "contacts-september.csv", text.to_bytes().length().to_double(), Some(text)) }, variant=.Secondary, wide=narrow, leading="table")
+    }, leave=80.0)
+  }), Some(fn(cell : view::View, narrow : Bool) -> Unit {
+    import_button(cell, fn() -> String { "Map columns" }, fn() -> Unit { self.goes(1) }, wide=narrow, trailing="arrow-right", disabled=fn() -> Bool { !has() })
+  }))
+}
+
+fn Importer::zone(self : Importer, v : view::View, owner : view::View) -> Unit {
+  let held = signals::signal(false)
+  let dropped : signals::Signal[Option[ui::Pick]] = signals::signal_ref(None)
+  v.reacts(fn() -> Option[Array[hostapi::Picked]] { match dropped.get() { Some(f) => f.files(); None => None } }, fn(got : Option[Array[hostapi::Picked]]) -> Unit {
+    match got { Some(files) => { dropped.set(None); self.takes(owner, files) }; None => () }
+  }, at_start=false)
+  let _ = v.box(fn(z : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(z).palette }
+    let _ = z.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+    let _ = ui::files_onto(z, held=fn(at : Option[(Double, Double)]) -> Unit { held.set(at is Some(_)) }, take=fn(_x : Double, _y : Double) -> Option[(ui::Pick) -> Unit] {
+      held.set(false)
+      Some(fn(f : ui::Pick) -> Unit { dropped.set(Some(f)) })
+    })
+    let _ = headless::button(z, fn() -> String { "Drop a CSV file here or choose a file" }, fn(_b : view::View) -> Unit {
+      let _ = ui::pick(hostapi::PickKind::Files, on_got=fn(files : Array[hostapi::Picked]) -> Unit { self.takes(owner, files) })
+    }, fn(b : view::View, hb : headless::Button) -> Unit {
+      let edge = arc_parts::eased_ink(b, fn() -> Int64 { if held.get() { p().accent } else if hb.hovered() || hb.pressed() { p().text_muted } else { p().border_strong } })
+      let ground = arc_parts::eased_ink(b, fn() -> Int64 { if held.get() { p().accent_soft } else { p().surface_muted } })
+      let _ = b.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(161.1))).radius(view::Live::Is(22.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((0.0, 41.0, 0.0, 0.0))).ground(view::Live::By(ground)).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, edge()) })).edge_dashed(view::Live::Is(true))
+      arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 22.0 })
+      let _ = arc_parts::glyph_node(b, "upload", 20.0, fn() -> Int64 { p().link_accent }, stroke=1.6)
+      form_gap(b, 14.0)
+      let _ = line_text(b, fn() -> String { if held.get() { "Drop it here" } else { "Drop a CSV file here" } }, size=14.0, line=20.3, weight=500).says(view::Live::Is(None))
+      form_gap(b, 6.0)
+      let _ = b.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(3.6)).points(view::Live::Is(false)).says(view::Live::Is(None))
+        let _ = line_text(row, fn() -> String { "or" }, line=18.85, ink=fn() -> Int64 { p().text_secondary })
+        let _ = row.box(fn(link : view::View) -> Unit {
+          let _ = line_text(link, fn() -> String { "choose a file" }, line=18.85)
+          let _ = link.box(fn(rule : view::View) -> Unit { let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0))).height(view::Live::Is(Some(1.0))).ground(view::Live::By(fn() -> Int64 { p().border_strong })) })
+        })
+      })
+    })
+  })
+}
+
+/// The file: its name, how much it holds, and its first rows once it is read.
+fn Importer::preview(self : Importer, v : view::View) -> Unit {
+  let _ = v.box(fn(frame : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(frame).palette }
+    let muted = fn() -> Int64 { p().text_muted }
+    let name = self.reading.untracked()
+    let has = fn() -> Bool { self.file.get() is Some(_) }
+    let _ = frame.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((1.0, 1.0, 1.0, 1.0))).radius(view::Live::Is(22.0)).clips(view::Live::Is(true)).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) }))
+    let _ = frame.box(fn(head : view::View) -> Unit {
+      let _ = head.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).height(view::Live::Is(Some(60.3)))
+      let _ = form_at(head, Some(16.0), 20.2, fn(at : view::View) -> Unit { let _ = arc_parts::glyph_node(at, "table", 20.0, fn() -> Int64 { p().success }, stroke=1.6) })
+      let _ = form_at(head, Some(48.0), 12.0, right=Some(67.0), fn(words : view::View) -> Unit {
+        let _ = line_text(words, fn() -> String { name }, line=18.85, weight=500, cut=true)
+        let _ = words.box(fn(low : view::View) -> Unit {
+          let _ = low.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(17.4))).shrink(view::Live::Is(0.0))
+          form_turns(low, fn() -> String {
+            match self.file.get() { Some(f) => "\{grouped(f.rows.length())} \{if f.rows.length() == 1 { "row" } else { "rows" }} · \{f.headers.length()} columns · \{format_bytes(f.size)}"; None => "Reading" }
+          }, fn(c : view::View, now : String) -> Unit { let _ = line_text(c, fn() -> String { now }, size=12.0, line=17.4, tabular=true, cut=true, ink=muted) })
+        })
+      })
+      let _ = form_at(head, None, 14.2, right=Some(12.0), fn(cell : view::View) -> Unit {
+        let _ = cell.size(42.0, 32.0).center()
+        let _ = arc_actions::button_node(cell, fn() -> String { "Remove \{name}" }, fn() -> Unit { self.clears(); self.said.set("\{name} removed") }, variant=fn() -> arc_actions::ArcButtonVariant { .Ghost }, size=.Sm, side_pad=12.0, label_content=fn(slot : view::View, _s : Double, _i : () -> Int64) -> Unit { let _ = arc_parts::glyph_node(slot, "x", 16.0, fn() -> Int64 { p().text_secondary }, stroke=1.6) })
+      })
+      // How far it is read.
+      let _ = head.box(fn(bar : view::View) -> Unit {
+        let far = motion::NodeWay::new(0.0)
+        far.go(bar, 1.0, motion::tween_to(duration=import_read_ms * 0.7, ease=arc_tokens::ease_enter))
+        let gone = arc_parts::eases_to(bar, has, ms=100.0)
+        let _ = bar.over(view::Live::Is(true), edges=(Some(12.0), None, Some(12.0), Some(0.0))).height(view::Live::Is(Some(2.0))).points(view::Live::Is(false)).alpha(view::Live::By(fn() -> Double { 1.0 - gone() })).rects(view::Live::By(fn() -> Array[paint::Rect] {
+          let w = match bar.laid_size_told() { Some((w, _)) => w; None => 0.0 }
+          [paint::rect(0.0, 0.0, w * arc_parts::clamp01(far.shown(bar)), 2.0, color=p().accent, corners=(1.0, 1.0, 1.0, 1.0))]
+        }))
+      })
+    })
+    frame.show(has, fn(part : view::View) -> Unit {
+      let file = match self.file.untracked() { Some(f) => f; None => return () }
+      let n = if file.rows.length() < 5 { file.rows.length() } else { 5 }
+      // (its own height: left to itself, what holds a scroller takes what the room has, and the room would follow it)
+      let tall = import_head + 35.8 * n.to_double()
+      let _ = part.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).height(view::Live::Is(Some(1.0 + tall + 34.4))).padding(view::Live::Is((0.0, 1.0, 0.0, 0.0)))
+      import_rule(part, top=true, strong=true)
+      let widths : Array[Double] = []
+      let mut wide = 0.0
+      for c in 0..<file.headers.length() {
+        let mut w = import_w(file.headers[c], size=12.0, weight=500)
+        for r in 0..<n { let s = file.rows[r].cell(c); w = arc_parts::dmax(w, import_w(if s == "" { "Empty" } else { s })) }
+        widths.push(w + 24.0)
+        wide = wide + w + 24.0
+      }
+      // The rows come after one another.
+      let comes = fn(row : view::View, i : Int) -> Unit {
+        let seen = motion::NodeWay::new(0.0)
+        seen.go(row, 1.0, motion::tween_to(duration=160.0, ease=arc_tokens::ease_enter, delay=16.0 * i.to_double()))
+        let _ = row.alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(seen.shown(row)) }))
+      }
+      let _ = part.box(fn(port : view::View) -> Unit {
+        let _ = port.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).height(view::Live::Is(Some(tall))).says(view::Live::Is(Some(view::said(view::Role::Table, label="First rows of \{name}"))))
+        let _ = port.scrolls(view::Scroll::across(), slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), fill=false, fn(page : view::View) -> Unit {
+          let _ = page.shrink(view::Live::Is(0.0)).width(view::Live::By(fn() -> Option[Double] { Some(arc_parts::dmax(wide, match port.laid_size_told() { Some((w, _)) => w; None => 0.0 })) }))
+          for r in 0..=n {
+            let _ = page.box(fn(row : view::View) -> Unit {
+              let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).height(view::Live::Is(Some(if r == 0 { import_head } else { 35.8 }))).lines_up(view::Live::Is(Some(view::Along::Middle))).says(view::Live::Is(Some(view::said(view::Role::Row, label=if r == 0 { "Headers" } else { "Row \{file.rows[r - 1].row}" }))))
+              comes(row, r)
+              for c in 0..<widths.length() {
+                let _ = row.box(fn(cell : view::View) -> Unit {
+                  let _ = cell.width(view::Live::Is(Some(widths[c]))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((12.0, 0.0, 12.0, 0.0)))
+                  if r == 0 {
+                    let _ = line_text(cell, fn() -> String { file.headers[c] }, size=12.0, line=17.4, weight=500, tabular=true, ink=muted)
+                  } else {
+                    let s = file.rows[r - 1].cell(c)
+                    let _ = line_text(cell, fn() -> String { if s == "" { "Empty" } else { s } }, line=18.85, tabular=true, ink=fn() -> Int64 { if s == "" { muted() } else { p().foreground } })
+                  }
+                })
+              }
+              import_rule(row, on=fn() -> Bool { r < n }, strong=r == 0)
+            })
+          }
+        })
+      })
+      let _ = part.box(fn(low : view::View) -> Unit {
+        let _ = low.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).height(view::Live::Is(Some(34.4))).padding(view::Live::Is((16.0, 9.0, 16.0, 0.0)))
+        comes(low, n + 1)
+        import_rule(low, top=true)
+        let _ = line_text(low, fn() -> String { "Showing \{n} of \{grouped(file.rows.length())} rows" }, size=12.0, line=17.4, cut=true, ink=muted)
+      })
+    })
+  })
+}
+
+/// Second step: which field each column goes to.
+fn Importer::mapping(self : Importer, body : view::View) -> Unit {
+  let file = match self.file.untracked() { Some(f) => f; None => return () }
+  let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(body).palette }
+  let muted = fn() -> Int64 { p().text_muted }
+  let second = fn() -> Int64 { p().text_secondary }
+  let n = file.headers.length()
+  let matched = fn() -> Int { let mut k = 0; for t in self.map.get() { if t >= 0 { k = k + 1 } }; k }
+  import_heading(body, fn(v : view::View) -> Unit { import_title(v, fn() -> String { "Map columns" }) }, fn(v : view::View) -> Unit {
+    let _ = import_line(v, fn() -> String { "\{matched()} of \{n} columns matched" }, fn(row : view::View) -> Unit {
+      import_number(row, matched, ink=second)
+      let _ = line_text(row, fn() -> String { "of \{n} columns matched" }, line=18.85, ink=second).says(view::Live::Is(None))
+    })
+  })
+  let row_h = fn() -> Double { if (self.small)() { 97.2 } else { 57.2 } }
+  let _ = body.box(fn(frame : view::View) -> Unit {
+    let _ = frame.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((1.0, 1.0, 1.0, 1.0))).height(view::Live::By(fn() -> Option[Double] { Some(arc_parts::dmin(300.0, row_h() * n.to_double() + 1.0)) })).radius(view::Live::Is(22.0)).clips(view::Live::Is(true)).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) }))
+    let _ = frame.box(fn(port : view::View) -> Unit {
+      let _ = port.fills_across(view::Live::Is(true)).grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0))).says(view::Live::Is(Some(view::said(view::Role::List, label="Columns"))))
+      let _ = port.scrolls(view::Scroll::new(), slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), fn(list : view::View) -> Unit {
+        let _ = list.fills_across(view::Live::Is(true))
+        let wide = fn() -> Double { match list.laid_size_told() { Some((w, _)) => w; None => 0.0 } }
+        // What the name and the choice share.
+        let share = fn() -> Double { arc_parts::dmax(wide() - 172.0, 0.0) }
+        let name_w = fn() -> Double { if (self.small)() { wide() - 28.0 } else { share() * 0.551 } }
+        for c in 0..<n {
+          let samples = column_samples(file.rows, c, 2)
+          // Where this column goes: a signal of its own, so that a choice wakes its own row alone.
+          let where_to = fn() -> Int { let m = self.map.get(); if c < m.length() { m[c] } else { -1 } }
+          let goal = signals::signal(signals::untracked(where_to))
+          list.reacts(where_to, fn(t : Int) -> Unit { goal.set(t) }, at_start=false)
+          let on = fn() -> Bool { goal.get() >= 0 }
+          let sure = fn() -> Int { let t = goal.get(); if t >= 0 { self.targets[t].match_of(file.headers[c], column_samples(file.rows, c, 20)) } else { 0 } }
+          let _ = list.box(fn(row : view::View) -> Unit {
+            let _ = row.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).height(view::Live::By(fn() -> Option[Double] { Some(row_h()) })).says(view::Live::Is(Some(view::said(view::Role::ListItem, label=file.headers[c]))))
+            let _ = form_at(row, Some(16.0), 10.0, fn(words : view::View) -> Unit {
+              let _ = words.width(view::Live::By(fn() -> Option[Double] { Some(name_w()) }))
+              let ink = arc_parts::eased_ink(words, fn() -> Int64 { if on() { p().foreground } else { muted() } })
+              let _ = line_text(words, fn() -> String { file.headers[c] }, line=18.85, weight=500, cut=true, ink=ink)
+              let _ = line_text(words, fn() -> String { if samples.length() == 0 { "No values" } else if samples.length() == 1 { samples[0] } else { samples[0] + ", " + samples[1] } }, size=12.0, line=17.4, cut=true, ink=muted)
+            })
+            row.show(fn() -> Bool { !(self.small)() }, fn(at : view::View) -> Unit {
+              let _ = at.over(view::Live::Is(true), edges=(Some(0.0), Some(20.2), None, None)).offset(view::Live::By(fn() -> (Double, Double) { (28.0 + name_w(), 0.0) })).points(view::Live::Is(false))
+              let _ = arc_parts::glyph_node(at, "arrow-right", 16.0, muted, stroke=1.6)
+            })
+            let _ = row.box(fn(cell : view::View) -> Unit {
+              let _ = cell
+              .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+              .offset(view::Live::By(fn() -> (Double, Double) { if (self.small)() { (16.0, 51.3) } else { (56.0 + name_w(), 10.2) } }))
+              .width(view::Live::By(fn() -> Option[Double] { Some(if (self.small)() { 160.0 } else { share() * 0.449 }) }))
+              let options = [arc_inputs::choice("", "Do not import")]
+              for t in self.targets { options.push(arc_inputs::choice(t.key, t.label + (if t.required { " (required)" } else { "" }))) }
+              let _ = arc_inputs::select_node(cell, fn() -> String { "Field for \{file.headers[c]}" }, fn() -> Array[arc_inputs::ArcOption] { options }, value=fn() -> String { let t = goal.get(); if t >= 0 { self.targets[t].key } else { "" } }, on_value_change=fn(key : String) -> Unit { self.maps(c, key) }, hide_label=true)
+            })
+            let _ = row.box(fn(end : view::View) -> Unit {
+              let _ = end.over(view::Live::Is(true), edges=(None, Some(0.0), Some(12.0), None)).offset(view::Live::By(fn() -> (Double, Double) { (0.0, if (self.small)() { 60.6 } else { 19.5 }) })).size(92.0, 17.4).points(view::Live::Is(false))
+              form_turns(end, fn() -> String { if !on() { "no" } else if sure() == 0 { "own" } else { "sure" } }, fn(v : view::View, now : String) -> Unit {
+                let _ = v.row(view::Live::Is(true)).justify(view::Lies::End).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(17.4))).gap(view::Live::Is(6.0))
+                if now != "sure" { let _ = line_text(v, fn() -> String { if now == "no" { "Skipped" } else { "Your choice" } }, size=12.0, line=17.4, ink=muted); return () }
+                let ink = fn() -> Int64 { let k = sure(); if k >= 90 { p().success } else if k >= 75 || k == 0 { p().link_accent } else { p().warning } }
+                let _ = v.says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Meter, label="Match", value="\{sure()}%")) }))
+                let _ = v.box(fn(bar : view::View) -> Unit {
+                  let far = motion::NodeWay::new(0.0)
+                  far.go(bar, signals::untracked(sure).to_double() / 100.0, arc_parts::step_glide(arc_parts::tokens_now(bar).motion))
+                  bar.reacts(sure, fn(k : Int) -> Unit { if k > 0 { far.go(bar, k.to_double() / 100.0, arc_parts::step_glide(arc_parts::tokens_now(bar).motion)) } }, at_start=false)
+                  let _ = bar.size(28.0, 4.0).shrink(view::Live::Is(0.0)).rects(view::Live::By(fn() -> Array[paint::Rect] {
+                    let round = (2.0, 2.0, 2.0, 2.0)
+                    [paint::rect(0.0, 0.0, 28.0, 4.0, color=p().surface_muted, corners=round), paint::rect(0.0, 0.0, 28.0 * arc_parts::clamp01(far.shown(bar)), 4.0, color=ink(), corners=round)]
+                  }))
+                })
+                import_number(v, sure, size=12.0, weight=500, ink=ink)
+                let _ = line_text(v, fn() -> String { "%" }, size=12.0, line=17.4, weight=500, ink=ink).margin(view::Live::Is((2.0, 0.0, 0.0, 0.0)))
+              })
+            })
+            import_rule(row, on=fn() -> Bool { c < n - 1 })
+          })
+        }
+      })
+    })
+  })
+  let lacks = fn() -> String {
+    let all = self.missing()
+    if all.length() == 0 { "" } else { "Map \{arc_parts::lower_ascii(all[0])}" + (if all.length() > 1 { " and \{arc_parts::lower_ascii(all[1])}" } else { "" }) + " to continue." }
+  }
+  form_room(body, fn(room : view::View) -> Unit { import_alert(room, lacks) })
+  self.foot(body, Some(fn(cell : view::View, narrow : Bool) -> Unit { import_button(cell, fn() -> String { "Back" }, fn() -> Unit { self.goes(0) }, variant=.Secondary, wide=narrow, leading="arrow-left") }), Some(fn(cell : view::View, narrow : Bool) -> Unit {
+    import_button(cell, fn() -> String { "Review rows" }, fn() -> Unit { self.goes(2) }, wide=narrow, trailing="arrow-right", disabled=fn() -> Bool { self.missing().length() > 0 })
+  }), shares=true, even=true)
+}
+
+/// Column `c` goes to the field `key`, taken from the column that had it.
+fn Importer::maps(self : Importer, c : Int, key : String) -> Unit {
+  let to = self.targets.length()
+  let mut at = -1
+  for t in 0..<to { if key != "" && self.targets[t].key == key { at = t } }
+  let out : Array[Int] = []
+  let map = self.map.untracked()
+  for i in 0..<map.length() { out.push(if i == c { at } else if at >= 0 && map[i] == at { -1 } else { map[i] }) }
+  self.map.set(out)
+}
+
+/// Third step: the rows, those with something wrong first.
+fn Importer::review(self : Importer, body : view::View, owner : view::View) -> Unit {
+  let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(body).palette }
+  let muted = fn() -> Int64 { p().text_muted }
+  let second = fn() -> Int64 { p().text_secondary }
+  let columns = signals::untracked(fn() -> Array[(Int, Int)] { self.columns() })
+  let tally = signals::computed(fn(_p : Option[(Int, Int)]) -> (Int, Int) { self.counts() })
+  let bad = fn() -> Int { tally.get().0 }
+  let good = fn() -> Int { self.rows.get().length() - tally.get().0 }
+  import_heading(body, fn(v : view::View) -> Unit { import_title(v, fn() -> String { "Review" }) }, fn(v : view::View) -> Unit {
+    form_turns(v, fn() -> String { if bad() == 0 { "ready" } else { "some" } }, fn(c : view::View, now : String) -> Unit {
+      let _ = import_line(c, fn() -> String { self.standing() }, fn(row : view::View) -> Unit {
+        let quiet = fn(words : () -> String) -> Unit { let _ = line_text(row, words, line=18.85, ink=second).says(view::Live::Is(None)) }
+        if now == "ready" {
+          let _ = arc_parts::glyph_node(row, "check", 14.0, fn() -> Int64 { p().success }, stroke=1.6).margin(view::Live::Is((0.0, 0.0, 2.4, 0.0)))
+          quiet(fn() -> String { if good() == 1 { "The row is ready" } else { "All" } })
+          row.show(fn() -> Bool { good() != 1 }, fn(more : view::View) -> Unit {
+            let _ = more.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(3.6)).shrink(view::Live::Is(0.0))
+            import_number(more, good, ink=second)
+            let _ = line_text(more, fn() -> String { "rows are ready" }, line=18.85, ink=second).says(view::Live::Is(None))
+          }, along_row=true)
+        } else {
+          import_number(row, fn() -> Int { arc_parts::imax(bad(), 1) }, ink=second)
+          quiet(fn() -> String { if bad() == 1 { "row needs attention ·" } else { "rows need attention ·" } })
+          import_number(row, good, ink=second)
+          quiet(fn() -> String { "ready" })
+        }
+      })
+    })
+  })
+  body.pick(self.small, fn(bar : view::View, narrow : Bool) -> Unit {
+    let _ = bar.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).gap(view::Live::Is(if narrow { 12.0 } else { 0.0 })).lines_up(view::Live::Is(Some(if narrow { view::Along::Start } else { view::Along::Middle })))
+    if !narrow { let _ = bar.row(view::Live::Is(true)) }
+    self.tabs(bar, bad)
+    if !narrow { spacer(bar) }
+    bar.show(fn() -> Bool { tally.get().1 > 0 }, fn(cell : view::View) -> Unit {
+      let seen = arc_parts::presence(cell, enter=fn(_m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween_to(duration=140.0, ease=arc_tokens::ease_enter) }, exit_ms=120.0)
+      let left = signals::signal(signals::untracked(fn() -> Int { tally.get().1 }))
+      cell.reacts(fn() -> Int { tally.get().1 }, fn(k : Int) -> Unit { if k > 0 { left.set(k) } }, at_start=false)
+      let _ = cell.alpha(view::Live::By(seen))
+      let issues = fn() -> String { if left.get() == 1 { "formatting issue" } else { "formatting issues" } }
+      import_button(cell, fn() -> String { "Fix \{left.get()} \{issues()}" }, fn() -> Unit { self.fixes(owner) }, variant=.Secondary, content=fn(slot : view::View, size : Double, ink : () -> Int64) -> Unit {
+        let _ = slot.box(fn(row : view::View) -> Unit {
+          let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).shrink(view::Live::Is(0.0))
+          let _ = arc_parts::glyph_node(row, "sparkle-wand", 14.0, ink, stroke=1.6)
+          let _ = line_text(row, fn() -> String { "Fix" }, size=size, line=18.85, weight=500, tracking=0.0, ink=ink)
+          import_number(row, fn() -> Int { left.get() }, size=size, weight=500, tracking=0.0, ink=ink)
+          let _ = line_text(row, issues, size=size, line=18.85, weight=500, tracking=0.0, ink=ink)
+        })
+      })
+    }, leave=120.0)
+  })
+  form_gap(body, 18.0)
+  self.table(body, owner, columns)
+  self.foot(body, Some(fn(cell : view::View, narrow : Bool) -> Unit { import_button(cell, fn() -> String { "Back" }, fn() -> Unit { self.goes(1) }, variant=.Secondary, wide=narrow, leading="arrow-left") }), Some(fn(cell : view::View, _narrow : Bool) -> Unit {
+    import_button(cell, fn() -> String { "Import \{good()} \{self.named(good())}" + (if bad() > 0 { ", skip \{bad()}" } else { "" }) }, fn() -> Unit { self.imports(owner) }, disabled=fn() -> Bool { good() == 0 }, content=fn(slot : view::View, size : Double, ink : () -> Int64) -> Unit {
+      let _ = slot.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(3.6)).shrink(view::Live::Is(0.0))
+        let _ = line_text(row, fn() -> String { "Import" }, size=size, line=18.85, weight=500, tracking=0.0, ink=ink)
+        import_number(row, good, size=size, weight=500, tracking=0.0, ink=ink)
+        let _ = line_text(row, fn() -> String { self.named(good()) }, size=size, line=18.85, weight=500, tracking=0.0, ink=ink)
+        row.show(fn() -> Bool { bad() > 0 }, fn(more : view::View) -> Unit {
+          let _ = more.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(3.6)).shrink(view::Live::Is(0.0))
+          let soft = fn() -> Int64 { arc_tokens::faded(ink(), 0.7) }
+          let _ = line_text(more, fn() -> String { "· skip" }, size=size, line=18.85, weight=500, tracking=0.0, ink=soft)
+          import_number(more, fn() -> Int { arc_parts::imax(bad(), 1) }, size=size, weight=500, tracking=0.0, ink=soft)
+        }, along_row=true)
+      })
+    })
+  }), shares=true)
+}
+
+/// The two ways to look at the rows, and how many each has.
+fn Importer::tabs(self : Importer, parent : view::View, bad : () -> Int) -> Unit {
+  let _ = parent.box(fn(tabs : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(tabs).palette }
+    let names = ["Issues", "All rows"]
+    let count = fn(i : Int) -> Int { if i == 0 { bad() } else { self.rows.get().length() } }
+    let seg = fn(i : Int) -> Double { arc_parts::text_w(names[i], 12.0, weight=500) + 29.0 + "\{count(i)}".length().to_double() * 7.72 }
+    let at = arc_parts::springs(tabs, fn() -> Double { if self.issues_only.get() { 0.0 } else { 1.0 } }, arc_parts::step_glide)
+    let _ = tabs.height(view::Live::Is(Some(36.0))).width(view::Live::By(fn() -> Option[Double] { Some(8.0 + seg(0) + seg(1)) })).shrink(view::Live::Is(0.0)).radius(view::Live::Is(18.0)).ground(view::Live::By(fn() -> Int64 { p().surface_muted })).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) })).says(view::Live::Is(Some(view::said(view::Role::RadioGroup, label="Rows"))))
+    let _ = form_at(tabs, Some(4.0), 4.0, fn(thumb : view::View) -> Unit {
+      let _ = thumb.height(view::Live::Is(Some(28.0))).width(view::Live::By(fn() -> Option[Double] { Some(seg(0) + (seg(1) - seg(0)) * at()) })).offset(view::Live::By(fn() -> (Double, Double) { (seg(0) * at(), 0.0) })).radius(view::Live::Is(14.0)).points(view::Live::Is(false))
+      .ground(view::Live::By(fn() -> Int64 { p().surface }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) }))
+      .shadow(view::Live::By(fn() -> (Double, Double, Int64) { (2.0, 1.0, arc_tokens::faded(0x000000FFL, if arc_tokens::tokens(thumb).dark() { 0.0 } else { 0.04 })) }))
+    })
+    for i in 0..<2 {
+      let on = fn() -> Bool { self.issues_only.get() == (i == 0) }
+      let b = headless::button(tabs, fn() -> String { "\{names[i]} \{count(i)}" }, fn(_v : view::View) -> Unit { self.edit.set(None); self.issues_only.set(i == 0) }, fn(v : view::View, b : headless::Button) -> Unit {
+        let _ = v.over(view::Live::Is(true), edges=(Some(4.0), Some(0.0), None, None)).height(view::Live::Is(Some(36.0))).width(view::Live::By(fn() -> Option[Double] { Some(seg(i)) })).offset(view::Live::By(fn() -> (Double, Double) { (if i == 0 { 0.0 } else { seg(0) }, 0.0) })).radius(view::Live::Is(18.0)).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).justify(view::Lies::Middle).gap(view::Live::Is(5.0))
+        arc_parts::focus_outline(v, fn() -> Bool { b.focus_shown() }, fn() -> Double { 18.0 })
+        let ink = arc_parts::eased_ink(v, fn() -> Int64 { if on() { p().link_accent } else if b.hovered() || b.pressed() { p().foreground } else { p().text_secondary } })
+        let _ = line_text(v, fn() -> String { names[i] }, size=12.0, line=17.4, weight=500, ink=ink).points(view::Live::Is(false))
+        import_number(v, fn() -> Int { count(i) }, size=12.0, weight=500, ink=fn() -> Int64 { p().text_muted })
+      })
+      let _ = b.says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Radio, label="\{names[i]} \{count(i)}", check=if on() { view::Check::On } else { view::Check::Off })) }))
+    }
+  })
+}
+
+/// The rows the review shows: with something wrong, or just put right, or all of them.
+fn Importer::listed(self : Importer, columns : Array[(Int, Int)]) -> Array[ImportRow] {
+  let out : Array[ImportRow] = []
+  let only = self.issues_only.get()
+  let lit = self.lit.get()
+  for r in self.rows.get() {
+    if out.length() >= import_listed { break }
+    let mut keep = !only || self.wrong_in(r, columns)
+    if !keep { for x in lit { if x.0 == r.row { keep = true } } }
+    if keep { out.push(r) }
+  }
+  out
+}
+
+/// What the table marks: cells (row, column) just put right, the one being edited, and the last row.
+struct ImportMarks {
+  lit : ((Int, Int)) -> Bool
+  edited : ((Int, Int)) -> Bool
+  lowest : (Int) -> Bool
+}
+
+fn import_cell_key(x : (Int, Int)) -> Int { x.0 * 1000 + x.1 }
+
+/// The rows themselves: they scroll under their headers, and all of it sideways.
+fn Importer::table(self : Importer, body : view::View, owner : view::View, columns : Array[(Int, Int)]) -> Unit {
+  let _ = body.box(fn(frame : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(frame).palette }
+    let muted = fn() -> Int64 { p().text_muted }
+    let room = fn() -> Double { match frame.laid_size_told() { Some((w, _)) => w - 2.0; None => 0.0 } }
+    let listed = signals::computed(fn(_p : Option[Array[ImportRow]]) -> Array[ImportRow] { self.listed(columns) })
+    // (a row that leaves keeps its columns as wide as they are till it is gone)
+    let there = signals::signal(signals::untracked(fn() -> Array[ImportRow] { listed.get() }))
+    let leaving = ui::ref_new(0)
+    let part = ui::ref_new(self.issues_only.untracked())
+    frame.reacts(fn() -> Array[ImportRow] { listed.get() }, fn(now : Array[ImportRow]) -> Unit {
+      leaving.v = leaving.v + 1
+      let turn = leaving.v
+      let only = self.issues_only.untracked()
+      let all : Array[ImportRow] = []
+      for r in now { all.push(r) }
+      if only == part.v {
+        for r in there.untracked() {
+          let mut stays = false
+          for x in now { if x.row == r.row { stays = true; break } }
+          if !stays { all.push(r) }
+        }
+      }
+      part.v = only
+      there.set(all)
+      if all.length() > now.length() {
+        let _ = frame.at_moment(frame.cause_at() + import_row_leaves_ms, fn() -> Unit { if leaving.v == turn { there.set(now) } })
+      }
+    }, at_start=false)
+    // Each column as wide as the widest it shows; what the table lacks to fill its frame is shared out.
+    let widths = signals::computed(fn(_p : Option[Array[Double]]) -> Array[Double] {
+      let out : Array[Double] = []
+      let rows = there.get()
+      let mut all = 0.0
+      for x in columns {
+        let t = self.targets[x.0]
+        let mut w = import_w(t.label, size=12.0, weight=500)
+        for r in rows {
+          let v = r.cell(x.1)
+          let says = (t.check)(v)
+          let own = import_w(if v == "" { "Empty" } else { v })
+          w = arc_parts::dmax(w, if says == "" { own } else { 20.0 + arc_parts::dmax(own, import_w(says, size=12.0)) })
+        }
+        out.push(w + 24.0)
+        all = all + w + 24.0
+      }
+      let end = if rows.length() == 0 { 24.0 } else { 40.0 }
+      let short = room() - 48.4 - all - end
+      if short > 0.0 && all > 0.0 { for i in 0..<out.length() { out[i] = out[i] * (1.0 + short / (all + end)) } }
+      out
+    })
+    // Every cell follows its column.
+    widths.set_broadcast(true)
+    // A cell is told only of what happens to itself.
+    let lit : signals::Keyed[Int] = signals::keyed()
+    frame.reacts(fn() -> Array[(Int, Int)] { self.lit.get() }, fn(all : Array[(Int, Int)]) -> Unit { let keys : Array[Int] = []; for x in all { keys.push(import_cell_key(x)) }; lit.set(keys) })
+    let edited = frame.selected(fn() -> Option[Int] { match self.edit.get() { Some(x) => Some(import_cell_key(x)); None => None } })
+    let lowest = frame.selected(fn() -> Option[Int] { let all = listed.get(); if all.length() == 0 { None } else { Some(all[all.length() - 1].row) } })
+    let marks = ImportMarks::{ lit: fn(x : (Int, Int)) -> Bool { lit.has(import_cell_key(x)) }, edited: fn(x : (Int, Int)) -> Bool { edited(import_cell_key(x)) }, lowest }
+    let width = fn(i : Int) -> Double { let w = widths.get(); if i < w.length() { w[i] } else { 0.0 } }
+    let whole = fn() -> Double { let mut all = 48.4 + 40.0; for w in widths.get() { all = all + w }; arc_parts::dmax(all, room()) }
+    let _ = frame.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::Is((1.0, 1.0, 1.0, 1.0))).radius(view::Live::Is(18.0)).clips(view::Live::Is(true)).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) })).says(view::Live::Is(Some(view::said(view::Role::Region, label="Rows to review"))))
+    let cap = fn(h : Double) -> Double { arc_parts::dmin(h, 236.1) }
+    let tall = motion::NodeWay::new(cap(signals::untracked(fn() -> Double {
+      let mut h = 0.0
+      for r in listed.get() { h = h + (if self.wrong_in(r, columns) { 49.2 } else { 41.0 }) }
+      if h == 0.0 { 58.8 } else { h }
+    })))
+    let _ = frame.box(fn(port : view::View) -> Unit {
+      let _ = port.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).height(view::Live::By(fn() -> Option[Double] { Some(import_head + tall.shown(port)) })).says(view::Live::Is(Some(view::said(view::Role::Table, label="Rows"))))
+      let _ = port.scrolls(view::Scroll::across(), slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), fill=false, fn(page : view::View) -> Unit {
+        let _ = page.shrink(view::Live::Is(0.0)).width(view::Live::By(fn() -> Option[Double] { Some(whole()) }))
+        let _ = page.box(fn(row : view::View) -> Unit {
+          let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).height(view::Live::Is(Some(import_head))).lines_up(view::Live::Is(Some(view::Along::Middle))).says(view::Live::Is(Some(view::said(view::Role::Row, label="Headers"))))
+          for i in 0..=columns.length() {
+            let _ = row.box(fn(cell : view::View) -> Unit {
+              let _ = cell.width(view::Live::By(fn() -> Option[Double] { Some(if i == 0 { 48.4 } else { width(i - 1) }) })).shrink(view::Live::Is(0.0)).padding(view::Live::Is((12.0, 0.0, 0.0, 0.0)))
+              let _ = line_text(cell, fn() -> String { if i == 0 { "Row" } else { self.targets[columns[i - 1].0].label } }, size=12.0, line=17.4, weight=500, ink=muted)
+            })
+          }
+          import_rule(row, strong=true)
+        })
+        let _ = page.box(fn(rows : view::View) -> Unit {
+          let list_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+          let _ = rows.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).height(view::Live::By(fn() -> Option[Double] { Some(tall.shown(rows)) }))
+          let _ = rows.scrolls(view::Scroll::new(), slop=ui::touch_slop(), bar=ui::tree_scroll_bar(), fn(list : view::View) -> Unit {
+            list_ref.v = Some(list)
+            let _ = list.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+            list.reacts(fn() -> Double { match list.laid_size_told() { Some((_, h)) => h; None => 0.0 } }, fn(h : Double) -> Unit {
+              if h <= 0.0 || cap(h) == tall.target() { return () }
+              // (rows close their room by themselves: the table goes with them, and glides only where its list is another)
+              let off = cap(h) - signals::untracked(fn() -> Double { tall.shown(rows) })
+              if off.abs() < 8.0 || (off < 0.0 && there.untracked().length() > listed.untracked().length()) { tall.put(cap(h)) } else { tall.go(rows, cap(h), arc_parts::step_glide(arc_parts::tokens_now(rows).motion)) }
+            }, at_start=false)
+            list.pick(fn() -> Bool { self.issues_only.get() }, fn(part : view::View, _only : Bool) -> Unit {
+              let _ = part.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+              part.each(fn() -> Array[ImportRow] { listed.get() }, fn(r : ImportRow) -> Int { r.row }, fn(row : view::View, r : signals::Signal[ImportRow]) -> Unit {
+                self.row_of(row, owner, r, columns, width, marks)
+              }, leave=import_row_leaves_ms)
+              part.show(fn() -> Bool { listed.get().length() == 0 }, fn(none : view::View) -> Unit {
+                let seen = arc_parts::presence(none, enter=fn(_m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween_to(duration=160.0, ease=arc_tokens::ease_enter, delay=280.0) }, exit_ms=60.0)
+                let _ = none.width(view::Live::By(fn() -> Option[Double] { Some(room()) })).height(view::Live::Is(Some(58.8))).shrink(view::Live::Is(0.0)).row(view::Live::Is(true)).center().gap(view::Live::Is(8.0)).alpha(view::Live::By(seen))
+                let any = fn() -> Bool { self.rows.get().length() > 0 }
+                let ink = fn() -> Int64 { if any() { p().success } else { muted() } }
+                let _ = none.show(any, fn(at : view::View) -> Unit { let _ = arc_parts::glyph_node(at, "check", 16.0, ink, stroke=1.6) }, along_row=true)
+                let _ = line_text(none, fn() -> String { if any() { "Nothing left to fix" } else { "Every row is skipped" } }, line=18.85, weight=500, ink=ink)
+              }, leave=60.0)
+            })
+          })
+        })
+      })
+    })
+    frame.show(fn() -> Bool { listed.get().length() >= import_listed }, fn(low : view::View) -> Unit {
+      let _ = low.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).height(view::Live::Is(Some(34.4))).padding(view::Live::Is((12.0, 9.0, 12.0, 0.0)))
+      import_rule(low, top=true)
+      let _ = line_text(low, fn() -> String { "Showing the first \{import_listed} of \{grouped(if self.issues_only.get() { self.counts().0 } else { self.rows.get().length() })} rows" }, size=12.0, line=17.4, cut=true, ink=muted)
+    })
+  })
+}
+
+/// One row to review. A row that leaves fades and slides aside, then its room closes.
+fn Importer::row_of(self : Importer, row : view::View, owner : view::View, r : signals::Signal[ImportRow], columns : Array[(Int, Int)], width : (Int) -> Double, marks : ImportMarks) -> Unit {
+  let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(row).palette }
+  let id = r.untracked().row
+  let two = fn() -> Bool { self.wrong_in(r.get(), columns) }
+  let tall = arc_parts::springs(row, fn() -> Double { if two() { 49.2 } else { 41.0 } }, arc_parts::step_glide)
+  let open = motion::NodeWay::new(1.0)
+  let seen = motion::NodeWay::new(1.0)
+  let aside = motion::NodeWay::new(0.0)
+  row.reacts(fn() -> Bool { row.leaving() }, fn(gone : Bool) -> Unit {
+    let m = arc_parts::tokens_now(row).motion
+    if !gone { open.go(row, 1.0, arc_parts::step_glide(m)); seen.go(row, 1.0, arc_parts::eased(m, 120.0)); aside.go(row, 0.0, arc_parts::step_glide(m)); return () }
+    seen.go(row, 0.0, motion::tween_to(duration=130.0, ease=arc_tokens::ease_standard))
+    if !m.reduced { aside.go(row, 24.0, motion::tween_to(duration=200.0, ease=arc_tokens::ease_standard)) }
+    let _ = row.at_moment(row.cause_at() + 130.0, fn() -> Unit { if row.leaving() { open.go(row, 0.0, arc_parts::step_glide(m)) } })
+  }, at_start=false)
+  let _ = row
+  .fills_across(view::Live::Is(true))
+  .shrink(view::Live::Is(0.0))
+  .height(view::Live::By(fn() -> Option[Double] { Some(tall() * arc_parts::clamp01(open.shown(row))) }))
+  .clips(view::Live::By(fn() -> Bool { row.leaving() }))
+  .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(seen.shown(row)) }))
+  .points(view::Live::By(fn() -> Bool { !row.leaving() }))
+  .says(view::Live::Is(Some(view::said(view::Role::Row, label="Row \{id}"))))
+  let _ = row.box(fn(line : view::View) -> Unit {
+    let _ = line.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::By(fn() -> Option[Double] { Some(tall()) })).row(view::Live::Is(true)).offset(view::Live::By(fn() -> (Double, Double) { (aside.shown(row), 0.0) }))
+    let _ = line.box(fn(cell : view::View) -> Unit {
+      let _ = cell.width(view::Live::Is(Some(48.4))).shrink(view::Live::Is(0.0)).padding(view::Live::Is((12.0, 0.0, 0.0, 0.0))).justify(view::Lies::Middle)
+      let _ = line_text(cell, fn() -> String { "\{id}" }, size=12.0, line=17.4, tabular=true, ink=fn() -> Int64 { p().text_muted })
+    })
+    for i in 0..<columns.length() { self.cell_of(line, owner, r, id, columns[i], fn() -> Double { width(i) }, tall, marks) }
+    let _ = line.box(fn(cell : view::View) -> Unit {
+      let _ = cell.width(view::Live::Is(Some(40.0))).shrink(view::Live::Is(0.0)).center()
+      let _ = arc_actions::button_node(cell, fn() -> String { "Skip row \{id}" }, fn() -> Unit { self.skips(id) }, variant=fn() -> arc_actions::ArcButtonVariant { .Ghost }, size=.Sm, side_pad=12.0, label_content=fn(slot : view::View, _s : Double, _i : () -> Int64) -> Unit { let _ = arc_parts::glyph_node(slot, "x", 14.0, fn() -> Int64 { p().text_secondary }, stroke=1.6) })
+    })
+    import_rule(line, on=fn() -> Bool { !(marks.lowest)(id) })
+  })
+}
+
+/// One value: pressed, it is edited in place.
+fn Importer::cell_of(self : Importer, line : view::View, owner : view::View, r : signals::Signal[ImportRow], id : Int, at : (Int, Int), width : () -> Double, tall : () -> Double, marks : ImportMarks) -> Unit {
+  let target = self.targets[at.0]
+  let value = fn() -> String { r.get().cell(at.1) }
+  let wrong = fn() -> String { (target.check)(value()) }
+  let bad = fn() -> Bool { wrong() != "" }
+  let editing = fn() -> Bool { (marks.edited)((id, at.1)) }
+  let lit = fn() -> Bool { (marks.lit)((id, at.1)) }
+  let _ = line.box(fn(slot : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(slot).palette }
+    let _ = slot.width(view::Live::By(fn() -> Option[Double] { Some(width()) })).shrink(view::Live::Is(0.0)).height(view::Live::By(fn() -> Option[Double] { Some(tall()) }))
+    let button = headless::button(slot, fn() -> String { "Edit \{target.label}, row \{id}" + (if bad() { ", " + wrong() } else { "" }) }, fn(_v : view::View) -> Unit { if !self.fixing.untracked() { self.edit.set(Some((id, at.1))) } }, fn(v : view::View, b : headless::Button) -> Unit {
+      let ground = arc_parts::eased_ink(v, fn() -> Int64 { if bad() { arc_tokens::faded(p().danger, 0.07) } else if lit() { arc_tokens::faded(p().success, 0.1) } else { arc_tokens::faded(p().success, 0.0) } })
+      let _ = v.fills_across(view::Live::Is(true)).height(view::Live::By(fn() -> Option[Double] { Some(tall()) })).shrink(view::Live::Is(0.0)).ground(view::Live::By(ground)).alpha(view::Live::By(fn() -> Double { if editing() { 0.0 } else { 1.0 } }))
+      arc_parts::focus_outline(v, fn() -> Bool { b.focus_shown() }, fn() -> Double { 8.0 }, inset=true)
+      v.show(bad, fn(more : view::View) -> Unit {
+        let seen = arc_parts::presence(more, enter=fn(m : arc_tokens::ArcMotion) -> motion::Spec { arc_parts::eased(m, 100.0) }, exit_ms=60.0)
+        let kept = signals::signal(signals::untracked(wrong))
+        more.reacts(wrong, fn(s : String) -> Unit { if s != "" { kept.set(s) } }, at_start=false)
+        let ink = fn() -> Int64 { p().danger }
+        let _ = more.over(view::Live::Is(true), edges=(Some(12.0), Some(0.0), None, None)).alpha(view::Live::By(seen)).points(view::Live::Is(false)).says(view::Live::Is(None))
+        let _ = form_at(more, Some(0.0), 9.0, fn(icon : view::View) -> Unit { let _ = arc_parts::glyph_node(icon, "alert-circle", 14.0, ink, stroke=1.6) })
+        let _ = form_at(more, Some(20.0), 25.4, fn(words : view::View) -> Unit { let _ = line_text(words, fn() -> String { kept.get() }, size=12.0, line=17.4, tabular=true, ink=ink) })
+      }, leave=60.0)
+      let _ = form_at(v, Some(0.0), 0.0, fn(words : view::View) -> Unit {
+        let _ = words.offset(view::Live::By(fn() -> (Double, Double) { if bad() { (32.0, 6.5) } else { (12.0, (tall() - 18.85) * 0.5) } })).points(view::Live::Is(false)).says(view::Live::Is(None))
+        let _ = line_text(words, fn() -> String { if value() == "" { "Empty" } else { value() } }, line=18.85, tabular=true, ink=fn() -> Int64 { if value() == "" { p().text_muted } else { p().foreground } })
+        let under = arc_parts::eases_to(words, fn() -> Bool { b.hovered() }, ms=120.0)
+        let _ = words.box(fn(rule : view::View) -> Unit { let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(1.0))).height(view::Live::Is(Some(1.0))).alpha(view::Live::By(under)).ground(view::Live::By(fn() -> Int64 { p().border_strong })) })
+      })
+    })
+    slot.show(editing, fn(box : view::View) -> Unit {
+      let field = ui::Field::new(text=signals::untracked(value))
+      let _ = box.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::By(fn() -> Option[Double] { Some(tall() - 1.0) })).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((12.0, 0.0, 12.0, 0.0))).radius(view::Live::Is(10.0)).ground(view::Live::By(fn() -> Int64 { p().surface })).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().accent) }))
+      let over = ui::ref_new(false)
+      let ends = fn(v : Option[String], back : Bool) -> Unit {
+        if over.v { return () }
+        over.v = true
+        match v { Some(s) => self.sets(owner, id, at.1, s); None => () }
+        if editing_now(self, id, at.1) { self.edit.set(None) }
+        if back { let _ = button.ask_focus(visible=true) }
+      }
+      let ed = arc_inputs::text_slot(box, field, label="\{target.label}, row \{id}", size=13.0, line=18.85, submitted=fn(s : String) -> Unit { ends(Some(s), true) })
+      let _ = box.on_key_first(fn(k : view::Key) -> Bool {
+        if k.code != ui::key_escape || !signals::untracked(fn() -> Bool { arc_parts::focus_in(box) }) { return false }
+        ends(None, true)
+        true
+      })
+      let been = ui::ref_new(false)
+      box.reacts(fn() -> Bool { arc_parts::focus_in(box) }, fn(on : Bool) -> Unit {
+        if on { been.v = true } else if been.v { ends(Some(signals::untracked(fn() -> String { field.text() })), false) }
+      }, at_start=false)
+      let _ = box.at_moment(box.cause_at() + 16.0, fn() -> Unit { let _ = ed.ask_focus(visible=false) })
+    })
+  })
+}
+
+fn editing_now(s : Importer, row : Int, column : Int) -> Bool { match s.edit.untracked() { Some(e) => e.0 == row && e.1 == column; None => false } }
+
+/// Last step: how far it is, and what it came to.
+fn Importer::importing(self : Importer, body : view::View, owner : view::View) -> Unit {
+  let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(body).palette }
+  let muted = fn() -> Int64 { p().text_muted }
+  let second = fn() -> Int64 { p().text_secondary }
+  let fore = fn() -> Int64 { p().foreground }
+  let done = fn() -> Bool { self.run.get() == Done }
+  let total = self.total.untracked()
+  let name = match self.file.untracked() { Some(f) => f.name; None => "" }
+  import_heading(body, fn(v : view::View) -> Unit {
+    form_turns(v, fn() -> String { if done() { "done" } else { "" } }, fn(c : view::View, now : String) -> Unit {
+      let _ = c.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(16.5))).gap(view::Live::Is(8.0))
+      if now == "done" {
+        let drawn = motion::NodeWay::new(0.0)
+        drawn.go(c, 1.0, motion::tween_to(duration=240.0, ease=arc_tokens::ease_enter, delay=60.0))
+        let _ = arc_parts::check_mark(c, 16.0, fn() -> Int64 { p().success }, fn() -> Double { drawn.shown(c) }, width=2.2)
+        import_title(c, fn() -> String { "\{total} \{self.named(total)} imported" })
+      } else {
+        import_title(c, fn() -> String { "Importing \{self.noun.1}" })
+      }
+    })
+  }, fn(v : view::View) -> Unit {
+    form_turns(v, fn() -> String { if done() { "done" } else { "" } }, fn(c : view::View, now : String) -> Unit {
+      if now == "done" { let _ = line_text(c, fn() -> String { name }, line=18.85, cut=true, ink=second); return () }
+      let _ = import_line(c, fn() -> String { "Batch \{self.at.get()} of \{self.batches.get()}" }, fn(row : view::View) -> Unit {
+        let _ = line_text(row, fn() -> String { "Batch" }, line=18.85, ink=second).says(view::Live::Is(None))
+        import_number(row, fn() -> Int { self.at.get() }, ink=second)
+        let _ = line_text(row, fn() -> String { "of \{self.batches.get()}" }, line=18.85, ink=second).says(view::Live::Is(None))
+      })
+    })
+  })
+  let share = fn() -> Double { if total == 0 { 0.0 } else { self.through.get().to_double() / total.to_double() } }
+  let percent = fn() -> Int { (share() * 100.0).round().to_int() }
+  let _ = body.box(fn(v : view::View) -> Unit {
+    let _ = v.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(112.8))).shrink(view::Live::Is(0.0))
+    let _ = form_at(v, Some(0.0), 0.0, fn(row : view::View) -> Unit {
+      let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).height(view::Live::Is(Some(28.0))).gap(view::Live::Is(6.0)).says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Text, label="\{self.through.get()} of \{total}")) }))
+      import_number(row, fn() -> Int { self.through.get() }, size=24.0, weight=500, tracking=-0.48, ink=fore)
+      let _ = line_text(row, fn() -> String { "of \{total}" }, size=14.0, line=17.0, tracking=-0.07, tabular=true, ink=muted).margin(view::Live::Is((0.0, 0.0, 0.0, 3.4)))
+    })
+    let _ = form_at(v, None, 8.0, right=Some(0.0), fn(at : view::View) -> Unit {
+      let _ = import_line(at, fn() -> String { "\{percent()}%" }, fn(row : view::View) -> Unit {
+        let _ = row.gap(view::Live::Is(0.0))
+        import_number(row, percent, ink=second)
+        let _ = line_text(row, fn() -> String { "%" }, line=18.85, ink=second).says(view::Live::Is(None))
+      })
+    })
+    let _ = form_at(v, Some(0.0), 40.8, right=Some(0.0), fn(bar : view::View) -> Unit {
+      let far = arc_parts::springs(bar, share, arc_parts::step_glide)
+      let ink = arc_parts::eased_ink(bar, fn() -> Int64 { if done() { p().success } else if self.run.get() == Stopped { p().danger } else { p().accent } })
+      let _ = bar.height(view::Live::Is(Some(4.0))).rects(view::Live::By(fn() -> Array[paint::Rect] {
+        let w = match bar.laid_size_told() { Some((w, _)) => w; None => 0.0 }
+        let round = (2.0, 2.0, 2.0, 2.0)
+        let out = [paint::rect(0.0, 0.0, w, 4.0, color=p().surface_muted, corners=round)]
+        let k = arc_parts::clamp01(far())
+        if k > 0.002 { out.push(paint::rect(0.0, 0.0, w * k, 4.0, color=ink(), corners=round)) }
+        out
+      })).says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::ProgressBar, label="Importing \{self.noun.1}", range=(self.through.get().to_double(), 0.0, total.to_double()))) }))
+    })
+    let _ = form_at(v, Some(0.0), 56.8, right=Some(0.0), fn(sums : view::View) -> Unit {
+      let _ = sums.row(view::Live::Is(true)).height(view::Live::Is(Some(58.0))).padding(view::Live::Is((0.0, 1.0, 0.0, 0.0)))
+      import_rule(sums, top=true, strong=true)
+      for i in 0..<3 {
+        let label = ["Created", "Updated", "Skipped"][i]
+        let count = fn() -> Int { let c = self.came_to.get(); if i == 0 { c.0 } else if i == 1 { c.1 } else { c.2 } }
+        let _ = sums.box(fn(col : view::View) -> Unit {
+          let _ = col.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(57.0))).padding(view::Live::Is((if i == 0 { 0.0 } else { 17.0 }, 16.0, 0.0, 0.0))).says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Text, label="\{label} \{count()}")) }))
+          if i > 0 { let _ = col.box(fn(rule : view::View) -> Unit { let _ = rule.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, Some(0.0))).width(view::Live::Is(Some(1.0))).ground(view::Live::By(fn() -> Int64 { p().border })) }) }
+          let _ = line_text(col, fn() -> String { label }, size=12.0, line=17.4, weight=500, ink=muted).says(view::Live::Is(None))
+          form_gap(col, 3.6)
+          import_number(col, count, size=18.0, weight=500, ink=fore)
+        })
+      }
+    })
+  })
+  form_room(body, fn(room : view::View) -> Unit { import_alert(room, fn() -> String { if self.run.get() == Stopped { "Batch \{self.at.get()} didn’t go through. Nothing after it was sent." } else { "" } }) })
+  form_gap(body, 2.0)
+  form_room(body, fn(room : view::View) -> Unit {
+    form_turns(room, fn() -> String { match self.run.get() { Going => "going"; Stopped => "stopped"; Done => "done" } }, fn(v : view::View, now : String) -> Unit {
+      let cancel = fn(cell : view::View, wide : Bool) -> Unit { import_button(cell, fn() -> String { "Cancel" }, fn() -> Unit { self.cancels() }, variant=.Secondary, wide=wide) }
+      match now {
+        "going" => self.foot(v, None, Some(cancel))
+        "stopped" => self.foot(v, Some(cancel), Some(fn(cell : view::View, wide : Bool) -> Unit { import_button(cell, fn() -> String { "Try again" }, fn() -> Unit { self.runs.v = self.runs.v + 1; self.sends(owner, signals::untracked(fn() -> Array[ArcImportRecord] { self.records() })) }, wide=wide) }), shares=true, even=true)
+        _ => {
+          let skipped = self.came_to.untracked().2 + (match self.file.untracked() { Some(f) => f.rows.length(); None => 0 }) - self.rows.untracked().length()
+          self.foot(v, if skipped == 0 { None } else { Some(fn(cell : view::View, wide : Bool) -> Unit {
+            import_button(cell, fn() -> String { "Skipped rows CSV" }, fn() -> Unit {
+              let stem = if arc_parts::lower_ascii(name).ends_with(".csv") { name.view(0, name.length() - 4).to_string() } else { name }
+              let _ = hostapi::save_file(stem + "-skipped.csv", signals::untracked(fn() -> String { self.skipped_csv() }).to_bytes())
+              self.said.set("Skipped rows saved")
+            }, variant=.Secondary, wide=wide, leading="download")
+          }) }, Some(fn(cell : view::View, wide : Bool) -> Unit { import_button(cell, fn() -> String { "Import another file" }, fn() -> Unit { self.clears(); self.goes(0) }, wide=wide, leading="upload") }))
+        }
+      }
+    })
+  })
+}
+
+/// An import wizard in `parent`. `targets` are the fields to import into (a contact's, left out); rows whose email is
+/// one of `existing_emails` count as updated. `on_import_batch` gets `batch_size` rows at a time and settles its task
+/// once they are in (left out, that is made up); `on_complete` is told what it came to. `noun`: one of what is
+/// imported, and several.
+pub fn import_wizard_node(
+  parent : view::View,
+  targets~ : Array[ArcImportTarget] = [],
+  existing_emails~ : Array[String] = ["emma@northwind.example", "ryan@fieldwork.example", "ava@brightline.example", "diane@lumen.example"],
+  on_import_batch? : (Array[ArcImportRecord], arc_parts::ArcTask) -> Unit,
+  on_complete~ : (ArcImportResult) -> Unit = fn(_r : ArcImportResult) -> Unit { () },
+  batch_size~ : Int = 5,
+  noun~ : (String, String) = ("contact", "contacts"),
+  loc~ : String = "",
+) -> view::View {
+  parent.box(loc=loc, fn(host : view::View) -> Unit {
+    let _ = host.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+    let _ = centered_card(host, 760.0, fn(root : view::View) -> Unit {
+      let s = Importer::{
+        targets: if targets.length() > 0 { targets } else { default_import_targets() },
+        existing: { let all : Array[String] = []; for e in existing_emails { all.push(arc_parts::lower_ascii(e)) }; all },
+        batch: arc_parts::imax(batch_size, 1),
+        noun,
+        send: on_import_batch,
+        on_complete,
+        step: signals::signal(0),
+        reading: signals::signal(""),
+        file: signals::signal(None),
+        trouble: signals::signal(""),
+        map: signals::signal([]),
+        rows: signals::signal([]),
+        issues_only: signals::signal(true),
+        edit: signals::signal(None),
+        lit: signals::signal([]),
+        fixing: signals::signal(false),
+        run: signals::signal(Going),
+        total: signals::signal(0),
+        through: signals::signal(0),
+        at: signals::signal(1),
+        batches: signals::signal(1),
+        came_to: signals::signal((0, 0, 0)),
+        said: signals::signal(""),
+        runs: ui::ref_new(0),
+        forward: ui::ref_new(true),
+        small: arc_parts::moves_by(root, fn() -> Bool { match root.laid_size_told() { Some((w, _)) => w > 0.0 && w < 560.0; None => false } }),
+      }
+      let _ = root.fills_across(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Region, label="Import \{noun.1}"))))
+      let _ = block_card(root, radius=24.0, fn(card : view::View) -> Unit {
+        let side = fn() -> Double { if (s.small)() { 17.0 } else { 21.0 } }
+        let _ = card.shadow(view::Live::Is((0.0, 0.0, 0L)))
+        let gap = fn(h : () -> Double) -> Unit { let _ = card.box(fn(g : view::View) -> Unit { let _ = g.height(view::Live::By(fn() -> Option[Double] { Some(h()) })).shrink(view::Live::Is(0.0)).points(view::Live::Is(false)) }) }
+        gap(side)
+        s.stepper(card)
+        gap(fn() -> Double { side() - 1.0 })
+        arc_parts::step_room(card, fn() -> Int { s.step.get() }, fn(body : view::View, step : Int) -> Unit {
+          match step { 0 => s.upload(body, root); 1 => s.mapping(body); 2 => s.review(body, root); _ => s.importing(body, root) }
+        }, pad=fn() -> (Double, Double, Double, Double) { (side(), 0.0, side(), side()) }, ways=fn() -> arc_parts::StepWays {
+          let k = if s.forward.v { 28.0 } else { -28.0 }
+          arc_parts::StepWays::{ comes: (k, 0.0), goes: (-k, 0.0) }
+        }, tracks=true)
+      })
+      live_status(root, fn() -> String { s.said.get() })
+    })
+  })
+}
+
+/// `<ImportWizard on_import_batch={...} on_complete={...} />`. With neither it is a sample that makes the import up.
+pub fn ImportWizard(
+  parent : view::View,
+  targets~ : Array[ArcImportTarget] = [],
+  existing_emails~ : Array[String] = ["emma@northwind.example", "ryan@fieldwork.example", "ava@brightline.example", "diane@lumen.example"],
+  on_import_batch? : (Array[ArcImportRecord], arc_parts::ArcTask) -> Unit,
+  on_complete~ : (ArcImportResult) -> Unit = fn(_r : ArcImportResult) -> Unit { () },
+  batch_size~ : Int = 5,
+  noun~ : (String, String) = ("contact", "contacts"),
+  loc~ : String = "",
+) -> view::View {
+  import_wizard_node(parent, targets=targets, existing_emails=existing_emails, on_import_batch?=on_import_batch, on_complete=on_complete, batch_size=batch_size, noun=noun, loc=loc)
+}

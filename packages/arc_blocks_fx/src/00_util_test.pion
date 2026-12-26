@@ -1,0 +1,205 @@
+// Shared test helpers plus geometry / land-mask and portable WGSL/MSL/HLSL shader verification.
+
+import "arc_parts"
+import "arc_tokens"
+import "ui"
+import "view"
+
+/// Step the clock `ms` in 16 ms frames.
+fn run_ms(t : ui::Tester, ms : Double) -> Unit {
+  let mut left = ms
+  while left > 0.0 {
+    let step = if left < 16.0 { left } else { 16.0 }
+    t.frame(ms=step)
+    left = left - step
+  }
+}
+
+/// True when `s` contains `part`.
+fn holds(s : String, part : String) -> Bool {
+  let n = s.length()
+  let m = part.length()
+  if m == 0 {
+    return true
+  }
+  if m > n {
+    return false
+  }
+  for i in 0..=(n - m) {
+    let mut ok = true
+    for j in 0..<m {
+      if s.code_unit_at(i + j) != part.code_unit_at(j) {
+        ok = false
+        break
+      }
+    }
+    if ok {
+      return true
+    }
+  }
+  false
+}
+
+/// Build a test tree with `ArcProvider` (light or dark) sized `w x h`.
+fn fx_tree(dark : Bool, make : (view::View) -> Unit, w~ : Double = 1280.0, h~ : Double = 900.0, reduced~ : Bool = false) -> ui::Tester {
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit {
+    let _ = arc_tokens::ArcProvider(
+      root,
+      mode=if dark { .Dark } else { .Light },
+      reduced_motion=reduced,
+      ground=true,
+      children=fn(b : view::View) -> Unit {
+        let _ = b.fill()
+        make(b)
+      },
+    )
+  })
+  t.resize(w, h)
+  run_ms(t, 48.0)
+  t
+}
+
+/// Whether the semantics tree contains a node matching `role` and `label`.
+fn has_said(t : ui::Tester, role : view::Role, label : String) -> Bool {
+  t.try_get(role, label=label) is Ok(_)
+}
+
+/// Press a semantics-named button via its layout bounds.
+fn tap_named(t : ui::Tester, label : String, role~ : view::Role = view::Role::Button) -> Bool {
+  match t.drawn_by_name(label, role=role) {
+    Some(d) => {
+      t.tap(d.x + d.w * 0.5, d.y + d.h * 0.5)
+      true
+    }
+    None => false
+  }
+}
+
+test "geo_mask_and_projections" {
+  let bytes = geo_mask_bytes()
+  debug_assert(bytes > 0 && bytes < 15000, "world land-mask payload must stay < 15 KB: \{bytes}")
+  let dots = geo_land_dots(4.0, 4.0)
+  debug_assert(dots.length() > 100, "land mask yields continental dots: \{dots.length()}")
+  // Deep mid-Pacific ocean should be water; central Eurasia should be land.
+  debug_assert(!geo_is_land(-140.0, 0.0), "mid-Pacific ocean is water")
+  debug_assert(geo_is_land(90.0, 50.0), "central Eurasia is land")
+  let (ex, ey) = geo_equirect(0.0, 0.0, 1000.0, 500.0)
+  debug_assert(ex > 0.0 && ex < 1000.0 && ey > 0.0 && ey < 500.0, "equirectangular inside viewport")
+  let (ox, oy, oz) = geo_ortho(0.0, 0.0, 0.0, 0.0, 100.0)
+  debug_assert(ox.abs() < 0.01 && oy.abs() < 0.01 && oz > 0.99, "orthographic center faces camera")
+  let (_, _, back_z) = geo_ortho(180.0, 0.0, 0.0, 0.0, 100.0)
+  debug_assert(back_z < -0.99, "antipode faces away")
+  let gc = geo_great_circle(-0.13, 51.51, 139.65, 35.68, 12)
+  debug_assert(gc.length() == 13, "great-circle returns steps+1 points")
+  let (sun_lon, sun_lat) = geo_subsolar(720.0, 172)
+  debug_assert(geo_daylight(sun_lon, sun_lat, sun_lon, sun_lat) > 0.95, "subsolar point is lit")
+  debug_assert(geo_daylight(sun_lon + 180.0, -sun_lat, sun_lon, sun_lat) < 0.05, "antisolar point is dark")
+}
+
+fn parse_num(raw : String) -> Option[Double] {
+  let s = raw.trim()
+  let n = s.length()
+  if n == 0 {
+    return None
+  }
+  let mut i = 0
+  let mut neg = false
+  if s.code_unit_at(0) == 45 {
+    neg = true
+    i = 1
+  } else if s.code_unit_at(0) == 43 {
+    i = 1
+  }
+  if i >= n {
+    return None
+  }
+  let mut acc = 0.0
+  let mut frac = 0.1
+  let mut in_dot = false
+  let mut saw_digit = false
+  while i < n {
+    let cu = s.code_unit_at(i)
+    if cu == 46 && !in_dot {
+      in_dot = true
+    } else if cu >= 48 && cu <= 57 {
+      saw_digit = true
+      let d = (cu - 48).to_double()
+      if in_dot {
+        acc = acc + d * frac
+        frac = frac * 0.1
+      } else {
+        acc = acc * 10.0 + d
+      }
+    } else {
+      return None
+    }
+    i = i + 1
+  }
+  if !saw_digit {
+    return None
+  }
+  Some(if neg { -acc } else { acc })
+}
+
+fn assert_no_inverted_smoothstep(name : String, glsl : String) -> Unit {
+  let key = "smoothstep("
+  let n = glsl.length()
+  let k = key.length()
+  let mut i = 0
+  let mut count = 0
+  while i + k <= n {
+    let mut matched = true
+    for j in 0..<k {
+      if glsl.code_unit_at(i + j) != key.code_unit_at(j) {
+        matched = false
+        break
+      }
+    }
+    if matched {
+      let mut p = i + k
+      let arg0 = StringBuilder::new()
+      let arg1 = StringBuilder::new()
+      let mut comma = 0
+      while p < n && glsl.code_unit_at(p) != 41 {
+        let cu = glsl.code_unit_at(p)
+        if cu == 44 {
+          comma = comma + 1
+        } else if comma == 0 {
+          arg0.write_byte(cu as Byte)
+        } else if comma == 1 {
+          arg1.write_byte(cu as Byte)
+        }
+        p = p + 1
+      }
+      match (parse_num(arg0.to_string()), parse_num(arg1.to_string())) {
+        (Some(lo), Some(hi)) => {
+          count = count + 1
+          debug_assert(lo < hi, name + " inverted smoothstep(\{lo}, \{hi}, ...)")
+        }
+        _ => ()
+      }
+      i = p + 1
+    } else {
+      i = i + 1
+    }
+  }
+  debug_assert(count > 0, name + " checked at least one smoothstep call")
+}
+
+test "fx_shaders_translate_to_msl_hlsl_wgsl" {
+  let shaders : Array[(String, String)] = [
+    ("fx_aurora", fx_aurora_glsl),
+    ("fx_turntable", fx_turntable_glsl),
+  ]
+  for pair in shaders {
+    assert_no_inverted_smoothstep(pair.0, pair.1)
+    let src = arc_parts::gpu_pass(pair.1).source()
+    let msl = src.msl()
+    let hlsl = src.hlsl()
+    let wgsl = src.wgsl()
+    debug_assert(holds(msl, "invar_frag"), pair.0 + " translates to MSL")
+    debug_assert(holds(hlsl, "invar_frag"), pair.0 + " translates to HLSL")
+    debug_assert(holds(wgsl, "fn invar_frag"), pair.0 + " translates to WGSL")
+    debug_assert(!holds(wgsl, "vec3(") && !holds(wgsl, "vec2(") && !holds(wgsl, "vec4("), pair.0 + " WGSL output has no raw GLSL leak")
+  }
+}

@@ -1,0 +1,889 @@
+// Round 3 regression tests for arc_screens P0/P1 fixes.
+
+import "arc_parts"
+import "arc_tokens"
+import "signals"
+import "ui"
+import "view"
+
+fn r3_has_group(t : ui::Tester, label : String) -> Bool {
+  t.try_get(view::Role::Group, label=label) is Ok(_)
+}
+
+fn r3_assert_in_bounds(t : ui::Tester, role : view::Role, label : String, vw : Double, vh : Double, ctx : String) -> Unit {
+  let (x, y, w, h) = t.get(role, label=label).rect
+  debug_assert(w > 40.0 && h > 40.0, "\{ctx}: \{label} non-empty rect (w=\{w}, h=\{h})")
+  debug_assert(x >= -1.0 && y >= -1.0 && x + w <= vw + 1.0 && y + h <= vh + 1.0, "\{ctx}: \{label} in viewport (\{x},\{y},\{w},\{h})")
+}
+
+test "r3 invoice_studio tax cents rounding exact for default ns-1049" {
+  let t = screen_tree(false, fn(b : view::View) -> Unit {
+    let _ = invoice_studio_node(b, default_studio_invoices())
+  })
+  debug_assert(has_words(t, "$13,780.00"), "subtotal renders $13,780.00")
+  debug_assert(has_words(t, "$1,222.98"), "tax rounds half-cent up to exact $1,222.98")
+  debug_assert(has_words(t, "$15,002.98"), "total equals exact $15,002.98")
+  t.dispose()
+}
+
+test "r3 invoice_studio CSV without callback" {
+  let t = screen_tree(false, fn(b : view::View) -> Unit { let _ = invoice_studio_node(b, default_studio_invoices()) })
+  // Export without on_export copies real CSV and does not falsely claim Exported
+  t.click(view::Role::Button, label="Export")
+  run_ms(t, 32.0)
+  debug_assert(!has_words(t, "Exported"), "invoice_studio no-callback Export must not falsely claim Exported")
+  debug_assert(t.clipboard().contains("NS-1049") && t.clipboard().contains("15002.98"), "invoice_studio no-callback Export copies real CSV with exact rounded total")
+  t.dispose()
+}
+
+test "r3 invoice_studio export callback receives CSV" {
+  let exp_csv = signals::ref_new("")
+  let t_cb = screen_tree(false, fn(b : view::View) -> Unit {
+    let _ = invoice_studio_node(
+      b,
+      default_studio_invoices(),
+      on_export=fn(inv : StudioInvoice, csv : String) -> Unit {
+        exp_csv.v = "\{inv.number}|\{csv}"
+      },
+    )
+  })
+  t_cb.click(view::Role::Button, label="Export")
+  run_ms(t_cb, 32.0)
+  debug_assert(exp_csv.v.contains("NS-1049|") && exp_csv.v.contains("1222.98"), "invoice_studio on_export callback receives invoice and CSV")
+  t_cb.dispose()
+}
+
+test "r3 invoice_studio autosave queue and epoch race A then B" {
+  // Scenario (a): A fires at 700ms -> edit B at 800ms -> A resolves ok at 900ms
+  // -> must stay Saving..., B fires at 1500ms+, only after B resolves ok -> Saved.
+  let saved_tasks : signals::Ref[Array[arc_parts::ArcTask]] = signals::ref_new([])
+  let t = screen_tree(false, fn(b : view::View) -> Unit {
+    let _ = invoice_studio_node(
+      b,
+      default_studio_invoices(),
+      on_save_task=fn(_inv : StudioInvoice, tk : arc_parts::ArcTask) -> Unit {
+        saved_tasks.v.push(tk)
+      },
+    )
+  })
+  let (qx, qy, qw, qh) = t.get(view::Role::TextField, label="Line 3 quantity").rect
+  t.tap_once(qx + qw * 0.5, qy + qh * 0.5)
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.type_text("5")
+  run_ms(t, 720.0)
+  debug_assert(saved_tasks.v.length() == 1, "save A dispatched at 700ms (got \{saved_tasks.v.length()})")
+  // Edit B at ~800ms while A is in flight
+  run_ms(t, 80.0)
+  t.tap_once(qx + qw * 0.5, qy + qh * 0.5)
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.type_text("6")
+  run_ms(t, 100.0)
+  // Resolve stale A at ~900ms
+  saved_tasks.v[0].resolve()
+  run_ms(t, 48.0)
+  debug_assert(has_words(t, "Saving") && !has_words(t, "Saved"), "stale save A ok must not flip status to Saved before B sends")
+  // Wait for B debounce (700ms after 800ms = 1500ms)
+  run_ms(t, 640.0)
+  debug_assert(saved_tasks.v.length() == 2, "save B dispatched after debounce even though A resolved (got \{saved_tasks.v.length()})")
+  saved_tasks.v[1].resolve()
+  run_ms(t, 48.0)
+  debug_assert(has_words(t, "Saved"), "status flips to Saved after B succeeds")
+  t.dispose()
+}
+
+test "r3 invoice_studio stale rejection keeps newer edit" {
+  // Scenario (b): A rejects after B edited -> must NOT flash error or swallow B
+  let t2_tasks : signals::Ref[Array[arc_parts::ArcTask]] = signals::ref_new([])
+  let t2 = screen_tree(false, fn(b : view::View) -> Unit {
+    let _ = invoice_studio_node(
+      b,
+      default_studio_invoices(),
+      on_save_task=fn(_inv : StudioInvoice, tk : arc_parts::ArcTask) -> Unit {
+        t2_tasks.v.push(tk)
+      },
+    )
+  })
+  let (qx2, qy2, qw2, qh2) = t2.get(view::Role::TextField, label="Line 3 quantity").rect
+  t2.tap_once(qx2 + qw2 * 0.5, qy2 + qh2 * 0.5)
+  t2.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t2.type_text("7")
+  run_ms(t2, 720.0)
+  debug_assert(t2_tasks.v.length() == 1, "scenario b: save A dispatched")
+  run_ms(t2, 80.0)
+  t2.tap_once(qx2 + qw2 * 0.5, qy2 + qh2 * 0.5)
+  t2.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t2.type_text("8")
+  run_ms(t2, 100.0)
+  t2_tasks.v[0].reject()
+  run_ms(t2, 48.0)
+  debug_assert(!has_words(t2, "Could not save") && has_words(t2, "Saving"), "stale save A reject must not flash error over pending B")
+  run_ms(t2, 640.0)
+  debug_assert(t2_tasks.v.length() == 2, "scenario b: save B dispatched despite A reject")
+  t2_tasks.v[1].resolve()
+  run_ms(t2, 48.0)
+  debug_assert(has_words(t2, "Saved"), "scenario b: Saved after B succeeds")
+  t2.dispose()
+}
+
+test "r3 invoice_studio two drafts in one debounce" {
+  // Scenario (c): edit draft A, switch to draft B, edit draft B -> BOTH delivered
+  let t3_ids : signals::Ref[Array[String]] = signals::ref_new([])
+  let t3_tasks : signals::Ref[Array[arc_parts::ArcTask]] = signals::ref_new([])
+  let t3 = screen_tree(false, fn(b : view::View) -> Unit {
+    let _ = invoice_studio_node(
+      b,
+      default_studio_invoices(),
+      on_save_task=fn(inv : StudioInvoice, tk : arc_parts::ArcTask) -> Unit {
+        t3_ids.v.push(inv.id)
+        t3_tasks.v.push(tk)
+      },
+    )
+  })
+  let (qx3, qy3, qw3, qh3) = t3.get(view::Role::TextField, label="Line 3 quantity").rect
+  t3.tap_once(qx3 + qw3 * 0.5, qy3 + qh3 * 0.5)
+  t3.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t3.type_text("9")
+  run_ms(t3, 32.0)
+  // Switch to draft ns-1048 (Cinder Labs)
+  tap_word(t3, "Drafts")
+  run_ms(t3, 48.0)
+  tap_word(t3, "NS-1048")
+  run_ms(t3, 200.0)
+  let (cx3, cy3, cw3, ch3) = t3.get(view::Role::TextField, label="Line 1 quantity").rect
+  t3.tap_once(cx3 + cw3 * 0.5, cy3 + ch3 * 0.5)
+  t3.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t3.type_text("2")
+  run_ms(t3, 800.0)
+  let mut saw_1049 = false
+  let mut saw_1048 = false
+  for id in t3_ids.v {
+    if id == "ns-1049" { saw_1049 = true }
+    if id == "ns-1048" { saw_1048 = true }
+  }
+  debug_assert(saw_1049 && saw_1048, "both edited drafts delivered (ids length=\{t3_ids.v.length()})")
+  for tk in t3_tasks.v { tk.resolve() }
+  run_ms(t3, 48.0)
+  debug_assert(has_words(t3, "Saved"), "Saved after both drafts resolve")
+  t3.dispose()
+}
+
+test "r3 market_terminal async cancel after fill" {
+  // (a) Cancel race: working limit sell -> start async cancel -> tick fills -> cancel cb resolves true
+  let cancel_cb_calls = signals::ref_new(0)
+  let cancel_task_ref : signals::Ref[Option[arc_parts::ArcTask]] = signals::ref_new(None)
+  let syms_a = [MarketSymbol::{ ticker: "ACME", name: "Acme Corp", exchange: "NASDAQ", price: 100.0, prev_close: 99.0, volatility: 0.04, volume_label: "1M", seed: 1 }]
+  let orders_a = [MarketOrder::{ id: "ord-s1", side: "Sell", kind: "Limit", ticker: "ACME", shares: 5, price: 100.05, status: "Working", placed_at: "14:00" }]
+  let holds_a = [MarketHolding::{ ticker: "ACME", shares: 10, avg_cost: 90.0 }]
+  let ta = screen_tree(false, fn(b : view::View) -> Unit {
+    let _ = market_terminal_node(
+      b,
+      symbols=syms_a,
+      default_ticker="ACME",
+      holdings=holds_a,
+      orders=orders_a,
+      buying_power=1000.0,
+      tick_interval=0.5,
+      on_cancel_order=fn(_id : String) -> Unit { cancel_cb_calls.v = cancel_cb_calls.v + 1 },
+      on_cancel_order_task=fn(_o : MarketOrder, tk : arc_parts::ArcTask) -> Unit { cancel_task_ref.v = Some(tk) },
+    )
+  })
+  // Start async cancel before tick fills limit sell
+  ta.click(view::Role::Button, label="Orders, 1")
+  run_ms(ta, 300.0)
+  ta.click(view::Role::Button, label="Cancel sell 5 ACME")
+  run_ms(ta, 32.0)
+  debug_assert(cancel_task_ref.v is Some(_), "async cancel task captured")
+  // The first tick takes the price from 100.00 to 100.24, over the limit.
+  run_ms(ta, 600.0)
+  match cancel_task_ref.v { Some(tk) => tk.resolve(); None => debug_assert(false, "missing cancel task") }
+  run_ms(ta, 48.0)
+  debug_assert(cancel_cb_calls.v == 0, "cancel resolving after tick fill must not fire on_cancel_order (got \{cancel_cb_calls.v})")
+  debug_assert(has_words(ta, "5 shares held") && has_words(ta, "$1,501.20"), "one sell fill settles exactly five shares at 100.24")
+  // Switch to Orders page and verify order status is Filled, never Canceled
+  debug_assert(ta.try_get(view::Role::ListItem, label="Sell 5 ACME, Filled") is Ok(_), "order stays Filled after late cancel ok")
+  ta.dispose()
+}
+
+test "r3 market_terminal reserves delayed buy against competing limit fill" {
+  let placed_cb_calls = signals::ref_new(0)
+  let place_task_ref : signals::Ref[Option[arc_parts::ArcTask]] = signals::ref_new(None)
+  // ACME is second in the feed so its first tick drops from 200.00 to 199.78.
+  let syms_b2 = [
+    MarketSymbol::{ ticker: "PAD", name: "Pad Corp", exchange: "NASDAQ", price: 50.0, prev_close: 50.0, volatility: 0.01, volume_label: "1M", seed: 1 },
+    MarketSymbol::{ ticker: "ACME", name: "Acme Corp", exchange: "NASDAQ", price: 200.0, prev_close: 200.0, volatility: 0.02, volume_label: "1M", seed: 2 },
+  ]
+  let orders_b = [MarketOrder::{ id: "ord-b1", side: "Buy", kind: "Limit", ticker: "ACME", shares: 10, price: 199.95, status: "Working", placed_at: "14:00" }]
+  let tb = screen_tree(false, fn(b : view::View) -> Unit {
+    let _ = market_terminal_node(
+      b,
+      symbols=syms_b2,
+      default_ticker="ACME",
+      watchlists=[("Custom", ["ACME", "PAD"])],
+      holdings=[],
+      orders=orders_b,
+      buying_power=2200.0,
+      tick_interval=0.5,
+      on_place_order=fn(_o : MarketOrder) -> Unit { placed_cb_calls.v = placed_cb_calls.v + 1 },
+      on_place_order_task=fn(_o : MarketOrder, tk : arc_parts::ArcTask) -> Unit { place_task_ref.v = Some(tk) },
+    )
+  })
+  // The pending buy and the working order target the same symbol.
+  debug_assert(has_words(tb, "Buy 10 ACME"), "ACME ticket is active")
+  tb.click(view::Role::Button, label="Buy 10 ACME")
+  run_ms(tb, 32.0)
+  debug_assert(place_task_ref.v is Some(_), "async place task captured")
+  // The competing limit order becomes marketable while the host is deciding.
+  run_ms(tb, 600.0)
+  match place_task_ref.v { Some(tk) => tk.resolve(); None => debug_assert(false, "missing place task") }
+  run_ms(tb, 48.0)
+  debug_assert(placed_cb_calls.v == 1 && has_words(tb, "$200.00") && has_words(tb, "10 shares held"), "accepted buy owns reserved cash")
+  tb.dispose()
+}
+
+test "r3 market_terminal reorders watchlist both ways" {
+  let twl = screen_tree(false, fn(b : view::View) -> Unit {
+    let _ = market_terminal_node(b, live=false)
+  })
+  let (_, nv_y0, _, _) = twl.get(view::Role::Button, label="NVDA, NVIDIA, 212.48, up 2.00 percent today").rect
+  let (aa_x, aa_y0, aa_w, aa_h) = twl.get(view::Role::Button, label="AAPL, Apple, 268.12, down 0.71 percent today").rect
+  twl.tap_once(aa_x + aa_w * 0.5, aa_y0 + aa_h * 0.5)
+  run_ms(twl, 32.0)
+  twl.key(ui::key_code_up, mods=ui::mod_alt)
+  run_ms(twl, 400.0)
+  let (_, aa_y1, _, _) = twl.get(view::Role::Button, label="AAPL, Apple, 268.12, down 0.71 percent today").rect
+  let (_, nv_y1, _, _) = twl.get(view::Role::Button, label="NVDA, NVIDIA, 212.48, up 2.00 percent today").rect
+  debug_assert(aa_y1 < nv_y1 && aa_y1 < aa_y0, "Alt+Up reorders AAPL above NVDA (aa_y0=\{aa_y0}, aa_y1=\{aa_y1}, nv_y0=\{nv_y0}, nv_y1=\{nv_y1})")
+  twl.key(ui::key_code_down, mods=ui::mod_alt)
+  run_ms(twl, 400.0)
+  debug_assert(twl.get(view::Role::Button, label="AAPL, Apple, 268.12, down 0.71 percent today").rect.1 == aa_y0, "Alt+Down restores AAPL")
+  twl.dispose()
+}
+
+test "r3 kanban_board drop preserves concurrent external insert" {
+  let cards_sig = signals::signal(default_kb_cards())
+  let t = screen_tree(false, fn(b : view::View) -> Unit {
+    let _ = kanban_board_node(
+      b,
+      cards_by=fn() -> Array[KanbanCard] { cards_sig.get() },
+      on_cards_change=fn(xs : Array[KanbanCard]) -> Unit { cards_sig.set(xs) },
+    )
+  })
+  kb_focus(t, kb_231)
+  t.key(ui::key_of_char(' '))
+  run_ms(t, 32.0)
+  // Concurrent external insert while CHK-231 is lifted
+  let ext : Array[KanbanCard] = []
+  for c in cards_sig.untracked() { ext.push(c) }
+  ext.push(KanbanCard::{
+    id: "CHK-999", project_id: "checkout", column_id: "backlog", title: "Concurrent insert",
+    priority: "high", assignee_id: "emma", labels: [], points: 2, due: "", cycle: "Cycle 24",
+    comments: 0, subtasks: [], links: [], description: "",
+  })
+  cards_sig.set(ext)
+  run_ms(t, 48.0)
+  // Move CHK-231 to next column and drop
+  t.key(ui::key_code_right)
+  run_ms(t, 32.0)
+  t.key(ui::key_of_char(' '))
+  run_ms(t, 48.0)
+  let mut found_999 = false
+  let mut col_231 = ""
+  for c in cards_sig.untracked() {
+    if c.id == "CHK-999" { found_999 = true }
+    if c.id == "CHK-231" { col_231 = c.column_id }
+  }
+  debug_assert(found_999, "drop must not lose concurrently inserted CHK-999")
+  debug_assert(col_231 == "todo", "CHK-231 still moved to todo (got \{col_231})")
+  t.dispose()
+}
+
+test "r3 metrics_dashboard equidistant Y ticks and full width" {
+  let t = screen_tree(false, fn(b : view::View) -> Unit {
+    let _ = metrics_dashboard_node(b)
+  }, w=1440.0, h=900.0)
+  // Expect equidistant 0 / 2K / 4K / 6K for 30d visitors
+  debug_assert(has_words(t, "0") && has_words(t, "6K") && has_words(t, "2K") && has_words(t, "4K"), "visitors 30d Y ticks are equidistant 0/2K/4K/6K")
+  // Check gridline spans close to right edge of plot card (not frozen at 880pt)
+  let mut max_line_right = 0.0
+  for d in t.drawn() {
+    if d.h >= 0.5 && d.h <= 1.5 && d.w > 400.0 {
+      if d.x + d.w > max_line_right { max_line_right = d.x + d.w }
+    }
+  }
+  debug_assert(max_line_right > 1350.0, "metrics chart expands to container width at 1440px (right=\{max_line_right})")
+  t.dispose()
+}
+
+test "r3 metrics_dashboard CSV without callback" {
+  let t = screen_tree(false, fn(b : view::View) -> Unit { let _ = metrics_dashboard_node(b) })
+  // Export without on_export must NOT falsely say "Exported"
+  t.click(view::Role::Button, label="Export CSV")
+  run_ms(t, 32.0)
+  debug_assert(!has_words(t, "Exported"), "no-callback CSV export must not falsely claim Exported")
+  debug_assert(t.clipboard().contains("id,name,dim,visitors"), "no-callback CSV export copies real CSV")
+  t.dispose()
+}
+
+test "r3 week_calendar keyboard move/delete/undo" {
+  let restored = signals::ref_new("")
+  let del_id = signals::ref_new("")
+  let upd_ev : signals::Ref[Option[WeekEvent]] = signals::ref_new(None)
+  let t = screen_tree(false, fn(b : view::View) -> Unit {
+    let _ = week_calendar_node(
+      b,
+      on_create=fn(e : WeekEvent) -> Unit { restored.v = e.id },
+      on_delete=fn(id : String) -> Unit { del_id.v = id },
+      on_update=fn(e : WeekEvent) -> Unit { upd_ev.v = Some(e) },
+    )
+  })
+  // Select event -> Alt+Down moves +15m -> Alt+Right moves +1d -> Delete removes -> Cmd+Z restores
+  t.click(view::Role::Button, label="Hiring debrief, Monday, November 9, 3:30 PM to 4:15 PM, Team meetings, Atlas room")
+  run_ms(t, 200.0)
+  // Its details open with the name to write over; Escape goes back to the event.
+  t.key(ui::key_escape)
+  run_ms(t, 200.0)
+  t.key(ui::key_code_down, mods=ui::mod_alt)
+  run_ms(t, 32.0)
+  match upd_ev.v {
+    Some(e) => debug_assert(e.start_min == 945 && e.end_min == 990, "Alt+Down moves event +15m (got \{e.start_min}..\{e.end_min})")
+    None => debug_assert(false, "Alt+Down should emit on_update")
+  }
+  t.key(ui::key_code_right, mods=ui::mod_alt)
+  run_ms(t, 32.0)
+  match upd_ev.v {
+    Some(e) => debug_assert(e.day_idx == 1, "Alt+Right moves event to next day (got \{e.day_idx})")
+    None => debug_assert(false, "Alt+Right should emit on_update")
+  }
+  t.key(ui::key_code_delete)
+  run_ms(t, 32.0)
+  debug_assert(del_id.v == "we-4", "Delete removes selected event (got \{del_id.v})")
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  run_ms(t, 48.0)
+  debug_assert(has_words(t, "Hiring debrief"), "Cmd+Z restores deleted event")
+  debug_assert(restored.v == "we-4", "undo delete calls on_create")
+  // ArrowRight switches week in week view
+  t.key(ui::key_code_right)
+  run_ms(t, 400.0)
+  debug_assert(has_words(t, "Nov 16"), "ArrowRight advances week in week view")
+  t.dispose()
+}
+
+let month_today : String = "Thursday, November 12, today, 3 events"
+
+test "r3 month_calendar Alt+Arrow, Delete, and PageUp/PageDown" {
+  let moved : signals::Ref[Option[MonthCalEvent]] = signals::ref_new(None)
+  let deleted = signals::ref_new("")
+  let mc = signals::ref_new("")
+  let t = screen_tree(false, fn(b : view::View) -> Unit {
+    let _ = month_calendar_node(
+      b,
+      on_month_change=fn(m : String) -> Unit { mc.v = m },
+      on_event_change=fn(e : MonthCalEvent) -> Unit { moved.v = Some(e) },
+      on_event_delete=fn(id : String) -> Unit { deleted.v = id },
+    )
+  })
+  // Focus calendar grid, then PageDown/PageUp
+  let before = t.get(view::Role::Button, label=month_today).rect.0
+  debug_assert(t.try_get(view::Role::Button, label="Close details panel") is Err(_), "details closed at rest")
+  t.click(view::Role::Button, label=month_today)
+  run_ms(t, 240.0)
+  let after = t.get(view::Role::Button, label=month_today).rect.0
+  debug_assert(((before - after) * 7.0 / 3.0 - 348.0).abs() < 2.0, "day panel takes 348pt from grid")
+  run_ms(t, 32.0)
+  t.key(ui::key_code_page_down)
+  run_ms(t, 400.0)
+  debug_assert(mc.v == "2026-12" && has_words(t, "December 2026"), "PageDown switches to next month (got \{mc.v})")
+  t.key(ui::key_code_page_up)
+  run_ms(t, 400.0)
+  debug_assert(mc.v == "2026-11" && has_words(t, "November 2026"), "PageUp switches to previous month (got \{mc.v})")
+  // Select event "Design crit" (ev-11, 2026-11-12) in side panel and move with Alt+Right
+  tap_word(t, "Design crit")
+  run_ms(t, 32.0)
+  t.key(ui::key_code_right, mods=ui::mod_alt)
+  run_ms(t, 32.0)
+  match moved.v {
+    Some(e) => debug_assert(e.id == "ev-11" && e.start_iso == "2026-11-13", "Alt+Right moves selected event +1d (got \{e.id} \{e.start_iso})")
+    None => debug_assert(false, "Alt+Right should move selected month event")
+  }
+  t.key(ui::key_code_delete)
+  run_ms(t, 32.0)
+  debug_assert(deleted.v == "ev-11", "Delete removes selected month event (got \{deleted.v})")
+  t.dispose()
+}
+
+test "r3 help_center email" {
+  let th = screen_tree(false, fn(b : view::View) -> Unit {
+    let _ = help_center_node(b, default_help_articles())
+  })
+  debug_assert(has_words(th, "Jordan Reyes") && has_words(th, "jordan@example.com"), "Jordan Reyes account")
+  th.dispose()
+}
+
+test "r3 all 14 workspace-menu screens open Workspace menu cleanly" {
+  let checks : Array[(String, (view::View) -> Unit)] = [
+    ("Vela", fn(b : view::View) -> Unit { let _ = crm_contacts_node(b, default_crm_contacts()) }),
+    ("Ferry docs", fn(b : view::View) -> Unit { let _ = docs_site_node(b) }),
+    ("Waypoint", fn(b : view::View) -> Unit { let _ = gantt_timeline_node(b, default_gantt_tasks()) }),
+    ("Fernway Help", fn(b : view::View) -> Unit { let _ = help_center_node(b, default_help_articles()) }),
+    ("Fieldnote support", fn(b : view::View) -> Unit { let _ = inbox_triage_node(b, default_triage_conversations()) }),
+    ("Northstar Studio", fn(b : view::View) -> Unit { let _ = invoice_studio_node(b, default_studio_invoices()) }),
+    ("Larkspur", fn(b : view::View) -> Unit { let _ = kanban_board_node(b) }),
+    ("halden.io", fn(b : view::View) -> Unit { let _ = metrics_dashboard_node(b) }),
+    ("Copperline", fn(b : view::View) -> Unit { let _ = month_calendar_node(b) }),
+    ("Oakmere", fn(b : view::View) -> Unit { let _ = product_listing_node(b) }),
+    ("Tidewater", fn(b : view::View) -> Unit { let _ = project_board_node(b) }),
+    ("Kitewing", fn(b : view::View) -> Unit { let _ = support_conversation_node(b) }),
+    ("Saltmarsh", fn(b : view::View) -> Unit { let _ = team_directory_node(b) }),
+    ("Northwind", fn(b : view::View) -> Unit { let _ = week_calendar_node(b) }),
+  ]
+  for pair in checks {
+    let ws = pair.0
+    let t = screen_tree(false, pair.1)
+    t.click(view::Role::Button, label=ws)
+    run_ms(t, 48.0)
+    debug_assert(r3_has_group(t, "Workspace menu"), "\{ws}: opens Workspace menu group")
+    r3_assert_in_bounds(t, view::Role::Group, "Workspace menu", 1280.0, 800.0, ws)
+    t.key(ui::key_escape)
+    run_ms(t, 48.0)
+    debug_assert(!r3_has_group(t, "Workspace menu"), "\{ws}: Escape closes it")
+    if ws == "Northwind" {
+      debug_assert(t.get(view::Role::Checkbox, label="Show Northwind").check == Some(view::Check::On), "workspace switcher leaves calendar enabled")
+    }
+    t.dispose()
+  }
+}
+
+test "r3 market_terminal right axis follows wide chart" {
+  let t = screen_tree(false, fn(b : view::View) -> Unit { let _ = market_terminal_node(b, live=false) }, w=1600.0, h=900.0)
+  let (x, y, w, h) = t.get(view::Role::Image, label="NVDA 6M chart, daily candles").rect
+  let mut labels = 0
+  for d in t.drawn() {
+    if d.words != "" && d.x > x + w - 60.0 && d.x < x + w && d.y > y && d.y < y + h { labels = labels + 1 }
+  }
+  debug_assert(labels >= 5, "all price ticks align with the chart right edge")
+  t.dispose()
+}
+
+test "r3 market_terminal custom watchlist fallback and breadcrumb" {
+  let ta = screen_tree(false, fn(b : view::View) -> Unit {
+    let _ = market_terminal_node(b, live=false, watchlists=[("Custom", ["AAPL"])])
+  })
+  // Verify custom watchlist without NVDA cleanly falls back to AAPL
+  debug_assert(has_words(ta, "Buy 10 AAPL") && !has_words(ta, "Unknown symbol"), "custom watchlist without NVDA falls back to first symbol")
+  // Verify single-level breadcrumb (no "Individual › Individual")
+  let mut indiv_count = 0
+  for d in ta.drawn() {
+    if d.words == "Individual" && d.alpha > 0.05 && d.h > 0.5 { indiv_count = indiv_count + 1 }
+  }
+  debug_assert(indiv_count <= 1, "breadcrumb must not duplicate account name (found \{indiv_count})")
+  ta.dispose()
+}
+
+test "r3 market_terminal reserves delayed sell against competing limit fill" {
+  let pending : signals::Ref[Option[arc_parts::ArcTask]] = signals::ref_new(None)
+  let calls = signals::ref_new(0)
+  let t = screen_tree(false, fn(b : view::View) -> Unit {
+    let _ = market_terminal_node(
+      b,
+      symbols=[MarketSymbol::{ ticker: "ACME", name: "Acme Corp", exchange: "NASDAQ", price: 100.0, prev_close: 99.0, volatility: 0.04, volume_label: "1M", seed: 1 }],
+      default_ticker="ACME",
+      holdings=[MarketHolding::{ ticker: "ACME", shares: 10, avg_cost: 90.0 }],
+      orders=[MarketOrder::{ id: "sell", side: "Sell", kind: "Limit", ticker: "ACME", shares: 5, price: 100.05, status: "Working", placed_at: "14:00" }],
+      tick_interval=0.5,
+      on_place_order=fn(_o : MarketOrder) -> Unit { calls.v = calls.v + 1 },
+      on_place_order_task=fn(_o : MarketOrder, tk : arc_parts::ArcTask) -> Unit { pending.v = Some(tk) },
+    )
+  })
+  t.click(view::Role::Button, label="Sell")
+  run_ms(t, 32.0)
+  t.click(view::Role::Button, label="Sell 10 ACME")
+  run_ms(t, 600.0)
+  match pending.v { Some(tk) => tk.resolve(); None => debug_assert(false, "sell task missing") }
+  run_ms(t, 48.0)
+  debug_assert(calls.v == 1 && has_words(t, "No position") && has_words(t, "$25,860.35"), "accepted sell owns reserved shares")
+  t.dispose()
+}
+
+test "r3 week_calendar day range, card height and workspace label" {
+  let t = screen_tree(false, fn(b : view::View) -> Unit { let _ = week_calendar_node(b) })
+  // Default 0-24h range shows early/late hours when checked in drawn tree or scroll content
+  debug_assert(has_words(t, "12 AM") || has_words(t, "11 PM"), "week_calendar defaults to 0-24h grid")
+  let top = t.get(view::Role::Group, label="Week hours").rect.1
+  let mut first = ""
+  let mut first_y = 9999.0
+  for d in t.drawn() {
+    if d.words.ends_with(" AM") && d.y >= top && d.y < first_y {
+      first_y = d.y
+      first = d.words
+    }
+  }
+  debug_assert(first == "8 AM" && first_y < top + 12.0, "first hour \{first} at \{first_y} top \{top}")
+  // 45-min short events must have enough height (36pt) for title + time without clipping
+  let h_hire = t.get(view::Role::Button, label="Hiring debrief, Monday, November 9, 3:30 PM to 4:15 PM, Team meetings, Atlas room").rect.3
+  let h_dent = t.get(view::Role::Button, label="Dentist, Tuesday, November 10, 5:00 PM to 5:45 PM, Personal, Valencia Dental").rect.3
+  debug_assert(h_hire == 37.0 && h_dent == 37.0, "45m events avoid half-line clipping (hire=\{h_hire}, dentist=\{h_dent})")
+  // Calendar checkbox must be disambiguated from workspace button "Northwind"
+  debug_assert(t.try_get(view::Role::Checkbox, label="Show Northwind") is Ok(_), "the calendar has a box of its own")
+  t.click(view::Role::Button, label="Northwind")
+  run_ms(t, 48.0)
+  debug_assert(r3_has_group(t, "Workspace menu"), "clicking Northwind opens workspace menu")
+  t.key(ui::key_escape)
+  run_ms(t, 32.0)
+  debug_assert(t.get(view::Role::Checkbox, label="Show Northwind").check == Some(view::Check::On), "clicking Northwind keeps calendar checked")
+  t.dispose()
+}
+
+test "r3 invoice_studio failure survives another draft success" {
+  // Scenario (c): edit draft A, switch to draft B, edit draft B -> BOTH delivered
+  let t3_ids : signals::Ref[Array[String]] = signals::ref_new([])
+  let t3_tasks : signals::Ref[Array[arc_parts::ArcTask]] = signals::ref_new([])
+  let t3 = screen_tree(false, fn(b : view::View) -> Unit {
+    let _ = invoice_studio_node(
+      b,
+      default_studio_invoices(),
+      on_save_task=fn(inv : StudioInvoice, tk : arc_parts::ArcTask) -> Unit {
+        t3_ids.v.push(inv.id)
+        t3_tasks.v.push(tk)
+      },
+    )
+  })
+  let (qx3, qy3, qw3, qh3) = t3.get(view::Role::TextField, label="Line 3 quantity").rect
+  t3.tap_once(qx3 + qw3 * 0.5, qy3 + qh3 * 0.5)
+  t3.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t3.type_text("9")
+  run_ms(t3, 750.0)
+  // Switch to draft ns-1048 (Cinder Labs)
+  tap_word(t3, "Drafts")
+  run_ms(t3, 48.0)
+  tap_word(t3, "NS-1048")
+  run_ms(t3, 200.0)
+  let (cx3, cy3, cw3, ch3) = t3.get(view::Role::TextField, label="Line 1 quantity").rect
+  t3.tap_once(cx3 + cw3 * 0.5, cy3 + ch3 * 0.5)
+  t3.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t3.type_text("2")
+  run_ms(t3, 800.0)
+  debug_assert(t3_tasks.v.length() == 2, "both dispatched")
+  t3_tasks.v[0].reject()
+  t3_tasks.v[1].resolve()
+  run_ms(t3, 48.0)
+  debug_assert(has_words(t3, "Could not save") && !has_words(t3, "Saved"), "other invoice failure remains visible")
+  t3.dispose()
+}
+
+test "r3 market_terminal explicit NVDA overrides watchlist" {
+  let t = screen_tree(false, fn(b : view::View) -> Unit {
+    let _ = market_terminal_node(b, live=false, watchlists=[("Custom", ["AAPL"])], default_ticker="NVDA")
+  })
+  debug_assert(has_words(t, "Buy 10 NVDA"), "explicit ticker is retained")
+  t.dispose()
+}
+
+test "r3 week_calendar undo create preserves prior move" {
+  let t = screen_tree(false, fn(b : view::View) -> Unit { let _ = week_calendar_node(b) })
+  t.click(view::Role::Button, label="Hiring debrief, Monday, November 9, 3:30 PM to 4:15 PM, Team meetings, Atlas room")
+  run_ms(t, 200.0)
+  // Its details open with the name to write over; Escape goes back to the event.
+  t.key(ui::key_escape)
+  run_ms(t, 200.0)
+  t.key(ui::key_code_down, mods=ui::mod_alt)
+  run_ms(t, 32.0)
+  t.click(view::Role::Button, label="New event")
+  run_ms(t, 32.0)
+  let (x, y, w, h) = t.get(view::Role::TextField, label="Event title").rect
+  t.tap_once(x + w * 0.5, y + h * 0.5)
+  t.type_text("Quick sync")
+  t.click(view::Role::Button, label="Save")
+  run_ms(t, 48.0)
+  debug_assert(has_words(t, "Quick sync"), "event created")
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  run_ms(t, 48.0)
+  debug_assert(!has_words(t, "Quick sync") && t.try_get(view::Role::Button, label="Hiring debrief, Monday, November 9, 3:45 PM to 4:30 PM, Team meetings, Atlas room") is Ok(_), "undo only removes new event")
+  t.dispose()
+}
+
+test "r3 market_terminal releases cash on rejection" {
+  let placed_cb_calls = signals::ref_new(0)
+  let place_task_ref : signals::Ref[Option[arc_parts::ArcTask]] = signals::ref_new(None)
+  // ACME is second in the feed so its first tick drops from 200.00 to 199.78.
+  let syms_b2 = [
+    MarketSymbol::{ ticker: "PAD", name: "Pad Corp", exchange: "NASDAQ", price: 50.0, prev_close: 50.0, volatility: 0.01, volume_label: "1M", seed: 1 },
+    MarketSymbol::{ ticker: "ACME", name: "Acme Corp", exchange: "NASDAQ", price: 200.0, prev_close: 200.0, volatility: 0.02, volume_label: "1M", seed: 2 },
+  ]
+  let orders_b = [MarketOrder::{ id: "ord-b1", side: "Buy", kind: "Limit", ticker: "ACME", shares: 10, price: 199.95, status: "Working", placed_at: "14:00" }]
+  let tb = screen_tree(false, fn(b : view::View) -> Unit {
+    let _ = market_terminal_node(
+      b,
+      symbols=syms_b2,
+      default_ticker="ACME",
+      watchlists=[("Custom", ["ACME", "PAD"])],
+      holdings=[],
+      orders=orders_b,
+      buying_power=2200.0,
+      tick_interval=0.5,
+      on_place_order=fn(_o : MarketOrder) -> Unit { placed_cb_calls.v = placed_cb_calls.v + 1 },
+      on_place_order_task=fn(_o : MarketOrder, tk : arc_parts::ArcTask) -> Unit { place_task_ref.v = Some(tk) },
+    )
+  })
+  // The pending buy and the working order target the same symbol.
+  debug_assert(has_words(tb, "Buy 10 ACME"), "ACME ticket is active")
+  tb.click(view::Role::Button, label="Buy 10 ACME")
+  run_ms(tb, 32.0)
+  debug_assert(place_task_ref.v is Some(_), "async place task captured")
+  // The competing limit order becomes marketable while the host is deciding.
+  run_ms(tb, 600.0)
+  debug_assert(has_words(tb, "$2,200.00") && has_words(tb, "No position"), "limit buy cannot spend reserved cash")
+  match place_task_ref.v { Some(tk) => tk.reject(); None => debug_assert(false, "missing place task") }
+  run_ms(tb, 500.0)
+  debug_assert(placed_cb_calls.v == 0 && has_words(tb, "10 shares held") && has_words(tb, "$202.20"), "next tick may spend released funds")
+  tb.dispose()
+}
+
+test "r3 week_calendar undo RSVP restores invitation" {
+  let answer = signals::ref_new("")
+  let t = screen_tree(false, fn(b : view::View) -> Unit {
+    let _ = week_calendar_node(b, default_page="invites", on_respond=fn(_id : String, ans : String) -> Unit { answer.v = ans })
+  })
+  tap_word(t, "Accept")
+  run_ms(t, 48.0)
+  debug_assert(answer.v == "yes", "accepted invitation")
+  t.click(view::Role::Button, label="Undo")
+  run_ms(t, 48.0)
+  debug_assert(answer.v == "pending", "undo restores prior response")
+  t.dispose()
+}
+
+test "r3 invoice_studio sending another draft keeps pending state" {
+  // Scenario (c): edit draft A, switch to draft B, edit draft B -> BOTH delivered
+  let t3_ids : signals::Ref[Array[String]] = signals::ref_new([])
+  let t3_tasks : signals::Ref[Array[arc_parts::ArcTask]] = signals::ref_new([])
+  let t3 = screen_tree(false, fn(b : view::View) -> Unit {
+    let _ = invoice_studio_node(
+      b,
+      default_studio_invoices(),
+      on_save_task=fn(inv : StudioInvoice, tk : arc_parts::ArcTask) -> Unit {
+        t3_ids.v.push(inv.id)
+        t3_tasks.v.push(tk)
+      },
+    )
+  })
+  let (qx3, qy3, qw3, qh3) = t3.get(view::Role::TextField, label="Line 3 quantity").rect
+  t3.tap_once(qx3 + qw3 * 0.5, qy3 + qh3 * 0.5)
+  t3.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t3.type_text("9")
+  run_ms(t3, 750.0)
+  // Switch to draft ns-1048 (Cinder Labs)
+  tap_word(t3, "Drafts")
+  run_ms(t3, 48.0)
+  tap_word(t3, "NS-1048")
+  run_ms(t3, 200.0)
+  r3_invoice_send(t3)
+  debug_assert(t3.try_get(view::Role::Button, label="Record payment") is Ok(_), "B sent")
+  tap_word(t3, "Drafts")
+  run_ms(t3, 48.0)
+  tap_word(t3, "NS-1049")
+  run_ms(t3, 400.0)
+  debug_assert(has_words(t3, "Saving") && !has_words(t3, "Saved"), "sending B leaves A pending")
+  t3_tasks.v[0].reject()
+  run_ms(t3, 48.0)
+  debug_assert(has_words(t3, "Could not save"), "A can still report failure after B sent")
+  t3.dispose()
+}
+
+fn r3_invoice_editor(saved : Array[StudioInvoice], tasks : Array[arc_parts::ArcTask]) -> ui::Tester {
+  screen_tree(false, fn(b : view::View) -> Unit {
+    let _ = invoice_studio_node(b, default_studio_invoices(), on_save_task=fn(inv : StudioInvoice, task : arc_parts::ArcTask) -> Unit {
+      saved.push(inv)
+      tasks.push(task)
+    })
+  })
+}
+
+fn r3_invoice_action(t : ui::Tester, label : String) -> Unit {
+  t.click(view::Role::Button, label=label)
+  run_ms(t, 48.0)
+}
+
+/// Sends the invoice on the page, and stays until the dialog is gone.
+fn r3_invoice_send(t : ui::Tester) -> Unit {
+  r3_invoice_action(t, "Send invoice")
+  run_ms(t, 200.0)
+  t.key(ui::key_code_enter)
+  run_ms(t, 2000.0)
+}
+
+/// Deletes the draft on the page.
+fn r3_invoice_delete(t : ui::Tester) -> Unit {
+  r3_invoice_action(t, "Delete draft")
+  run_ms(t, 200.0)
+  let (x, y, w, h) = t.get(view::Role::Dialog, label="Delete NS-1049").rect
+  t.tap_once(x + w - 60.0, y + h - 29.0)
+  run_ms(t, 300.0)
+}
+
+fn r3_original_invoice(inv : StudioInvoice) -> Bool {
+  for original in default_studio_invoices() {
+    if original.id == "ns-1049" { return inv == original }
+  }
+  false
+}
+
+test "r3 invoice delete before debounce clears saving" {
+  let saved : Array[StudioInvoice] = []
+  let t = r3_invoice_editor(saved, [])
+  r3_invoice_action(t, "Remove line 3")
+  debug_assert(has_words(t, "Saving"), "edit pending")
+  r3_invoice_delete(t)
+  run_ms(t, 800.0)
+  debug_assert(saved.length() == 0 && !has_words(t, "Saving") && has_words(t, "11 invoices"), "deleted draft leaves no queued save")
+  t.dispose()
+}
+
+test "r3 invoice delete clears failed version" {
+  let tasks : Array[arc_parts::ArcTask] = []
+  let t = r3_invoice_editor([], tasks)
+  r3_invoice_action(t, "Remove line 3")
+  run_ms(t, 750.0)
+  tasks[0].reject()
+  run_ms(t, 32.0)
+  debug_assert(has_words(t, "Could not save"), "failure visible")
+  r3_invoice_delete(t)
+  debug_assert(!has_words(t, "Could not save"), "failure removed with draft")
+  t.dispose()
+}
+
+test "r3 invoice undo of a sending keeps what was edited before it" {
+  let saved : Array[StudioInvoice] = []
+  let t = r3_invoice_editor(saved, [])
+  r3_invoice_action(t, "Remove line 3")
+  r3_invoice_send(t)
+  let before = saved.length()
+  debug_assert(before <= 1, "its edit is saved once at most: \{before}")
+  r3_invoice_action(t, "Undo")
+  run_ms(t, 800.0)
+  debug_assert(saved.length() == before + 1 && saved[before].status == "draft" && saved[before].lines.length() == 3, "the restored draft keeps the edit")
+  t.dispose()
+}
+
+test "r3 invoice creation waits for its first line before it is saved" {
+  let saved : Array[StudioInvoice] = []
+  let t = r3_invoice_editor(saved, [])
+  r3_invoice_action(t, "New invoice")
+  run_ms(t, 800.0)
+  debug_assert(has_words(t, "NS-1050") && saved.length() == 0, "nothing saved of an invoice that says nothing")
+  debug_assert(t.focus_said().contains("Line 1 description"), "its first line is written at once: \{t.focus_said()}")
+  t.type_text("Icon set")
+  run_ms(t, 800.0)
+  debug_assert(saved.length() == 1 && saved[0].number == "NS-1050" && saved[0].client_name == "Lumen Optics" && saved[0].lines[0].description == "Icon set", "saved once described")
+  t.dispose()
+}
+
+test "r3 invoice delete invalidates late rejection and undo restores draft" {
+  let saved : Array[StudioInvoice] = []
+  let tasks : Array[arc_parts::ArcTask] = []
+  let t = r3_invoice_editor(saved, tasks)
+  r3_invoice_action(t, "Remove line 3")
+  run_ms(t, 750.0)
+  r3_invoice_delete(t)
+  tasks[0].reject()
+  run_ms(t, 32.0)
+  debug_assert(!has_words(t, "Could not save"), "late failure ignored")
+  r3_invoice_action(t, "Undo")
+  run_ms(t, 800.0)
+  debug_assert(saved.length() == 2 && saved[1] == saved[0], "restored draft saved again")
+  t.dispose()
+}
+
+test "r3 invoice undo send restores draft on host" {
+  let saved : Array[StudioInvoice] = []
+  let t = r3_invoice_editor(saved, [])
+  r3_invoice_send(t)
+  r3_invoice_action(t, "Undo")
+  run_ms(t, 800.0)
+  debug_assert(saved.length() == 1 && r3_original_invoice(saved[0]), "host sees original draft after undo send")
+  t.dispose()
+}
+
+test "r3 invoice undo payment sends open invoice to host" {
+  let saved : Array[StudioInvoice] = []
+  let t = screen_tree(false, fn(b : view::View) -> Unit {
+    let _ = invoice_studio_node(b, default_studio_invoices(), default_invoice_id="ns-1046", on_save=fn(inv : StudioInvoice) -> Unit { saved.push(inv) })
+  })
+  r3_invoice_action(t, "Record payment")
+  run_ms(t, 200.0)
+  let (x, y, w, h) = t.get(view::Role::Dialog, label="Record payment on NS-1046").rect
+  t.tap_once(x + w - 60.0, y + h - 29.0)
+  run_ms(t, 300.0)
+  debug_assert(saved.length() == 1 && saved[0].status == "paid" && saved[0].paid_by == "bank transfer", "payment saved")
+  r3_invoice_action(t, "Undo")
+  run_ms(t, 800.0)
+  debug_assert(saved.length() == 2 && saved[1].id == "ns-1046" && saved[1].status == "open", "undo restores open invoice on host")
+  t.dispose()
+}
+
+test "month calendar day panel motion samples" {
+  let t = screen_tree(false, fn(b : view::View) -> Unit { let _ = month_calendar_node(b) }, w=1440.0, h=900.0)
+  // The circle of the number stands 6 points in from what is pressed.
+  let badge_x = fn() -> Double { t.get(view::Role::Button, label=month_today).rect.0 + 6.0 }
+  let r = t.get(view::Role::Button, label=month_today).rect
+  debug_assert((badge_x() - 764.56).abs() < 0.5, "resting date badge position")
+  t.tap_once(r.0 + 18.0, r.1 + 18.0)
+  // Date badge left edge, sampled from the same clock as the v2 frames.
+  for i, expected in [741.28125, 705.640625, 673.296875, 650.484375, 636.46875, 627.21875, 621.75, 618.75, 616.921875, 615.890625, 615.421875, 615.421875, 615.421875, 615.421875] {
+    t.frame(ms=1000.0 / 60.0)
+    let x = badge_x()
+    debug_assert((x - expected).abs() <= 1.0, "day badge at frame \{i + 1}: \{x} vs \{expected}")
+  }
+  debug_assert(has_words(t, "3 events · 2h 15m booked · 6h 45m free") && has_words(t, "Free 10:45 AM to 2:00 PM"), "daily availability reflects timed events")
+  t.assert_ui_craft(label="month calendar day panel")
+  t.dispose()
+}
+
+test "compact toolbar selection slides and narrows between unequal labels" {
+  for dark in [false, true] {
+    // The test font is fixed pitch. Exercise the width spring with unequal word lengths.
+    let mode = signals::signal("grid")
+    let t = screen_tree(dark, fn(b : view::View) -> Unit {
+      let _ = s_seg(b, [("grid", "Gallery"), ("list", "List")], fn() -> String { mode.get() }, fn(value : String) -> Unit { mode.set(value) }, compact_motion=true, aria_label="Layout")
+    })
+    let selection = fn() -> (Double, Double) {
+      let (x, y, w, _) = t.get(view::Role::Group, label="Layout").rect
+      for d in t.drawn() {
+        if d.x >= x && d.x < x + w && (d.y - y - 3.0).abs() < 1.0 && d.h == 26.0 && d.ground != 0L && d.alpha == 1.0 {
+          return (d.x - x, d.w)
+        }
+      }
+      (-1.0, -1.0)
+    }
+    run_ms(t, 300.0)
+    let first = selection()
+    t.click(view::Role::Button, label="List")
+    run_ms(t, 100.0)
+    let middle = selection()
+    run_ms(t, 700.0)
+    let last = selection()
+    debug_assert(first.0 >= 0.0 && first.0 < middle.0 && middle.0 < last.0 && first.1 > middle.1 && middle.1 > last.1, "selection x/w: \{first.0} \{first.1}, \{middle.0} \{middle.1}, \{last.0} \{last.1}")
+    t.dispose()
+  }
+}
+
+test "month calendar quick add and switching isolated calendars" {
+  for dark in [false, true] {
+    let t = screen_tree(dark, fn(b : view::View) -> Unit { let _ = month_calendar_node(b) }, w=1440.0, h=900.0)
+    t.click(view::Role::Button, label="New event on Thursday, November 12")
+    run_ms(t, 240.0)
+    debug_assert(t.try_get(view::Role::TextField, label="Title") is Ok(_), "quick add opens the editor")
+    t.click(view::Role::Button, label="Cancel")
+    run_ms(t, 240.0)
+    for name in ["Work", "Launch"] {
+      let r = t.get(view::Role::Button, label="Show only " + name).rect
+      t.move_to(if dark { r.0 + 8.0 } else { 18.0 }, r.1 + 16.0)
+      run_ms(t, 200.0)
+      debug_assert(has_words(t, "Only"), "reveal Only over \{name}")
+      t.assert_ui_craft(label="calendar Only " + name)
+      t.click(view::Role::Button, label="Show only " + name)
+      run_ms(t, 200.0)
+      debug_assert(has_words(t, "Pricing freeze") == (name == "Launch"), "switch even when the number of hidden calendars stays constant")
+    }
+    t.dispose()
+  }
+}

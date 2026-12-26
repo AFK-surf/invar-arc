@@ -1,0 +1,592 @@
+// Month calendar screen: a month of days with what is on them, a panel for one day or one event, what comes next and
+// the invitations to answer. Events are made, moved and removed by pointer or keys.
+
+import "arc_parts"
+import "arc_tokens"
+import "signals"
+import "ui"
+import "view"
+
+/// What is being written of an event, new or not.
+#derive(Eq)
+struct MonthDraft {
+  /// The event it is of, or "" for a new one.
+  id : String
+  day : Int
+  last : Int
+  from : Int
+  to : Int
+  whole : Bool
+  zoom : Bool
+  asked : Array[String]
+  cal : String
+  /// What is wrong with it.
+  wrong : String
+}
+
+/// An event in the hand: the day it was taken by, and the one it is over.
+#derive(Eq)
+struct MonthLift {
+  id : String
+  day : Int
+  over : Int
+  /// The line it lay on, which it keeps.
+  lane : Int
+}
+
+let mo_no_lift : MonthLift = MonthLift::{ id: "", day: 0, over: 0, lane: 0 }
+
+/// What the parts of the screen share.
+struct MonthDesk {
+  workspace : String
+  user : String
+  locale : String
+  today : Int
+  cals : Array[MonthCalSource]
+  items : signals::Signal[Array[MonthItem]]
+  /// "calendar", "upcoming" or "invitations".
+  page : signals::Signal[String]
+  /// The first of the month shown.
+  month : signals::Signal[Int]
+  /// The day picked.
+  day : signals::Signal[Int]
+  sunday : signals::Signal[Bool]
+  weekends : signals::Signal[Bool]
+  hidden : signals::Signal[Array[String]]
+  cals_open : signals::Signal[Bool]
+  team : signals::Signal[Array[String]]
+  team_open : signals::Signal[Bool]
+  /// Whose calendar is shown, or "" for one's own.
+  mate : signals::Signal[String]
+  query : signals::Signal[String]
+  filter : ui::Field
+  panel : signals::Signal[Bool]
+  panel_wide : signals::Signal[Double]
+  /// The event whose details are open.
+  open : signals::Signal[String]
+  draft : signals::Signal[Option[MonthDraft]]
+  title : ui::Field
+  place : ui::Field
+  notes : ui::Field
+  lift : signals::Signal[MonthLift]
+  /// The days a stroke goes over: the one it began on, and the one it is over.
+  sweep : signals::Signal[Option[(Int, Int)]]
+  keys_open : signals::Signal[Bool]
+  copied : signals::Signal[(String, Bool)]
+  copies : signals::Ref[Int]
+  toast : signals::Signal[String]
+  /// What the toast's button says: "Undo", or where it goes.
+  toast_act : signals::Signal[String]
+  /// Where it goes: an event, or whose calendar.
+  toast_to : signals::Ref[String]
+  told : signals::Signal[String]
+  undone : signals::Ref[Array[() -> Unit]]
+  shown : signals::Ref[Option[signals::Computed[Array[MonthItem]]]]
+  /// How wide the whole screen is, and the room the days have.
+  wide : signals::Signal[Double]
+  room : signals::Signal[(Double, Double)]
+  field : signals::Ref[Option[view::View]]
+  scroll : view::Scroll
+  faces : signals::Ref[Array[(String, view::View)]]
+  days : signals::Ref[Array[(Int, view::View)]]
+  spots : signals::Ref[Array[view::View]]
+  counter : signals::Ref[Int]
+  on_month : (String) -> Unit
+  on_create : (MonthCalEvent) -> Unit
+  on_delete : (String) -> Unit
+  on_change : (MonthCalEvent) -> Unit
+}
+
+fn MonthDesk::phone(self : MonthDesk) -> Bool { self.wide.get() < 640.0 }
+
+/// Whether the panel lies over the page.
+fn MonthDesk::over(self : MonthDesk) -> Bool { self.wide.get() < 1080.0 }
+
+fn MonthDesk::icon(self : MonthDesk, id : String) -> String {
+  for c in self.cals { if c.id == id { return c.icon } }
+  "calendar"
+}
+
+fn MonthDesk::cal_name(self : MonthDesk, id : String) -> String {
+  for c in self.cals { if c.id == id { return c.name } }
+  ""
+}
+
+/// The events of the calendars shown, or those one shares with the teammate looked at, in order.
+fn MonthDesk::pick_shown(self : MonthDesk) -> Array[MonthItem] {
+  let hidden = self.hidden.get()
+  let mate = self.mate.get()
+  let out : Array[MonthItem] = []
+  for it in self.items.get() { if (if mate == "" { !hidden.contains(it.ev.cal_id) } else { it.has(mate) }) { out.push(it) } }
+  mo_sorted(out)
+}
+
+/// The page has little room, and part of it goes to whose calendar it is.
+fn MonthDesk::tight(self : MonthDesk) -> Bool { self.mate.get() != "" && self.room.get().0 < 1000.0 }
+
+fn MonthDesk::visible(self : MonthDesk) -> Array[MonthItem] { match self.shown.v { Some(c) => c.get(); None => self.pick_shown() } }
+
+/// Whether what is written in the filter is in the event's name, its place or who is asked to it.
+fn MonthDesk::matches(self : MonthDesk, it : MonthItem) -> Bool {
+  let q = trim_s(self.query.get())
+  if q == "" || ci_has(it.ev.title, q) || ci_has(it.ev.location, q) { return true }
+  for p in it.people { if ci_has(p.0, q) { return true } }
+  false
+}
+
+fn MonthDesk::on_day(self : MonthDesk, day : Int) -> Array[MonthItem] {
+  let out : Array[MonthItem] = []
+  for it in self.visible() { if it.on(day) { out.push(it) } }
+  out
+}
+
+fn MonthDesk::waiting(self : MonthDesk) -> Array[MonthItem] {
+  let out : Array[MonthItem] = []
+  for it in mo_sorted(self.items.get()) { if it.waits() { out.push(it) } }
+  out
+}
+
+fn MonthDesk::find(self : MonthDesk, id : String) -> Option[MonthItem] {
+  for it in self.items.get() { if it.ev.id == id { return Some(it) } }
+  None
+}
+
+fn MonthDesk::known(self : MonthDesk, id : String) -> Option[MonthItem] { signals::untracked(fn() { self.find(id) }) }
+
+fn MonthDesk::spot(self : MonthDesk, v : view::View) -> Unit {
+  let live = [v]
+  for x in self.spots.v { if x.alive() { live.push(x) } }
+  self.spots.v = live
+}
+
+/// Tells a change as a transition of what turns: outside one, what goes is gone at once.
+fn MonthDesk::turns(self : MonthDesk, change : () -> Unit) -> Unit {
+  let mut tell = change
+  for spot in self.spots.v {
+    let inner = tell
+    tell = fn() -> Unit { view::transition(inner, within=spot) }
+  }
+  tell()
+}
+
+/// The first days of the weeks shown, and the days of a week shown as steps from its first. A week none of whose shown
+/// days is in the month is left out.
+fn mo_weeks(month : Int, sunday : Bool, weekends : Bool) -> (Array[Int], Array[Int]) {
+  let first = wk_first(month, sunday)
+  let cols : Array[Int] = []
+  for i in 0..<7 { if weekends || wk_dow(first + i) < 5 { cols.push(i) } }
+  let weeks : Array[Int] = []
+  for w in 0..<(wk_shown(month, sunday) / 7) {
+    let mut inside = false
+    for c in cols { if wk_month(first + w * 7 + c, 0) == month { inside = true } }
+    if inside { weeks.push(first + w * 7) }
+  }
+  (weeks, cols)
+}
+
+/// Shows the month `day` is in.
+fn MonthDesk::go_month(self : MonthDesk, day : Int) -> Unit {
+  let to = wk_month(day, 0)
+  if self.month.untracked() == to { return }
+  self.turns(fn() { self.month.set(to) })
+  (self.on_month)(wk_iso(to).slice(0, 7))
+}
+
+/// Makes `day` the one picked, and shows it.
+fn MonthDesk::go_day(self : MonthDesk, day : Int) -> Unit {
+  if self.day.untracked() != day { self.day.set(day) }
+  self.go_month(day)
+}
+
+fn MonthDesk::go(self : MonthDesk, page : String) -> Unit {
+  if self.mate.untracked() != "" { self.turns(fn() { self.mate.set("") }) }
+  if self.page.untracked() != page { self.turns(fn() { self.page.set(page) }) }
+}
+
+fn MonthDesk::look_at(self : MonthDesk, mate : String) -> Unit {
+  self.turns(fn() { self.mate.set(if self.mate.untracked() == mate { "" } else { mate }); self.page.set("calendar") })
+}
+
+fn MonthDesk::set_panel(self : MonthDesk, open : Bool) -> Unit {
+  if self.panel.untracked() != open { view::transition(fn() { self.panel.set(open) }) }
+}
+
+/// Shows a day in the panel.
+fn MonthDesk::show_day(self : MonthDesk, day : Int) -> Unit {
+  self.draft.set(None)
+  self.open.set("")
+  self.go_day(day)
+  // On a phone the days' own list is under them.
+  if !signals::untracked(fn() { self.phone() }) { self.set_panel(true) }
+}
+
+/// Shows an event in the panel; `day` is the one it was taken by.
+fn MonthDesk::show(self : MonthDesk, id : String, day : Int) -> Unit {
+  self.draft.set(None)
+  self.open.set(id)
+  self.go_day(day)
+  self.set_panel(true)
+}
+
+/// Goes back from an event or a form: to the event the form is of, else to the day.
+fn MonthDesk::back(self : MonthDesk) -> Unit {
+  let form = self.draft.untracked() is Some(_)
+  self.draft.set(None)
+  if !form { self.open.set("") }
+  if self.open.untracked() == "" && signals::untracked(fn() { self.phone() }) { self.set_panel(false) }
+}
+
+fn MonthDesk::say(self : MonthDesk, words : String, act~ : String = "", to~ : String = "") -> Unit {
+  self.told.set(words)
+  self.toast_act.set(act)
+  self.toast_to.v = to
+  view::transition(fn() { self.toast.set(words) })
+}
+
+fn MonthDesk::hush(self : MonthDesk) -> Unit { view::transition(fn() { self.toast.set("") }) }
+
+/// What was just done, in the middle of the page's foot, with a button to undo or look at it.
+fn MonthDesk::toast_bar(self : MonthDesk, all : view::View) -> Unit {
+  s_live(all, fn() { self.told.get() })
+  all.show(fn() { self.toast.get() != "" }, fn(room : view::View) {
+    room.over(true).over_at((Some(12.0), None, Some(12.0), Some(20.0))).center().points(false)
+    let words = project_wide(signals::signal(self.toast.untracked()))
+    room.reacts(fn() { self.toast.get() }, fn(now : String) -> Unit { if now != "" { words.set(now) } }, at_start=false)
+    let seen = arc_parts::presence(room, enter=fn(m : arc_tokens::ArcMotion) { arc_parts::eased(m, 180.0) }, exit_ms=120.0)
+    room.group_alpha(seen).offset(fn() { (0.0, 8.0 * (1.0 - seen())) })
+    room.box(fn(bar : view::View) {
+      let ink = fn(clear : Double) -> () -> Int64 { fn() -> Int64 { arc_tokens::faded(arc_tokens::tokens(bar).palette.background, clear) } }
+      bar.row(true).points(true).height(42.0).padding((14.0, 0.0, 0.0, 0.0)).lines_up(view::Along::Middle).radius(12.0).ground(fn() { arc_tokens::tokens(bar).palette.foreground })
+      .shadow_outside(true).shadow((18.0, 10.0, 0x00000029L))
+      bar.box(fn(said : view::View) { said.min_width(0.0).shrink(1.0).padding((0.0, 0.0, 8.0, 0.0)); s_text(said, fn() { words.get() }, size=13.0, line=18.2, tracking=-0.13, cut=true, ink=ink(1.0)) })
+      let press = fn(at : view::View, name : () -> String, wide : Double, act : () -> Unit, make : (view::View) -> Unit) -> Unit {
+        at.box(fn(hit : view::View) {
+          hit.height(36.0).min_width(wide).center().shrink(0.0)
+          screen_press(hit, name, 13.0, act)
+          hit.ground(0L)
+          hit.box(fn(face : view::View) { face.height(32.0).min_width(wide).center().radius(13.0).points(false).ground(fn() { arc_tokens::faded(arc_tokens::tokens(face).palette.background, if hit.pointed_in() { 0.1 } else { 0.0 }) }); make(face) })
+        })
+      }
+      bar.pick(fn() { self.toast_act.get() }, fn(slot : view::View, act : String) {
+        if act == "" { return }
+        slot.margin((0.0, 0.0, 2.0, 0.0))
+        press(slot, fn() { act }, 36.0, fn() { self.follow_toast() }, fn(face : view::View) { face.padding((12.0, 0.0, 12.0, 0.0)); s_text(face, fn() { act }, size=13.0, weight=500, line=18.85, tracking=0.0, ink=ink(1.0)) })
+      }, at_once=true)
+      press(bar, fn() { "Dismiss" }, 31.0, fn() { self.hush() }, fn(face : view::View) { face.padding((0.0, 0.0, 5.0, 0.0)); s_icon(face, "x", 16.0, ink(0.7)) })
+    })
+  }, leave=120.0)
+}
+
+/// What the toast's button does.
+fn MonthDesk::follow_toast(self : MonthDesk) -> Unit {
+  let act = self.toast_act.untracked()
+  let to = self.toast_to.v
+  self.hush()
+  match act {
+    "View" => match self.known(to) { Some(it) => { self.go("calendar"); self.show(to, it.day) }; None => () }
+    "Open" => if self.mate.untracked() != to { self.look_at(to) }
+    _ => self.undo()
+  }
+}
+
+fn MonthDesk::undo(self : MonthDesk) -> Unit {
+  self.hush()
+  match self.undone.v.pop() { Some(back) => { back(); self.told.set("Undone") }; None => () }
+}
+
+/// Puts an event in the place of the one it was, or among the others.
+fn MonthDesk::put(self : MonthDesk, it : MonthItem) -> Unit {
+  let next : Array[MonthItem] = []
+  let mut there = false
+  for x in self.items.untracked() { if x.ev.id == it.ev.id { there = true; next.push(it) } else { next.push(x) } }
+  if !there { next.push(it) }
+  self.items.set(next)
+}
+
+fn MonthDesk::take_out(self : MonthDesk, id : String) -> Unit {
+  let next : Array[MonthItem] = []
+  for x in self.items.untracked() { if x.ev.id != id { next.push(x) } }
+  self.items.set(next)
+  if self.open.untracked() == id { self.open.set("") }
+}
+
+/// Changes one event, tells the caller, and keeps the way back.
+fn MonthDesk::change(self : MonthDesk, was : MonthItem, now : MonthItem) -> Unit {
+  if was == now { return }
+  self.put(now)
+  self.undone.v.push(fn() { self.put(was); (self.on_change)(was.ev) })
+  (self.on_change)(now.ev)
+}
+
+/// Moves an event some days on, or back.
+fn MonthDesk::move_by(self : MonthDesk, id : String, by : Int) -> Unit {
+  if by == 0 { return }
+  let was = match self.known(id) { Some(it) => it; None => return }
+  let now = was.moved(by)
+  self.change(was, now)
+  self.go_day(now.day)
+  self.say("Moved \{was.ev.title} to \{wk_short(now.day, self.locale)}", act="Undo")
+}
+
+fn MonthDesk::remove(self : MonthDesk, id : String) -> Unit {
+  let was = match self.known(id) { Some(it) => it; None => return }
+  self.draft.set(None)
+  self.take_out(id)
+  if signals::untracked(fn() { self.phone() }) { self.set_panel(false) }
+  self.undone.v.push(fn() { self.put(was); (self.on_create)(was.ev) })
+  (self.on_delete)(id)
+  self.say("Deleted \{was.ev.title}", act="Undo")
+}
+
+/// Answers an invitation. From the invitations' own page it is said, with the way to the event.
+fn MonthDesk::answer(self : MonthDesk, id : String, answer : String, told~ : Bool = false) -> Unit {
+  let was = match self.known(id) { Some(it) => it; None => return }
+  if was.ev.rsvp == answer { return }
+  self.turns(fn() { self.change(was, was.answered(self.user, answer)) })
+  let words = match answer { "yes" => "Accepted \{was.ev.title}"; "maybe" => "Replied maybe to \{was.ev.title}"; _ => "Declined \{was.ev.title}" }
+  if told { self.say(words, act=if answer == "no" { "" } else { "View" }, to=id) } else { self.told.set(words) }
+}
+
+/// Starts a new event on those days: of whole days where there is more than one.
+fn MonthDesk::compose(self : MonthDesk, day : Int, last : Int) -> Unit {
+  self.title.set("")
+  self.place.set("")
+  self.notes.set("")
+  self.go_day(day)
+  self.draft.set(Some(MonthDraft::{ id: "", day: day, last: last, from: 600, to: 660, whole: last > day, zoom: false, asked: [], cal: if self.cals.length() > 0 { self.cals[0].id } else { "" }, wrong: "" }))
+  self.set_panel(true)
+}
+
+fn MonthDesk::edit(self : MonthDesk, id : String) -> Unit {
+  let it = match self.known(id) { Some(it) => it; None => return }
+  self.title.set(it.ev.title)
+  self.place.set(if it.link == "" { it.ev.location } else { "" })
+  self.notes.set(it.ev.notes)
+  let asked : Array[String] = []
+  for p in it.people { if p.0 != self.user && p.1 != "host" { asked.push(p.0) } }
+  self.draft.set(Some(MonthDraft::{ id: id, day: it.day, last: it.last, from: if it.whole() { 600 } else { it.from }, to: if it.whole() { 660 } else { it.to }, whole: it.whole(), zoom: it.link != "", asked: asked, cal: it.ev.cal_id, wrong: "" }))
+  self.set_panel(true)
+}
+
+fn MonthDesk::write(self : MonthDesk, f : (MonthDraft) -> MonthDraft) -> Unit { match self.draft.untracked() { Some(d) => self.draft.set(Some(f(d))); None => () } }
+
+/// Keeps what is written, as a new event or in the place of the one it is of.
+fn MonthDesk::save(self : MonthDesk) -> Unit {
+  let d = match self.draft.untracked() { Some(d) => d; None => return }
+  let title = trim_s(self.title.text())
+  if title == "" { self.write(fn(d : MonthDraft) { { ..d, wrong: "Add a title" } }); self.title.focus(); return }
+  let was = self.known(d.id)
+  let id = if d.id != "" { d.id } else {
+    let ids : Array[String] = []
+    for it in self.items.untracked() { ids.push(it.ev.id) }
+    alloc_unique_id(self.counter, "ev", ids)
+  }
+  let people : Array[(String, String)] = match was { Some(it) => { let kept : Array[(String, String)] = []; for p in it.people { if p.0 == self.user || p.1 == "host" || d.asked.contains(p.0) { kept.push(p) } }; kept }; None => [] }
+  for name in d.asked {
+    if people.length() == 0 { people.push((self.user, "host")) }
+    let mut there = false
+    for p in people { if p.0 == name { there = true } }
+    if !there { people.push((name, "waiting")) }
+  }
+  let (service, link) = match was {
+    Some(it) if d.zoom && it.link != "" => (it.ev.location, it.link)
+    _ => if d.zoom { ("Zoom", "zoom.us/j/8\{5550100000L + self.counter.v.to_int64()}") } else { (trim_s(self.place.text()), "") }
+  }
+  let ev = MonthCalEvent::{
+    id: id, title: title, cal_id: d.cal, start_iso: wk_iso(d.day), end_iso: wk_iso(d.last), time: if d.whole { "" } else { mo_clock(d.from) }, end_time: if d.whole { "" } else { mo_clock(d.to) },
+    location: service, rsvp: match was { Some(it) => it.ev.rsvp; None => "yes" }, notes: trim_s(self.notes.text()),
+  }
+  let now = mo_item(ev, link=link, people=people)
+  match was {
+    Some(it) => { self.change(it, now); self.say("Saved \{title}", act=if it == now { "" } else { "Undo" }) }
+    None => {
+      self.put(now)
+      self.undone.v.push(fn() { self.take_out(id); (self.on_delete)(id) })
+      (self.on_create)(ev)
+      self.say("Added \{title} on \{wk_short(d.day, self.locale)}")
+    }
+  }
+  self.draft.set(None)
+  self.open.set(id)
+  self.go_day(d.day)
+}
+
+/// Takes free time for oneself, two hours of it at most.
+fn MonthDesk::block(self : MonthDesk, day : Int, from : Int, until : Int) -> Unit {
+  let to = if until - from > 120 { from + 120 } else { until }
+  let ids : Array[String] = []
+  for it in self.items.untracked() { ids.push(it.ev.id) }
+  let id = alloc_unique_id(self.counter, "ev", ids)
+  let ev = MonthCalEvent::{ id: id, title: "Focus time", cal_id: if self.cals.length() > 0 { self.cals[0].id } else { "" }, start_iso: wk_iso(day), end_iso: wk_iso(day), time: mo_clock(from), end_time: mo_clock(to), location: "", rsvp: "yes", notes: "" }
+  self.put(mo_item(ev))
+  self.undone.v.push(fn() { self.take_out(id); (self.on_delete)(id) })
+  (self.on_create)(ev)
+  self.say("Blocked \{wk_time_full(from)} to \{wk_time_full(to)} for focus", act="Undo")
+}
+
+fn MonthDesk::copy(self : MonthDesk, at : view::View, id : String, text : String) -> Unit {
+  self.copies.v = self.copies.v + 1
+  let own = self.copies.v
+  ui::clipboard_set_then(text, fn(ok : Bool) -> Unit {
+    self.copied.set((id, ok))
+    self.told.set(if ok { "Link copied" } else { "The link could not be copied" })
+    if at.alive() { at.at_moment(at.cause_at() + 1500.0, fn() -> Unit { if self.copies.v == own { self.copied.set(("", true)) } }) }
+  })
+}
+
+/// The event the keys are on: one of the month's, else the one whose details are open.
+fn MonthDesk::focused(self : MonthDesk) -> String {
+  signals::untracked(fn() -> String {
+    for f in self.faces.v { if f.1.alive() && f.1.focused() { return f.0 } }
+    ""
+  })
+}
+
+fn MonthDesk::focus_event(self : MonthDesk, id : String) -> Unit {
+  for f in self.faces.v { if f.0 == id && f.1.alive() && !f.1.leaving() { f.1.ask_focus(); return } }
+}
+
+fn MonthDesk::focus_day(self : MonthDesk, day : Int) -> Unit {
+  for f in self.days.v { if f.0 == day && f.1.alive() && !f.1.leaving() { f.1.ask_focus(); return } }
+}
+
+/// Goes some days on, past a weekend that is not shown.
+fn MonthDesk::walk(self : MonthDesk, by : Int) -> Unit {
+  let mut to = self.day.untracked() + by
+  while !self.weekends.untracked() && wk_dow(to) >= 5 { to = to + (if by < 0 { -1 } else { 1 }) }
+  self.open.set("")
+  let turns = wk_month(to, 0) != self.month.untracked()
+  self.go_day(to)
+  match self.field.v {
+    // The days of another month are not there yet.
+    Some(days) if turns && days.alive() => { days.at_moment(days.cause_at() + 20.0, fn() -> Unit { if self.day.untracked() == to { self.focus_day(to) } }) }
+    _ => self.focus_day(to)
+  }
+}
+
+fn MonthDesk::key_pressed(self : MonthDesk, k : view::Key, root : view::View) -> Bool {
+  if !screen_holds_keys(root) { return false }
+  if k.code == ui::key_escape && k.mods == 0 {
+    if self.keys_open.untracked() { view::transition(fn() { self.keys_open.set(false) }); return true }
+    if self.lift.untracked().id != "" { self.lift.set(mo_no_lift); return true }
+    if self.sweep.untracked() is Some(_) { self.sweep.set(None); return true }
+    if self.filter.focused() { self.filter.set(""); self.query.set(""); self.filter.let_go(); return true }
+    if self.draft.untracked() is Some(_) || self.open.untracked() != "" { self.back(); return true }
+    if self.panel.untracked() { self.set_panel(false); return true }
+    return false
+  }
+  if ui::focused_editor_in_node(root) { return false }
+  if k.code == ui::key_of_char('z') && (k.mods == ui::mod_cmd || k.mods == ui::mod_ctrl) { self.undo(); return true }
+  if k.code == ui::key_of_char('?') || (k.code == ui::key_of_char('/') && k.mods == ui::mod_shift_key) { view::transition(fn() { self.keys_open.set(true) }); return true }
+  if k.mods == 0 && k.code == ui::key_of_char('n') { let day = self.day.untracked(); self.compose(day, day); return true }
+  if k.mods == 0 && k.code == ui::key_of_char('/') && self.page.untracked() != "invitations" { self.filter.focus(); return true }
+  if self.page.untracked() != "calendar" { return false }
+  let across = if k.code == ui::key_code_left { -1 } else if k.code == ui::key_code_right { 1 } else if k.code == ui::key_code_up { -7 } else if k.code == ui::key_code_down { 7 } else { 0 }
+  let on = or_s(self.focused(), self.open.untracked())
+  if across != 0 && k.mods == ui::mod_alt && on != "" { self.move_by(on, across); self.focus_event(on); return true }
+  if k.mods != 0 { return false }
+  if on != "" && (k.code == ui::key_code_delete || k.code == ui::key_code_backspace) { self.remove(on); return true }
+  if on != "" && k.code == ui::key_of_char('e') { self.open.set(on); self.edit(on); return true }
+  if k.code == ui::key_of_char('t') { self.open.set(""); self.go_day(self.today); return true }
+  if k.code == ui::key_code_page_up { self.go_month(wk_month(self.month.untracked(), -1)); return true }
+  if k.code == ui::key_code_page_down { self.go_month(wk_month(self.month.untracked(), 1)); return true }
+  // On an event they are nothing: it is moved with Alt.
+  if across != 0 && self.focused() == "" { self.walk(across); return true }
+  false
+}
+
+/// Build the Month calendar screen. What is left out shows an example. `on_month_change` is told "2026-12".
+pub fn month_calendar_node(
+  parent : view::View,
+  workspace~ : String = "Copperline",
+  today_iso~ : String = "2026-11-12",
+  default_month~ : String = "2026-11",
+  calendars? : Array[MonthCalSource],
+  events? : Array[MonthCalEvent],
+  /// Those whose calendars stand beside one's own; given, they are shown from the start.
+  people? : Array[String],
+  user_id~ : String = "",
+  week_starts_on~ : Int = 1,
+  show_weekends~ : Bool = true,
+  locale~ : String = "en-US",
+  on_month_change~ : (String) -> Unit = fn(_m : String) -> Unit { () },
+  on_event_create~ : (MonthCalEvent) -> Unit = fn(_e : MonthCalEvent) -> Unit { () },
+  on_event_delete~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  on_event_change~ : (MonthCalEvent) -> Unit = fn(_e : MonthCalEvent) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let today = wk_day_of(today_iso, civil_days(2026, 11, 12))
+  let month = wk_month(wk_day_of("\{default_month}-01", today), 0)
+  let user = or_s(user_id, "Emma Collins")
+  let items = match events { Some(given) => { let out : Array[MonthItem] = []; for e in given { out.push(mo_item(e)) }; out }; None => default_mc_items() }
+  let d = MonthDesk::{
+    workspace: workspace, user: user, locale: locale, today: today,
+    cals: match calendars { Some(cs) => cs; None => default_mc_sources() },
+    items: project_wide(signals::signal(items)), page: project_wide(signals::signal("calendar")), month: project_wide(signals::signal(month)), day: project_wide(signals::signal(today)),
+    sunday: project_wide(signals::signal(week_starts_on == 0)), weekends: project_wide(signals::signal(show_weekends)), hidden: project_wide(signals::signal([])), cals_open: project_wide(signals::signal(true)),
+    team: project_wide(signals::signal(match people { Some(ps) => ps; None => { let first : Array[String] = []; for name in mo_team { if first.length() < 5 { first.push(name) } }; first } })), team_open: project_wide(signals::signal(match people { Some(ps) => ps.length() > 0; None => false })),
+    mate: project_wide(signals::signal("")), query: project_wide(signals::signal("")), filter: ui::Field::new(), panel: project_wide(signals::signal(false)), panel_wide: project_wide(signals::signal(340.0)),
+    open: project_wide(signals::signal("")), draft: project_wide(signals::signal(None)), title: ui::Field::new(), place: ui::Field::new(), notes: ui::Field::new(),
+    lift: project_wide(signals::signal(mo_no_lift)), sweep: project_wide(signals::signal(None)), keys_open: project_wide(signals::signal(false)),
+    copied: project_wide(signals::signal(("", true))), copies: ui::ref_new(0), toast: project_wide(signals::signal("")), toast_act: project_wide(signals::signal("")), toast_to: ui::ref_new(""), told: signals::signal(""), undone: ui::ref_new([]),
+    shown: ui::ref_new(None), wide: project_wide(signals::signal(1440.0)), room: project_wide(signals::signal((1182.0, 762.0))), field: ui::ref_new(None), scroll: view::Scroll::new(),
+    faces: ui::ref_new([]), days: ui::ref_new([]), spots: ui::ref_new([]), counter: ui::ref_new(100),
+    on_month: on_month_change, on_create: on_event_create, on_delete: on_event_delete, on_change: on_event_change,
+  }
+  parent.box(loc=loc, fn(all : view::View) {
+    all.fill().min_width(0.0).min_height(0.0)
+    let shown = signals::computed(fn(_was : Option[Array[MonthItem]]) -> Array[MonthItem] { d.pick_shown() })
+    shown.set_broadcast(true)
+    d.shown.v = Some(shown)
+    all.reacts(fn() -> Double { match all.laid_size_told() { Some(s) => s.0; None => 0.0 } }, fn(w : Double) -> Unit { if w > 0.0 { d.wide.set(w) } })
+    screen_shell(
+      all,
+      workspace=fn() -> String { workspace },
+      mark_kind="copperline",
+      page_title=fn() -> String { "" },
+      account_name=user,
+      account_email=if user_id == "" { "emma@example.com" } else { mkt_mail(user) },
+      account_menu=fn(menu : view::View, close : () -> Unit) -> Unit { wk_account_menu(menu, close, user) },
+      account_width=256.0,
+      workspace_items=[],
+      workspace_width=288.0,
+      workspace_menu_header=fn(menu : view::View, close : () -> Unit) -> Unit { d.workspace_menu(menu, close) },
+      panel_open=d.panel,
+      panel_card=true,
+      panel_bare=true,
+      panel_whole=true,
+      panel_btn=false,
+      panel_width_by=fn() -> Double { d.panel_wide.get() },
+      aria_label="Month calendar",
+      on_key_screen=fn(k : view::Key, root : view::View) -> Bool { d.key_pressed(k, root) },
+      sidebar_body=fn(inner : view::View, rail : () -> Bool) -> Unit { d.sidebar(inner, rail) },
+      header_body=fn(head : view::View, open_nav : () -> Unit, narrow : () -> Bool) -> Unit { d.header(head, open_nav, narrow) },
+      main_body=fn(main : view::View) -> Unit { d.main(main) },
+      panel_body=fn(panel : view::View) -> Unit { d.panel_page(panel) },
+    )
+    d.toast_bar(all)
+    d.keys_dialog(all)
+  })
+}
+
+/// `<MonthCalendar />`
+pub fn MonthCalendar(
+  parent : view::View,
+  workspace~ : String = "Copperline",
+  today_iso~ : String = "2026-11-12",
+  default_month~ : String = "2026-11",
+  calendars? : Array[MonthCalSource],
+  events? : Array[MonthCalEvent],
+  people? : Array[String],
+  user_id~ : String = "",
+  week_starts_on~ : Int = 1,
+  show_weekends~ : Bool = true,
+  locale~ : String = "en-US",
+  on_month_change~ : (String) -> Unit = fn(_m : String) -> Unit { () },
+  on_event_create~ : (MonthCalEvent) -> Unit = fn(_e : MonthCalEvent) -> Unit { () },
+  on_event_delete~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  on_event_change~ : (MonthCalEvent) -> Unit = fn(_e : MonthCalEvent) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  month_calendar_node(parent, workspace=workspace, today_iso=today_iso, default_month=default_month, calendars?=calendars, events?=events, people?=people, user_id=user_id, week_starts_on=week_starts_on, show_weekends=show_weekends, locale=locale, on_month_change=on_month_change, on_event_create=on_event_create, on_event_delete=on_event_delete, on_event_change=on_event_change, loc=loc)
+}

@@ -1,0 +1,702 @@
+// Help center screen: a library of articles grouped in collections, a reader that turns into an editor, a details panel
+// beside it, the public help site as readers see it, what they searched for and what they wrote back.
+// Cmd/Ctrl+K opens `arc_blocks_forms::CommandPalette`.
+
+import "arc_blocks_forms"
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// What the parts of the screen share.
+struct Help {
+  cats : Array[HelpCategory]
+  searches : Array[HelpSearch]
+  chips : Array[String]
+  viewer : String
+  brand : String
+  heading : String
+  site_url : String
+  articles : signals::Signal[Array[HelpArticle]]
+  missed : signals::Signal[Array[HelpMissedSearch]]
+  feedback : signals::Signal[Array[HelpFeedbackItem]]
+  /// "articles", "site", "insights" or "feedback".
+  page : signals::Signal[String]
+  /// Whether the articles page shows the picked article or the library.
+  reading : signals::Signal[Bool]
+  picked : signals::Signal[String]
+  /// Whether the picked article is marked in the library.
+  marked : signals::Signal[Bool]
+  status : signals::Signal[String]
+  sort : signals::Signal[String]
+  query : signals::Signal[String]
+  field : ui::Field
+  /// Whether only the articles still to be checked this quarter are listed.
+  stale : signals::Signal[Bool]
+  /// The one collection the library shows, or "" for all of them.
+  shelf : signals::Signal[String]
+  /// The collections opened in the sidebar.
+  opened : signals::Signal[Array[String]]
+  /// The article being edited, or "".
+  editing : signals::Signal[String]
+  dirty : signals::Signal[Bool]
+  /// Keeps what the editor holds now.
+  save : signals::Ref[() -> Unit]
+  /// The article saved last, until another is read.
+  saved : signals::Signal[String]
+  /// The articles made here and not published yet: they are written in place.
+  fresh : signals::Signal[Array[String]]
+  /// What was just done, and how to take it back.
+  notice : signals::Signal[String]
+  undo : signals::Ref[() -> Unit]
+  /// The link copied last, until its button says its own name again.
+  copied : signals::Signal[String]
+  /// How many links were copied: the last press alone ends the notice.
+  copies : signals::Ref[Int]
+  /// The page of the help site: "", "cat:ID" or "art:ID".
+  route : signals::Signal[String]
+  site_query : signals::Signal[String]
+  site_field : ui::Field
+  range : signals::Signal[String]
+  shown_feedback : signals::Signal[String]
+  votes : signals::Signal[Array[String]]
+  /// The heading of the article the outline marks, and where each heading is.
+  head_at : signals::Signal[Int]
+  heads : signals::Ref[Array[view::View]]
+  read_scroll : view::Scroll
+  counter : signals::Ref[Int]
+  narrow : () -> Bool
+  /// Whether the page beside the details is too narrow for a toolbar in one line.
+  tight : () -> Bool
+  /// How wide the page beside the details is once these are open or closed.
+  room : () -> Double
+  on_open : (String) -> Unit
+  on_change : (HelpArticle) -> Unit
+  on_remove : (String) -> Unit
+  on_reorder : (Array[HelpArticle]) -> Unit
+  on_contact : () -> Unit
+  on_feedback : (String, Bool) -> Unit
+}
+
+/// The words with a capital first letter.
+fn help_capital(s : String) -> String {
+  if s == "" { return s }
+  let c = s.code_unit_at(0)
+  if c < 97 || c > 122 { return s }
+  let out = StringBuilder::new()
+  out.write_byte((c - 32) as Byte)
+  out.write_string(s.slice(1, s.length()))
+  out.to_string()
+}
+
+// Any number of rows may follow it.
+fn help_wide[T](s : signals::Signal[T]) -> signals::Signal[T] { s.set_broadcast(true); s }
+
+let help_today : String = "Nov 12"
+
+fn help_first_name(name : String) -> String { name.split(" ")[0] }
+
+fn Help::cat(self : Help, id : String) -> HelpCategory {
+  for c in self.cats { if c.id == id { return c } }
+  HelpCategory::{ id: id, name: "General", short: "General", description: "", icon: "file-lines", tone: "" }
+}
+
+fn Help::article(self : Help, id : String) -> Option[HelpArticle] { help_find(self.articles.get(), id) }
+
+/// The article as it is now, unfollowed.
+fn Help::known(self : Help, id : String) -> Option[HelpArticle] { help_find(self.articles.untracked(), id) }
+
+fn Help::current(self : Help) -> Option[HelpArticle] {
+  if !self.reading.get() && !self.marked.get() && self.picked.get() == "" { return None }
+  self.article(self.picked.get())
+}
+
+fn Help::in_cat(self : Help, id : String) -> Array[HelpArticle] {
+  let out : Array[HelpArticle] = []
+  for a in self.articles.get() { if a.category_id == id { out.push(a) } }
+  out
+}
+
+/// The articles anyone may read on the help site.
+fn Help::live(self : Help) -> Array[HelpArticle] {
+  let out : Array[HelpArticle] = []
+  for a in self.articles.get() { if a.status == "published" { out.push(a) } }
+  out
+}
+
+fn Help::open_feedback(self : Help) -> Array[HelpFeedbackItem] {
+  let out : Array[HelpFeedbackItem] = []
+  for f in self.feedback.get() { if !f.resolved { out.push(f) } }
+  out
+}
+
+/// How many published articles there are and how many of them are still to be checked this quarter.
+fn Help::review(self : Help) -> (Int, Int) {
+  let mut stale = 0
+  let live = self.live()
+  for a in live { if help_stale(a) { stale = stale + 1 } }
+  (live.length(), stale)
+}
+
+/// Says what was done in the header. `back` takes it back.
+fn Help::tell(self : Help, words : String, back : () -> Unit) -> Unit {
+  self.undo.v = back
+  self.notice.set(words)
+}
+
+/// Copies a link, and says so on the button for two seconds.
+fn Help::copy(self : Help, v : view::View, link : String) -> Unit {
+  let _ = ui::clipboard_set(link)
+  self.copied.set(link)
+  self.copies.v += 1
+  let turn = self.copies.v
+  // Counted by the window's root: the button is made anew as it says so, and may be gone with its page before then.
+  let _ = arc_parts::top_host(v).at_moment(v.cause_at() + 2000.0, fn() -> Unit { if self.copies.v == turn { self.copied.set("") } })
+}
+
+/// Says what was done to an article, ready to put that one back as it is now. The others keep what is done to them since.
+fn Help::tell_undo(self : Help, words : String, was : HelpArticle) -> Unit {
+  let fresh = str_list_has(self.fresh.untracked(), was.id)
+  self.tell(words, fn() -> Unit {
+    if fresh != str_list_has(self.fresh.untracked(), was.id) { self.fresh.set(toggle_str_id(self.fresh.untracked(), was.id)) }
+    self.replace(was)
+  })
+}
+
+fn Help::replace(self : Help, a : HelpArticle) -> Unit {
+  let next : Array[HelpArticle] = []
+  for x in self.articles.untracked() { next.push(if x.id == a.id { a } else { x }) }
+  self.articles.set(next)
+  (self.on_change)(a)
+}
+
+fn Help::pick(self : Help, id : String) -> Unit {
+  self.editing.set("")
+  self.saved.set("")
+  self.head_at.set(0)
+  self.picked.set(id)
+  if id != "" { (self.on_open)(id) }
+}
+
+/// Opens an article to read.
+fn Help::read(self : Help, id : String) -> Unit {
+  self.pick(id)
+  self.read_scroll.put(0.0)
+  self.reading.set(true)
+  self.page.set("articles")
+}
+
+/// Shows the library, or one collection of it.
+fn Help::browse(self : Help, shelf : String) -> Unit {
+  self.editing.set("")
+  self.saved.set("")
+  self.marked.set(false)
+  self.shelf.set(shelf)
+  self.reading.set(false)
+  self.page.set("articles")
+}
+
+fn Help::clear_filters(self : Help) -> Unit {
+  self.status.set("all")
+  self.stale.set(false)
+  self.query.set("")
+  self.field.set("")
+}
+
+fn Help::visit(self : Help, route : String) -> Unit {
+  self.route.set(route)
+  self.site_query.set("")
+  self.site_field.set("")
+  self.page.set("site")
+}
+
+fn Help::publish(self : Help, id : String) -> Unit {
+  match self.known(id) {
+    Some(a) => {
+      let on = a.status != "published"
+      self.tell_undo(if on { "Published \"\{a.title}\"" } else { "Moved \"\{a.title}\" to drafts" }, a)
+      self.saved.set("")
+      let rest : Array[String] = []
+      for x in self.fresh.untracked() { if x != id { rest.push(x) } }
+      self.fresh.set(rest)
+      self.replace({ ..a, status: if on { "published" } else { "draft" }, updated: help_today, reviewed: if on { help_today } else { a.reviewed } })
+    }
+    None => ()
+  }
+}
+
+fn Help::mark_reviewed(self : Help, id : String) -> Unit {
+  match self.known(id) {
+    Some(a) => {
+      self.tell_undo("Marked \"\{a.title}\" as reviewed", a)
+      self.replace({ ..a, reviewed: help_today })
+    }
+    None => ()
+  }
+}
+
+fn Help::flip_feedback(self : Help, id : String) -> Unit {
+  let next : Array[HelpFeedbackItem] = []
+  for f in self.feedback.untracked() { next.push(if f.id == id { { ..f, resolved: !f.resolved } } else { f }) }
+  self.feedback.set(next)
+}
+
+fn Help::resolve(self : Help, id : String) -> Unit {
+  for f in self.feedback.untracked() {
+    if f.id == id { self.tell("\{if f.resolved { "Reopened" } else { "Resolved" }} \{help_first_name(f.author)}'s comment", fn() -> Unit { self.flip_feedback(id) }) }
+  }
+  self.flip_feedback(id)
+}
+
+/// Starts an article at the head of a collection and opens it to be written: its id.
+fn Help::draft(self : Help, title : String) -> String {
+  let ids : Array[String] = []
+  let next : Array[HelpArticle] = []
+  for a in self.articles.untracked() { ids.push(a.id); next.push(a) }
+  let id = alloc_unique_id(self.counter, "art", ids)
+  let mut cat = self.shelf.untracked()
+  if cat == "" && self.cats.length() > 0 { cat = self.cats[0].id }
+  let mut at = 0
+  for i in 0..<next.length() { if next[i].category_id == cat { at = i; break } }
+  let a = HelpArticle::{
+    id: id, title: title, category_id: cat, summary: "", updated: help_today, read_minutes: 1, status: "draft", views: 0, up: 0, down: 0,
+    author: self.viewer, reviewed: "", customers: false, daily: [], mark: "", sections: [HelpSection::{ heading: "", body: "", steps: [] }],
+  }
+  next.insert(at, a)
+  self.fresh.set(toggle_str_id(self.fresh.untracked(), id))
+  self.articles.set(next)
+  (self.on_change)(a)
+  self.read(id)
+  id
+}
+
+/// Takes an article made here away again.
+fn Help::drop_article(self : Help, id : String) -> Unit {
+  let next : Array[HelpArticle] = []
+  for a in self.articles.untracked() { if a.id != id { next.push(a) } }
+  if self.picked.untracked() == id { self.reading.set(false); self.picked.set("") }
+  if str_list_has(self.fresh.untracked(), id) { self.fresh.set(toggle_str_id(self.fresh.untracked(), id)) }
+  self.articles.set(next)
+  (self.on_remove)(id)
+}
+
+/// Turns a search that found nothing into an article to write.
+fn Help::draft_missed(self : Help, m : HelpMissedSearch) -> Unit {
+  let title = help_capital(m.query)
+  let was = self.missed.untracked()
+  let rest : Array[HelpMissedSearch] = []
+  for x in was { if x.id != m.id { rest.push(x) } }
+  self.missed.set(rest)
+  let id = self.draft(title)
+  self.tell("Drafted \"\{title}\" from a missed search", fn() -> Unit {
+    self.drop_article(id)
+    // Back where it stood among those still missed.
+    let left = self.missed.untracked()
+    let next : Array[HelpMissedSearch] = []
+    for x in was { if x.id == m.id { next.push(x) } else { for y in left { if y.id == x.id { next.push(y) } } } }
+    self.missed.set(next)
+  })
+}
+
+/// Puts an article `by` places further among the articles listed with it.
+fn Help::move_article(self : Help, id : String, by : Int) -> Unit {
+  if by == 0 { return }
+  let mut group : Array[HelpArticle] = []
+  for g in signals::untracked(fn() -> Array[(String, Array[HelpArticle])] { self.listed() }) {
+    for a in g.1 { if a.id == id { group = g.1 } }
+  }
+  let mut from = -1
+  for i in 0..<group.length() { if group[i].id == id { from = i } }
+  if from < 0 { return }
+  let to = clamp_idx(from + by, group.length())
+  if to == from { return }
+  let all = self.articles.untracked()
+  let next : Array[HelpArticle] = []
+  for a in all { if a.id != id { next.push(a) } }
+  let mut at = 0
+  for i in 0..<next.length() { if next[i].id == group[to].id { at = if to > from { i + 1 } else { i } } }
+  next.insert(at, group[from])
+  self.articles.set(next)
+  (self.on_reorder)(next)
+}
+
+/// Opens the library on what is still to be checked, its first article marked and its details beside it.
+fn Help::start_review(self : Help, panel : signals::Signal[Bool]) -> Unit {
+  self.clear_filters()
+  self.browse("")
+  self.sort.set("order")
+  self.status.set("published")
+  self.stale.set(true)
+  for g in signals::untracked(fn() -> Array[(String, Array[HelpArticle])] { self.listed() }) {
+    if g.1.length() > 0 { self.pick(g.1[0].id); break }
+  }
+  self.marked.set(true)
+  panel.set(true)
+}
+
+fn Help::sidebar(self : Help, sb : view::View, rail : () -> Bool) -> Unit {
+  let on = fn(p : String) -> Bool { self.page.get() == p }
+  shell_nav_item(sb, fn() -> String { "Articles" }, "file-lines", fn() -> Bool { on("articles") && !self.reading.get() && self.shelf.get() == "" }, fn() -> Unit { self.browse("") }, count=fn() -> String { "\{self.articles.get().length()}" }, rail=rail)
+  shell_nav_item(sb, fn() -> String { "Help site" }, "globe", fn() -> Bool { on("site") }, fn() -> Unit { self.visit("") }, rail=rail)
+  shell_nav_item(sb, fn() -> String { "Search insights" }, "bar-chart", fn() -> Bool { on("insights") }, fn() -> Unit { self.page.set("insights") }, count=fn() -> String { "\{self.missed.get().length()}" }, rail=rail)
+  shell_nav_item(sb, fn() -> String { "Feedback" }, "message-square", fn() -> Bool { on("feedback") }, fn() -> Unit { self.page.set("feedback") }, count=fn() -> String { "\{self.open_feedback().length()}" }, rail=rail)
+  shell_section_label(sb, "Collections", icon="library", rail=rail)
+  shell_rail_part(sb, rail, fn(sb : view::View) -> Unit {
+    let _ = sb.gap(view::Live::Is(2.0))
+    for cat in self.cats {
+      let id = cat.id
+      let open = fn() -> Bool { str_list_has(self.opened.get(), id) }
+      let there = fn() -> Bool {
+        if !on("articles") { return false }
+        if !self.reading.get() { return self.shelf.get() == id }
+        match self.article(self.picked.get()) { Some(a) => a.category_id == id; None => false }
+      }
+      shell_nav_group(sb, open, fn() -> Int { 1 + self.in_cat(id).length() }, fn(slot : view::View) -> Unit {
+        shell_nav_item(slot, fn() -> String { cat.short }, cat.icon, fn() -> Bool { there() && !open() }, fn() -> Unit {
+          self.opened.set(toggle_str_id(self.opened.untracked(), id))
+        }, count=fn() -> String { "\{self.in_cat(id).length()}" }, chevron=true, open=open)
+      }, fn(inside : view::View) -> Unit {
+        let never = fn() -> Bool { false }
+        shell_nav_item(inside, fn() -> String { "All articles" }, "database", fn() -> Bool { there() && !self.reading.get() }, fn() -> Unit { self.browse(id) }, rail=never)
+        let _ = inside.each(fn() -> Array[HelpArticle] { self.in_cat(id) }, fn(a : HelpArticle) -> String { a.id }, fn(row : view::View, sig : signals::Signal[HelpArticle]) -> Unit {
+          let aid = sig.untracked().id
+          let _ = row.fills_across(view::Live::Is(true))
+          shell_nav_item(row, fn() -> String { sig.get().title }, "file-lines", fn() -> Bool { on("articles") && self.reading.get() && self.picked.get() == aid }, fn() -> Unit { self.read(aid) }, rail=never)
+        })
+      })
+    }
+  })
+}
+
+fn Help::review_card(self : Help, sf : view::View, rail : () -> Bool, panel : signals::Signal[Bool]) -> Unit {
+  let share = fn() -> Double { let (live, stale) = self.review(); if live == 0 { 0.0 } else { (live - stale).to_double() / live.to_double() } }
+  shell_rail_part(sf, rail, gap=6.0, fades=true, fn(qr : view::View) -> Unit {
+    let _ = qr.fills_across(view::Live::Is(true)).padding(view::Live::Is((12.0, 0.0, 12.0, 14.0)))
+    let _ = qr.box(fn(tr : view::View) -> Unit {
+      let _ = tr.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(19.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let _ = s_text(tr, fn() -> String { "Quarterly review" }, size=13.0)
+      s_spacer(tr)
+      let _ = s_text(tr, fn() -> String { "\{round_i(share() * 100.0)}%" }, size=13.0, tabular=true, ink=quiet_ink(tr))
+    })
+    let _ = qr.box(fn(bar : view::View) -> Unit {
+      let _ = bar.margin(view::Live::Is((0.0, 6.0, 0.0, 6.0)))
+      screen_meter(bar, 208.0, 5.0, 0.0, share, fn(p : arc_tokens::ArcPalette) -> Int64 { p.accent })
+    })
+    let _ = qr.box(fn(br : view::View) -> Unit {
+      let _ = br.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(32.0))).gap(view::Live::Is(6.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let _ = s_icon(br, "calendar-check", 16.0, muted_ink(br))
+      let _ = s_text(br, fn() -> String { let n = self.review().1; "\{n} \{if n == 1 { "article" } else { "articles" }} to check" }, size=12.0, ink=muted_ink(br))
+      s_spacer(br)
+      let _ = s_btn(br, fn() -> String { "Review" }, fn() -> Unit { self.start_review(panel) }, ghost=true, body_ink=true, radius=13.0)
+    })
+  })
+}
+
+/// What was just done, beside the header's buttons, with a way back.
+fn Help::notice_pill(self : Help, acts : view::View) -> Unit {
+  let kept = ui::ref_new("")
+  let shade = arc_parts::follows(acts, fn() -> Bool { self.notice.get() != "" }, toolbar_tween)
+  let _ = acts.reacts(fn() -> String { self.notice.get() }, fn(words : String) -> Unit {
+    if words == "" { return }
+    kept.v = words
+    let _ = acts.at_moment(acts.cause_at() + 6000.0, fn() -> Unit { if self.notice.untracked() == words { self.notice.set("") } })
+  })
+  let _ = acts.show(fn() -> Bool { self.notice.get() != "" || shade() > 0.0 }, fn(pill : view::View) -> Unit {
+    let _ = pill.row(view::Live::Is(true)).height(view::Live::Is(Some(32.0))).max_width(view::Live::Is(Some(340.0))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).padding(view::Live::Is((10.0, 0.0, 3.0, 0.0))).gap(view::Live::Is(4.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).radius(view::Live::Is(8.0))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(arc_tokens::tokens(pill).palette.foreground, 0.05) }))
+    .alpha(view::Live::By(shade))
+    let _ = s_text(pill, fn() -> String { let now = self.notice.get(); if now == "" { kept.v } else { now } }, size=13.0, cut=true, ink=quiet_ink(pill))
+    let _ = s_btn(pill, fn() -> String { "Undo" }, fn() -> Unit { self.notice.set(""); (self.undo.v)() }, icon="undo", ghost=true)
+  })
+  s_live(acts, fn() -> String { if self.copied.get() != "" { "Link copied" } else { self.notice.get() } })
+}
+
+fn Help::header(self : Help, acts : view::View) -> Unit {
+  self.notice_pill(acts)
+  let _ = acts.show(fn() -> Bool { self.page.get() == "articles" }, fn(slot : view::View) -> Unit {
+    let _ = s_btn(slot, fn() -> String { "New article" }, fn() -> Unit { let _ = self.draft("Untitled article") }, icon="plus", primary=true)
+  })
+  let _ = acts.show(fn() -> Bool { self.page.get() == "site" }, fn(slot : view::View) -> Unit {
+    let _ = slot.row(view::Live::Is(true)).gap(view::Live::Is(8.0))
+    let link = fn() -> String {
+      let route = self.route.untracked()
+      if route == "" { self.site_url } else if route.starts_with("cat:") { "\{self.site_url}/collections/\{route.slice(4, route.length())}" } else { "\{self.site_url}/articles/\{route.slice(4, route.length())}" }
+    }
+    let _ = slot.pick(fn() -> Bool { self.copied.get() != "" }, fn(b : view::View, done : Bool) -> Unit {
+      let _ = s_btn(b, fn() -> String { if done { "Copied" } else { "Copy link" } }, fn() -> Unit { self.copy(slot, link()) }, icon=if done { "check" } else { "link" }, ghost=true, label_min=58.5, aria_label="Copy page link")
+    })
+    let _ = slot.show(fn() -> Bool { self.route.get().starts_with("art:") }, fn(edit : view::View) -> Unit {
+      let _ = s_btn(edit, fn() -> String { "Edit" }, fn() -> Unit {
+        let route = self.route.untracked()
+        let id = route.slice(4, route.length())
+        self.read(id)
+        if !str_list_has(self.fresh.untracked(), id) { self.editing.set(id) }
+      }, icon="file-lines", primary=true)
+    })
+  })
+}
+
+/// Build the full Help center workspace screen, reusing `arc_blocks_forms::CommandPalette`.
+pub fn help_center_node(
+  parent : view::View,
+  initial_articles : Array[HelpArticle],
+  categories~ : Array[HelpCategory] = default_help_categories(),
+  missed~ : Array[HelpMissedSearch] = default_help_missed(),
+  searches? : Array[HelpSearch],
+  feedback~ : Array[HelpFeedbackItem] = default_help_feedback(),
+  suggestions? : Array[String],
+  search~ : String = "",
+  viewer~ : String = "Jordan Reyes",
+  brand~ : String = "Fernway",
+  heading~ : String = "How can we help?",
+  site_url~ : String = "https://help.example.com",
+  default_page~ : String = "articles",
+  default_article_id~ : String = "art-sso",
+  on_article_open~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  on_article_change~ : (HelpArticle) -> Unit = fn(_a : HelpArticle) -> Unit { () },
+  on_article_remove~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  on_reorder~ : (Array[HelpArticle]) -> Unit = fn(_xs : Array[HelpArticle]) -> Unit { () },
+  on_contact~ : () -> Unit = fn() -> Unit { () },
+  on_feedback~ : (String, Bool) -> Unit = fn(_id : String, _ok : Bool) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let narrow = signals::signal(false)
+  let room = signals::signal(1184.0)
+  let first = match help_find(initial_articles, default_article_id) {
+    Some(a) => a.id
+    None => if initial_articles.length() > 0 { initial_articles[0].id } else { "" }
+  }
+  let panel_open = help_wide(signals::signal(false))
+  let palette_open = signals::signal(false)
+  let beside = fn() -> Double { room.get() - (if panel_open.get() { 308.0 } else { 0.0 }) }
+  let g = Help::{
+    cats: categories,
+    searches: match searches { Some(xs) => xs; None => default_help_searches() },
+    chips: match suggestions { Some(xs) if xs.length() > 0 => xs; _ => ["invoice", "single sign-on", "slack"] },
+    viewer: viewer, brand: brand, heading: heading, site_url: site_url,
+    articles: help_wide(signals::signal(initial_articles)), missed: help_wide(signals::signal(missed)), feedback: help_wide(signals::signal(feedback)),
+    page: help_wide(signals::signal(default_page)),
+    reading: help_wide(signals::signal(first != "" && trim_s(search) == "")),
+    picked: help_wide(signals::signal(first)), marked: help_wide(signals::signal(false)),
+    status: signals::signal("all"), sort: signals::signal("order"), query: signals::signal(search), field: ui::Field::new(text=search),
+    stale: signals::signal(false), shelf: help_wide(signals::signal("")), opened: help_wide(signals::signal([])),
+    editing: signals::signal(""), dirty: signals::signal(false), save: ui::ref_new(fn() -> Unit { () }), saved: signals::signal(""), fresh: signals::signal([]),
+    notice: signals::signal(""), undo: ui::ref_new(fn() -> Unit { () }), copied: signals::signal(""), copies: ui::ref_new(0),
+    route: signals::signal(""), site_query: signals::signal(""), site_field: ui::Field::new(),
+    range: help_wide(signals::signal("30")), shown_feedback: signals::signal("open"), votes: signals::signal([]),
+    head_at: signals::signal(0), heads: ui::ref_new([]), read_scroll: view::Scroll::new(), counter: ui::ref_new(200),
+    narrow: fn() -> Bool { narrow.get() }, tight: fn() -> Bool { narrow.get() || beside() < 820.0 }, room: beside,
+    on_open: on_article_open, on_change: on_article_change, on_remove: on_article_remove, on_reorder: on_reorder, on_contact: on_contact, on_feedback: on_feedback,
+  }
+  let palette_items = fn() -> Array[arc_blocks_forms::ArcCommandItem] {
+    let items : Array[arc_blocks_forms::ArcCommandItem] = [
+      arc_blocks_forms::ArcCommandItem::new("go-site", "Preview Help site", description="Open the public help site preview", group="Pages", icon="globe"),
+      arc_blocks_forms::ArcCommandItem::new("go-insights", "Search insights", description="Inspect missed and top queries", group="Pages", icon="bar-chart"),
+      arc_blocks_forms::ArcCommandItem::new("go-feedback", "Reader feedback", description="Review unresolved reader comments", group="Pages", icon="message-square"),
+      arc_blocks_forms::ArcCommandItem::new("new-draft", "New draft article", description="Create a blank draft in your library", group="Actions", icon="plus", shortcut="N"),
+    ]
+    for a in g.articles.get() {
+      items.push(arc_blocks_forms::ArcCommandItem::new("art:\{a.id}", a.title, description=a.summary, group=g.cat(a.category_id).name, icon="file-lines"))
+    }
+    items
+  }
+  let handle_key = fn(k : view::Key, root : view::View) -> Bool {
+    if !arc_parts::focus_in(root) { return false }
+    let has_mod = (k.mods & (ui::mod_cmd | ui::mod_ctrl)) != 0
+    if has_mod && (k.code == ui::key_of_char('k') || k.code == ui::key_of_char('K')) {
+      palette_open.set(!palette_open.untracked())
+      return true
+    }
+    let typing = ui::focused_editor_in_node(root)
+    if k.code == ui::key_escape {
+      if palette_open.untracked() { palette_open.set(false); return true }
+      if g.page.untracked() == "site" && g.site_query.untracked() != "" { g.site_query.set(""); g.site_field.set(""); return true }
+      if g.editing.untracked() != "" { if !g.dirty.untracked() { g.editing.set("") }; return true }
+      if g.page.untracked() == "articles" && !g.reading.untracked() && g.query.untracked() != "" { g.query.set(""); g.field.set(""); return true }
+      return false
+    }
+    if palette_open.untracked() || typing || g.page.untracked() != "articles" { return false }
+    if k.mods == 0 && k.code == ui::key_of_char('/') {
+      if g.reading.untracked() { g.browse(g.shelf.untracked()) }
+      g.field.focus()
+      return true
+    }
+    let step = if k.code == ui::key_code_down { 1 } else if k.code == ui::key_code_up { -1 } else { 0 }
+    if step == 0 || g.editing.untracked() != "" { return false }
+    let id = g.picked.untracked()
+    if (k.mods & ui::mod_alt) != 0 {
+      g.sort.set("order")
+      g.marked.set(true)
+      g.move_article(id, step)
+      return true
+    }
+    if k.mods != 0 { return false }
+    let list : Array[String] = []
+    for group in signals::untracked(fn() -> Array[(String, Array[HelpArticle])] { g.listed() }) { for a in group.1 { list.push(a.id) } }
+    if list.length() == 0 { return false }
+    let mut at = if step > 0 { -1 } else { list.length() }
+    if g.marked.untracked() || g.reading.untracked() { for i in 0..<list.length() { if list[i] == id { at = i } } }
+    g.pick(list[clamp_idx(at + step, list.length())])
+    g.marked.set(true)
+    true
+  }
+  parent.box(loc=loc, fn(host : view::View) -> Unit {
+    let _ = host.fill().min_width(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0)))
+    narrow.set_broadcast(true)
+    let _ = host.reacts(fn() -> Bool { match host.laid_size_told() { Some((w, _)) => w > 0.0 && w < 720.0; None => false } }, fn(on : Bool) -> Unit { narrow.set(on) })
+    let _ = host.reacts(fn() -> Double { match host.laid_size_told() { Some((w, _)) if w > 0.0 => w - 256.0; _ => 1184.0 } }, fn(w : Double) -> Unit { room.set(w) })
+    let _ = screen_shell(
+      host,
+      workspace=fn() -> String { "\{brand} Help" },
+      mark_kind="gateway",
+      page_title=fn() -> String {
+        match g.page.get() {
+          "site" => {
+            let route = g.route.get()
+            let id = if route.length() > 4 { route.slice(4, route.length()) } else { "" }
+            if route.starts_with("cat:") { g.cat(id).name } else if route.starts_with("art:") { match g.article(id) { Some(a) => a.title; None => "Help site" } } else { "Help site" }
+          }
+          "insights" => "Search insights"
+          "feedback" => "Feedback"
+          _ => if g.shelf.get() == "" { "Articles" } else { g.cat(g.shelf.get()).short }
+        }
+      },
+      account_name=viewer,
+      account_email="jordan@example.com",
+      account_seed=5,
+      panel_open=panel_open,
+      panel_card=true,
+      panel_on=fn() -> Bool { g.page.get() == "articles" },
+      panel_width=300.0,
+      panel_title=fn() -> String { "Article insights" },
+      workspace_items=[("\{brand} Help", "Knowledge base"), ("Internal docs", "Team runbooks")],
+      aria_label="Help center",
+      tabular=false,
+      on_key_screen=handle_key,
+      sidebar_body=fn(sb : view::View, rail : () -> Bool) -> Unit { g.sidebar(sb, rail) },
+      sidebar_footer=fn(sf : view::View, rail : () -> Bool) -> Unit { g.review_card(sf, rail, panel_open) },
+      header_actions=fn(acts : view::View) -> Unit { g.header(acts) },
+      main_body=fn(main : view::View) -> Unit {
+        let _ = main.fill().min_width(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0)))
+        let _ = main.pick(fn() -> String { let p = g.page.get(); if p == "articles" && g.reading.get() && g.article(g.picked.get()) is Some(_) { "reader" } else { p } }, fn(page : view::View, which : String) -> Unit {
+          let _ = page.fill().min_width(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0)))
+          match which {
+            "reader" => g.reader(page)
+            "site" => g.site_page(page)
+            "insights" => g.insights_page(page)
+            "feedback" => g.feedback_page(page)
+            _ => g.library_page(page)
+          }
+        })
+      },
+      panel_body=fn(panel : view::View) -> Unit { g.panel(panel) },
+    )
+    // Modal overlay reusing `arc_blocks_forms::CommandPalette`
+    let _ = host.show(fn() -> Bool { palette_open.get() }, fn(ov : view::View) -> Unit {
+      let _ = ov.over(view::Live::Is(true)).stacked(view::Live::Is(40)).fill().center()
+      .pad_all(24.0)
+      .on_key(fn(k : view::Key) -> Bool {
+        if !arc_parts::focus_in(host) { return false }
+        if palette_open.untracked() && k.code == ui::key_escape {
+          palette_open.set(false)
+          return true
+        }
+        false
+      })
+      let _ = ov.box(fn(scrim : view::View) -> Unit {
+        let _ = scrim.over(view::Live::Is(true)).fill().ground(view::Live::Is(0x00000048L))
+        .presses(view::Live::Is(true))
+        .on_press(fn() -> Unit { palette_open.set(false) })
+      })
+      let _ = ov.box(fn(dlg : view::View) -> Unit {
+        let _ = dlg.width(view::Live::By(fn() -> Option[Double] {
+          let aw = match host.laid_size_told() { Some((w, _)) if w > 0.0 => w; _ => 1280.0 }
+          Some(arc_parts::dmin(540.0, arc_parts::dmax(260.0, aw - 24.0)))
+        }))
+        let _ = arc_blocks_forms::CommandPalette(
+          dlg,
+          items_by=palette_items,
+          placeholder="Jump to article or command...",
+          label="Search help center commands",
+          auto_focus=true,
+          on_select=fn(it : arc_blocks_forms::ArcCommandItem) -> Unit {
+            palette_open.set(false)
+            if it.id == "go-site" {
+              g.visit("")
+            } else if it.id == "go-insights" {
+              g.page.set("insights")
+            } else if it.id == "go-feedback" {
+              g.page.set("feedback")
+            } else if it.id == "new-draft" {
+              g.draft("Untitled article")
+            } else if arc_blocks_forms::str_starts_with(it.id, "art:") {
+              g.read(it.id.slice(4, it.id.length()))
+            }
+          },
+          on_close=fn() -> Unit { palette_open.set(false) },
+        )
+      })
+    })
+  })
+}
+
+/// `<HelpCenter />`
+pub fn HelpCenter(
+  parent : view::View,
+  articles? : Array[HelpArticle],
+  articles_by? : () -> Array[HelpArticle],
+  categories~ : Array[HelpCategory] = default_help_categories(),
+  missed~ : Array[HelpMissedSearch] = default_help_missed(),
+  searches? : Array[HelpSearch],
+  feedback~ : Array[HelpFeedbackItem] = default_help_feedback(),
+  suggestions? : Array[String],
+  search~ : String = "",
+  viewer~ : String = "Jordan Reyes",
+  brand~ : String = "Fernway",
+  heading~ : String = "How can we help?",
+  site_url~ : String = "https://help.example.com",
+  default_page~ : String = "articles",
+  default_article_id~ : String = "art-sso",
+  on_article_open~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  on_article_change~ : (HelpArticle) -> Unit = fn(_a : HelpArticle) -> Unit { () },
+  on_article_remove~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  on_reorder~ : (Array[HelpArticle]) -> Unit = fn(_xs : Array[HelpArticle]) -> Unit { () },
+  on_contact~ : () -> Unit = fn() -> Unit { () },
+  on_feedback~ : (String, Bool) -> Unit = fn(_id : String, _ok : Bool) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let init = match articles_by {
+    Some(f) => signals::untracked(f)
+    None =>
+    match articles {
+      Some(xs) => xs
+      None => default_help_articles()
+    }
+  }
+  help_center_node(
+    parent,
+    init,
+    categories=categories,
+    missed=missed,
+    searches?=searches,
+    feedback=feedback,
+    suggestions?=suggestions,
+    search=search,
+    viewer=viewer,
+    brand=brand,
+    heading=heading,
+    site_url=site_url,
+    default_page=default_page,
+    default_article_id=default_article_id,
+    on_article_open=on_article_open,
+    on_article_change=on_article_change,
+    on_article_remove=on_article_remove,
+    on_reorder=on_reorder,
+    on_contact=on_contact,
+    on_feedback=on_feedback,
+    loc=loc,
+  )
+}

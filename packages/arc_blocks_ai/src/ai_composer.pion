@@ -1,0 +1,589 @@
+// AiComposer: centered prompt box on a calm AI stage with attachments menu, Web search and Extended thinking toggles,
+// model & reasoning effort menu, dictation mic toggle, slash commands (/), @ mentions, suggestion chips, and circular
+// Send / Stop control that lifts sent prompts into a live bubble exchange.
+
+import "arc_actions"
+import "arc_inputs"
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+/// One starter suggestion chip rendered below `AiComposer`.
+#derive(Eq)
+pub struct AiComposerSuggestion {
+  pub id : String
+  pub label : String
+  pub prompt : String
+  pub icon : String
+}
+
+/// One uploaded/attached context chip in `AiComposer`.
+#derive(Eq)
+pub struct AiComposerAttachment {
+  pub id : String
+  pub name : String
+  pub kind : String // "file" | "doc" | "drive" | "github"
+}
+
+fn comp_sample_suggestions() -> Array[AiComposerSuggestion] {
+  [
+    AiComposerSuggestion::{ id: "sum", label: "Summarize the Q4 launch plan", prompt: "/summarize @q4-launch-plan.md", icon: "file-text" },
+    AiComposerSuggestion::{ id: "draft", label: "Draft a reply to Priya", prompt: "/translate Draft a concise reply to Priya", icon: "edit" },
+    AiComposerSuggestion::{ id: "bug", label: "Explain the checkout retry bug", prompt: "/fix Why does checkout.spec.ts time out in CI?", icon: "bug" },
+  ]
+}
+
+fn comp_model_blurb(name : String) -> String {
+  if name.contains("Opus") { "Flagship for complex work" }
+  else if name.contains("Sonnet") { "Everyday coding and agents" }
+  else if name.contains("Haiku") { "Fastest for quick answers" }
+  else if name.contains("GPT") { "OpenAI, released Sep 29" }
+  else if name.contains("Gemini") { "Google, 2M context" }
+  else { "General purpose model" }
+}
+
+fn comp_effort_note(eff : String) -> String {
+  match eff {
+    "Low" => "Fastest"
+    "Medium" => "Balanced"
+    "High" => "Thorough"
+    "Xhigh" => "Deep"
+    "Max" => "Exhaustive"
+    _ => "Balanced"
+  }
+}
+
+fn comp_ease(m : arc_tokens::ArcMotion) -> motion::Spec {
+  motion::tween(if m.reduced { m.fast_ms } else { 140.0 }, ease=ui::Ease::Out)
+}
+
+fn comp_short_model(m : String) -> String {
+  if m == "Claude Opus 5.5" { "Opus 5.5" }
+  else if m == "Claude Sonnet 5.5" { "Sonnet 5.5" }
+  else if m == "Claude Haiku 5.5" { "Haiku 5.5" }
+  else { m }
+}
+
+fn comp_provider(model : String) -> String {
+  let l = arc_parts::lower_ascii(model)
+  if l.contains("gpt") || l.contains("openai") { "openai" }
+  else if l.contains("gemini") || l.contains("google") { "google" }
+  else { "anthropic" }
+}
+
+pub fn ai_composer_node(
+  parent : view::View,
+  greeting~ : String = "How can I help?",
+  placeholder~ : String = "Ask anything, / commands, @ context",
+  models~ : Array[String] = [],
+  default_model~ : String = "Opus 5.5",
+  default_effort~ : String = "Medium",
+  max_length~ : Int = 4000,
+  suggestions~ : Array[AiComposerSuggestion] = [],
+  on_send~ : (String, String, String, Bool, Bool) -> Unit = fn(_text : String, _model : String, _effort : String, _web : Bool, _think : Bool) -> Unit { () },
+  on_send_attachments~ : (String, String, String, Bool, Bool, Array[AiComposerAttachment]) -> Unit = fn(_text : String, _model : String, _effort : String, _web : Bool, _think : Bool, _atts : Array[AiComposerAttachment]) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let model_list = if models.length() > 0 { models } else { ["Claude Opus 5.5", "Claude Sonnet 5.5", "Claude Haiku 5.5", "GPT-6.1 Sol", "Gemini 4 Argon"] }
+  let sugg_list = if suggestions.length() > 0 { suggestions } else { comp_sample_suggestions() }
+  let draft = signals::signal("")
+  let model = signals::signal(default_model)
+  let effort = signals::signal(default_effort)
+  let web_search = signals::signal(false)
+  let ext_thinking = signals::signal(false)
+  let dictating = signals::signal(false)
+  let streaming = signals::signal(false)
+  let model_open = signals::signal(false)
+  let attachments : signals::Signal[Array[AiComposerAttachment]] = signals::signal([])
+  let sent_history : signals::Signal[Array[(Int, String, String)]] = signals::signal([])
+  let att_seq = ui::ref_new(1)
+  let msg_seq = ui::ref_new(1)
+  let menu_mode = signals::signal("") // "" | "slash" | "mention"
+  let root_ref : signals::Ref[Option[view::View]] = ui::ref_new(None)
+  let tok_ref : signals::Ref[Option[AiTaskToken]] = ui::ref_new(None)
+
+  let add_att = fn(name : String, kind : String) -> Unit {
+    let next : Array[AiComposerAttachment] = []
+    for a in signals::untracked(fn() -> Array[AiComposerAttachment] { attachments.get() }) {
+      next.push(a)
+    }
+    next.push(AiComposerAttachment::{ id: "att-\{att_seq.v}", name, kind })
+    att_seq.v = att_seq.v + 1
+    attachments.set(next)
+  }
+
+  let remove_att = fn(id : String) -> Unit {
+    let next : Array[AiComposerAttachment] = []
+    for a in signals::untracked(fn() -> Array[AiComposerAttachment] { attachments.get() }) {
+      if a.id != id { next.push(a) }
+    }
+    attachments.set(next)
+  }
+
+  let sync_menu = fn(s : String) -> Unit {
+    draft.set(s)
+    let t = arc_parts::trim_spaces(s)
+    if t.starts_with("/") && !t.contains(" ") {
+      menu_mode.set("slash")
+    } else if t.ends_with("@") {
+      menu_mode.set("mention")
+    } else {
+      menu_mode.set("")
+    }
+  }
+
+  let update_reply = fn(mid : Int, reply : String) -> Unit {
+    let next : Array[(Int, String, String)] = []
+    for h in signals::untracked(fn() -> Array[(Int, String, String)] { sent_history.get() }) {
+      next.push(if h.0 == mid { (h.0, h.1, reply) } else { h })
+    }
+    sent_history.set(next)
+  }
+
+  let stop_stream = fn() -> Unit {
+    match tok_ref.v {
+      Some(t) => t.cancel()
+      None => ()
+    }
+    if signals::untracked(fn() -> Bool { streaming.get() }) {
+      streaming.set(false)
+      let cur = signals::untracked(fn() -> Array[(Int, String, String)] { sent_history.get() })
+      if cur.length() > 0 {
+        let last = cur[cur.length() - 1]
+        update_reply(last.0, "\{last.2} (stopped)")
+      }
+    }
+  }
+
+  let send = fn() -> Unit {
+    let text = arc_parts::trim_spaces(signals::untracked(fn() -> String { draft.get() }))
+    let atts = signals::untracked(fn() -> Array[AiComposerAttachment] { attachments.get() })
+    if text == "" || text.length() > max_length { return }
+    let m = signals::untracked(fn() -> String { model.get() })
+    let e = signals::untracked(fn() -> String { effort.get() })
+    let w = signals::untracked(fn() -> Bool { web_search.get() })
+    let th = signals::untracked(fn() -> Bool { ext_thinking.get() })
+    on_send(text, m, e, w, th)
+    on_send_attachments(text, m, e, w, th, atts)
+    let mid = msg_seq.v
+    msg_seq.v = mid + 1
+    let hist : Array[(Int, String, String)] = []
+    for h in signals::untracked(fn() -> Array[(Int, String, String)] { sent_history.get() }) {
+      hist.push(h)
+    }
+    let att_note = if atts.length() > 0 { " with \{atts.length()} attachment(s)" } else { "" }
+    let final_reply = "Simulated reply (\{m}, \{e})\{att_note}: received \"\{text}\"."
+    hist.push((mid, text, "Streaming response..."))
+    sent_history.set(hist)
+    draft.set("")
+    attachments.set([])
+    menu_mode.set("")
+    let host = match root_ref.v {
+      Some(h) => h
+      None => {
+        update_reply(mid, final_reply)
+        streaming.set(false)
+        return
+      }
+    }
+    let tok = match tok_ref.v {
+      Some(t) => t
+      None => return
+    }
+    let g = tok.next()
+    if arc_parts::tokens_now(host).motion.reduced {
+      update_reply(mid, final_reply)
+      streaming.set(false)
+      return
+    }
+    streaming.set(true)
+    tok.later(host, g, 50.0, fn() -> Unit {
+      update_reply(mid, "Drafting reply (\{m}, \{e})...")
+    })
+    tok.later(host, g, 120.0, fn() -> Unit {
+      update_reply(mid, final_reply)
+      streaming.set(false)
+    })
+  }
+
+  let root = parent.box(loc=loc, fn(stage : view::View) -> Unit {
+    root_ref.v = Some(stage)
+    tok_ref.v = Some(AiTaskToken::new(stage))
+    let _ = stage
+    .fills_across(view::Live::Is(true))
+    .grow(view::Live::Is(1.0))
+    .min_height(view::Live::Is(Some(600.0)))
+    .center()
+    .padding(view::Live::Is((24.0, 24.0, 24.0, 24.0)))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(stage).palette.background }))
+    let _ = stage.box(fn(col : view::View) -> Unit {
+      let _ = col.fills_across(view::Live::Is(true)).max_width(view::Live::Is(Some(634.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(18.0))
+      // Greeting when empty, otherwise compact transcript
+      col.show(fn() -> Bool { sent_history.get().length() == 0 }, fn(g : view::View) -> Unit {
+        let g_alpha = arc_parts::eases_to(g, fn() -> Bool { !model_open.get() }, ms=160.0)
+        let _ = g.alpha(view::Live::By(g_alpha))
+        let _ = ai_label(g, fn() -> String { greeting }, size=15.0, weight=500)
+      })
+      col.show(fn() -> Bool { sent_history.get().length() > 0 }, fn(tr : view::View) -> Unit {
+        let _ = tr.fills_across(view::Live::Is(true)).gap(view::Live::Is(12.0))
+        tr.each(
+          fn() -> Array[(Int, String, String)] { sent_history.get() },
+          fn(pair : (Int, String, String)) -> String { "h-\{pair.0}" },
+          fn(th : view::View, psig : signals::Signal[(Int, String, String)]) -> Unit {
+            let (_id, u, _a) = psig.untracked()
+            let _ = th.fills_across(view::Live::Is(true)).gap(view::Live::Is(8.0))
+            let _ = th.box(fn(ur : view::View) -> Unit {
+              let _ = ur.row(view::Live::Is(true)).fills_across(view::Live::Is(true))
+              ai_spacer(ur)
+              let _ = ur.box(fn(ub : view::View) -> Unit {
+                let _ = ub.padding(view::Live::Is((14.0, 9.0, 14.0, 9.0))).radius(view::Live::Is(16.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(ub).palette.surface_muted }))
+                let _ = ai_label(ub, fn() -> String { u }, size=13.5, weight=500, max_lines=3)
+              })
+            })
+            let _ = ai_body(th, fn() -> String { psig.get().2 }, size=13.5, secondary=true)
+          },
+        )
+      })
+      // Contextual slash command or mention popup above composer
+      col.show(fn() -> Bool { menu_mode.get() != "" }, fn(pop : view::View) -> Unit {
+        let _ = pop.fills_across(view::Live::Is(true)).padding(view::Live::Is((8.0, 8.0, 8.0, 8.0))).radius(view::Live::Is(14.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(pop).palette.surface })).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(pop).palette.border) })).gap(view::Live::Is(2.0))
+        let is_slash = fn() -> Bool { menu_mode.get() == "slash" }
+        pop.show(is_slash, fn(sl : view::View) -> Unit {
+          let cmds = [("/summarize ", "Summarize the current context"), ("/translate ", "Translate into another language"), ("/explain ", "Explain clearly with examples"), ("/fix ", "Find and fix the root cause")]
+          for c in cmds {
+            let _ = headless::button(sl, fn() -> String { c.0 }, fn(_b : view::View) -> Unit {
+              draft.set(c.0)
+              menu_mode.set("")
+            }, fn(b : view::View, hb : headless::Button) -> Unit {
+              let _ = b.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(34.0))).padding(view::Live::Is((10.0, 0.0, 10.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(10.0)).radius(view::Live::Is(8.0)).ground(view::Live::By(fn() -> Int64 { if hb.hovered() { arc_tokens::tokens(b).palette.surface_muted } else { 0L } }))
+              let _ = ai_label(b, fn() -> String { c.0 }, size=12.5, weight=600, mono=true)
+              let _ = ai_label(b, fn() -> String { c.1 }, size=12.5, weight=400, muted=true)
+            })
+          }
+        })
+        pop.show(fn() -> Bool { !is_slash() }, fn(ml : view::View) -> Unit {
+          let docs = [("q4-launch-plan.md", "file"), ("billing-spec.md", "doc"), ("api-routes.ts", "file")]
+          for d in docs {
+            let _ = headless::button(ml, fn() -> String { d.0 }, fn(_b : view::View) -> Unit {
+              let cur = signals::untracked(fn() -> String { draft.get() })
+              draft.set("\{cur}\{d.0} ")
+              menu_mode.set("")
+            }, fn(b : view::View, hb : headless::Button) -> Unit {
+              let _ = b.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(34.0))).padding(view::Live::Is((10.0, 0.0, 10.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).radius(view::Live::Is(8.0)).ground(view::Live::By(fn() -> Int64 { if hb.hovered() { arc_tokens::tokens(b).palette.surface_muted } else { 0L } }))
+              let _ = ai_icon(b, "file-text", 13.5, fn() -> Int64 { arc_tokens::tokens(b).palette.text_muted })
+              let _ = ai_label(b, fn() -> String { d.0 }, size=12.5, weight=500, mono=true)
+            })
+          }
+        })
+      })
+      // Rounded composer card
+      let _ = ai_card(col, radius=20.0, fn(box : view::View) -> Unit {
+        let _ = box.padding(view::Live::Is((16.0, 14.0, 12.0, 10.0))).gap(view::Live::Is(12.0))
+        // Attachment chips row
+        box.show(fn() -> Bool { attachments.get().length() > 0 }, fn(arow : view::View) -> Unit {
+          let _ = arow.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0))
+          arow.each(fn() -> Array[AiComposerAttachment] { attachments.get() }, fn(a : AiComposerAttachment) -> String { a.id }, fn(ah : view::View, asig : signals::Signal[AiComposerAttachment]) -> Unit {
+            let a = asig.untracked()
+            let _ = ah.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(28.0))).padding(view::Live::Is((9.0, 0.0, 5.0, 0.0))).gap(view::Live::Is(6.0)).radius(view::Live::Is(8.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(ah).palette.surface_muted }))
+            let _ = ai_icon(ah, "file-text", 12.5, fn() -> Int64 { arc_tokens::tokens(ah).palette.text_secondary })
+            let _ = ai_label(ah, fn() -> String { a.name }, size=12.0, weight=500)
+            let _ = ai_icon_btn(ah, "x", "Remove \{a.name}", fn() -> Unit { remove_att(a.id) }, size=22.0, icon_size=11.0, radius=999.0)
+          })
+        })
+        // Prompt field (borderless inside composer card)
+        let pf = ui::Field::new()
+        let (_get_p, edited_p) = arc_inputs::text_value(box, pf, Some(fn() -> String { draft.get() }), "", sync_menu)
+        let ta = box.box(fn(inw : view::View) -> Unit {
+          let _ = inw.fills_across(view::Live::Is(true)).min_height(view::Live::Is(Some(28.0)))
+          let _ = arc_inputs::text_slot(
+            inw,
+            pf,
+            label="Message",
+            placeholder=fn() -> String { placeholder },
+            size=13.0,
+            edited=edited_p,
+            submitted=fn(_s : String) -> Unit { send() },
+          )
+        })
+        let _ = ta.on_key_first(fn(k : view::Key) -> Bool {
+          if !signals::untracked(fn() -> Bool { arc_parts::focus_in(ta) }) {
+            return false
+          }
+          if k.code == ui::key_escape {
+            if signals::untracked(fn() -> Bool { model_open.get() }) {
+              model_open.set(false)
+              true
+            } else if signals::untracked(fn() -> String { menu_mode.get() }) != "" {
+              menu_mode.set("")
+              true
+            } else if signals::untracked(fn() -> Bool { dictating.get() }) {
+              dictating.set(false)
+              true
+            } else if signals::untracked(fn() -> Bool { streaming.get() }) {
+              stop_stream()
+              true
+            } else {
+              false
+            }
+          } else if k.code == ui::key_enter && (k.mods & ui::mod_shift_key) == 0 {
+            send()
+            true
+          } else {
+            false
+          }
+        })
+        // Bottom toolbar
+        let _ = box.box(fn(tb : view::View) -> Unit {
+          let _ = tb.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0))
+          let att_open = signals::signal(false)
+          let apop = headless::Popover::new(fn() -> Bool { att_open.get() }, fn(o : Bool) -> Unit { att_open.set(o) })
+          let _ = apop.trigger(tb, fn() -> String { "Add attachment" }, fn(b : view::View, _d : headless::Disclosure) -> Unit {
+            let _ = b.size(30.0, 30.0).center().radius(view::Live::Is(999.0))
+            .ground(view::Live::By(fn() -> Int64 {
+              if att_open.get() { arc_tokens::tokens(b).palette.surface_muted } else { 0L }
+            }))
+            let _ = ai_icon(b, "plus", 15.0, fn() -> Int64 { arc_tokens::tokens(b).palette.text_secondary })
+            arc_parts::focus_outline(b, fn() -> Bool { arc_parts::focus_shown_in(b) }, fn() -> Double { 999.0 }, inset=true)
+          })
+          let _ = apop.layer(arc_parts::top_host(stage), fn() -> String { "Add attachment" }, fn(pop : view::View, opener : Option[view::View]) -> Unit {
+            arc_parts::carry_tokens(pop, stage)
+            let _ = pop.float_beside(opener, side=view::Side::Top, along=view::Along::Start, offset=8.0, padding=8.0)
+            let _ = pop.width(view::Live::Is(Some(200.0))).pad_all(5.0).radius(view::Live::Is(12.0))
+            .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(pop).palette.surface }))
+            .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(pop).palette.border) }))
+            .gap(view::Live::Is(2.0))
+            for item in [("Upload file", "notes.pdf", "file"), ("Add from Google Drive", "Q4 brief", "drive"), ("Add from GitHub", "routes.ts", "github")] {
+              let _ = headless::button(pop, fn() -> String { item.0 }, fn(_b : view::View) -> Unit {
+                add_att(item.1, item.2)
+                att_open.set(false)
+              }, fn(b : view::View, hb : headless::Button) -> Unit {
+                let _ = b.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(32.0))).padding(view::Live::Is((10.0, 0.0, 10.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).radius(view::Live::Is(8.0))
+                .ground(view::Live::By(fn() -> Int64 { if hb.hovered() { arc_tokens::tokens(b).palette.surface_muted } else { 0L } }))
+                let _ = ai_label(b, fn() -> String { item.0 }, size=12.5, weight=400)
+              })
+            }
+          })
+          let _ = headless::button(tb, fn() -> String { "Web search" }, fn(_b : view::View) -> Unit {
+            web_search.set(!signals::untracked(fn() -> Bool { web_search.get() }))
+          }, fn(b : view::View, hb : headless::Button) -> Unit {
+            let _ = b.row(view::Live::Is(true)).height(view::Live::Is(Some(30.0))).padding(view::Live::Is((8.0, 0.0, 8.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(5.0)).radius(view::Live::Is(999.0))
+            .ground(view::Live::By(fn() -> Int64 {
+              let p = arc_tokens::tokens(b).palette
+              if web_search.get() { p.accent_subtle } else if hb.hovered() { p.surface_muted } else { 0L }
+            }))
+            let _ = ai_icon(b, "globe", 13.5, fn() -> Int64 {
+              let p = arc_tokens::tokens(b).palette
+              if web_search.get() { p.accent } else { p.text_secondary }
+            })
+            let _ = ai_label(b, fn() -> String { "Web search" }, size=12.5, weight=400, ink=fn() -> Int64 {
+              let p = arc_tokens::tokens(b).palette
+              if web_search.get() { p.accent } else { p.text_secondary }
+            })
+            arc_parts::focus_outline(b, fn() -> Bool { arc_parts::focus_shown_in(b) }, fn() -> Double { 999.0 }, inset=true)
+          })
+          let _ = headless::button(tb, fn() -> String { "Extended thinking" }, fn(_b : view::View) -> Unit {
+            ext_thinking.set(!signals::untracked(fn() -> Bool { ext_thinking.get() }))
+          }, fn(b : view::View, hb : headless::Button) -> Unit {
+            let _ = b.row(view::Live::Is(true)).height(view::Live::Is(Some(30.0))).padding(view::Live::Is((8.0, 0.0, 8.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(5.0)).radius(view::Live::Is(999.0))
+            .ground(view::Live::By(fn() -> Int64 {
+              let p = arc_tokens::tokens(b).palette
+              if ext_thinking.get() { p.accent_subtle } else if hb.hovered() { p.surface_muted } else { 0L }
+            }))
+            let _ = ai_icon(b, "brain", 13.5, fn() -> Int64 {
+              let p = arc_tokens::tokens(b).palette
+              if ext_thinking.get() { p.accent } else { p.text_secondary }
+            })
+            let _ = ai_label(b, fn() -> String { "Extended thinking" }, size=12.5, weight=400, ink=fn() -> Int64 {
+              let p = arc_tokens::tokens(b).palette
+              if ext_thinking.get() { p.accent } else { p.text_secondary }
+            })
+            arc_parts::focus_outline(b, fn() -> Bool { arc_parts::focus_shown_in(b) }, fn() -> Double { 999.0 }, inset=true)
+          })
+          ai_spacer(tb)
+          // Model & Effort trigger opening a floating popover above
+          let is_model_open = fn() -> Bool { model_open.get() }
+          let set_model_open = fn(o : Bool) -> Unit {
+            let tell = fn() -> Unit { model_open.set(o) }
+            match root_ref.v {
+              Some(h) => view::transition(tell, within=arc_parts::top_host(h))
+              None => view::transition(tell)
+            }
+          }
+          let mpop = headless::Popover::new(is_model_open, set_model_open)
+          let _ = mpop.trigger(tb, fn() -> String { "Model: \{model.get()}, \{effort.get()} effort" }, fn(b : view::View, _d : headless::Disclosure) -> Unit {
+            let _ = b.row(view::Live::Is(true)).height(view::Live::Is(Some(30.0))).padding(view::Live::Is((8.0, 0.0, 8.0, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(5.0)).radius(view::Live::Is(999.0))
+            .ground(view::Live::By(fn() -> Int64 {
+              let p = arc_tokens::tokens(b).palette
+              if model_open.get() { p.surface_muted } else { 0L }
+            }))
+            .says(view::Live::By(fn() -> Option[view::Said] {
+              Some(view::said(view::Role::Button, label="Model: \{model.get()}, \{effort.get()} effort", expanded=model_open.get()))
+            }))
+            b.switch_by(fn() -> String { comp_provider(model.get()) }, fn(mk : view::View, prov : String) -> Unit {
+              let _ = ai_model_mark(mk, prov, size=13.5)
+            })
+            let _ = ai_label(b, fn() -> String { comp_short_model(model.get()) }, size=12.5, weight=500)
+            let _ = ai_label(b, fn() -> String { effort.get() }, size=12.5, weight=400, muted=true)
+            b.switch_by(fn() -> Bool { model_open.get() }, fn(ic : view::View, is_o : Bool) -> Unit {
+              let _ = ai_icon(ic, if is_o { "chevron-up" } else { "chevron-down" }, 12.0, fn() -> Int64 { arc_tokens::tokens(ic).palette.text_muted })
+            })
+            arc_parts::focus_outline(b, fn() -> Bool { arc_parts::focus_shown_in(b) }, fn() -> Double { 999.0 }, inset=true)
+          })
+          let _ = mpop.layer(
+            arc_parts::top_host(stage),
+            fn() -> String { "Choose model and effort" },
+            fn(pop : view::View, opener : Option[view::View]) -> Unit {
+              arc_parts::carry_tokens(pop, stage)
+              let _ = pop.float_beside(opener, side=view::Side::Top, along=view::Along::End, offset=8.0, padding=10.0)
+              let k = arc_parts::presence(pop, enter=comp_ease, exit_ms=140.0, exit_ease=ui::Ease::Linear)
+              let still = fn() -> Bool { arc_tokens::tokens(pop).motion.reduced }
+              let ground = fn() -> Double { arc_parts::clamp01(k() * 2.25) }
+              let _ = pop
+              .width(view::Live::Is(Some(280.0)))
+              .max_width(view::Live::Is(Some(280.0)))
+              .pad_all(6.0)
+              .radius(view::Live::Is(14.0))
+              .ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(arc_tokens::tokens(pop).palette.surface, ground()) }))
+              .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::faded(arc_tokens::tokens(pop).palette.border, ground())) }))
+              .shadow_outside(view::Live::Is(true))
+              .shadow(view::Live::By(fn() -> (Double, Double, Int64) {
+                if arc_tokens::tokens(pop).dark() { (24.0, 10.0, arc_tokens::faded(0x00000038L, ground())) } else { (24.0, 10.0, arc_tokens::faded(0x0000001EL, ground())) }
+              }))
+              .scale(view::Live::By(fn() -> Double { if still() { 1.0 } else { 0.985 + 0.015 * k() } }))
+              let _ = pop.box(fn(inner : view::View) -> Unit {
+                let _ = inner.fills_across(view::Live::Is(true)).gap(view::Live::Is(2.0)).alpha(view::Live::By(fn() -> Double { arc_parts::clamp01((k() - 0.4) / 0.6) }))
+                for mname in model_list {
+                  let is_sel = fn() -> Bool {
+                    let cur = model.get()
+                    cur == mname || ("Claude " + cur) == mname
+                  }
+                  let _ = headless::button(inner, fn() -> String { mname }, fn(_b : view::View) -> Unit {
+                    model.set(mname)
+                    set_model_open(false)
+                  }, fn(b : view::View, hb : headless::Button) -> Unit {
+                    let _ = b.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).padding(view::Live::Is((8.0, 4.0, 10.0, 4.0))).lines_up(view::Live::Is(Some(view::Along::Start))).gap(view::Live::Is(9.0)).radius(view::Live::Is(9.0))
+                    .ground(view::Live::By(fn() -> Int64 {
+                      let p = arc_tokens::tokens(b).palette
+                      if is_sel() { p.accent_subtle } else if hb.hovered() { p.surface_muted } else { 0L }
+                    }))
+                    let _ = b.box(fn(mw : view::View) -> Unit {
+                      let _ = mw.shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 1.0, 0.0, 0.0)))
+                      let _ = ai_model_mark(mw, comp_provider(mname), size=14.0)
+                    })
+                    let _ = b.box(fn(tc : view::View) -> Unit {
+                      let _ = tc.grow(view::Live::Is(1.0)).gap(view::Live::Is(1.0))
+                      let _ = ai_label(tc, fn() -> String { mname }, size=12.5, weight=500, ink=fn() -> Int64 {
+                        let p = arc_tokens::tokens(tc).palette
+                        if is_sel() { p.accent } else { p.foreground }
+                      })
+                      let _ = ai_label(tc, fn() -> String { comp_model_blurb(mname) }, size=11.0, weight=400, muted=true, max_lines=1)
+                    })
+                    b.show(is_sel, fn(ck : view::View) -> Unit {
+                      let _ = ck.shrink(view::Live::Is(0.0)).padding(view::Live::Is((0.0, 2.0, 0.0, 0.0)))
+                      let _ = ai_icon(ck, "check", 13.0, fn() -> Int64 { arc_tokens::tokens(ck).palette.accent })
+                    })
+                    arc_parts::focus_outline(b, fn() -> Bool { arc_parts::focus_shown_in(b) }, fn() -> Double { 9.0 }, inset=true)
+                  })
+                }
+                ai_hairline(inner)
+                let _ = inner.box(fn(ef_sec : view::View) -> Unit {
+                  let _ = ef_sec.fills_across(view::Live::Is(true)).padding(view::Live::Is((6.0, 4.0, 6.0, 2.0))).gap(view::Live::Is(4.0))
+                  let _ = ef_sec.box(fn(eh : view::View) -> Unit {
+                    let _ = eh.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+                    let _ = ai_label(eh, fn() -> String { "Effort" }, size=11.5, weight=500, muted=true)
+                    ai_spacer(eh)
+                    let _ = ai_label(eh, fn() -> String { comp_effort_note(effort.get()) }, size=11.0, weight=400, muted=true)
+                  })
+                  let _ = ef_sec.box(fn(er : view::View) -> Unit {
+                    let _ = er.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).padding(view::Live::Is((2.0, 2.0, 2.0, 2.0))).radius(view::Live::Is(8.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(er).palette.surface_muted })).gap(view::Live::Is(2.0))
+                    for lv in ["Low", "Medium", "High", "Xhigh", "Max"] {
+                      let is_lv = fn() -> Bool { effort.get() == lv }
+                      let _ = headless::button(er, fn() -> String { lv }, fn(_b : view::View) -> Unit {
+                        effort.set(lv)
+                      }, fn(b : view::View, _hb : headless::Button) -> Unit {
+                        let _ = b.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(24.0))).center().radius(view::Live::Is(6.0))
+                        .ground(view::Live::By(fn() -> Int64 {
+                          let p = arc_tokens::tokens(b).palette
+                          if is_lv() { p.surface } else { 0L }
+                        }))
+                        let _ = ai_label(b, fn() -> String { lv }, size=11.0, weight=500, ink=fn() -> Int64 {
+                          let p = arc_tokens::tokens(b).palette
+                          if is_lv() { p.accent } else { p.text_secondary }
+                        })
+                        arc_parts::focus_outline(b, fn() -> Bool { arc_parts::focus_shown_in(b) }, fn() -> Double { 6.0 }, inset=true)
+                      })
+                    }
+                  })
+                })
+              })
+            },
+          )
+          tb.show(fn() -> Bool { draft.get().length() > (max_length * 8) / 10 }, fn(cnt : view::View) -> Unit {
+            let _ = ai_label(cnt, fn() -> String { "\{draft.get().length()}/\{max_length}" }, size=11.0, weight=500, tabular=true, ink=fn() -> Int64 {
+              let p = arc_tokens::tokens(cnt).palette
+              if draft.get().length() > max_length { p.danger } else { p.warning }
+            })
+          })
+          let _ = ai_icon_btn(tb, "mic", "Dictate message", fn() -> Unit {
+            dictating.set(!signals::untracked(fn() -> Bool { dictating.get() }))
+          }, size=30.0, icon_size=14.5, radius=999.0, active=fn() -> Bool { dictating.get() })
+          let can_send_now = fn() -> Bool {
+            let n = arc_parts::trim_spaces(draft.get()).length()
+            n > 0 && n <= max_length
+          }
+          let _ = headless::button(tb, fn() -> String {
+            if streaming.get() { "Stop generating" } else { "Send message" }
+          }, fn(_b : view::View) -> Unit {
+            if signals::untracked(fn() -> Bool { streaming.get() }) { stop_stream() } else if signals::untracked(can_send_now) { send() }
+          }, fn(b : view::View, _hb : headless::Button) -> Unit {
+            let _ = b.size(30.0, 30.0).shrink(view::Live::Is(0.0)).center().radius(view::Live::Is(999.0))
+            .ground(view::Live::By(fn() -> Int64 {
+              let p = arc_tokens::tokens(b).palette
+              if streaming.get() { p.foreground } else if can_send_now() { p.accent } else { 0L }
+            }))
+            .edge(view::Live::By(fn() -> (Double, Int64) { (0.0, 0L) }))
+            b.switch_by(fn() -> Bool { streaming.get() }, fn(ic : view::View, is_s : Bool) -> Unit {
+              if is_s {
+                let _ = ic.size(9.0, 9.0).radius(view::Live::Is(2.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(ic).palette.background }))
+              } else {
+                let _ = ai_icon(ic, "arrow-up", 14.0, fn() -> Int64 {
+                  let p = arc_tokens::tokens(ic).palette
+                  if can_send_now() { p.accent_foreground } else { p.text_secondary }
+                })
+              }
+            })
+            arc_parts::focus_outline(b, fn() -> Bool { arc_parts::focus_shown_in(b) }, fn() -> Double { 999.0 })
+          })
+        })
+      })
+      // Starter suggestions (wrapped into 2 balanced rows matching ref)
+      col.show(fn() -> Bool { sent_history.get().length() == 0 }, fn(sr : view::View) -> Unit {
+        let _ = sr.row(view::Live::Is(true)).wraps(view::Live::Is(Some(8.0))).max_width(view::Live::Is(Some(500.0))).center().gap(view::Live::Is(8.0))
+        for sg in sugg_list {
+          let _ = ai_chip_btn(sr, fn() -> String { sg.label }, fn() -> Unit { sync_menu(sg.prompt) }, icon=sg.icon, height=34.0, icon_accent=true)
+        }
+      })
+    })
+  })
+  root
+}
+
+pub fn AiComposer(
+  parent : view::View,
+  greeting~ : String = "How can I help?",
+  placeholder~ : String = "Ask anything, / commands, @ context",
+  models~ : Array[String] = [],
+  default_model~ : String = "Opus 5.5",
+  default_effort~ : String = "Medium",
+  max_length~ : Int = 4000,
+  suggestions~ : Array[AiComposerSuggestion] = [],
+  on_send~ : (String, String, String, Bool, Bool) -> Unit = fn(_text : String, _model : String, _effort : String, _web : Bool, _think : Bool) -> Unit { () },
+  on_send_attachments~ : (String, String, String, Bool, Bool, Array[AiComposerAttachment]) -> Unit = fn(_text : String, _model : String, _effort : String, _web : Bool, _think : Bool, _atts : Array[AiComposerAttachment]) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  ai_composer_node(parent, greeting=greeting, placeholder=placeholder, models=models, default_model=default_model, default_effort=default_effort, max_length=max_length, suggestions=suggestions, on_send=on_send, on_send_attachments=on_send_attachments, loc=loc)
+}

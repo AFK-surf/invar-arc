@@ -1,0 +1,584 @@
+// Support conversation screen: a team's open conversations by queue and by how long they have waited, one of them in full
+// with a box to answer in or leave a note for the team, and beside it the customer it is with.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+/// What the parts of the screen share.
+struct SupportDesk {
+  viewer : String
+  agents : Array[String]
+  customers : Array[SupCustomer]
+  threads : signals::Signal[Array[SupThread]]
+  /// "inbox", "mentions", "unassigned", "all", "snoozed", "closed", or a team as "team Billing".
+  shelf : signals::Signal[String]
+  /// The conversation shown, or "".
+  current : signals::Signal[String]
+  teams_open : signals::Signal[Bool]
+  waiting_open : signals::Signal[Bool]
+  panel : signals::Signal[Bool]
+  /// "profile" or "activity", and which activity.
+  tab : signals::Signal[String]
+  topic : signals::Signal[String]
+  /// Kept for each conversation: whether a reply or a note is written, and for each of the two what is in it.
+  modes : signals::Signal[Array[(String, String)]]
+  drafts : signals::Signal[Array[(String, String)]]
+  articles : signals::Signal[Array[(String, String)]]
+  files : signals::Signal[Array[(String, String)]]
+  field : ui::Field
+  /// Whether files are held over the box to write in.
+  held : signals::Signal[Bool]
+  /// The draft for which the saved replies "/" brings were sent away.
+  slash_off : signals::Signal[String]
+  /// The customers who are writing, by conversation.
+  typing : signals::Signal[Array[String]]
+  /// How many answers each sample customer has given, and which of the sends is waited on.
+  answered : signals::Ref[Array[(String, Int)]]
+  sends : signals::Ref[Int]
+  /// Minutes gone since the screen opened: each thing done takes one.
+  minutes : signals::Ref[Int]
+  /// What was just done, told to who listens rather than looks.
+  told : signals::Signal[String]
+  assigning : signals::Signal[Bool]
+  snoozing : signals::Signal[Bool]
+  keys_open : signals::Signal[Bool]
+  /// The message whose picture is shown large, or "".
+  picture : signals::Signal[String]
+  away : signals::Signal[Bool]
+  /// What the panel changed: notes on customers, issues unlinked, calendars synced.
+  notes : signals::Signal[Array[(String, String)]]
+  unlinked : signals::Signal[Array[String]]
+  synced : signals::Signal[Array[(String, String)]]
+  copied : signals::Signal[String]
+  copies : signals::Ref[Int]
+  past_open : signals::Signal[Array[String]]
+  counter : signals::Ref[Int]
+  /// Where what turns fades. What stands round it changes at once.
+  spots : signals::Ref[Array[view::View]]
+  /// Whether the conversation shown next fades in.
+  fades : signals::Ref[Bool]
+  root : signals::Ref[Option[view::View]]
+  wide : signals::Signal[Double]
+  on_send : (String, String, String) -> Unit
+  on_resolve : (String, Bool) -> Unit
+}
+
+fn SupportDesk::find(self : SupportDesk, id : String) -> Option[SupThread] {
+  for t in self.threads.get() { if t.id == id { return Some(t) } }
+  None
+}
+
+fn SupportDesk::here(self : SupportDesk) -> Option[SupThread] { self.find(self.current.get()) }
+
+/// The conversation shown as it is now, unfollowed.
+fn SupportDesk::known(self : SupportDesk) -> Option[SupThread] { signals::untracked(fn() -> Option[SupThread] { self.here() }) }
+
+fn SupportDesk::customer(self : SupportDesk, name : String) -> SupCustomer {
+  for c in self.customers { if c.name == name { return c } }
+  SupCustomer::{ name: name, role: "", company: "", email: "", phone: "", page: "", local_time: "", city: "", plan: "", price: "", seats: "", since: "", browser: "", note: "", calendar: "", synced: "", payment: "", payment_id: "", issue: None, past: [], activity: [] }
+}
+
+fn SupportDesk::called(self : SupportDesk, name : String) -> String { if name == self.viewer { "You" } else { name } }
+
+fn SupportDesk::on_shelf(self : SupportDesk, shelf : String, t : SupThread) -> Bool {
+  if shelf.starts_with("team ") { return t.status == "open" && t.team == shelf.slice(5, shelf.length()) }
+  match shelf {
+    "inbox" => t.status == "open" && t.assignee == self.viewer
+    "unassigned" => t.status == "open" && t.assignee == ""
+    "snoozed" | "closed" => t.status == shelf
+    "mentions" => {
+      let me = "@\{sup_first(self.viewer)}"
+      let mut named = false
+      for m in t.messages { if m.kind == "note" { for piece in sup_words(m.text) { if piece.1 && piece.0 == me { named = true } } } }
+      t.status == "open" && named
+    }
+    _ => t.status == "open"
+  }
+}
+
+fn SupportDesk::count(self : SupportDesk, shelf : String) -> Int {
+  let mut n = 0
+  for t in self.threads.get() { if self.on_shelf(shelf, t) { n = n + 1 } }
+  n
+}
+
+/// The conversation before or after the one shown in the queue, or "" at its end. One that has left the queue is still
+/// where it was in it.
+fn SupportDesk::beside(self : SupportDesk, step : Int) -> String {
+  let shelf = self.shelf.get()
+  let id = self.current.get()
+  let mut before = ""
+  let mut past = false
+  for t in self.threads.get() {
+    if t.id == id {
+      if step < 0 { return before }
+      past = true
+    } else if self.on_shelf(shelf, t) {
+      if past && step > 0 { return t.id }
+      before = t.id
+    }
+  }
+  ""
+}
+
+/// How pressing a time to answer in is: minutes left, below nothing once it has run out.
+fn sup_left(sla : String) -> Int {
+  let parts = sla.split(" ")
+  if parts.length() < 2 { return 0 }
+  let n = parts[0].length()
+  let count = parse_int_or(parts[0].slice(0, n - 1), 0) * (if parts[0].ends_with("h") { 60 } else { 1 })
+  if parts[1] == "late" { -count } else { count }
+}
+
+/// Who waits on the viewer, the most pressing first.
+fn SupportDesk::waiting(self : SupportDesk) -> Array[SupThread] {
+  let out : Array[SupThread] = []
+  for t in self.threads.get() {
+    if t.status != "open" || t.sla == "" || (t.assignee != "" && t.assignee != self.viewer) { continue }
+    let mut at = out.length()
+    while at > 0 && sup_left(out[at - 1].sla) > sup_left(t.sla) { at = at - 1 }
+    out.insert(at, t)
+  }
+  out
+}
+
+fn SupportDesk::change(self : SupportDesk, id : String, how : (SupThread) -> SupThread) -> Unit {
+  let next : Array[SupThread] = []
+  for t in self.threads.untracked() { next.push(if t.id == id { how(t) } else { t }) }
+  self.threads.set(next)
+}
+
+/// The time on the desk's clock, which goes on a minute for each thing done.
+fn SupportDesk::now(self : SupportDesk) -> String {
+  let at = 16 * 60 + 42 + self.minutes.v
+  self.minutes.v += 1
+  "\{pad2(at / 60 % 24)}:\{pad2(at % 60)}"
+}
+
+fn SupportDesk::add(self : SupportDesk, id : String, m : SupMessage, how~ : (SupThread) -> SupThread = fn(t : SupThread) -> SupThread { t }) -> Unit {
+  self.change(id, fn(t : SupThread) -> SupThread { let all = t.messages.copy(); all.push(m); how({ ..t, messages: all }) })
+}
+
+fn SupportDesk::fresh_id(self : SupportDesk) -> String {
+  let ids : Array[String] = []
+  for t in self.threads.untracked() { for m in t.messages { ids.push(m.id) } }
+  alloc_unique_id(self.counter, "sm", ids)
+}
+
+/// Writes down in the conversation what was done to it, and tells it.
+fn SupportDesk::log(self : SupportDesk, id : String, text : String, how~ : (SupThread) -> SupThread) -> Unit {
+  self.add(id, sup_msg(self.fresh_id(), "event", "", self.now(), text), how=how)
+  self.told.set("\{text}.")
+}
+
+fn SupportDesk::spot(self : SupportDesk, v : view::View) -> Unit {
+  let live = [v]
+  for x in self.spots.v { if x.alive() { live.push(x) } }
+  self.spots.v = live
+}
+
+/// Tells a change as a transition of what turns: outside one, what goes is gone at once.
+fn SupportDesk::turns(self : SupportDesk, change : () -> Unit) -> Unit {
+  self.fades.v = true
+  let mut tell = change
+  for spot in self.spots.v {
+    let inner = tell
+    tell = fn() -> Unit { view::transition(inner, within=spot) }
+  }
+  tell()
+}
+
+fn sup_draft_key(id : String, mode : String) -> String { "\{id}#\{mode}" }
+
+fn SupportDesk::mode(self : SupportDesk) -> String { or_s(draft_get(self.modes, self.current.get()), "reply") }
+
+/// What the drafts of the conversation shown are kept under.
+fn SupportDesk::key(self : SupportDesk) -> String { sup_draft_key(self.current.get(), self.mode()) }
+
+fn SupportDesk::key_now(self : SupportDesk) -> String { signals::untracked(fn() -> String { self.key() }) }
+
+/// Shows a conversation: what was not read of it is, and the box holds what was being written there.
+fn SupportDesk::show_thread(self : SupportDesk, id : String) -> Unit {
+  if self.current.untracked() == id { return }
+  self.current.set(id)
+  self.change(id, fn(t : SupThread) -> SupThread { { ..t, unread: false } })
+  self.field.set(draft_get_u(self.drafts, self.key_now()))
+}
+
+/// Opens a conversation by the pointer, turning to a queue that has it where the one shown does not.
+fn SupportDesk::open_thread(self : SupportDesk, id : String) -> Unit {
+  self.turns(fn() -> Unit {
+    match signals::untracked(fn() -> Option[SupThread] { self.find(id) }) {
+      Some(t) if !self.on_shelf(self.shelf.untracked(), t) => self.shelf.set(if t.assignee == "" { "unassigned" } else { "inbox" })
+      _ => ()
+    }
+    self.show_thread(id)
+  })
+}
+
+/// Turns to a queue: the conversation shown stays if it is in it, else the first there is shown.
+fn SupportDesk::go_shelf(self : SupportDesk, shelf : String) -> Unit {
+  self.turns(fn() -> Unit {
+    self.shelf.set(shelf)
+    let mut first = ""
+    for t in self.threads.untracked() {
+      if self.on_shelf(shelf, t) {
+        if t.id == self.current.untracked() { return }
+        if first == "" { first = t.id }
+      }
+    }
+    if first == "" { self.current.set("") } else { self.show_thread(first) }
+  })
+}
+
+/// Goes to a conversation beside the one shown, which is there at once unless `fades`.
+fn SupportDesk::step(self : SupportDesk, by : Int, fades~ : Bool = false) -> Unit {
+  let to = signals::untracked(fn() -> String { self.beside(by) })
+  if to == "" { return }
+  if fades { self.turns(fn() -> Unit { self.show_thread(to) }) } else { self.fades.v = false; self.show_thread(to) }
+}
+
+fn SupportDesk::write_as(self : SupportDesk, mode : String) -> Unit {
+  self.turns(fn() -> Unit { draft_set(self.modes, self.current.untracked(), mode) })
+  self.field.set(draft_get_u(self.drafts, self.key_now()))
+  self.field.focus()
+}
+
+fn SupportDesk::write(self : SupportDesk, text : String) -> Unit {
+  draft_set(self.drafts, self.key_now(), text)
+  self.field.set(text)
+  self.field.focus()
+}
+
+/// How far a reply came is told of the newest alone.
+fn sup_marks_newest(all : Array[SupMessage], newest : String) -> Array[SupMessage] {
+  let out : Array[SupMessage] = []
+  for m in all { out.push(if m.id == newest { m } else { { ..m, reached: "" } }) }
+  out
+}
+
+/// Whether there is something to send.
+fn SupportDesk::ready(self : SupportDesk) -> Bool {
+  let key = self.key()
+  self.current.get() != "" && (trim_s(draft_get(self.drafts, key)) != "" || draft_get(self.articles, key) != "" || draft_get(self.files, key) != "")
+}
+
+fn SupportDesk::send(self : SupportDesk, closing~ : Bool = false) -> Unit {
+  let t = match self.known() { Some(t) if t.status != "closed" => t; _ => return }
+  if !signals::untracked(fn() -> Bool { self.ready() }) { return }
+  let key = self.key_now()
+  let text = trim_s(draft_get_u(self.drafts, key))
+  let note = signals::untracked(fn() -> String { self.mode() }) == "note"
+  let m = sup_msg(self.fresh_id(), if note { "note" } else { "agent" }, self.viewer, self.now(), text, file=draft_get_u(self.files, key), article=draft_get_u(self.articles, key), reached=if note { "" } else if t.channel == "email" { "Sent by email" } else { "Sent" })
+  self.add(t.id, m, how=fn(x : SupThread) -> SupThread { if note { x } else { { ..x, messages: sup_marks_newest(x.messages, m.id), waiting: "", sla: "", sla_tone: "neutral", status: "open", until: "" } } })
+  draft_set(self.drafts, key, "")
+  draft_set(self.articles, key, "")
+  draft_set(self.files, key, "")
+  self.field.set("")
+  self.told.set(if note { "Note added." } else if t.channel == "email" { "Reply emailed to \{sup_first(t.customer)}." } else { "Reply sent to \{sup_first(t.customer)}." })
+  (self.on_send)(t.id, if note { "note" } else { "agent" }, text)
+  if closing { self.close(true); return }
+  if !note && t.channel == "chat" && self.customer(t.customer).page != "" { self.hears_back(t, m.id) }
+}
+
+/// The sample customer who is there sees the reply, writes, and answers.
+fn SupportDesk::hears_back(self : SupportDesk, t : SupThread, sent : String) -> Unit {
+  let root = match self.root.v { Some(v) => v; None => return }
+  self.sends.v += 1
+  let turn = self.sends.v
+  let at = root.cause_at()
+  let first = sup_first(t.customer)
+  let writes = fn(on : Bool) -> Unit { if on != str_list_has(self.typing.untracked(), t.id) { self.typing.set(toggle_str_id(self.typing.untracked(), t.id)) } }
+  let _ = root.at_moment(at + 950.0, fn() -> Unit {
+    self.change(t.id, fn(x : SupThread) -> SupThread {
+      let all : Array[SupMessage] = []
+      for m in x.messages { all.push(if m.id == sent { { ..m, reached: "Seen by \{first}" } } else { m }) }
+      { ..x, messages: all }
+    })
+  })
+  let given = fn() -> Int { for a in self.answered.v { if a.0 == t.id { return a.1 } }; 0 }
+  if given() >= t.replies.length() { return }
+  let _ = root.at_moment(at + 1520.0, fn() -> Unit { if self.sends.v == turn { writes(true) } })
+  let _ = root.at_moment(at + 3650.0, fn() -> Unit {
+    if self.sends.v != turn { writes(false); return }
+    writes(false)
+    let n = given()
+    let text = t.replies[n]
+    let rest = [(t.id, n + 1)]
+    for a in self.answered.v { if a.0 != t.id { rest.push(a) } }
+    self.answered.v = rest
+    self.add(t.id, sup_msg(self.fresh_id(), "customer", t.customer, self.now(), text), how=fn(x : SupThread) -> SupThread { { ..x, status: "open", until: "", waiting: "", sla: "15m left", sla_tone: "neutral", unread: self.current.untracked() != t.id } })
+    self.told.set("\{first} replied: \{text}")
+  })
+}
+
+fn SupportDesk::close(self : SupportDesk, closed : Bool) -> Unit {
+  let t = match self.known() { Some(t) => t; None => return }
+  if (t.status == "closed") == closed { return }
+  self.turns(fn() -> Unit {
+    self.log(t.id, if closed { "Closed by you" } else { "Reopened by you" }, how=fn(x : SupThread) -> SupThread { { ..x, status: if closed { "closed" } else { "open" }, until: "" } })
+  })
+  (self.on_resolve)(t.id, closed)
+}
+
+fn SupportDesk::assign(self : SupportDesk, name : String) -> Unit {
+  let t = match self.known() { Some(t) => t; None => return }
+  if t.assignee == name { return }
+  self.log(t.id, if name == "" { "Unassigned by you" } else if name == self.viewer { "You assigned this to yourself" } else { "Assigned to \{name} by you" }, how=fn(x : SupThread) -> SupThread { { ..x, assignee: name } })
+}
+
+fn SupportDesk::snooze(self : SupportDesk, until : String) -> Unit {
+  let t = match self.known() { Some(t) => t; None => return }
+  self.log(t.id, if until == "they reply" { "Snoozed until they reply" } else { "Snoozed until \{until}" }, how=fn(x : SupThread) -> SupThread { { ..x, status: "snoozed", until: until } })
+}
+
+fn SupportDesk::wake(self : SupportDesk) -> Unit {
+  let t = match self.known() { Some(t) => t; None => return }
+  self.change(t.id, fn(x : SupThread) -> SupThread { { ..x, status: "open", until: "" } })
+  self.told.set("Conversation open again.")
+}
+
+/// Copies something and has its button say so for a while.
+fn SupportDesk::copy(self : SupportDesk, v : view::View, what : String) -> Unit {
+  ui::clipboard_set_then(what, fn(ok : Bool) -> Unit {
+    if !ok { self.told.set("It could not be copied"); return }
+    self.copied.set(what)
+    self.told.set("Copied")
+    self.copies.v += 1
+    let turn = self.copies.v
+    let _ = arc_parts::top_host(v).at_moment(v.cause_at() + 1600.0, fn() -> Unit { if self.copies.v == turn { self.copied.set("") } })
+  })
+}
+
+fn SupportDesk::waiting_row(self : SupportDesk, slot : view::View, sig : signals::Signal[SupThread]) -> Unit {
+  let id = sig.untracked().id
+  let who = sig.untracked().customer
+  let on = fn() -> Bool { self.current.get() == id }
+  let _ = slot.fills_across(view::Live::Is(true))
+  let _ = slot.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(32.0))).padding(view::Live::Is((10.0, 0.0, 10.0, 0.0))).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+    screen_press(row, fn() -> String { let t = sig.get(); "\{who}, \{t.subject}, \{t.sla}\{if t.unread { ", unread" } else { "" }}" }, 8.0, fn() -> Unit { self.open_thread(id) }, on=on, on_ground=fn(p : arc_tokens::ArcPalette) -> Int64 { p.accent_soft })
+    let _ = orb_avatar(row, who, 0, size=20.0)
+    let _ = row.pick(fn() -> Bool { sig.get().unread }, fn(name : view::View, unread : Bool) -> Unit {
+      let _ = name.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = s_text(name, fn() -> String { who }, size=13.0, weight=if unread { 500 } else { 400 }, line=17.0, cut=true, ink=fn() -> Int64 {
+        let p = arc_tokens::tokens(name).palette
+        if on() { p.link_accent } else if unread { p.foreground } else { p.text_secondary }
+      })
+    })
+    let _ = s_text(row, fn() -> String { sig.get().sla }, size=12.0, line=17.0, ink=fn() -> Int64 {
+      let p = arc_tokens::tokens(row).palette
+      match sig.get().sla_tone { "danger" => p.danger; "warning" => arc_tokens::mix(p.foreground, 0.15, p.warning); _ => p.text_muted }
+    })
+  })
+}
+
+fn SupportDesk::sidebar(self : SupportDesk, inner : view::View, rail : () -> Bool) -> Unit {
+  let item = fn(at : view::View, name : String, icon : String, shelf : String) -> Unit {
+    let _ = shell_nav_item(at, fn() -> String { name }, icon, fn() -> Bool { self.shelf.get() == shelf }, fn() -> Unit { self.go_shelf(shelf) }, count=fn() -> String { let n = self.count(shelf); if n == 0 || shelf == "closed" { "" } else { "\{n}" } }, rail=rail)
+  }
+  item(inner, "Your inbox", "inbox", "inbox")
+  item(inner, "Mentions", "at-sign", "mentions")
+  item(inner, "Unassigned", "circle-dashed", "unassigned")
+  item(inner, "All open", "message-circle-question", "all")
+  item(inner, "Snoozed", "clock", "snoozed")
+  item(inner, "Closed", "check", "closed")
+  let teams : Array[String] = []
+  for t in self.threads.untracked() { if t.team != "" && !str_list_has(teams, t.team) { teams.push(t.team) } }
+  if teams.length() > 0 {
+    shell_section_label(inner, "Team queues", icon="help-circle", open=fn() -> Bool { self.teams_open.get() }, on_fold=fn() -> Unit { self.teams_open.set(!self.teams_open.untracked()) }, rail=rail)
+    shell_rail_part(inner, rail, fn(inner : view::View) -> Unit { shell_fold(inner, fn() -> Bool { self.teams_open.get() }, fn() -> Double { teams.length().to_double() * 34.0 - 2.0 }, fn(col : view::View) -> Unit {
+      let _ = col.gap(view::Live::Is(2.0))
+      for team in teams { item(col, team, match team { "Scheduling" => "calendar"; "Billing" => "credit-card"; "Messaging" => "message"; _ => "users" }, "team \{team}") }
+    }) })
+  }
+  shell_section_label(inner, "Waiting on you", icon="timer", open=fn() -> Bool { self.waiting_open.get() }, on_fold=fn() -> Unit { self.waiting_open.set(!self.waiting_open.untracked()) }, rail=rail)
+  shell_rail_part(inner, rail, fn(inner : view::View) -> Unit { shell_fold(inner, fn() -> Bool { self.waiting_open.get() }, fn() -> Double { arc_parts::dmax(32.0, self.waiting().length().to_double() * 33.0 - 1.0) }, fn(col : view::View) -> Unit {
+    let _ = col.gap(view::Live::Is(1.0))
+    let _ = col.show(fn() -> Bool { self.waiting().length() == 0 }, fn(none : view::View) -> Unit {
+      let _ = s_text(none.padding(view::Live::Is((12.0, 7.0, 10.0, 0.0))), fn() -> String { "Nobody is waiting" }, size=12.5, ink=muted_ink(none))
+    })
+    let _ = col.each(fn() -> Array[SupThread] { self.waiting() }, fn(t : SupThread) -> String { t.id }, fn(slot : view::View, sig : signals::Signal[SupThread]) -> Unit { self.waiting_row(slot, sig) })
+  }) })
+}
+
+fn SupportDesk::header(self : SupportDesk, acts : view::View) -> Unit {
+  let _ = acts.gap(view::Live::Is(4.0))
+  let none = fn() -> Bool { self.here() is None }
+  let status = fn() -> String { match self.here() { Some(t) => t.status; None => "" } }
+  let _ = acts.box(fn(steps : view::View) -> Unit {
+    let _ = steps.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, 0.0, 4.0, 0.0)))
+    let _ = s_btn(steps, fn() -> String { "Previous" }, fn() -> Unit { self.step(-1) }, icon="chevron-up", icon_only=true, ghost=true, tight=true, disabled_alpha=0.35, disabled=fn() -> Bool { self.beside(-1) == "" }, aria_label="Previous conversation")
+    let _ = s_btn(steps, fn() -> String { "Next" }, fn() -> Unit { self.step(1) }, icon="chevron-down", icon_only=true, ghost=true, tight=true, disabled_alpha=0.35, disabled=fn() -> Bool { self.beside(1) == "" }, aria_label="Next conversation")
+  })
+  let owner = fn() -> String { match self.here() { Some(t) => t.assignee; None => "" } }
+  let unmenu = fn() -> Bool { none() }
+  let quiet = fn(face : view::View, open : () -> Bool) -> () -> Int64 { fn() -> Int64 { let p = arc_tokens::tokens(face).palette; if open() { p.foreground } else { p.text_secondary } } }
+  screen_menu(acts, fn() -> String { let who = owner(); if who == "" { "Assign" } else { "Assignee: \{if who == self.viewer { "you" } else { who }}" } }, 228.0, 14.0, 4.0, fn(b : view::View, open : () -> Bool) -> Unit {
+    screen_menu_face(b, open, 0.0, flat=true, fn(face : view::View) -> Unit {
+      let _ = face.group_alpha(view::Live::By(fn() -> Double { if none() { 0.52 } else { 1.0 } }))
+      let _ = face.pick(owner, fn(who : view::View, name : String) -> Unit {
+        let _ = who.shrink(view::Live::Is(0.0))
+        if name == "" { let _ = s_icon(who, "circle-dashed", 16.0, quiet(face, open)) } else { let _ = orb_avatar(who, name, 0, size=18.0) }
+      })
+      let _ = face.box(fn(words : view::View) -> Unit {
+        let _ = words.min_width(view::Live::Is(Some(40.0)))
+        let _ = s_text(words, fn() -> String { let who = owner(); if who == "" { "Assign" } else { sup_first(self.called(who)) } }, size=13.0, tracking=0.0, line=18.85, ink=quiet(face, open))
+      })
+      screen_chevron(face, fn() -> Bool { false }, fn(p : arc_tokens::ArcPalette) -> Int64 { p.text_muted })
+    })
+  }, fn(panel : view::View, close : () -> Unit) -> Unit {
+    let _ = panel.padding(view::Live::Is((5.0, 5.0, 5.0, 5.0)))
+    screen_menu_list(panel, close, fn(mv : view::View, menu : headless::Menu) -> Unit {
+      let line = fn(name : String, label : String, gap : Double) -> Unit {
+        let _ = screen_menu_line(mv, menu, label, fn() -> Unit { close(); self.assign(name) }, on=fn() -> Bool { owner() == name }, fn(row : view::View) -> Unit {
+          if name == "" { let _ = s_icon(row, "circle-dashed", 16.0, quiet_ink(row)) } else { let _ = orb_avatar(row, name, 0, size=20.0) }
+        }).margin(view::Live::Is((0.0, gap, 0.0, 0.0)))
+      }
+      for name in self.agents { line(name, if name == self.viewer { "\{name} (you)" } else { name }, 0.0) }
+      line("", "Unassigned", 4.0)
+    })
+  }, shown=self.assigning, at_end=true, disabled=unmenu)
+  let asleep = fn() -> Bool { status() != "open" }
+  screen_menu(acts, fn() -> String { "Snooze" }, 228.0, 14.0, 4.0, fn(b : view::View, open : () -> Bool) -> Unit {
+    screen_menu_face(b, open, 0.0, flat=true, fn(face : view::View) -> Unit {
+      let _ = face.group_alpha(view::Live::By(fn() -> Double { if asleep() { 0.52 } else { 1.0 } }))
+      let ink = fn() -> Int64 { if asleep() { arc_tokens::tokens(face).palette.text_muted } else { quiet(face, open)() } }
+      let _ = s_icon(face, "clock", 16.0, ink)
+      let _ = s_text(face, fn() -> String { "Snooze" }, size=13.0, tracking=0.0, line=18.85, ink=ink)
+    })
+  }, fn(panel : view::View, close : () -> Unit) -> Unit {
+    let _ = panel.padding(view::Live::Is((5.0, 5.0, 5.0, 5.0)))
+    screen_menu_list(panel, close, fn(mv : view::View, menu : headless::Menu) -> Unit {
+      let line = fn(label : String, icon : String, until : () -> String) -> Unit {
+        let _ = screen_menu_line(mv, menu, label, fn() -> Unit { close(); self.snooze(until()) }, fn(row : view::View) -> Unit { let _ = s_icon(row, icon, 16.0, quiet_ink(row)) })
+      }
+      line("In 1 hour", "timer", fn() -> String { let at = 17 * 60 + 42 + self.minutes.v; "\{pad2(at / 60 % 24)}:\{pad2(at % 60)}" })
+      line("Tomorrow at 9:00", "clock", fn() -> String { "tomorrow at 9:00" })
+      line("Monday at 9:00", "calendar", fn() -> String { "Monday at 9:00" })
+      line("Until they reply", "message", fn() -> String { "they reply" })
+    })
+  }, shown=self.snoozing, at_end=true, disabled=asleep)
+  let _ = acts.box(fn(place : view::View) -> Unit {
+    // The room follows its words, sprung, once the old ones have gone.
+    let room = signals::signal(signals::untracked(status) == "closed")
+    place.reacts(fn() -> Bool { status() == "closed" }, fn(_now : Bool) -> Unit { let _ = place.at_moment(place.cause_at() + 80.0, fn() -> Unit { room.set(signals::untracked(status) == "closed") }) }, at_start=false)
+    let wide = arc_parts::springs_to(place, fn() -> Double { arc_parts::dmax(92.0, arc_parts::text_w(if room.get() { "Reopen" } else { "Close" }, 13.0, weight=400, tracking=0.0) + 50.0) })
+    let _ = place.shrink(view::Live::Is(0.0)).width(view::Live::By(fn() -> Option[Double] { Some(wide()) }))
+    self.spot(place)
+    screen_crossed(place, fn() -> String { if status() == "closed" { "closed" } else { "" } }, fn(slot : view::View, how : String) -> Unit {
+      if how == "closed" {
+        let _ = s_btn(slot, fn() -> String { "Reopen" }, fn() -> Unit { self.close(false) }, icon="rotate-ccw", full_width=true, whole=true, aria_label="Reopen conversation")
+      } else {
+        let _ = s_btn(slot, fn() -> String { "Close" }, fn() -> Unit { self.close(true) }, icon="check", primary=true, full_width=true, whole=true, disabled=none, aria_label="Close conversation")
+      }
+    })
+  })
+}
+
+/// Build the full Support conversation screen. What is left out shows an example team's conversations. `customers` are who
+/// the panel tells about, by the name their conversations have.
+pub fn support_conversation_node(
+  parent : view::View,
+  workspace~ : String = "Kitewing",
+  threads? : Array[SupThread],
+  default_conversations? : Array[SupThread],
+  customers? : Array[SupCustomer],
+  agents? : Array[String],
+  current_agent~ : String = "Jordan Reyes",
+  default_id~ : String = "sc-4",
+  default_conversation_id~ : String = "",
+  on_send~ : (String, String, String) -> Unit = fn(_tid : String, _kind : String, _text : String) -> Unit { () },
+  on_resolve~ : (String, Bool) -> Unit = fn(_tid : String, _closed : Bool) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let given = match threads { Some(xs) => xs; None => match default_conversations { Some(xs) => xs; None => default_sup_threads() } }
+  let wanted = or_s(default_conversation_id, default_id)
+  let mut first = if given.length() > 0 { given[0].id } else { "" }
+  for t in given { if t.id == wanted { first = wanted } }
+  let own_customers = match customers { Some(xs) => xs; None => default_sup_customers() }
+  let notes : Array[(String, String)] = []
+  for c in own_customers { notes.push((c.name, c.note)) }
+  let g = SupportDesk::{
+    viewer: current_agent, agents: match agents { Some(xs) if xs.length() > 0 => xs; _ => [current_agent, "Hannah Walsh", "Mateo Alvarez"] }, customers: own_customers,
+    threads: project_wide(signals::signal(given)), shelf: project_wide(signals::signal("inbox")), current: project_wide(signals::signal(first)),
+    teams_open: project_wide(signals::signal(false)), waiting_open: project_wide(signals::signal(true)), panel: project_wide(signals::signal(false)),
+    tab: project_wide(signals::signal("profile")), topic: project_wide(signals::signal("all")),
+    modes: project_wide(signals::signal([])), drafts: project_wide(signals::signal([])), articles: project_wide(signals::signal([])), files: project_wide(signals::signal([])),
+    field: ui::Field::new(), held: project_wide(signals::signal(false)), slash_off: signals::signal(""), typing: project_wide(signals::signal([])),
+    answered: ui::ref_new([]), sends: ui::ref_new(0), minutes: ui::ref_new(0), told: signals::signal(""),
+    assigning: project_wide(signals::signal(false)), snoozing: project_wide(signals::signal(false)), keys_open: project_wide(signals::signal(false)), picture: project_wide(signals::signal("")),
+    away: project_wide(signals::signal(false)), notes: signals::signal(notes), unlinked: project_wide(signals::signal([])), synced: project_wide(signals::signal([])),
+    copied: project_wide(signals::signal("")), copies: ui::ref_new(0), past_open: project_wide(signals::signal([])), counter: ui::ref_new(100),
+    spots: ui::ref_new([]), fades: ui::ref_new(false), root: ui::ref_new(None), wide: project_wide(signals::signal(1182.0)), on_send: on_send, on_resolve: on_resolve,
+  }
+  parent.box(loc=loc, fn(host : view::View) -> Unit {
+    let _ = host.fill().min_width(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0)))
+    g.root.v = Some(host)
+    let _ = screen_shell(
+      host,
+      workspace=fn() -> String { workspace },
+      mark_kind="drop",
+      header_rule=true,
+      page_title=fn() -> String { match g.here() { Some(t) => t.customer; None => "Conversations" } },
+      page_meta=fn() -> String { match g.here() { Some(t) => g.customer(t.customer).company; None => "" } },
+      workspace_items=[],
+      workspace_menu_header=fn(menu : view::View, close : () -> Unit) -> Unit { g.workspace_menu(menu, close) },
+      account_name=g.viewer,
+      account_note=fn() -> String { if g.away.get() { "Away" } else { "Available" } },
+      account_menu=fn(menu : view::View, _close : () -> Unit) -> Unit { g.account_menu(menu) },
+      panel_open=g.panel,
+      panel_card=true,
+      panel_on=fn() -> Bool { g.here() is Some(_) },
+      panel_width=336.0,
+      panel_title=fn() -> String { "Customer" },
+      aria_label="Support conversation",
+      on_key_screen=fn(k : view::Key, root : view::View) -> Bool { g.key_pressed(k, root) },
+      header_actions=fn(acts : view::View) -> Unit { g.header(acts); s_live(acts, fn() -> String { g.told.get() }) },
+      sidebar_body=fn(inner : view::View, rail : () -> Bool) -> Unit { g.sidebar(inner, rail) },
+      main_body=fn(main : view::View) -> Unit { g.main(main) },
+      panel_body=fn(panel : view::View) -> Unit { g.panel_body(panel) },
+    )
+    g.dialogs(host)
+  })
+}
+
+fn SupportDesk::key_pressed(self : SupportDesk, k : view::Key, root : view::View) -> Bool {
+  if !screen_holds_keys(root) || ui::focused_editor_in_node(root) { return false }
+  if k.code == ui::key_escape && k.mods == 0 && self.panel.untracked() { self.panel.set(false); return true }
+  // "?" is told as itself or as the key it is on with Shift.
+  if (k.mods == 0 || k.mods == ui::mod_shift_key) && (k.code == ui::key_of_char('?') || (k.code == ui::key_of_char('/') && k.mods != 0)) { self.show_keys(); return true }
+  if k.mods != 0 { return false }
+  let t = match self.known() { Some(t) => t; None => return false }
+  if k.code == ui::key_of_char('j') { self.step(1); return true }
+  if k.code == ui::key_of_char('k') { self.step(-1); return true }
+  if k.code == ui::key_of_char('e') { self.close(t.status != "closed"); return true }
+  if k.code == ui::key_of_char('a') { self.assigning.set(true); return true }
+  if k.code == ui::key_of_char('s') && t.status == "open" { self.snoozing.set(true); return true }
+  if t.status == "closed" { return false }
+  if k.code == ui::key_of_char('r') { self.write_as("reply"); return true }
+  if k.code == ui::key_of_char('n') { self.write_as("note"); return true }
+  false
+}
+
+/// `<SupportConversation />`
+pub fn SupportConversation(
+  parent : view::View,
+  workspace~ : String = "Kitewing",
+  threads? : Array[SupThread],
+  default_conversations? : Array[SupThread],
+  customers? : Array[SupCustomer],
+  agents? : Array[String],
+  current_agent~ : String = "Jordan Reyes",
+  default_id~ : String = "sc-4",
+  default_conversation_id~ : String = "",
+  on_send~ : (String, String, String) -> Unit = fn(_tid : String, _kind : String, _text : String) -> Unit { () },
+  on_resolve~ : (String, Bool) -> Unit = fn(_tid : String, _closed : Bool) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  support_conversation_node(parent, workspace=workspace, threads?=threads, default_conversations?=default_conversations, customers?=customers, agents?=agents, current_agent=current_agent, default_id=default_id, default_conversation_id=default_conversation_id, on_send=on_send, on_resolve=on_resolve, loc=loc)
+}

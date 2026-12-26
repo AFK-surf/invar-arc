@@ -1,0 +1,1259 @@
+// Smart scheduler: one sentence read into chips, the three best times ranked across everyone's calendars with the day
+// of each person drawn over them, and a draft invite for the time picked. The sample plays itself until somebody
+// takes over.
+
+import "arc_actions"
+import "arc_data"
+import "arc_inputs"
+import "arc_parts"
+import "arc_text"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+/// Somebody a meeting is set up with. `calendar`: "google" or "outlook" for its mark, "" for none; `portrait`: whose
+/// sample portrait stands in for them.
+#derive(Eq)
+pub struct ArcSchedulerPerson {
+  pub id : String
+  pub name : String
+  pub email : String
+  pub calendar : String
+  pub portrait : String
+}
+
+/// Construct an `ArcSchedulerPerson`.
+pub fn ArcSchedulerPerson::new(id : String, name : String, email~ : String = "", calendar~ : String = "", portrait~ : String = "") -> ArcSchedulerPerson {
+  ArcSchedulerPerson::{ id, name, email, calendar, portrait: if portrait == "" { arc_parts::portrait_for_key(name) } else { portrait } }
+}
+
+fn ArcSchedulerPerson::first(self : ArcSchedulerPerson) -> String {
+  split_byte(self.name, 32)[0]
+}
+
+/// One event on somebody's day, in minutes from midnight. `tentative`: they have not said yes to it.
+#derive(Eq)
+pub struct ArcBusyBlock {
+  pub start : Int
+  pub end : Int
+  pub title : String
+  pub tentative : Bool
+}
+
+/// Construct an `ArcBusyBlock`.
+pub fn ArcBusyBlock::new(start : Int, end : Int, title : String, tentative~ : Bool = false) -> ArcBusyBlock {
+  ArcBusyBlock::{ start, end, title, tentative }
+}
+
+/// A day to look at: its label is "Tue, Nov 3".
+#derive(Eq)
+pub struct ArcScheduleDay {
+  pub id : String
+  pub label : String
+}
+
+/// The part of the day to look at, in minutes from midnight.
+#derive(Eq)
+pub struct ArcScheduleWindow {
+  pub label : String
+  pub start : Int
+  pub end : Int
+}
+
+/// What a request was read as: how long (in minutes), with whom, which days ("Next week", "Nov 2–6") and when.
+#derive(Eq)
+pub struct ArcScheduleRequest {
+  pub duration : Int
+  pub people : Array[ArcSchedulerPerson]
+  pub range : String
+  pub range_detail : String
+  pub days : Array[ArcScheduleDay]
+  pub window : ArcScheduleWindow
+}
+
+/// An event a suggested time runs into.
+#derive(Eq)
+pub struct ArcScheduleConflict {
+  pub person_id : String
+  pub title : String
+  pub tentative : Bool
+}
+
+/// One suggested time, why it was, what it runs into, and everyone's day by their id.
+#derive(Eq)
+pub struct ArcScheduleSlot {
+  pub id : String
+  pub day : ArcScheduleDay
+  pub start : Int
+  pub end : Int
+  pub reason : String
+  pub conflicts : Array[ArcScheduleConflict]
+  pub busy : Array[(String, Array[ArcBusyBlock])]
+}
+
+/// The invite sent.
+pub struct ArcInviteDraft {
+  pub title : String
+  pub slot : ArcScheduleSlot
+  pub organizer : ArcSchedulerPerson
+  pub people : Array[ArcSchedulerPerson]
+  pub meet_link : String
+  pub time_zone : String
+}
+
+/// The sample's organizer.
+pub fn default_schedule_organizer() -> ArcSchedulerPerson {
+  ArcSchedulerPerson::new("sofia", "Sofia Ramirez", email="sofia@example.com", calendar="google", portrait="sofia-ramirez")
+}
+
+/// The sample's people.
+pub fn default_schedule_directory() -> Array[ArcSchedulerPerson] {
+  [
+    ArcSchedulerPerson::new("maya", "Maya Chen", email="maya@example.com", calendar="google", portrait="chloe-nguyen"),
+    ArcSchedulerPerson::new("leo", "Leo Martins", email="leo@example.com", calendar="outlook", portrait="mateo-alvarez"),
+    ArcSchedulerPerson::new("nathan", "Nathan Cole", email="nathan@example.com", calendar="google", portrait="nathan-cole"),
+    ArcSchedulerPerson::new("ava", "Ava Mitchell", email="ava@example.com", calendar="outlook", portrait="ava-mitchell"),
+  ]
+}
+
+/// The words of a sentence, in lower case and without what stands around them.
+fn schedule_words(s : String) -> Array[String] {
+  let out : Array[String] = []
+  for w in split_words(arc_parts::lower_ascii(s)) {
+    let mut a = 0
+    let mut b = w.length()
+    let plain = fn(c : Int) -> Bool { c >= 97 && c <= 122 || c >= 48 && c <= 57 || c > 127 }
+    while a < b && !plain(w.code_unit_at(a)) { a = a + 1 }
+    while b > a && !plain(w.code_unit_at(b - 1)) { b = b - 1 }
+    if b > a { out.push(w.view(a, b).to_string()) }
+  }
+  out
+}
+
+/// The number a word starts with, and what follows it; none is -1.
+fn leading_number(w : String) -> (Int, String) {
+  let mut n = 0
+  let mut i = 0
+  while i < w.length() && i < 4 && w.code_unit_at(i) >= 48 && w.code_unit_at(i) <= 57 {
+    n = n * 10 + (w.code_unit_at(i) - 48)
+    i = i + 1
+  }
+  if i == 0 { (-1, w) } else { (n, w.view(i, w.length()).to_string()) }
+}
+
+/// How long `words` ask for, in minutes: "45 min", "45min", "1 hour", "half an hour"; 30 unless said.
+fn schedule_duration(words : Array[String]) -> Int {
+  for i in 0..<words.length() {
+    let next = if i + 1 < words.length() { words[i + 1] } else { "" }
+    if words[i] == "half" && (next == "hour" || next == "an") { return 30 }
+    if (words[i] == "an" || words[i] == "one") && next == "hour" { return 60 }
+    let (n, rest) = leading_number(words[i])
+    let unit = if rest == "" { next } else { rest }
+    if n > 0 {
+      let len = if unit.starts_with("h") { n * 60 } else if unit.starts_with("m") { n } else { 0 }
+      if len >= 5 && len <= 480 { return len }
+    }
+  }
+  30
+}
+
+let schedule_next_week : Array[ArcScheduleDay] = [
+  ArcScheduleDay::{ id: "11-02", label: "Mon, Nov 2" },
+  ArcScheduleDay::{ id: "11-03", label: "Tue, Nov 3" },
+  ArcScheduleDay::{ id: "11-04", label: "Wed, Nov 4" },
+  ArcScheduleDay::{ id: "11-05", label: "Thu, Nov 5" },
+  ArcScheduleDay::{ id: "11-06", label: "Fri, Nov 6" },
+]
+
+let schedule_this_week : Array[ArcScheduleDay] = [
+  ArcScheduleDay::{ id: "10-28", label: "Wed, Oct 28" },
+  ArcScheduleDay::{ id: "10-29", label: "Thu, Oct 29" },
+  ArcScheduleDay::{ id: "10-30", label: "Fri, Oct 30" },
+]
+
+/// The sample's reader: how long, whom of `directory` (by first name), today, tomorrow, this week or the next, morning
+/// or afternoon. It stands on Tuesday, October 27. What it cannot do without it asks for.
+pub fn parse_schedule_request(query : String, directory : Array[ArcSchedulerPerson]) -> Result[ArcScheduleRequest, String] {
+  let words = schedule_words(query)
+  let people : Array[ArcSchedulerPerson] = []
+  for w in words {
+    for p in directory {
+      if arc_parts::lower_ascii(p.first()) == w {
+        let mut known = false
+        for q in people { if q.id == p.id { known = true } }
+        if !known { people.push(p) }
+      }
+    }
+  }
+  if people.length() == 0 {
+    let who = if directory.length() > 0 { directory[0].first() } else { "Maya" }
+    return Err("Add who should join, for example “with \{who}”.")
+  }
+  let said = fn(any : Array[String]) -> Bool {
+    for w in words { for x in any { if w == x { return true } } }
+    false
+  }
+  let (range, detail, days) = if said(["today"]) {
+    ("Today", "Oct 27", [ArcScheduleDay::{ id: "10-27", label: "Tue, Oct 27" }])
+  } else if said(["tomorrow"]) {
+    ("Tomorrow", "Oct 28", [schedule_this_week[0]])
+  } else if said(["this"]) {
+    ("This week", "Oct 28–30", schedule_this_week)
+  } else {
+    ("Next week", "Nov 2–6", schedule_next_week)
+  }
+  let window = if said(["morning", "mornings"]) {
+    ArcScheduleWindow::{ label: "Mornings", start: 540, end: 720 }
+  } else if said(["afternoon", "afternoons"]) {
+    ArcScheduleWindow::{ label: "Afternoons", start: 780, end: 1020 }
+  } else {
+    ArcScheduleWindow::{ label: "Any time", start: 540, end: 1020 }
+  }
+  Ok(ArcScheduleRequest::{ duration: schedule_duration(words), people, range, range_detail: detail, days, window })
+}
+
+/// The sample's calendars.
+fn sample_busy(person : String, day : String) -> Array[ArcBusyBlock] {
+  let b = fn(start : Int, end : Int, title : String) -> ArcBusyBlock { ArcBusyBlock::new(start, end, title) }
+  match (person, day) {
+    ("sofia", "10-27") => [b(780, 1020, "Quarter review")]
+    ("sofia", "10-28") => [b(540, 555, "Team standup"), b(660, 720, "Planning"), b(780, 840, "Lunch with Diane"), b(900, 960, "Vendor review")]
+    ("sofia", "10-29") => [b(540, 555, "Team standup"), b(840, 900, "Portfolio review")]
+    ("sofia", "10-30") => [b(540, 555, "Team standup"), b(600, 660, "Budget check-in")]
+    ("sofia", "11-02") => [b(540, 720, "Quarter kickoff"), b(840, 900, "Hiring sync")]
+    ("sofia", "11-03") => [b(540, 555, "Team standup"), b(660, 705, "Hiring sync"), b(780, 840, "Lunch with Nathan")]
+    ("sofia", "11-04") => [b(540, 555, "Team standup"), b(660, 720, "Q4 planning"), b(900, 960, "Demo rehearsal")]
+    ("sofia", "11-05") => [b(540, 555, "Team standup"), b(630, 690, "Customer call"), b(840, 870, "Recruiter chat")]
+    ("sofia", "11-06") => [b(540, 720, "Offsite"), b(780, 1020, "Offsite")]
+    ("maya", "10-28") => [b(570, 630, "Design crit"), b(810, 900, "Workshop")]
+    ("maya", "10-29") => [b(600, 660, "Prototype review"), b(780, 840, "Lunch and learn")]
+    ("maya", "10-30") => [b(660, 720, "Copy review"), b(900, 960, "Show and tell")]
+    ("maya", "11-02") => [b(600, 660, "Weekly planning"), b(900, 960, "Portfolio chat")]
+    ("maya", "11-03") => [b(540, 585, "Design crit"), b(690, 720, "Lunch and learn"), b(900, 960, "Type review")]
+    ("maya", "11-04") => [b(630, 720, "User interviews"), b(780, 840, "Interview notes")]
+    ("maya", "11-05") => [b(540, 600, "Roadmap review"), b(900, 990, "Research readout")]
+    ("maya", "11-06") => [b(600, 660, "Copy review")]
+    ("leo", "10-28") => [b(555, 585, "Platform standup"), b(840, 900, "Capacity plan")]
+    ("leo", "10-29") => [b(555, 585, "Platform standup"), b(690, 720, "On-call handoff")]
+    ("leo", "10-30") => [b(555, 585, "Platform standup"), b(840, 870, "Release check")]
+    ("leo", "11-02") => [b(555, 585, "Platform standup"), b(810, 870, "Incident review")]
+    ("leo", "11-03") => [b(555, 585, "Platform standup"), b(645, 690, "1:1 with Nathan"), b(870, 930, "Schema review")]
+    ("leo", "11-04") => [b(555, 585, "Platform standup"), ArcBusyBlock::new(600, 630, "Arch office hours", tentative=true), b(870, 900, "Vendor call")]
+    ("leo", "11-05") => [b(555, 585, "Platform standup"), b(600, 630, "Security sync"), b(780, 840, "Load test")]
+    ("leo", "11-06") => [b(555, 585, "Platform standup"), b(840, 870, "Release check")]
+    ("nathan", "11-03") => [b(645, 690, "1:1 with Leo")]
+    ("nathan", "11-05") => [b(540, 570, "Support triage")]
+    ("ava", "11-04") => [b(540, 600, "Campaign review")]
+    _ => []
+  }
+}
+
+/// Whose event it is, as a sentence says it: "your" or "Leo’s"; `capital` where it opens one.
+fn schedule_whose(p : ArcSchedulerPerson, organizer : ArcSchedulerPerson, capital~ : Bool = false) -> String {
+  if p.id == organizer.id { if capital { "Your" } else { "your" } } else { p.first() + "’s" }
+}
+
+/// The sample's finder: on each day the half hours of the window that no firm event of anyone's touches, the best of
+/// them kept (nobody tentative before somebody, 15 minutes clear on either side before less, early before late), the days' best ranked the same way.
+pub fn find_schedule_slots(request : ArcScheduleRequest, organizer : ArcSchedulerPerson) -> Array[ArcScheduleSlot] {
+  let everyone = [organizer]
+  for p in request.people { everyone.push(p) }
+  let found : Array[(Int, ArcScheduleSlot)] = []
+  for day in request.days {
+    let busy : Array[(String, Array[ArcBusyBlock])] = []
+    for p in everyone { busy.push((p.id, sample_busy(p.id, day.id))) }
+    let mut best : Option[(Int, ArcScheduleSlot)] = None
+    let mut start = request.window.start
+    while start + request.duration <= request.window.end {
+      let end = start + request.duration
+      let mut free = true
+      let mut room = 1440
+      let mut beside = ""
+      let conflicts : Array[ArcScheduleConflict] = []
+      let mut soft = ""
+      for i in 0..<everyone.length() {
+        for e in busy[i].1 {
+          if e.start < end && e.end > start {
+            if e.tentative {
+              conflicts.push(ArcScheduleConflict::{ person_id: everyone[i].id, title: e.title, tentative: true })
+              soft = "\{schedule_whose(everyone[i], organizer, capital=true)} \{e.title} is tentative"
+            } else {
+              free = false
+            }
+          } else {
+            let gap = if e.end <= start { start - e.end } else { e.start - end }
+            if gap < room {
+              room = gap
+              beside = "right \{if e.end <= start { "after" } else { "before" }} \{schedule_whose(everyone[i], organizer)} \{e.title}"
+            }
+          }
+        }
+      }
+      let rank = (if conflicts.length() > 0 { 2 } else { 0 }) + (if room < 15 { 1 } else { 0 })
+      let better = match best { Some((r, _)) => rank < r; None => true }
+      if free && better {
+        let reason = if soft != "" { soft } else if room < 15 { "Everyone free, \{beside}" } else if room < 60 { "Everyone free, \{room} min buffer" } else { "Everyone free" }
+        best = Some((rank, ArcScheduleSlot::{ id: "\{day.id}-\{start}", day, start, end, reason, conflicts, busy }))
+      }
+      start = start + 30
+    }
+    match best { Some(b) => found.push(b); None => () }
+  }
+  let out : Array[ArcScheduleSlot] = []
+  for rank in 0..<4 { for f in found { if f.0 == rank { out.push(f.1) } } }
+  out
+}
+
+/// "9", "9:30": an hour as said, without its half of the day.
+fn schedule_clock(min : Int) -> String {
+  let h = min / 60 % 12
+  let hour = if h == 0 { 12 } else { h }
+  if min % 60 == 0 { hour.to_string() } else { "\{hour}:\{pad2(min % 60)}" }
+}
+
+fn schedule_half(min : Int) -> String { if min / 60 % 24 >= 12 { "PM" } else { "AM" } }
+
+/// "9 AM–12 PM", for a window.
+fn window_words(w : ArcScheduleWindow) -> String {
+  "\{schedule_clock(w.start)} \{schedule_half(w.start)}–\{schedule_clock(w.end)} \{schedule_half(w.end)}"
+}
+
+/// "10:00–10:30 AM", "11:30 AM–12:00 PM", for a time.
+fn slot_words(start : Int, end : Int) -> String {
+  let at = fn(min : Int) -> String { let h = min / 60 % 12; "\{if h == 0 { 12 } else { h }}:\{pad2(min % 60)}" }
+  let (a, b) = (schedule_half(start), schedule_half(end))
+  if a == b { "\{at(start)}–\{at(end)} \{b}" } else { "\{at(start)} \{a}–\{at(end)} \{b}" }
+}
+
+/// "Maya, Leo", or with `last` "Maya and Leo".
+fn people_words(people : Array[ArcSchedulerPerson], full~ : Bool = false, last~ : String = ", ") -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<people.length() {
+    if i > 0 { sb.write_string(if i == people.length() - 1 { last } else { ", " }) }
+    sb.write_string(if full { people[i].name } else { people[i].first() })
+  }
+  sb.to_string()
+}
+
+/// How long the sample takes to read a request, to look at the calendars and to send.
+let schedule_read_ms : Double = 650.0
+
+let schedule_find_ms : Double = 850.0
+
+let schedule_send_ms : Double = 900.0
+
+/// The room of the times, the draft and what stands in for them.
+let schedule_body_tall : Double = 200.0
+
+/// How far down the calendars start.
+let schedule_top : Double = 113.0
+
+/// Where the scheduler is.
+#derive(Eq)
+enum SchedulePhase {
+  Idle
+  Reading
+  Checking
+  Ready
+  Draft
+  Wrong
+  Nothing
+}
+
+struct Scheduler {
+  phase : signals::Signal[SchedulePhase]
+  request : signals::Signal[Option[ArcScheduleRequest]]
+  slots : signals::Signal[Array[ArcScheduleSlot]]
+  /// The time looked at, and the one drafted.
+  at : signals::Signal[Int]
+  query : signals::Signal[String]
+  title : signals::Signal[String]
+  sending : signals::Signal[Bool]
+  sent : signals::Signal[Bool]
+  unsent : signals::Signal[Bool]
+  wrong : signals::Signal[String]
+  said : signals::Signal[String]
+  /// Counts the runs and the drafts, so that an answer to one left behind comes to nothing.
+  runs : signals::Ref[Int]
+  /// Whether the reader made the last move, whose focus goes along.
+  taken : signals::Ref[Bool]
+  /// Whether they came back from the draft.
+  returned : signals::Ref[Bool]
+  small : () -> Bool
+  tiny : () -> Bool
+  organizer : ArcSchedulerPerson
+  directory : Array[ArcSchedulerPerson]
+  time_zone : String
+  meet_link : () -> String
+  hint : String
+  parse : Option[(String, (Result[ArcScheduleRequest, String]) -> Unit) -> Unit]
+  find : Option[(ArcScheduleRequest, (Result[Array[ArcScheduleSlot], String]) -> Unit) -> Unit]
+  on_pick : (ArcScheduleSlot) -> Unit
+  on_send : Option[(ArcInviteDraft, arc_parts::ArcTask) -> Unit]
+}
+
+fn Scheduler::busy(self : Scheduler) -> Bool { let p = self.phase.get(); p == Reading || p == Checking }
+
+/// The time looked at, while there are any.
+fn Scheduler::slot(self : Scheduler) -> Option[ArcScheduleSlot] {
+  let p = self.phase.get()
+  if p != Ready && p != Draft { return None }
+  let all = self.slots.get()
+  let i = self.at.get()
+  if i < all.length() { Some(all[i]) } else { None }
+}
+
+/// Whose days are drawn; nobody's before a request is read.
+fn Scheduler::shown(self : Scheduler) -> Array[ArcSchedulerPerson] {
+  match self.request.get() {
+    Some(r) => {
+      let out = [self.organizer]
+      for p in r.people { out.push(p) }
+      out
+    }
+    None => []
+  }
+}
+
+fn Scheduler::rows(self : Scheduler) -> Int { let n = self.shown().length(); if n == 0 { 3 } else { n } }
+
+fn Scheduler::fails(self : Scheduler, words : String) -> Unit {
+  self.request.set(None)
+  self.wrong.set(words)
+  self.phase.set(Wrong)
+  self.said.set(words)
+}
+
+/// `request` read, `slots` found for it: the times are there.
+fn Scheduler::finds(self : Scheduler, slots : Array[ArcScheduleSlot]) -> Unit {
+  let best : Array[ArcScheduleSlot] = []
+  for s in slots { if best.length() < 3 { best.push(s) } }
+  self.slots.set(best)
+  self.at.set(0)
+  let n = best.length()
+  self.phase.set(if n == 0 { Nothing } else { Ready })
+  self.said.set(if n == 0 { "No time works for everyone." } else { "\{n} \{if n == 1 { "time" } else { "times" }} found. Best: \{best[0].day.label}, \{slot_words(best[0].start, best[0].end)}." })
+}
+
+/// Reads what the field says and looks for times.
+fn Scheduler::asks(self : Scheduler, owner : view::View) -> Unit {
+  let query = trim_all(self.query.untracked())
+  if query == "" || signals::untracked(fn() -> Bool { self.busy() }) { return () }
+  self.runs.v = self.runs.v + 1
+  let mine = self.runs.v
+  let looks = fn(r : ArcScheduleRequest) -> Unit {
+    self.request.set(Some(r))
+    self.phase.set(Checking)
+    self.said.set("Read \{r.duration} min with \{people_words(r.people, last=" and ")}, \{arc_parts::lower_ascii(r.range)}, \{arc_parts::lower_ascii(r.window.label)}.")
+    match self.find {
+      Some(f) => f(r, fn(got : Result[Array[ArcScheduleSlot], String]) -> Unit {
+        if self.runs.v != mine || self.phase.untracked() != Checking { return () }
+        match got { Ok(slots) => self.finds(slots); Err(words) => self.fails(words) }
+      })
+      None => {
+        let _ = owner.at_moment(owner.cause_at() + schedule_find_ms, fn() -> Unit { if self.runs.v == mine { self.finds(find_schedule_slots(r, self.organizer)) } })
+      }
+    }
+  }
+  let reads = fn(got : Result[ArcScheduleRequest, String]) -> Unit {
+    if self.runs.v != mine || self.phase.untracked() != Reading { return () }
+    match got { Ok(r) => looks(r); Err(words) => self.fails(words) }
+  }
+  self.request.set(None)
+  self.sent.set(false)
+  self.sending.set(false)
+  self.unsent.set(false)
+  self.phase.set(Reading)
+  self.said.set("Reading your request")
+  match self.parse {
+    Some(f) => f(query, reads)
+    None => { let _ = owner.at_moment(owner.cause_at() + schedule_read_ms, fn() -> Unit { reads(parse_schedule_request(query, self.directory)) }) }
+  }
+}
+
+/// Opens the draft of time `i`.
+fn Scheduler::picks(self : Scheduler, i : Int) -> Unit {
+  let all = self.slots.untracked()
+  if self.phase.untracked() != Ready || i >= all.length() { return () }
+  self.at.set(i)
+  self.runs.v = self.runs.v + 1
+  self.sending.set(false)
+  self.sent.set(false)
+  self.unsent.set(false)
+  match self.request.untracked() { Some(r) => self.title.set("Sync with " + people_words(r.people, last=" and ")); None => () }
+  self.phase.set(Draft)
+  self.said.set("Draft invite for \{all[i].day.label}, \{slot_words(all[i].start, all[i].end)}.")
+  (self.on_pick)(all[i])
+}
+
+/// Back to the times.
+fn Scheduler::back(self : Scheduler) -> Unit {
+  if self.phase.untracked() != Draft || self.sending.untracked() || self.sent.untracked() { return () }
+  self.phase.set(Ready)
+  self.said.set("")
+}
+
+fn Scheduler::sends(self : Scheduler, owner : view::View) -> Unit {
+  if self.phase.untracked() != Draft || self.sending.untracked() || self.sent.untracked() { return () }
+  let (slot, people) = match (signals::untracked(fn() -> Option[ArcScheduleSlot] { self.slot() }), self.request.untracked()) {
+    (Some(s), Some(r)) => (s, r.people)
+    _ => return ()
+  }
+  self.runs.v = self.runs.v + 1
+  self.sending.set(true)
+  self.unsent.set(false)
+  self.said.set("Sending invite")
+  let done = fn(ok : Bool) -> Unit {
+    self.sending.set(false)
+    self.sent.set(ok)
+    self.unsent.set(!ok)
+    self.said.set(if !ok { "Couldn’t send. Try again." } else { "Invite sent to \{people_words(people, full=true, last=" and ")}." + (if self.on_send is None { " Simulated, nothing was sent." } else { "" }) })
+  }
+  let task = arc_parts::task_for(self.runs, done)
+  match self.on_send {
+    Some(f) => f(ArcInviteDraft::{ title: self.title.untracked(), slot, organizer: self.organizer, people, meet_link: signals::untracked(self.meet_link), time_zone: self.time_zone }, task)
+    None => { let _ = owner.at_moment(owner.cause_at() + schedule_send_ms, fn() -> Unit { task.resolve() }) }
+  }
+}
+
+/// A calendar's own mark, 14 across, drawn simply.
+fn calendar_mark(parent : view::View, kind : String) -> Unit {
+  if kind != "google" && kind != "outlook" { return () }
+  let _ = parent.box(fn(v : view::View) -> Unit {
+    let _ = v.size(14.0, 14.0).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+    let r = fn(x : Double, y : Double, w : Double, h : Double, color : Int64, round : Double) -> paint::Rect { paint::rect(x, y, w, h, color=color, corners=(round, round, round, round)) }
+    let _ = v.rects(view::Live::Is(if kind == "google" {
+      let blue = 0x4285F4FFL
+      let white = 0xFFFFFFFFL
+      [
+        r(0.0, 0.0, 14.0, 14.0, blue, 1.4),
+        r(3.3, 3.3, 7.4, 7.4, white, 0.0),
+        // the lines round it
+        r(0.0, 10.7, 14.0, 0.3, white, 0.0),
+        r(3.0, 10.7, 0.3, 3.3, white, 0.0),
+        r(10.7, 0.0, 0.3, 14.0, white, 0.0),
+        r(10.7, 3.0, 3.3, 0.3, white, 0.0),
+        // its 31
+        r(4.5, 5.0, 2.0, 0.7, blue, 0.0),
+        r(4.9, 6.65, 1.6, 0.7, blue, 0.0),
+        r(4.5, 8.3, 2.0, 0.7, blue, 0.0),
+        r(5.9, 5.0, 0.7, 4.0, blue, 0.0),
+        r(8.1, 5.0, 0.8, 4.0, blue, 0.0),
+        r(7.5, 5.3, 0.8, 0.7, blue, 0.0),
+      ]
+    } else {
+      [
+        r(4.2, 1.7, 9.5, 10.6, 0x28A8EAFFL, 1.2),
+        r(4.2, 1.7, 4.8, 5.3, 0x0078D4FFL, 1.0),
+        r(0.0, 3.4, 7.2, 7.2, 0x0A5EB8FFL, 0.9),
+        r(1.7, 4.9, 3.8, 4.2, 0xFFFFFFFFL, 1.9),
+        r(2.7, 5.9, 1.8, 2.2, 0x0A5EB8FFL, 0.9),
+      ]
+    }))
+  })
+}
+
+/// The mark of a video call, 14 across, drawn simply.
+fn meet_mark(parent : view::View) -> Unit {
+  let _ = parent.box(fn(v : view::View) -> Unit {
+    let flat = fn(points : Array[Double], color : Int64) -> paint::Shape { paint::shape_of([(points, true)], fill=color) }
+    let _ = v.size(14.0, 14.0).shrink(view::Live::Is(0.0)).points(view::Live::Is(false)).shapes(view::Live::Is([
+      flat([3.2, 1.2, 10.8, 1.2, 10.8, 5.0, 8.2, 7.0, 8.2, 4.4, 3.2, 4.4], 0xFFBA00FFL),
+      flat([3.2, 12.8, 10.8, 12.8, 10.8, 9.0, 8.2, 7.0, 8.2, 9.6, 3.2, 9.6], 0x00AC47FFL),
+      flat([0.0, 4.4, 3.2, 1.2, 3.2, 4.4], 0xEA4335FFL),
+      flat([0.0, 4.4, 3.2, 4.4, 3.2, 9.6, 0.0, 9.6], 0x2684FCFFL),
+      flat([0.0, 9.6, 3.2, 9.6, 3.2, 12.8, 0.0, 12.8], 0x0066DAFFL),
+      flat([8.2, 7.0, 14.0, 2.4, 14.0, 11.6], 0x00832DFFL),
+    ]))
+  })
+}
+
+/// Portraits over one another, 16 across, each in a ring of `ground`.
+fn schedule_faces(parent : view::View, people : Array[ArcSchedulerPerson], ground : () -> Int64) -> Unit {
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let n = if people.length() > 4 { 4 } else { people.length() }
+    let _ = row.size(16.0 + 12.0 * (n - 1).to_double(), 16.0).shrink(view::Live::Is(0.0)).points(view::Live::Is(false))
+    for i in 0..<n {
+      let _ = form_at(row, Some(12.0 * i.to_double()), 0.0, fn(v : view::View) -> Unit {
+        let _ = v.size(16.0, 16.0).radius(view::Live::Is(8.0)).ring(view::Live::By(fn() -> (Double, Double, Int64) { (1.5, 0.0, ground()) }))
+        let _ = arc_parts::portrait_avatar(v, 16.0, people[i].portrait)
+      })
+    }
+  })
+}
+
+/// The field, and the button that reads it.
+fn Scheduler::ask(self : Scheduler, card : view::View, owner : view::View, field : ui::Field, placeholder : String) -> Unit {
+  let _ = form_at(card, Some(13.0), 13.0, right=Some(13.0), fn(box : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(box).palette }
+    let edge = arc_parts::eased_ink(box, fn() -> Int64 { if arc_parts::focus_in(box) { arc_tokens::mix(p().accent, 0.55, p().border) } else { p().border } })
+    let _ = box
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .height(view::Live::Is(Some(48.0)))
+    .padding(view::Live::Is((15.0, 0.0, 7.0, 0.0)))
+    .radius(view::Live::Is(14.0))
+    .ground(view::Live::By(fn() -> Int64 { p().background }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, edge()) }))
+    .says(view::Live::Is(Some(view::said(view::Role::Group, label="Schedule a meeting"))))
+    let _ = arc_parts::glyph_node(box, "sparkles", 16.0, fn() -> Int64 { p().link_accent }, stroke=1.6)
+    let _ = box.box(fn(slot : view::View) -> Unit {
+      let _ = slot.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).margin(view::Live::Is((8.0, 0.0, 8.0, 0.0))).center().row(view::Live::Is(true))
+      let _ = arc_inputs::text_slot(slot, field, label="Schedule request", placeholder=fn() -> String { placeholder }, size=13.0, line=18.85, edited=fn(s : String) -> Unit { self.query.set(s) }, submitted=fn(_s : String) -> Unit { self.taken.v = true; self.asks(owner) })
+    })
+    let _ = box.box(fn(cell : view::View) -> Unit {
+      let _ = cell.height(view::Live::Is(Some(32.0))).shrink(view::Live::Is(0.0)).center()
+      let pressed = signals::ref_new(fn() -> Unit { () })
+      let button = arc_actions::button_node(cell, fn() -> String { "Find times" }, fn() -> Unit { self.taken.v = true; (pressed.v)(); self.asks(owner) }, size=.Sm, corner=8.0, side_pad=12.0, disabled=fn() -> Bool { trim_all(self.query.get()) == "" && !self.busy() }, loading=fn() -> Bool { self.busy() }, label_content=fn(slot : view::View, size : Double, ink : () -> Int64) -> Unit {
+        let _ = arc_parts::glyph_node(slot, "arrow-up", 16.0, ink, stroke=1.6)
+        slot.show(fn() -> Bool { !(self.small)() }, fn(words : view::View) -> Unit {
+          let _ = words.padding(view::Live::Is((10.0, 0.0, 0.0, 0.0))).shrink(view::Live::Is(0.0))
+          let _ = line_text(words, fn() -> String { "Find times" }, size=size, line=18.85, weight=500, tracking=0.0, ink=ink)
+        }, along_row=true)
+      })
+      // (pressed, it holds the focus, and the field's edge says so)
+      pressed.v = fn() -> Unit { let _ = button.ask_focus(visible=false) }
+    })
+  })
+}
+
+/// What was understood, or what to say.
+fn Scheduler::chips(self : Scheduler, card : view::View) -> Unit {
+  let _ = form_at(card, Some(0.0), 73.0, right=Some(0.0), fn(room : view::View) -> Unit {
+    // (seen once the card has told its width and what gives way at it has)
+    let seen = motion::NodeWay::new(0.0)
+    seen.go(room, 1.0, motion::tween_to(duration=120.0, ease=arc_tokens::ease_enter, delay=60.0))
+    let _ = room.height(view::Live::Is(Some(28.0))).alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(seen.shown(room)) }))
+    let muted = fn() -> Int64 { arc_tokens::tokens(room).palette.text_muted }
+    form_turns(room, fn() -> String {
+      match self.request.get() { Some(_) => "chips"; None => if self.phase.get() == Reading { "reading" } else { "hint" } }
+    }, fn(v : view::View, now : String) -> Unit {
+      let _ = v
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .height(view::Live::Is(Some(28.0)))
+      .gap(view::Live::By(fn() -> Double { if now == "chips" && (self.tiny)() { 4.0 } else { 6.0 } }))
+      .padding(view::Live::By(fn() -> (Double, Double, Double, Double) { let s = if now == "chips" && (self.tiny)() { 13.0 } else { 17.0 }; (s, 0.0, s, 0.0) }))
+      let r = match (now, self.request.untracked()) {
+        ("chips", Some(r)) => r
+        ("reading", _) => {
+          let _ = arc_text::text_shimmer_node(v, fn() -> String { "Reading your request" }, size=12.0, weight=400, tracking=arc_parts::text_tracking / 12.0)
+          return ()
+        }
+        _ => {
+          let _ = arc_parts::glyph_node(v, "users", 14.0, muted, stroke=1.6)
+          let _ = line_text(v, fn() -> String { "Add a duration, guests and time range." }, size=12.0, line=20.0, cut=true, ink=muted)
+          return ()
+        }
+      }
+      let _ = v.says(view::Live::Is(Some(view::said(view::Role::List, label="What was understood"))))
+      let chip = fn(i : Int, icon : String, words : String, detail : String) -> Unit {
+        let _ = v.box(fn(c : view::View) -> Unit {
+          let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(c).palette }
+          let _ = c
+          .row(view::Live::Is(true))
+          .lines_up(view::Live::Is(Some(view::Along::Middle)))
+          .gap(view::Live::Is(6.0))
+          .height(view::Live::Is(Some(28.0)))
+          .shrink(view::Live::Is(if i == 1 { 1.0 } else { 0.0 }))
+          .min_width(view::Live::Is(Some(0.0)))
+          .padding(view::Live::By(fn() -> (Double, Double, Double, Double) {
+            let s = if (self.tiny)() { 8.0 } else { 12.0 }
+            (if icon == "" { 7.0 } else { s }, 0.0, if icon == "" && (self.tiny)() { 7.0 } else { s }, 0.0)
+          }))
+          .radius(view::Live::Is(14.0))
+          .ground(view::Live::By(fn() -> Int64 { p().surface_muted }))
+          .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border_subtle) }))
+          .says(view::Live::Is(Some(view::said(view::Role::ListItem, label=if detail == "" { words } else { "\{words}, \{detail}" }))))
+          if icon == "" {
+            schedule_faces(c, r.people, fn() -> Int64 { p().surface_muted })
+          } else {
+            let _ = c.show(fn() -> Bool { !(self.tiny)() }, fn(at : view::View) -> Unit { let _ = arc_parts::glyph_node(at, icon, 14.0, fn() -> Int64 { p().text_muted }, stroke=1.6) }, along_row=true)
+          }
+          let _ = c.show(fn() -> Bool { icon != "" || !(self.tiny)() }, fn(at : view::View) -> Unit {
+            let _ = at.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+            let _ = line_text(at, fn() -> String { words }, size=12.0, line=20.0, cut=icon == "").says(view::Live::Is(None))
+          }, along_row=true)
+          if detail != "" {
+            c.show(fn() -> Bool { !(self.small)() }, fn(at : view::View) -> Unit {
+              let _ = at.row(view::Live::Is(true)).gap(view::Live::Is(6.0)).shrink(view::Live::Is(0.0)).says(view::Live::Is(None))
+              let ink = fn() -> Int64 { p().text_muted }
+              let _ = line_text(at, fn() -> String { "·" }, size=12.0, line=20.0, ink=ink)
+              let _ = line_text(at, fn() -> String { detail }, size=12.0, line=20.0, ink=ink)
+            }, along_row=true)
+          }
+        })
+      }
+      chip(0, "clock", "\{r.duration} min", "")
+      chip(1, "", people_words(r.people), "")
+      chip(2, "calendar-days", r.range, r.range_detail)
+      chip(3, "sun", r.window.label, window_words(r.window))
+    })
+  })
+}
+
+/// One person's day: who, whose calendar, and what is on it.
+fn Scheduler::strip(self : Scheduler, section : view::View, i : Int, left : () -> Double) -> Unit {
+  let who = fn() -> Option[ArcSchedulerPerson] { let all = self.shown(); if i < all.length() { Some(all[i]) } else { None } }
+  let _ = form_at(section, Some(0.0), 45.0 + 32.0 * i.to_double(), right=Some(0.0), fn(row : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(row).palette }
+    let there = arc_parts::eases_to(row, fn() -> Bool { i < self.rows() }, ms=160.0)
+    let events = fn() -> Array[ArcBusyBlock] {
+      match (self.slot(), who()) {
+        (Some(s), Some(w)) => { for b in s.busy { if b.0 == w.id { return b.1 } }; [] }
+        _ => []
+      }
+    }
+    let _ = row
+    .height(view::Live::Is(Some(24.0)))
+    .alpha(view::Live::By(there))
+    .says(view::Live::By(fn() -> Option[view::Said] {
+      match who() {
+        None => None
+        Some(w) => {
+          let name = if i == 0 { "You" } else { w.name }
+          if self.slot() is None { return Some(view::said(view::Role::Image, label=name)) }
+          let sb = StringBuilder::new()
+          // (what the window shows of the day)
+          let (from, to) = match self.request.get() { Some(r) => (r.window.start, r.window.end); None => (0, 1440) }
+          for e in events() {
+            if e.end <= from || e.start >= to { continue }
+            let _ = sb.write_string((if sb.to_string() == "" { "" } else { ", " }) + "\{e.title} \{slot_words(e.start, e.end)}" + (if e.tentative { ", tentative" } else { "" }))
+          }
+          let all = sb.to_string()
+          Some(view::said(view::Role::Image, label="\{name}: \{if all == "" { "free" } else { all }}"))
+        }
+      }
+    }))
+    let _ = form_at(row, Some(17.0), 2.0, fn(name : view::View) -> Unit {
+      let _ = name.height(view::Live::Is(Some(20.0))).width(view::Live::By(fn() -> Option[Double] { Some(left() - 23.0) })).says(view::Live::Is(None))
+      form_turns(name, fn() -> String { match who() { Some(w) => w.id; None => "" } }, fn(v : view::View, now : String) -> Unit {
+        let _ = v.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).height(view::Live::Is(Some(20.0)))
+        match signals::untracked(who) {
+          Some(w) if now != "" => {
+            let _ = arc_parts::portrait_avatar(v, 20.0, w.portrait)
+            let _ = v.box(fn(words : view::View) -> Unit {
+              let _ = words.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              let _ = line_text(words, fn() -> String { if i == 0 { "You" } else { w.first() } }, size=12.0, line=20.0, cut=true)
+              calendar_mark(words, w.calendar)
+            })
+          }
+          _ => {
+            let bone = fn(w : Double, h : Double) -> Unit {
+              let _ = v.box(fn(b : view::View) -> Unit { let _ = b.size(w, h).shrink(view::Live::Is(0.0)).radius(view::Live::Is(h * 0.5)).ground(view::Live::By(fn() -> Int64 { p().surface_muted })) })
+            }
+            bone(20.0, 20.0)
+            bone(40.0, 8.0)
+          }
+        }
+      })
+    })
+    let _ = row.box(fn(room : view::View) -> Unit {
+      let _ = room.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(17.0), None)).height(view::Live::Is(Some(24.0))).padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (left(), 0.0, 0.0, 0.0) })).says(view::Live::Is(None))
+      let _ = room.box(fn(track : view::View) -> Unit {
+        let _ = track.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(24.0))).radius(view::Live::Is(8.0)).ground(view::Live::By(fn() -> Int64 { p().surface_muted }))
+        let wide = fn() -> Double { match track.laid_size_told() { Some((w, _)) => w; None => 0.0 } }
+        form_turns(track, fn() -> String { match self.slot() { Some(s) => "\{self.runs_shown()}/\{s.day.id}/\{i}"; None => "" } }, fn(v : view::View, now : String) -> Unit {
+          let _ = v.height(view::Live::Is(Some(24.0)))
+          if now == "" { return () }
+          let (slot, request, w) = match (signals::untracked(fn() -> Option[ArcScheduleSlot] { self.slot() }), self.request.untracked(), signals::untracked(who)) {
+            (Some(s), Some(r), Some(w)) => (s, r, w)
+            _ => return ()
+          }
+          let span = (request.window.end - request.window.start).to_double()
+          for e in signals::untracked(events) {
+            let from = arc_parts::imax(e.start, request.window.start)
+            let to = if e.end < request.window.end { e.end } else { request.window.end }
+            if to > from {
+              // (what a suggested time runs into is told apart from the rest)
+              let mut hit = false
+              for c in slot.conflicts { if c.person_id == w.id && c.title == e.title { hit = true } }
+              let _ = v.box(fn(b : view::View) -> Unit {
+                let ink = fn() -> Int64 { if hit { p().warning } else { p().text_muted } }
+                let _ = b
+                .over(view::Live::Is(true), edges=(Some(0.0), Some(3.0), None, None))
+                .offset(view::Live::By(fn() -> (Double, Double) { ((from - request.window.start).to_double() / span * wide() + 1.0, 0.0) }))
+                .width(view::Live::By(fn() -> Option[Double] { Some(arc_parts::dmax((to - from).to_double() / span * wide() - 2.0, 2.0)) }))
+                .height(view::Live::Is(Some(18.0)))
+                .radius(view::Live::Is(5.0))
+                .ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(ink(), if e.tentative { 0.16 } else { 0.34 }) }))
+                if e.tentative { let _ = b.edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::faded(ink(), 0.8)) })).edge_dashed(view::Live::Is(true)) }
+              })
+            }
+          }
+        })
+      })
+    })
+  })
+}
+
+/// Which run the times shown came with (a day may come back with other events).
+fn Scheduler::runs_shown(self : Scheduler) -> String {
+  match self.slots.get() { all => if all.length() > 0 { all[0].id } else { "" } }
+}
+
+/// Everyone's day over the window, the time looked at outlined through all of them.
+fn Scheduler::calendars(self : Scheduler, card : view::View) -> Unit {
+  let _ = card.box(fn(section : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(section).palette }
+    let left = fn() -> Double { if (self.small)() { 109.0 } else { 121.0 } }
+    let wide = fn() -> Double { match section.laid_size_told() { Some((w, _)) => arc_parts::dmax(w - left() - 17.0, 0.0); None => 0.0 } }
+    let tall = arc_parts::springs(section, fn() -> Double { 32.0 * self.rows().to_double() }, arc_parts::step_glide)
+    let _ = section
+    .fills_across(view::Live::Is(true))
+    .shrink(view::Live::Is(0.0))
+    .height(view::Live::By(fn() -> Option[Double] { Some(71.0 + tall()) }))
+    .says(view::Live::Is(Some(view::said(view::Role::Group, label="Availability"))))
+    schedule_rule(section)
+    let _ = form_at(section, Some(17.0), 15.0, right=Some(130.0), fn(head : view::View) -> Unit {
+      let _ = head.height(view::Live::Is(Some(20.0)))
+      form_turns(head, fn() -> String {
+        match self.slot() { Some(s) => s.day.label; None => if self.phase.get() == Checking { "Checking \{self.shown().length()} calendars" } else { "Availability" } }
+      }, fn(v : view::View, now : String) -> Unit {
+        let _ = if now.starts_with("Checking") {
+          arc_text::text_shimmer_node(v, fn() -> String { now }, size=13.0, weight=500, tracking=arc_parts::text_tracking / 13.0)
+        } else {
+          line_text(v, fn() -> String { now }, size=13.0, line=20.0, weight=500, cut=true)
+        }
+      })
+    })
+    let _ = form_at(section, None, 15.0, right=Some(17.0), fn(zone : view::View) -> Unit {
+      let _ = zone.size(110.0, 20.0)
+      form_turns(zone, fn() -> String { match self.request.get() { Some(r) => window_words(r.window) + " " + self.time_zone; None => self.time_zone } }, fn(v : view::View, now : String) -> Unit {
+        let _ = v.row(view::Live::Is(true)).justify(view::Lies::End)
+        let _ = line_text(v, fn() -> String { now }, size=12.0, line=20.0, tabular=true, ink=fn() -> Int64 { p().text_muted })
+      })
+    })
+    section.each(fn() -> Array[Int] { let out : Array[Int] = []; for i in 0..<self.rows() { out.push(i) }; out }, fn(i : Int) -> Int { i }, fn(cell : view::View, i : signals::Signal[Int]) -> Unit {
+      let _ = cell.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).points(view::Live::Is(false))
+      self.strip(cell, i.untracked(), left)
+    }, leave=160.0)
+    // The time looked at.
+    let span = fn() -> Option[(Double, Double)] {
+      match (self.slot(), self.request.get()) {
+        (Some(s), Some(r)) => { let all = (r.window.end - r.window.start).to_double(); Some(((s.start - r.window.start).to_double() / all, (s.end - s.start).to_double() / all)) }
+        _ => None
+      }
+    }
+    let last_span : signals::Ref[(Double, Double)] = ui::ref_new((0.0, 0.0))
+    section.show(fn() -> Bool { span() is Some(_) }, fn(column : view::View) -> Unit {
+      let cur = fn() -> (Double, Double) {
+        match span() {
+          Some(ab) => { last_span.v = ab; ab }
+          None => last_span.v
+        }
+      }
+      let from = arc_parts::springs(column, fn() -> Double { cur().0 }, arc_parts::step_glide)
+      let long = arc_parts::springs(column, fn() -> Double { cur().1 }, arc_parts::step_glide)
+      let seen = arc_parts::presence(
+        column,
+        enter=fn(_m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween_to(duration=160.0, ease=arc_tokens::ease_enter) },
+        exit_ms=160.0,
+      )
+      let _ = column
+      .over(view::Live::Is(true), edges=(Some(0.0), Some(42.0), None, None))
+      .offset(view::Live::By(fn() -> (Double, Double) { (left() + from() * wide(), 0.0) }))
+      .width(view::Live::By(fn() -> Option[Double] { Some(arc_parts::dmax(long() * wide(), 2.0)) }))
+      .height(view::Live::By(fn() -> Option[Double] { Some(tall() - 2.0) }))
+      .radius(view::Live::Is(9.0))
+      .ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(p().accent, 0.07) }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::mix(p().accent, 0.86, if arc_tokens::tokens(column).dark() { 0xFFFFFFFFL } else { 0x000000FFL })) }))
+      .alpha(view::Live::By(seen))
+      .points(view::Live::Is(false))
+    }, leave=160.0)
+    // The hours under them.
+    let _ = section.box(fn(foot : view::View) -> Unit {
+      let _ = foot.over(view::Live::Is(true), edges=(Some(0.0), Some(43.0), Some(0.0), None)).offset(view::Live::By(fn() -> (Double, Double) { (0.0, tall()) })).height(view::Live::Is(Some(16.0))).points(view::Live::Is(false)).says(view::Live::Is(None))
+      form_turns(foot, fn() -> String { match self.request.get() { Some(r) => window_words(r.window) + (if (self.tiny)() { "-" } else { "" }); None => "" } }, fn(v : view::View, now : String) -> Unit {
+        let _ = v.height(view::Live::Is(Some(16.0)))
+        let w = match self.request.untracked() { Some(r) if now != "" => r.window; _ => return () }
+        let span = w.end - w.start
+        let step = if signals::untracked(self.tiny) { span } else if span <= 300 { 60 } else { 120 }
+        let mut min = w.start
+        while min <= w.end {
+          let at = min
+          let _ = v.box(fn(tick : view::View) -> Unit {
+            let share = (at - w.start).to_double() / span.to_double()
+            // (the first starts with the days, the last ends with them, the others stand on their hour)
+            let back = if at == w.start { 0.0 } else if at == w.end { 60.0 } else { 30.0 }
+            let _ = tick
+            .over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None))
+            .offset(view::Live::By(fn() -> (Double, Double) { (left() + share * wide() - back, 0.0) }))
+            .size(60.0, 16.0)
+            .row(view::Live::Is(true))
+            .justify(if at == w.start { view::Lies::Start } else if at == w.end { view::Lies::End } else { view::Lies::Middle })
+            let _ = line_text(tick, fn() -> String { "\{schedule_clock(at)} \{schedule_half(at)}" }, size=12.0, line=16.0, tabular=true, ink=fn() -> Int64 { p().text_muted })
+          })
+          min = min + step
+        }
+      })
+    })
+  })
+}
+
+/// The line over a part of the card, inside its edge.
+fn schedule_rule(parent : view::View) -> Unit {
+  let _ = parent.box(fn(rule : view::View) -> Unit {
+    let _ = rule.over(view::Live::Is(true), edges=(Some(1.0), Some(0.0), Some(1.0), None)).height(view::Live::Is(Some(1.0))).points(view::Live::Is(false)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(rule).palette.border_subtle }))
+  })
+}
+
+/// The times, best first.
+fn Scheduler::times(self : Scheduler, body : view::View) -> Unit {
+  let slots = self.slots.untracked()
+  let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(body).palette }
+  let cells : Array[view::View] = []
+  let taken = self.taken.v
+  let _ = body.says(view::Live::Is(Some(view::said(view::Role::List, label="Suggested times")))).on_key(fn(k : view::Key) -> Bool {
+    if k.mods != 0 || k.code != ui::key_code_up && k.code != ui::key_code_down { return false }
+    for i in 0..<cells.length() {
+      if signals::untracked(fn() -> Bool { arc_parts::focus_in(cells[i]) }) {
+        let to = if k.code == ui::key_code_up { i - 1 } else { i + 1 }
+        if to >= 0 && to < cells.length() { let _ = cells[to].ask_focus(visible=true) }
+        return true
+      }
+    }
+    false
+  })
+  let _ = body.box(fn(lit : view::View) -> Unit {
+    let y = arc_parts::springs(lit, fn() -> Double { 60.0 * self.at.get().to_double() }, arc_parts::step_glide)
+    let _ = lit.over(view::Live::Is(true), edges=(Some(9.0), Some(9.0), Some(9.0), None)).height(view::Live::Is(Some(56.0))).offset(view::Live::By(fn() -> (Double, Double) { (0.0, y()) })).radius(view::Live::Is(14.0)).points(view::Live::Is(false)).ground(view::Live::By(fn() -> Int64 { p().accent_soft }))
+  })
+  for i in 0..<slots.length() {
+    let s = slots[i]
+    let time = slot_words(s.start, s.end)
+    let _ = headless::button(body, fn() -> String { "\{s.day.label} \{time}. \{s.reason}" }, fn(_v : view::View) -> Unit { self.taken.v = true; self.picks(i) }, fn(row : view::View, b : headless::Button) -> Unit {
+      cells.push(row)
+      let on = arc_parts::eases_to(row, fn() -> Bool { self.at.get() == i }, ms=150.0)
+      row.reacts(fn() -> Bool { b.hovered() || arc_parts::focus_in(row) }, fn(now : Bool) -> Unit { if now && self.phase.untracked() == Ready { self.at.set(i) } }, at_start=false)
+      let _ = row.over(view::Live::Is(true), edges=(Some(9.0), Some(9.0 + 60.0 * i.to_double()), Some(9.0), None)).height(view::Live::Is(Some(56.0))).radius(view::Live::Is(14.0))
+      arc_parts::focus_outline(row, fn() -> Bool { b.focus_shown() }, fn() -> Double { 14.0 }, inset=true)
+      let _ = form_at(row, Some(8.0), 7.0, right=Some(12.0), fn(top : view::View) -> Unit {
+        let _ = top.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(20.0))).gap(view::Live::Is(8.0)).points(view::Live::Is(false)).says(view::Live::Is(None))
+        let _ = line_text(top, fn() -> String { s.day.label }, size=13.0, line=20.0, weight=500)
+        let _ = line_text(top, fn() -> String { time }, size=13.0, line=20.0, tabular=true, cut=true, ink=fn() -> Int64 { p().text_secondary })
+        spacer(top)
+        if i == 0 {
+          top.show(fn() -> Bool { !(self.tiny)() }, fn(at : view::View) -> Unit {
+            let _ = at.shrink(view::Live::Is(0.0))
+            let _ = arc_data::badge_node(at, fn() -> String { "Best" }, tone=fn() -> arc_data::ArcTone { arc_data::ArcTone::Info })
+          }, along_row=true)
+        }
+        let _ = arc_parts::glyph_node(top, "chevron-right", 16.0, fn() -> Int64 { p().link_accent }, stroke=1.6).alpha(view::Live::By(on)).offset(view::Live::By(fn() -> (Double, Double) { (if arc_tokens::tokens(row).motion.reduced { 0.0 } else { -2.0 * (1.0 - on()) }, 0.0) }))
+      })
+      let _ = form_at(row, Some(8.0), 29.0, right=Some(12.0), fn(low : view::View) -> Unit {
+        let _ = low.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(20.0))).gap(view::Live::Is(6.0)).points(view::Live::Is(false)).says(view::Live::Is(None))
+        let free = s.conflicts.length() == 0
+        let _ = arc_parts::glyph_node(low, if free { "check" } else { "alert-triangle" }, 14.0, fn() -> Int64 { if free { p().success } else { p().warning } }, stroke=1.6)
+        let _ = line_text(low, fn() -> String { s.reason }, size=12.0, line=20.0, cut=true, ink=fn() -> Int64 { p().text_muted })
+      })
+    })
+  }
+  // The reader who comes back from the draft stands on the time they had picked.
+  let at = self.at.untracked()
+  if taken && self.returned.v && at < cells.length() {
+    self.returned.v = false
+    let _ = body.at_moment(body.cause_at() + 16.0, fn() -> Unit { let _ = cells[at].ask_focus(visible=false) })
+  }
+}
+
+/// The invite for the time picked.
+fn Scheduler::invite(self : Scheduler, body : view::View, owner : view::View) -> Unit {
+  let (slot, people) = match (signals::untracked(fn() -> Option[ArcScheduleSlot] { self.slot() }), self.request.untracked()) {
+    (Some(s), Some(r)) => (s, r.people)
+    _ => return ()
+  }
+  let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(body).palette }
+  let muted = fn() -> Int64 { p().text_muted }
+  let second = fn() -> Int64 { p().text_secondary }
+  let settled = fn() -> Bool { self.sending.get() || self.sent.get() }
+  let back = fn() -> Unit { self.taken.v = true; self.returned.v = true; self.back() }
+  let _ = body.on_key_first(fn(k : view::Key) -> Bool {
+    if k.code != ui::key_escape || self.phase.untracked() != Draft || !signals::untracked(fn() -> Bool { arc_parts::focus_in(body) }) { return false }
+    back()
+    true
+  })
+  let field = ui::Field::new(text=self.title.untracked())
+  let _ = form_at(body, Some(9.0), 13.0, right=Some(9.0), fn(box : view::View) -> Unit {
+    let ground = arc_parts::eased_ink(box, fn() -> Int64 { arc_tokens::faded(p().surface_muted, if !settled() && (box.pointed_in() || arc_parts::focus_in(box)) { 1.0 } else { 0.0 }) })
+    let _ = box.height(view::Live::Is(Some(32.0))).row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).padding(view::Live::Is((8.0, 0.0, 8.0, 0.0))).radius(view::Live::Is(10.0)).ground(view::Live::By(ground))
+    let ed = arc_inputs::text_slot(box, field, label="Invite title", placeholder=fn() -> String { "Add a title" }, size=13.0, line=18.85, weight=500, focusable=fn() -> Bool { !settled() }, edited=fn(s : String) -> Unit { self.title.set(s) }, submitted=fn(_s : String) -> Unit { self.sends(owner) })
+    if self.taken.v { let _ = box.at_moment(box.cause_at() + 16.0, fn() -> Unit { let _ = ed.ask_focus(visible=false) }) }
+  })
+  let line = fn(y : Double, right : Double, make : (view::View) -> Unit) -> Unit {
+    let _ = form_at(body, Some(17.0), y, right=Some(right), fn(row : view::View) -> Unit {
+      let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(20.0))).gap(view::Live::Is(8.0))
+      make(row)
+    })
+  }
+  line(52.0, 17.0, fn(row : view::View) -> Unit {
+    let _ = arc_parts::glyph_node(row, "calendar-days", 14.0, muted, stroke=1.6)
+    let _ = row.box(fn(words : view::View) -> Unit {
+      let _ = words.row(view::Live::Is(true)).gap(view::Live::Is(3.2)).shrink(view::Live::Is(0.0))
+      let _ = line_text(words, fn() -> String { slot.day.label }, size=12.0, line=20.0, ink=second)
+      let _ = line_text(words, fn() -> String { "·" }, size=12.0, line=20.0, ink=muted)
+      let _ = line_text(words, fn() -> String { "\{slot_words(slot.start, slot.end)} \{self.time_zone}" }, size=12.0, line=20.0, tabular=true, ink=second)
+    })
+  })
+  line(84.0, 57.0, fn(row : view::View) -> Unit {
+    meet_mark(row)
+    let _ = line_text(row, self.meet_link, size=12.0, line=20.0, cut=true, ink=second)
+  })
+  let _ = form_at(body, None, 78.0, right=Some(17.0), fn(cell : view::View) -> Unit {
+    let _ = cell.size(32.0, 32.0).center()
+    let _ = arc_actions::copy_button_node(cell, self.meet_link, label=fn() -> String { "Copy Meet link" }, icon_only=true, variant=.Plain)
+  })
+  line(116.0, 17.0, fn(row : view::View) -> Unit {
+    let all = [self.organizer]
+    for q in people { all.push(q) }
+    schedule_faces(row, all, fn() -> Int64 { p().surface })
+    let _ = row.box(fn(words : view::View) -> Unit {
+      let _ = words.row(view::Live::Is(true)).gap(view::Live::Is(3.2)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = line_text(words, fn() -> String { people_words(people, full=true) }, size=12.0, line=20.0, cut=true, ink=second)
+      let _ = line_text(words, fn() -> String { "and you" }, size=12.0, line=20.0, ink=muted)
+    })
+  })
+  let _ = form_at(body, Some(7.0), 156.0, right=Some(17.0), fn(foot : view::View) -> Unit {
+    let _ = foot.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(32.0))).gap(view::Live::Is(8.0))
+    let _ = form_button(foot, fn() -> String { "Back" }, back, .Ghost, leading="chevron-left", disabled=settled)
+    let _ = foot.box(fn(note : view::View) -> Unit {
+      let _ = note.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(20.0)))
+      form_turns(note, fn() -> String { if self.unsent.get() { "Couldn’t send" } else if self.sent.get() && self.on_send is None { if (self.tiny)() { "Simulated" } else { "Simulated, nothing was sent" } } else { "" } }, fn(v : view::View, now : String) -> Unit {
+        let _ = v.row(view::Live::Is(true)).justify(view::Lies::End)
+        if now != "" { let _ = line_text(v, fn() -> String { now }, size=12.0, line=20.0, cut=true, ink=fn() -> Int64 { if now.starts_with("Couldn") { p().danger } else { p().text_muted } }) }
+      })
+    })
+    let _ = foot.box(fn(cell : view::View) -> Unit {
+      let _ = cell.size(112.0, 32.0).shrink(view::Live::Is(0.0)).center()
+      let face = fn() -> String { if self.sent.get() { "Sent" } else { "Send invite" } }
+      let _ = arc_actions::button_node(cell, face, fn() -> Unit { self.taken.v = true; self.sends(owner) }, size=.Sm, full_width=true, loading=fn() -> Bool { self.sending.get() }, label_content=fn(at : view::View, size : Double, ink : () -> Int64) -> Unit {
+        arc_parts::words_in_turn(at, face, fn(v : view::View, now : String, way : arc_parts::WordsWay) -> Unit {
+          let _ = v.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).shrink(view::Live::Is(0.0)).over(view::Live::By(fn() -> Bool { way.passed() }), edges=(Some(0.0), Some(0.0), None, None))
+          if now == "Sent" { let _ = arc_parts::glyph_node(v, "check", 16.0, ink, stroke=1.6) }
+          let _ = line_text(v, fn() -> String { now }, size=size, line=18.85, weight=500, tracking=0.0, ink=ink)
+        }, out_ms=50.0, ms=90.0)
+      })
+    })
+  })
+}
+
+/// Under the calendars: the times or the draft, and what stands there before and in their place.
+fn Scheduler::below(self : Scheduler, card : view::View, owner : view::View) -> Unit {
+  let _ = card.box(fn(room : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(room).palette }
+    let _ = room.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).height(view::Live::Is(Some(schedule_body_tall)))
+    schedule_rule(room)
+    form_turns(room, fn() -> String {
+      match self.phase.get() {
+        Idle => "idle"
+        Reading => "wait"
+        Checking => "wait"
+        Ready => "times"
+        Draft => "draft"
+        Wrong => self.wrong.get()
+        Nothing => "nothing"
+      }
+    }, fn(v : view::View, now : String) -> Unit {
+      let _ = v.height(view::Live::Is(Some(schedule_body_tall)))
+      let centred = fn(title : String, line : String) -> Unit {
+        let _ = v.center().gap(view::Live::Is(4.0)).padding(view::Live::Is((25.0, 1.0, 25.0, 0.0)))
+        if title != "" {
+          let _ = v.box(fn(top : view::View) -> Unit {
+            let _ = top.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(6.0)).max_width(view::Live::Is(None))
+            let _ = arc_parts::glyph_node(top, "alert-triangle", 14.0, fn() -> Int64 { p().warning }, stroke=1.6)
+            let _ = line_text(top, fn() -> String { title }, size=13.0, line=20.0, weight=500, cut=true)
+          })
+        }
+        let _ = line_text(v, fn() -> String { line }, size=12.0, line=20.0, cut=true, ink=fn() -> Int64 { p().text_muted })
+      }
+      match now {
+        "idle" => centred("", "Ranked times across everyone’s calendars appear here")
+        "wait" => {
+          for i in 0..<3 {
+            for bone in [(24.0, 10.0, [0.46, 0.40, 0.34][i], 1.0), (42.0, 8.0, [0.62, 0.54, 0.46][i], 0.7)] {
+              let _ = form_at(v, Some(17.0), bone.0 + 60.0 * i.to_double(), right=Some(17.0), fn(b : view::View) -> Unit {
+                let _ = b.height(view::Live::Is(Some(bone.1))).rects(view::Live::By(fn() -> Array[paint::Rect] {
+                  let w = match b.laid_size_told() { Some((w, _)) => w; None => 0.0 }
+                  let r = bone.1 * 0.5
+                  [paint::rect(0.0, 0.0, w * bone.2, bone.1, color=arc_tokens::faded(p().surface_muted, bone.3), corners=(r, r, r, r))]
+                }))
+              })
+            }
+          }
+        }
+        "times" => self.times(v)
+        "draft" => self.invite(v, owner)
+        "nothing" => centred("No time works for everyone", "Try another day, or a shorter meeting")
+        _ => centred(now, "Try “\{self.hint}”")
+      }
+    })
+  })
+}
+
+/// The sample's own run, until `off`: read, two more times looked at, the first drafted and sent, and all over again.
+fn Scheduler::plays(self : Scheduler, owner : view::View, off : signals::Ref[Bool]) -> Unit {
+  let turn : signals::Ref[() -> Unit] = ui::ref_new(fn() -> Unit { () })
+  let after = fn(ms : Double, does : () -> Unit) -> Unit {
+    let _ = owner.at_moment(owner.cause_at() + ms, fn() -> Unit { if !off.v { does() } })
+  }
+  turn.v = fn() -> Unit {
+    after(1000.0, fn() -> Unit {
+      self.asks(owner)
+      after(schedule_read_ms + schedule_find_ms + 1150.0, fn() -> Unit {
+        let n = self.slots.untracked().length()
+        self.at.set(if n > 1 { 1 } else { 0 })
+        after(900.0, fn() -> Unit {
+          self.at.set(arc_parts::imax(n - 1, 0))
+          after(700.0, fn() -> Unit {
+            self.at.set(0)
+            after(450.0, fn() -> Unit {
+              self.picks(0)
+              after(1300.0, fn() -> Unit {
+                self.sends(owner)
+                after(schedule_send_ms + 2600.0, fn() -> Unit {
+                  self.runs.v = self.runs.v + 1
+                  self.request.set(None)
+                  self.sent.set(false)
+                  self.phase.set(Idle)
+                  self.said.set("")
+                  (turn.v)()
+                })
+              })
+            })
+          })
+        })
+      })
+    })
+  }
+  (turn.v)()
+}
+
+/// A scheduler in `parent`. `parse` reads the sentence and answers with a request or a short message; `find_slots`
+/// answers with the times, best first (three are shown). `on_send` gets the draft and settles its task. Each left out
+/// is made up for by the sample's own. `auto_play` runs it by itself until the first press or key; where nothing is
+/// connected and it does not play, it opens on the times.
+pub fn smart_scheduler_node(
+  parent : view::View,
+  default_query~ : String = "Find 30 min with Maya and Leo next week, mornings",
+  placeholder~ : String = "Find 30 min with Maya next week",
+  organizer~ : ArcSchedulerPerson = default_schedule_organizer(),
+  directory~ : Array[ArcSchedulerPerson] = [],
+  parse? : (String, (Result[ArcScheduleRequest, String]) -> Unit) -> Unit,
+  find_slots? : (ArcScheduleRequest, (Result[Array[ArcScheduleSlot], String]) -> Unit) -> Unit,
+  on_send? : (ArcInviteDraft, arc_parts::ArcTask) -> Unit,
+  on_pick~ : (ArcScheduleSlot) -> Unit = fn(_s : ArcScheduleSlot) -> Unit { () },
+  meet_link~ : () -> String = fn() -> String { "meet.example.com/kfq-rvwp-zte" },
+  time_zone~ : String = "ET",
+  auto_play~ : Bool = false,
+  loc~ : String = "",
+) -> view::View {
+  parent.box(loc=loc, fn(host : view::View) -> Unit {
+    let _ = host.fills_across(view::Live::Is(true)).min_width(view::Live::Is(Some(0.0)))
+    let _ = centered_card(host, 650.0, fn(root : view::View) -> Unit {
+      let field = ui::Field::new(text=default_query)
+      let narrower = fn(than : Double) -> () -> Bool {
+        arc_parts::moves_by(root, fn() -> Bool { match root.laid_size_told() { Some((w, _)) => w > 0.0 && w <= than; None => false } })
+      }
+      let s = Scheduler::{
+        phase: signals::signal(Idle),
+        request: signals::signal(None),
+        slots: signals::signal([]),
+        at: signals::signal(0),
+        query: signals::signal(default_query),
+        title: signals::signal(""),
+        sending: signals::signal(false),
+        sent: signals::signal(false),
+        unsent: signals::signal(false),
+        wrong: signals::signal(""),
+        said: signals::signal(""),
+        runs: ui::ref_new(0),
+        taken: ui::ref_new(false),
+        returned: ui::ref_new(false),
+        small: narrower(460.0),
+        tiny: narrower(400.0),
+        organizer,
+        directory: if directory.length() > 0 { directory } else { default_schedule_directory() },
+        time_zone,
+        meet_link,
+        hint: if default_query == "" { placeholder } else { default_query },
+        parse,
+        find: find_slots,
+        on_pick,
+        on_send,
+      }
+      let off = ui::ref_new(!auto_play || arc_parts::tokens_now(root).motion.reduced)
+      if off.v && parse is None && find_slots is None && default_query != "" {
+        match parse_schedule_request(default_query, s.directory) {
+          Ok(r) => {
+            s.request.set(Some(r))
+            s.finds(find_schedule_slots(r, organizer))
+            s.said.set("")
+          }
+          Err(_) => ()
+        }
+      }
+      let _ = root.fills_across(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::Region, label="Smart scheduler")))).on_key_first(fn(_k : view::Key) -> Bool {
+        if signals::untracked(fn() -> Bool { arc_parts::focus_in(root) }) { off.v = true }
+        false
+      })
+      // Any press inside takes it over, on a control or beside one.
+      root.reacts(fn() -> Int { root.window_downs() }, fn(_n : Int) -> Unit {
+        if off.v { return () }
+        let (x, y, at) = signals::untracked(fn() -> (Double, Double, (Double, Double, Double, Double)) {
+          let (x, y) = root.window_down_point()
+          (x, y, root.placed_window_now())
+        })
+        if x >= at.0 && x < at.0 + at.2 && y >= at.1 && y < at.1 + at.3 { off.v = true }
+      }, at_start=false)
+      let _ = block_card(root, radius=24.0, fn(card : view::View) -> Unit {
+        let _ = card.shadow(view::Live::Is((0.0, 0.0, 0L)))
+        form_gap(card, schedule_top)
+        s.calendars(card)
+        s.below(card, root)
+        s.chips(card)
+        s.ask(card, root, field, placeholder)
+        form_gap(card, 1.0)
+      })
+      live_status(root, fn() -> String { s.said.get() })
+      if !off.v { s.plays(root, off) }
+    })
+  })
+}
+
+/// `<SmartScheduler parse={...} find_slots={...} on_send={...} />`. With none of them it is a sample that plays itself.
+pub fn SmartScheduler(
+  parent : view::View,
+  default_query~ : String = "Find 30 min with Maya and Leo next week, mornings",
+  placeholder~ : String = "Find 30 min with Maya next week",
+  organizer~ : ArcSchedulerPerson = default_schedule_organizer(),
+  directory~ : Array[ArcSchedulerPerson] = [],
+  parse? : (String, (Result[ArcScheduleRequest, String]) -> Unit) -> Unit,
+  find_slots? : (ArcScheduleRequest, (Result[Array[ArcScheduleSlot], String]) -> Unit) -> Unit,
+  on_send? : (ArcInviteDraft, arc_parts::ArcTask) -> Unit,
+  on_pick~ : (ArcScheduleSlot) -> Unit = fn(_s : ArcScheduleSlot) -> Unit { () },
+  into meet_link~ : view::Live[String] = .Is("meet.example.com/kfq-rvwp-zte"),
+  meet_link_by? : () -> String,
+  time_zone~ : String = "ET",
+  auto_play? : Bool,
+  loc~ : String = "",
+) -> view::View {
+  smart_scheduler_node(
+    parent,
+    default_query=default_query,
+    placeholder=placeholder,
+    organizer=organizer,
+    directory=directory,
+    parse?=parse,
+    find_slots?=find_slots,
+    on_send?=on_send,
+    on_pick=on_pick,
+    meet_link=arc_parts::live_getter(meet_link, meet_link_by),
+    time_zone=time_zone,
+    auto_play=auto_play.unwrap_or(parse is None && find_slots is None && on_send is None),
+    loc=loc,
+  )
+}

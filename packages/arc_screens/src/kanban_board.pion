@@ -1,0 +1,742 @@
+// Kanban board screen: a team's issues by column, or by person in lanes across them, that a pointer or the arrows move,
+// and beside them one issue in full.
+
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "signals"
+import "ui"
+import "view"
+
+/// A card on its way: whose, the column and the lane it would be put in, and before which of the others there.
+#derive(Eq)
+struct KanbanLift {
+  id : String
+  col : String
+  who : String
+  at : Int
+  /// Held by a pointer; else by the keys.
+  hand : Bool
+}
+
+/// A card drawn over the board from where it was to where it stands now.
+#derive(Eq)
+struct KanbanFlight {
+  id : String
+  n : Int
+  x : Double
+  y : Double
+  scale : Double
+  tilt : Double
+}
+
+let kb_no_lift : KanbanLift = KanbanLift::{ id: "", col: "", who: "", at: 0, hand: false }
+
+/// What the parts of the screen share.
+struct KanbanDesk {
+  viewer : String
+  today : String
+  cycle : String
+  cycle_total : Int
+  cycle_left : String
+  cycle_dates : String
+  columns : Array[KanbanColumn]
+  people : Array[KanbanPerson]
+  labels : Array[KanbanLabel]
+  projects : signals::Signal[Array[KanbanProject]]
+  cards : () -> Array[KanbanCard]
+  commit : (Array[KanbanCard]) -> Unit
+  activity : signals::Signal[Array[KanbanComment]]
+  /// Whose issues are shown: "mine", "cycle", "all", or a project's as "p:<id>".
+  realm : signals::Signal[String]
+  lanes : signals::Signal[Bool]
+  by_priority : signals::Signal[Array[String]]
+  by_label : signals::Signal[Array[String]]
+  by_person : signals::Signal[Array[String]]
+  query : signals::Signal[String]
+  search : ui::Field
+  /// The issue in full beside the board, or "".
+  open : signals::Signal[String]
+  /// The column a new issue is being written in, or "".
+  composing : signals::Signal[String]
+  lift : signals::Signal[KanbanLift]
+  /// Where the pointer holds a card, from the board's top left, and how it leans.
+  held : signals::Signal[(Double, Double)]
+  lean : signals::Signal[Double]
+  /// Where on the card the pointer took it, and how fast it has the board scroll: across, and down which column.
+  grip : signals::Ref[(Double, Double)]
+  edged : signals::Ref[(Double, String, Double)]
+  flights : signals::Signal[Array[KanbanFlight]]
+  flown : signals::Ref[Int]
+  /// The card the hand has just let go: its cell stays lit until it is nearly there.
+  let_go : signals::Signal[String]
+  /// Whether what moves now is to be there at once (KanbanDesk::at_once).
+  still : signals::Ref[Bool]
+  /// Where each card on its way is now.
+  airborne : signals::Ref[Array[(String, Int, () -> (Double, Double))]]
+  /// The visible issues in order, and the same with what is lifted where it would be put.
+  shown : signals::Ref[Option[signals::Computed[Array[KanbanCard]]]]
+  arranged : signals::Ref[Option[signals::Computed[Array[KanbanCard]]]]
+  /// How big the board is, and how far it is scrolled: across, down each column, and down the lanes.
+  room : signals::Signal[(Double, Double)]
+  across : view::Scroll
+  downs : Array[(String, view::Scroll)]
+  lanes_down : view::Scroll
+  board : signals::Ref[Option[view::View]]
+  faces : signals::Ref[Array[(String, view::View)]]
+  /// The card to have the focus once it is there.
+  next_focus : signals::Ref[String]
+  keys_open : signals::Signal[Bool]
+  pinned_open : signals::Signal[Bool]
+  boards_open : signals::Signal[Bool]
+  copied : signals::Signal[(String, Bool)]
+  copies : signals::Ref[Int]
+  told : signals::Signal[String]
+  toast : signals::Signal[String]
+  undo : signals::Ref[Option[(KanbanCard, Int)]]
+  drafts : signals::Signal[Array[(String, String)]]
+  counter : signals::Ref[Int]
+  spots : signals::Ref[Array[view::View]]
+  on_move : (String, String) -> Unit
+  on_create : (KanbanCard) -> Unit
+  on_delete : (String) -> Unit
+}
+
+fn KanbanDesk::person(self : KanbanDesk, id : String) -> KanbanPerson {
+  for p in self.people { if p.id == id { return p } }
+  KanbanPerson::{ id: id, name: if id == "" { "Unassigned" } else { id }, seed: 0 }
+}
+
+fn KanbanDesk::label(self : KanbanDesk, id : String) -> Option[KanbanLabel] {
+  for l in self.labels { if l.id == id { return Some(l) } }
+  None
+}
+
+fn KanbanDesk::column(self : KanbanDesk, id : String) -> Option[KanbanColumn] {
+  for c in self.columns { if c.id == id { return Some(c) } }
+  None
+}
+
+fn KanbanDesk::kind_of(self : KanbanDesk, column : String) -> String { match self.column(column) { Some(c) => c.kind; None => "" } }
+
+fn KanbanDesk::column_name(self : KanbanDesk, column : String) -> String { match self.column(column) { Some(c) => c.title; None => column } }
+
+fn KanbanDesk::project(self : KanbanDesk, id : String) -> KanbanProject {
+  for p in self.projects.get() { if p.id == id { return p } }
+  KanbanProject::{ id: id, key: "NEW", name: "Project", tone: "neutral", icon: "folder", pinned: false }
+}
+
+/// The project new issues go to: the one shown, or the first.
+fn KanbanDesk::new_project_id(self : KanbanDesk) -> String {
+  let on = self.realm.get()
+  if on.starts_with("p:") { return on.slice(2, on.length()) }
+  let all = self.projects.get()
+  if all.length() > 0 { all[0].id } else { "" }
+}
+
+fn KanbanDesk::in_scope(self : KanbanDesk, c : KanbanCard, realm : String) -> Bool {
+  match realm {
+    "all" => true
+    "cycle" => c.cycle != "" && c.cycle == self.cycle
+    "mine" => c.assignee_id == self.viewer
+    _ => realm == "p:\{c.project_id}"
+  }
+}
+
+/// The issues as they would be were the card the keys hold let go where it is.
+fn KanbanDesk::as_held(self : KanbanDesk) -> Array[KanbanCard] {
+  let l = self.lift.get()
+  if l.id == "" || l.hand { (self.cards)() } else { self.with_lift((self.cards)(), l) }
+}
+
+/// How many issues of a scope are still to be done.
+fn KanbanDesk::count(self : KanbanDesk, realm : String) -> Int {
+  let mut n = 0
+  for c in self.as_held() { if self.in_scope(c, realm) && self.kind_of(c.column_id) != "done" { n = n + 1 } }
+  n
+}
+
+fn KanbanDesk::filtered(self : KanbanDesk) -> Bool { self.by_priority.get().length() + self.by_label.get().length() + self.by_person.get().length() > 0 || trim_s(self.query.get()) != "" }
+
+fn KanbanDesk::pick_shown(self : KanbanDesk) -> Array[KanbanCard] {
+  let realm = self.realm.get()
+  let ps = self.by_priority.get()
+  let ls = self.by_label.get()
+  let who = self.by_person.get()
+  let q = arc_parts::lower_ascii(trim_s(self.query.get()))
+  let out : Array[KanbanCard] = []
+  for c in (self.cards)() {
+    if !self.in_scope(c, realm) { continue }
+    if ps.length() > 0 && !ps.contains(c.priority) { continue }
+    if who.length() > 0 && !who.contains(c.assignee_id) { continue }
+    if ls.length() > 0 {
+      let mut any = false
+      for l in c.labels { if ls.contains(l) { any = true } }
+      if !any { continue }
+    }
+    if q != "" && !arc_parts::lower_ascii(c.title).contains(q) && !arc_parts::lower_ascii(c.id).contains(q) { continue }
+    out.push(c)
+  }
+  out
+}
+
+/// The issues shown, in order.
+fn KanbanDesk::visible(self : KanbanDesk) -> Array[KanbanCard] { match self.shown.v { Some(c) => c.get(); None => self.pick_shown() } }
+
+/// The same, with a lifted one where it would be put.
+fn KanbanDesk::placed(self : KanbanDesk) -> Array[KanbanCard] { match self.arranged.v { Some(c) => c.get(); None => self.visible() } }
+
+/// The issues with the lifted one put where it is held, among `all`; only those shown count as its neighbours.
+fn KanbanDesk::with_lift(self : KanbanDesk, all : Array[KanbanCard], l : KanbanLift) -> Array[KanbanCard] {
+  match self.column(l.col) {
+    Some(col) if l.id != "" => {
+      let lanes = self.lanes.get()
+      let seen = self.visible()
+      let near : Array[String] = []
+      for c in seen { if c.column_id == l.col && (!lanes || c.assignee_id == l.who) { near.push(c.id) } }
+      kb_placed(all, l.id, col, if lanes { Some(l.who) } else { None }, l.at, fn(x : KanbanCard) -> Bool { near.contains(x.id) }, self.cycle)
+    }
+    _ => all
+  }
+}
+
+fn KanbanDesk::find(self : KanbanDesk, id : String) -> Option[KanbanCard] {
+  for c in (self.cards)() { if c.id == id { return Some(c) } }
+  None
+}
+
+fn KanbanDesk::known(self : KanbanDesk, id : String) -> Option[KanbanCard] { signals::untracked(fn() -> Option[KanbanCard] { self.find(id) }) }
+
+fn KanbanDesk::spot(self : KanbanDesk, v : view::View) -> Unit {
+  let live = [v]
+  for x in self.spots.v { if x.alive() { live.push(x) } }
+  self.spots.v = live
+}
+
+/// Tells a change as a transition of what turns: outside one, what goes is gone at once.
+fn KanbanDesk::turns(self : KanbanDesk, change : () -> Unit) -> Unit {
+  let mut tell = change
+  for spot in self.spots.v {
+    let inner = tell
+    tell = fn() -> Unit { view::transition(inner, within=spot) }
+  }
+  tell()
+}
+
+fn KanbanDesk::log(self : KanbanDesk, id : String, text : String, event~ : Bool = true) -> Unit {
+  let ids : Array[String] = []
+  let next : Array[KanbanComment] = []
+  for a in self.activity.untracked() { ids.push(a.id); next.push(a) }
+  let me = self.person(self.viewer)
+  next.push(KanbanComment::{ id: alloc_unique_id(self.counter, "act", ids), card_id: id, author: me.name, author_seed: me.seed, when_label: "Just now", text: text, event: event })
+  self.activity.set(next)
+}
+
+/// Changes one issue. What may move it on the board is told as a move there.
+fn KanbanDesk::change(self : KanbanDesk, id : String, how : (KanbanCard) -> KanbanCard) -> Unit {
+  let next : Array[KanbanCard] = []
+  for c in signals::untracked(self.cards) { next.push(if c.id == id { how(c) } else { c }) }
+  (self.commit)(next)
+}
+
+/// Puts an issue in a column, after the others there.
+fn KanbanDesk::to_column(self : KanbanDesk, id : String, to : String) -> Unit {
+  let c = match self.known(id) { Some(c) => c; None => return }
+  let col = match self.column(to) { Some(x) => x; None => return }
+  if c.column_id == to { return }
+  self.glide(fn() -> Unit {
+    let all = signals::untracked(self.cards)
+    (self.commit)(kb_placed(all, id, col, None, all.length(), fn(x : KanbanCard) -> Bool { x.column_id == to }, self.cycle))
+  })
+  self.log(id, "moved it from \{self.column_name(c.column_id)} to \{col.title}")
+  self.told.set("Moved \{c.title} to \{col.title}")
+  (self.on_move)(id, to)
+}
+
+fn KanbanDesk::create(self : KanbanDesk, title : String, col : KanbanColumn) -> Unit {
+  let pid = signals::untracked(fn() -> String { self.new_project_id() })
+  let key = signals::untracked(fn() -> String { self.project(pid).key })
+  let head = "\{key}-"
+  let mut last = 0
+  let next : Array[KanbanCard] = []
+  for c in signals::untracked(self.cards) {
+    if c.id.starts_with(head) { let n = parse_int_or(c.id.slice(head.length(), c.id.length()), 0); if n > last { last = n } }
+    next.push(c)
+  }
+  let c = KanbanCard::{ id: "\{head}\{last + 1}", project_id: pid, column_id: col.id, title: title, priority: "none", assignee_id: self.viewer, labels: [], points: 0, due: "", cycle: if col.kind == "backlog" { "" } else { self.cycle }, comments: 0, subtasks: [], links: [], description: "" }
+  next.push(c)
+  (self.commit)(next)
+  self.log(c.id, "created the issue")
+  self.told.set("Added \{title} to \{col.title}.")
+  (self.on_create)(c)
+}
+
+/// Takes an issue off the board; for five seconds it can be put back.
+fn KanbanDesk::delete(self : KanbanDesk, id : String) -> Unit {
+  let next : Array[KanbanCard] = []
+  let mut gone : Option[(KanbanCard, Int)] = None
+  for i, c in signals::untracked(self.cards) { if c.id == id { gone = Some((c, i)) } else { next.push(c) } }
+  if gone is None { return }
+  self.undo.v = gone
+  if self.open.untracked() == id { self.show("") }
+  (self.commit)(next)
+  self.toast.set("Deleted \{id}")
+  self.told.set("Deleted \{id}")
+  (self.on_delete)(id)
+  match self.board.v {
+    Some(b) => { let _ = b.at_moment(b.cause_at() + 5000.0, fn() -> Unit { if self.toast.untracked() == "Deleted \{id}" { self.toast.set("") } }) }
+    None => ()
+  }
+}
+
+fn KanbanDesk::restore(self : KanbanDesk) -> Unit {
+  match self.undo.v {
+    Some((c, at)) => {
+      let next : Array[KanbanCard] = []
+      for x in signals::untracked(self.cards) { if x.id != c.id { next.push(x) } }
+      next.insert(if at > next.length() { next.length() } else { at }, c)
+      (self.commit)(next)
+      self.undo.v = None
+    }
+    None => ()
+  }
+  self.toast.set("")
+}
+
+/// Opens an issue beside the board, or closes the one there for "".
+fn KanbanDesk::show(self : KanbanDesk, id : String) -> Unit { self.turns(fn() -> Unit { self.open.set(id) }) }
+
+/// The issue open and how many are shown: its place among them from 1, or 0 where the filters leave it out.
+fn KanbanDesk::nth(self : KanbanDesk) -> (Int, Int) {
+  let on = self.open.get()
+  let all = self.visible()
+  for i, c in all { if c.id == on { return (i + 1, all.length()) } }
+  (0, all.length())
+}
+
+fn KanbanDesk::step(self : KanbanDesk, by : Int) -> Unit {
+  let (n, of) = signals::untracked(fn() -> (Int, Int) { self.nth() })
+  let to = n - 1 + by
+  if n == 0 || to < 0 || to >= of { return }
+  let id = signals::untracked(fn() -> String { self.visible()[to].id })
+  self.show(id)
+  self.reveal(id)
+}
+
+fn KanbanDesk::go(self : KanbanDesk, realm : String) -> Unit {
+  self.composing.set("")
+  self.lift.set(kb_no_lift)
+  self.realm.set(realm)
+}
+
+fn KanbanDesk::new_project(self : KanbanDesk) -> Unit {
+  let ids : Array[String] = []
+  let next : Array[KanbanProject] = []
+  let mut n = 1
+  for p in self.projects.untracked() { ids.push(p.id); next.push(p); if p.name == "Untitled project \{n}" { n = n + 1 } }
+  let id = alloc_unique_id(self.counter, "project", ids)
+  next.push(KanbanProject::{ id: id, key: "NEW\{n}", name: "Untitled project \{n}", tone: "success", icon: "folder", pinned: false })
+  self.projects.set(next)
+  self.boards_open.set(true)
+  self.go("p:\{id}")
+}
+
+/// Starts an issue in a column; the first one work waits in where none is said.
+fn KanbanDesk::compose(self : KanbanDesk, column~ : String = "") -> Unit {
+  let mut to = column
+  for c in self.columns { if to == "" && c.kind == "unstarted" { to = c.id } }
+  if to == "" && self.columns.length() > 0 { to = self.columns[0].id }
+  if self.lanes.untracked() { self.group(false) }
+  self.composing.set(to)
+  for i, c in self.columns { if c.id == to { self.show_column(i) } }
+}
+
+fn KanbanDesk::stop_composing(self : KanbanDesk) -> Unit { view::transition(fn() -> Unit { self.composing.set("") }) }
+
+/// Copies a link and has its button say how that went for two seconds.
+fn KanbanDesk::copy(self : KanbanDesk, v : view::View, link : String) -> Unit {
+  ui::clipboard_set_then(link, fn(ok : Bool) -> Unit {
+    self.copied.set((link, ok))
+    self.told.set(if ok { "Link copied" } else { "The link could not be copied" })
+    self.copies.v += 1
+    let turn = self.copies.v
+    let _ = arc_parts::top_host(v).at_moment(v.cause_at() + 2000.0, fn() -> Unit { if self.copies.v == turn { self.copied.set(("", true)) } })
+  })
+}
+
+/// The icon of a button that copies `link`: how that went, once it was pressed.
+fn KanbanDesk::copy_icon(self : KanbanDesk, link : () -> String) -> String {
+  let (last, ok) = self.copied.get()
+  if last != link() { "link" } else if ok { "check" } else { "x" }
+}
+
+fn KanbanDesk::scope_link(self : KanbanDesk) -> String { let s = self.realm.get(); "https://larkspur.example.com/board/\{if s.starts_with("p:") { s.slice(2, s.length()) } else { s }}" }
+
+fn KanbanDesk::title(self : KanbanDesk) -> String {
+  let s = self.realm.get()
+  match s { "mine" => "My issues"; "all" => "All issues"; "cycle" => self.cycle; _ => self.project(s.slice(2, s.length())).name }
+}
+
+fn KanbanDesk::project_row(self : KanbanDesk, slot : view::View, sig : signals::Signal[KanbanProject], rail : () -> Bool) -> Unit {
+  let id = sig.untracked().id
+  let on = fn() -> Bool { self.realm.get() == "p:\{id}" }
+  let _ = slot.fills_across(view::Live::Is(true))
+  let _ = shell_nav_item(slot, fn() -> String { sig.get().name }, sig.untracked().icon, on, fn() -> Unit { self.go("p:\{id}") }, icon_tint=fn() -> Int64 {
+    let p = arc_tokens::tokens(slot).palette
+    if on() { p.link_accent } else { kb_tone(p, sig.get().tone) }
+  }, count=fn() -> String { let n = self.count("p:\{id}"); if n == 0 { "" } else { "\{n}" } }, rail=rail)
+}
+
+fn KanbanDesk::sidebar(self : KanbanDesk, inner : view::View, rail : () -> Bool) -> Unit {
+  let _ = shell_nav_item(inner, fn() -> String { "My issues" }, "circle-user", fn() -> Bool { self.realm.get() == "mine" }, fn() -> Unit { self.go("mine") }, count=fn() -> String { "\{self.count("mine")}" }, rail=rail)
+  let _ = shell_nav_item(inner, fn() -> String { "Current cycle" }, "cycle", fn() -> Bool { self.realm.get() == "cycle" }, fn() -> Unit { self.go("cycle") }, count=fn() -> String { "\{self.count("cycle")}" }, rail=rail)
+  let _ = shell_nav_item(inner, fn() -> String { "All issues" }, "layers", fn() -> Bool { self.realm.get() == "all" }, fn() -> Unit { self.go("all") }, rail=rail)
+  let part = fn(at : view::View, pinned : Bool, open : signals::Signal[Bool]) -> Unit {
+    let own = fn() -> Array[KanbanProject] { let out : Array[KanbanProject] = []; for p in self.projects.get() { if p.pinned == pinned { out.push(p) } }; out }
+    let _ = at.box(fn(slot : view::View) -> Unit {
+      // Two points more above and below, so that the first and the last take presses as far out as the others.
+      let _ = slot.fills_across(view::Live::Is(true)).margin(view::Live::Is((0.0, -2.0, 0.0, -2.0)))
+      shell_fold(slot, fn() -> Bool { open.get() }, fn() -> Double { 34.0 * own().length().to_double() + 2.0 }, fn(col : view::View) -> Unit {
+        let _ = col.padding(view::Live::Is((0.0, 2.0, 0.0, 2.0))).gap(view::Live::Is(2.0)).each(own, fn(p : KanbanProject) -> String { p.id }, fn(row : view::View, sig : signals::Signal[KanbanProject]) -> Unit { self.project_row(row, sig, fn() -> Bool { false }) })
+      })
+    })
+  }
+  shell_section_label(inner, "Pinned", icon="pin", open=fn() -> Bool { self.pinned_open.get() }, on_fold=fn() -> Unit { self.pinned_open.set(!self.pinned_open.untracked()) }, rail=rail)
+  shell_rail_part(inner, rail, fn(at : view::View) -> Unit { part(at, true, self.pinned_open) })
+  shell_rail_quiet(inner, rail, fn(at : view::View) -> Unit {
+    shell_section_label(at, "Boards", action_icon="plus", on_action=fn() -> Unit { self.new_project() }, open=fn() -> Bool { self.boards_open.get() }, on_fold=fn() -> Unit { self.boards_open.set(!self.boards_open.untracked()) })
+    part(at, false, self.boards_open)
+  })
+}
+
+/// The points of the cycle: done, and in all.
+fn KanbanDesk::points(self : KanbanDesk) -> (Int, Int) {
+  let mut done = 0
+  let mut all = 0
+  for c in self.as_held() {
+    if c.cycle != self.cycle || c.cycle == "" { continue }
+    all = all + c.points
+    if self.kind_of(c.column_id) == "done" { done = done + c.points }
+  }
+  (done, if self.cycle_total > 0 { self.cycle_total } else { all })
+}
+
+fn KanbanDesk::cycle_foot(self : KanbanDesk, side : view::View, rail : () -> Bool) -> Unit {
+  shell_rail_part(side, rail, gap=6.0, fades=true, fn(at : view::View) -> Unit { let _ = at.box(fn(foot : view::View) -> Unit {
+    let _ = foot.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(52.0))).shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, 0.0, 0.0, 17.0))).padding(view::Live::Is((12.0, 9.0, 12.0, 0.0))).gap(view::Live::Is(8.0))
+    screen_press(foot, fn() -> String { let (done, all) = self.points(); "\{self.cycle}, \{done} of \{all} points done, \{self.cycle_left}" }, 14.0, fn() -> Unit { self.go("cycle") })
+    let _ = foot.box(fn(line : view::View) -> Unit {
+      let _ = line.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(18.0))).gap(view::Live::Is(10.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+      let _ = s_icon(line, "cycle", 16.0, quiet_ink(line))
+      let _ = s_text(line, fn() -> String { self.cycle }, size=13.0, weight=500, cut=true)
+      s_spacer(line)
+      let _ = s_text(line, fn() -> String { self.cycle_left }, size=12.0, ink=muted_ink(line))
+    })
+    screen_meter(foot, 208.0, 5.0, 0.06, fn() -> Double { let (done, all) = self.points(); if all == 0 { 0.0 } else { done.to_double() / all.to_double() } }, fn(p : arc_tokens::ArcPalette) -> Int64 { p.accent })
+  }) })
+}
+
+/// A button of the toolbar that narrows the board by some of `options`, told what each stands for.
+fn KanbanDesk::filter_menu(self : KanbanDesk, bar : view::View, name : String, icon : (view::View) -> Unit, on : signals::Signal[Array[String]], options : Array[(String, String)], mark : (view::View, String) -> Unit, has : (KanbanCard, String) -> Bool, counted~ : Bool = true, width~ : Double = 208.0) -> Unit {
+  let _ = bar.box(fn(slot : view::View) -> Unit {
+    let _ = slot.shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, -2.0, 0.0, -2.0)))
+    let lit = fn() -> Bool { on.get().length() > 0 }
+    screen_menu(slot, fn() -> String { let n = on.get().length(); if n == 0 { "Filter by \{arc_parts::lower_ascii(name)}" } else { "Filter by \{arc_parts::lower_ascii(name)}, \{n} chosen" } }, width, 15.0, 4.0, fn(b : view::View, open : () -> Bool) -> Unit {
+      let _ = b.height(view::Live::Is(Some(36.0))).center().shrink(view::Live::Is(0.0))
+      let _ = b.box(fn(face : view::View) -> Unit {
+        let _ = face.row(view::Live::Is(true)).height(view::Live::Is(Some(32.0))).padding(view::Live::Is((14.0, 0.0, 14.0, 0.0))).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::Middle))).radius(view::Live::Is(14.0)).points(view::Live::Is(false))
+        .ground(view::Live::By(fn() -> Int64 {
+          let p = arc_tokens::tokens(face).palette
+          if lit() { arc_tokens::mix(p.accent, 0.08, p.surface) } else if open() { arc_tokens::mix(p.foreground, 0.057, p.surface) } else if b.pointed_in() { p.surface_muted } else { p.surface }
+        }))
+        .edge(view::Live::By(fn() -> (Double, Int64) {
+          let p = arc_tokens::tokens(face).palette
+          (1.0, if lit() { arc_tokens::mix(p.accent, 0.41, p.surface) } else if open() { arc_tokens::mix(p.foreground, 0.177, p.surface) } else { arc_tokens::faded(p.border, 0.625) })
+        }))
+        let _ = face.box(fn(at : view::View) -> Unit {
+          let _ = at.size(16.0, 18.0).center().shrink(view::Live::Is(0.0))
+          let told = arc_parts::follows(at, lit, toolbar_tween)
+          let _ = at.box(fn(m : view::View) -> Unit {
+            let _ = m.center().shrink(view::Live::Is(0.0)).group_alpha(view::Live::By(fn() -> Double { 1.0 - told() })).scale(view::Live::By(fn() -> Double { 1.0 - 0.15 * told() }))
+            icon(m)
+          })
+          // The last count stays read as it goes.
+          let last = signals::signal(signals::untracked(fn() -> Int { on.get().length() }))
+          let _ = at.reacts(fn() -> Int { on.get().length() }, fn(n : Int) -> Unit { if n > 0 { last.set(n) } }, at_start=false)
+          let _ = at.box(fn(m : view::View) -> Unit {
+            let _ = m.over(view::Live::Is(true)).over_at(view::Live::Is((Some(-1.0), Some(0.0), None, None))).center().group_alpha(view::Live::By(told)).scale(view::Live::By(fn() -> Double { 0.85 + 0.15 * told() }))
+            let _ = m.size(18.0, 18.0).radius(view::Live::Is(9.0)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(m).palette.accent }))
+            let _ = s_text(m, fn() -> String { "\{last.get()}" }, size=11.0, weight=500, line=11.0, ink=fn() -> Int64 { arc_tokens::tokens(m).palette.accent_foreground })
+          })
+        })
+        let _ = s_text(face, fn() -> String { name }, size=13.0, tracking=0.0)
+      })
+    }, fn(menu : view::View, close : () -> Unit) -> Unit {
+      let _ = menu.padding(view::Live::Is((7.0, 7.0, 7.0, 7.0)))
+      screen_menu_list(menu, close, fn(mv : view::View, m : headless::Menu) -> Unit {
+        for o in options {
+          let (id, label) = o
+          let picked = fn() -> Bool { on.get().contains(id) }
+          let count = fn() -> Int { let mut n = 0; for c in self.visible() { if has(c, id) { n = n + 1 } }; n }
+          kb_menu_check(mv, m, label, count, picked, fn() -> Unit { view::transition(fn() -> Unit { on.set(kb_flipped(on.untracked(), id)) }) }, fn(row : view::View) -> Unit { mark(row, id) }, counted=counted)
+        }
+      })
+    }, room=10.0)
+  })
+}
+
+fn kb_flipped(xs : Array[String], id : String) -> Array[String] {
+  let out : Array[String] = []
+  for x in xs { if x != id { out.push(x) } }
+  if out.length() == xs.length() { out.push(id) }
+  out
+}
+
+fn KanbanDesk::clear(self : KanbanDesk) -> Unit {
+  view::transition(fn() -> Unit {
+    self.by_priority.set([])
+    self.by_label.set([])
+    self.by_person.set([])
+    self.query.set("")
+  })
+  self.search.set("")
+}
+
+/// Whether the toolbar needs two lines.
+fn KanbanDesk::tight(self : KanbanDesk) -> Bool { self.room.get().0 < 900.0 }
+
+fn KanbanDesk::filters(self : KanbanDesk, bar : view::View) -> Unit {
+  let _ = s_seg(bar, [("status", "Status"), ("assignee", "Assignee")], fn() -> String { if self.lanes.get() { "assignee" } else { "status" } }, fn(v : String) -> Unit { self.group(v == "assignee") }, aria_label="Group by").margin(view::Live::Is((0.0, 0.0, 9.0, 0.0)))
+  self.filter_menu(bar, "Priority", fn(m : view::View) -> Unit { priority_mark(m, "High") }, self.by_priority, kb_priorities, fn(m : view::View, p : String) -> Unit { kb_priority(m, p) }, fn(c : KanbanCard, id : String) -> Bool { c.priority == id })
+  let labels : Array[(String, String)] = []
+  for l in self.labels { labels.push((l.id, l.name)) }
+  self.filter_menu(bar, "Labels", fn(m : view::View) -> Unit { let _ = s_icon(m, "tag", 16.0, fn() -> Int64 { arc_tokens::tokens(m).palette.foreground }) }, self.by_label, labels, fn(row : view::View, id : String) -> Unit {
+    match self.label(id) { Some(l) => { let _ = s_icon(row, l.icon, 16.0, fn() -> Int64 { kb_tone(arc_tokens::tokens(row).palette, l.tone) }) }; None => () }
+  }, fn(c : KanbanCard, id : String) -> Bool { c.labels.contains(id) }, counted=false)
+  let people : Array[(String, String)] = []
+  for p in self.people { people.push((p.id, if p.id == self.viewer { "\{p.name} (you)" } else { p.name })) }
+  self.filter_menu(bar, "Assignee", fn(m : view::View) -> Unit { let _ = s_icon(m, "circle-user", 16.0, fn() -> Int64 { arc_tokens::tokens(m).palette.foreground }) }, self.by_person, people, fn(row : view::View, id : String) -> Unit { let p = self.person(id); let _ = orb_avatar(row, p.name, p.seed, size=20.0) }, fn(c : KanbanCard, id : String) -> Bool { c.assignee_id == id }, width=222.0)
+  let _ = bar.show(fn() -> Bool { self.filtered() }, fn(slot : view::View) -> Unit {
+    let seen = arc_parts::presence(slot, enter=screen_fade, exit_ms=80.0)
+    let _ = slot.shrink(view::Live::Is(0.0)).group_alpha(view::Live::By(seen))
+    let _ = s_btn(slot, fn() -> String { "Clear" }, fn() -> Unit { self.clear() }, ghost=true, secondary_ink=true, aria_label="Clear filters")
+  }, leave=80.0)
+}
+
+fn KanbanDesk::finder(self : KanbanDesk, bar : view::View) -> Unit {
+  let _ = s_search(bar, self.search, fn() -> String { self.query.get() }, fn(v : String) -> Unit { self.query.set(v) }, placeholder="Filter issues", label="Filter issues by title or id", shortcut="/", icon_size=16.0, pad_l=13.0, gap=8.0, width=196.0, radius=14.0, sunken=true, accent=true)
+  let step = fn(label : String, icon : String, by : Int, off : () -> Bool) -> Unit { let _ = screen_icon_btn(bar, label, icon, 16.0, 32.0, fn() -> Unit { self.page(by) }, quiet=true, disabled=off) }
+  let _ = bar.box(fn(gap : view::View) -> Unit { let _ = gap.size(0.0, 1.0).shrink(view::Live::Is(0.0)) })
+  step("Previous column", "chevron-left", -1, fn() -> Bool { !self.pages(-1) })
+  step("Next column", "chevron-right", 1, fn() -> Bool { !self.pages(1) })
+}
+
+fn KanbanDesk::toolbar(self : KanbanDesk, main : view::View) -> Unit {
+  let _ = main.box(fn(bar : view::View) -> Unit {
+    let _ = bar.fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).padding(view::Live::By(fn() -> (Double, Double, Double, Double) { let side = self.side(); (side, 4.0, side, 0.0) })).height(view::Live::By(fn() -> Option[Double] { Some(if self.tight() { 80.0 } else { 40.0 }) }))
+    let line = fn(at : view::View, gap : Double) -> Unit { let _ = at.row(view::Live::Is(true)).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(36.0))).margin(view::Live::Is((0.0, -2.0, 0.0, 0.0))).gap(view::Live::Is(gap)).lines_up(view::Live::Is(Some(view::Along::Middle))) }
+    let _ = bar.pick(fn() -> Bool { self.tight() }, fn(rows : view::View, two : Bool) -> Unit {
+      let _ = rows.fills_across(view::Live::Is(true))
+      if !two {
+        line(rows, 8.0)
+        self.filters(rows)
+        s_spacer(rows)
+        let _ = rows.box(fn(end : view::View) -> Unit { let _ = end.row(view::Live::Is(true)).gap(view::Live::Is(4.0)).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle))); self.finder(end) })
+        return
+      }
+      let _ = rows.gap(view::Live::Is(6.0))
+      let _ = rows.box(fn(top : view::View) -> Unit {
+        let _ = top.fills_across(view::Live::Is(true)).height(view::Live::Is(Some(36.0))).margin(view::Live::Is((0.0, -2.0, 0.0, 0.0)))
+        let _ = top.scrolls(view::Scroll::across(), fn(row : view::View) -> Unit { let _ = row.row(view::Live::Is(true)).height(view::Live::Is(Some(36.0))).gap(view::Live::Is(8.0)).lines_up(view::Live::Is(Some(view::Along::Middle))); self.filters(row) })
+      })
+      let _ = rows.box(fn(low : view::View) -> Unit { line(low, 4.0); self.finder(low) })
+    })
+  })
+}
+
+fn KanbanDesk::main(self : KanbanDesk, main : view::View) -> Unit {
+  let _ = main.fill().min_width(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+  self.toolbar(main)
+  let _ = main.box(fn(board : view::View) -> Unit {
+    self.board.v = Some(board)
+    let _ = board.fills_across(view::Live::Is(true)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_height(view::Live::Is(Some(0.0))).clips(view::Live::Is(true))
+    let _ = board.reacts(fn() -> (Double, Double) { match board.laid_size_told() { Some(s) => s; None => (0.0, 0.0) } }, fn(s : (Double, Double)) -> Unit { if s.0 > 0.0 { self.room.set(s) } })
+    self.board_body(board)
+    self.keys_dialog(board)
+  })
+  let _ = main.box(fn(over : view::View) -> Unit {
+    let _ = over.over(view::Live::Is(true)).over_at(view::Live::Is((Some(0.0), Some(0.0), Some(0.0), Some(0.0))))
+    self.spot(over)
+    self.peek(over)
+  })
+}
+
+fn KanbanDesk::header(self : KanbanDesk, hdr : view::View) -> Unit {
+  let faces = fn() -> Array[String] {
+    let out : Array[String] = []
+    let seen = self.visible()
+    for p in self.people {
+      for c in seen { if c.assignee_id == p.id { out.push(p.name); break } }
+      if out.length() == 4 { break }
+    }
+    out
+  }
+  let _ = hdr.pick(faces, fn(slot : view::View, names : Array[String]) -> Unit {
+    let _ = slot.shrink(view::Live::Is(0.0)).margin(view::Live::Is((8.0, 0.0, 0.0, 0.0)))
+    if names.length() > 0 { let _ = portrait_stack(slot, names, step=20.0) }
+  })
+}
+
+fn KanbanDesk::key_pressed(self : KanbanDesk, k : view::Key, root : view::View) -> Bool {
+  if !screen_holds_keys(root) { return false }
+  if k.code == ui::key_escape && k.mods == 0 {
+    if self.lift.untracked().id != "" { self.put_back(); return true }
+    if self.composing.untracked() != "" { self.stop_composing(); return true }
+    if self.open.untracked() != "" {
+      let id = self.open.untracked()
+      self.show("")
+      self.focus_card(id)
+      return true
+    }
+    return false
+  }
+  if ui::focused_editor_in_node(root) { return false }
+  if self.lift.untracked().id != "" { return false }
+  // "?" is told as itself or as the key it is on with Shift.
+  if (k.mods == 0 || k.mods == ui::mod_shift_key) && (k.code == ui::key_of_char('?') || (k.code == ui::key_of_char('/') && k.mods != 0)) { self.show_keys(); return true }
+  if k.mods != 0 { return false }
+  if k.code == ui::key_of_char('/') { self.search.focus(); return true }
+  if k.code == ui::key_of_char('c') { self.compose(); return true }
+  if self.open.untracked() != "" {
+    if k.code == ui::key_of_char('j') { self.step(1); return true }
+    if k.code == ui::key_of_char('k') { self.step(-1); return true }
+  }
+  false
+}
+
+/// Build the full Kanban board screen. What is left out shows an example team's issues. `cards_by` has the issues kept by
+/// the caller, told of each change by `on_cards_change`; `title` renames the first project; `cycle_total_points` 0 counts
+/// them from the issues.
+pub fn kanban_board_node(
+  parent : view::View,
+  workspace~ : String = "Larkspur",
+  title~ : String = "",
+  columns? : Array[KanbanColumn],
+  people? : Array[KanbanPerson],
+  projects? : Array[KanbanProject],
+  labels? : Array[KanbanLabel],
+  cards? : Array[KanbanCard],
+  cards_by? : () -> Array[KanbanCard],
+  activity? : Array[KanbanComment],
+  default_project~ : String = "",
+  default_group_by~ : String = "status",
+  current_user~ : String = "emma",
+  today~ : String = "2026-11-12",
+  cycle_name~ : String = "Cycle 24",
+  cycle_total_points~ : Int = 0,
+  cycle_days_left~ : String = "10 days left",
+  cycle_dates~ : String = "Nov 9 to Nov 22",
+  on_cards_change~ : (Array[KanbanCard]) -> Unit = fn(_xs : Array[KanbanCard]) -> Unit { () },
+  on_card_move~ : (String, String) -> Unit = fn(_id : String, _col : String) -> Unit { () },
+  on_card_create~ : (KanbanCard) -> Unit = fn(_c : KanbanCard) -> Unit { () },
+  on_card_delete~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  let all_projects : Array[KanbanProject] = []
+  for i, p in (match projects { Some(xs) => xs; None => default_kb_projects() }) { all_projects.push(if i == 0 && title != "" { { ..p, name: title } } else { p }) }
+  let first = if default_project != "" { default_project } else if all_projects.length() > 0 { all_projects[0].id } else { "" }
+  let own = project_wide(signals::signal(match cards { Some(xs) => xs; None => default_kb_cards() }))
+  let own_columns = match columns { Some(xs) => xs; None => default_kb_columns() }
+  let downs : Array[(String, view::Scroll)] = []
+  for c in own_columns { downs.push((c.id, view::Scroll::new())) }
+  let g = KanbanDesk::{
+    viewer: current_user, today: today, cycle: cycle_name, cycle_total: cycle_total_points, cycle_left: cycle_days_left, cycle_dates: cycle_dates,
+    columns: own_columns, people: match people { Some(xs) => xs; None => default_kb_people() }, labels: match labels { Some(xs) => xs; None => default_kb_labels() },
+    projects: project_wide(signals::signal(all_projects)),
+    cards: match cards_by { Some(f) => f; None => fn() -> Array[KanbanCard] { own.get() } },
+    commit: fn(next : Array[KanbanCard]) -> Unit { if cards_by is None { own.set(next) }; on_cards_change(next) },
+    activity: project_wide(signals::signal(match activity { Some(xs) => xs; None => default_kb_activity() })),
+    realm: project_wide(signals::signal(if first == "" { "all" } else { "p:\{first}" })), lanes: project_wide(signals::signal(default_group_by == "assignee")),
+    by_priority: project_wide(signals::signal([])), by_label: project_wide(signals::signal([])), by_person: project_wide(signals::signal([])), query: project_wide(signals::signal("")), search: ui::Field::new(),
+    open: project_wide(signals::signal("")), composing: project_wide(signals::signal("")), lift: project_wide(signals::signal(kb_no_lift)),
+    held: signals::signal((0.0, 0.0)), lean: signals::signal(0.0), flights: project_wide(signals::signal([])), flown: ui::ref_new(0), let_go: project_wide(signals::signal("")), still: ui::ref_new(false), airborne: ui::ref_new([]), grip: ui::ref_new((0.0, 0.0)), edged: ui::ref_new((0.0, "", 0.0)),
+    shown: ui::ref_new(None), arranged: ui::ref_new(None), room: project_wide(signals::signal((1184.0, 762.0))), across: view::Scroll::across(), downs: downs, lanes_down: view::Scroll::new(),
+    board: ui::ref_new(None), faces: ui::ref_new([]), next_focus: ui::ref_new(""), keys_open: project_wide(signals::signal(false)),
+    pinned_open: project_wide(signals::signal(true)), boards_open: project_wide(signals::signal(true)), copied: project_wide(signals::signal(("", true))), copies: ui::ref_new(0),
+    told: signals::signal(""), toast: project_wide(signals::signal("")), undo: ui::ref_new(None), drafts: project_wide(signals::signal([])), counter: ui::ref_new(100), spots: ui::ref_new([]),
+    on_move: on_card_move, on_create: on_card_create, on_delete: on_card_delete,
+  }
+  let shown = signals::computed(fn(_prev : Option[Array[KanbanCard]]) -> Array[KanbanCard] { g.pick_shown() })
+  shown.set_broadcast(true)
+  g.shown.v = Some(shown)
+  let arranged = signals::computed(fn(_prev : Option[Array[KanbanCard]]) -> Array[KanbanCard] { g.with_lift(shown.get(), g.lift.get()) })
+  arranged.set_broadcast(true)
+  g.arranged.v = Some(arranged)
+  let me = g.person(current_user)
+  screen_shell(
+    parent,
+    loc=loc,
+    workspace=fn() -> String { workspace },
+    mark_kind="steps",
+    workspace_items=[("Larkspur", "Product team \u{00B7} 8 members"), ("Quarry", "Side project \u{00B7} 2 members")],
+    page_title=fn() -> String { g.title() },
+    account_name=me.name,
+    account_email="emma@example.com",
+    account_seed=me.seed,
+    account_width=256.0,
+    account_menu=fn(menu : view::View, close : () -> Unit) -> Unit { g.account_menu(menu, close) },
+    toast_msg=fn() -> String { g.toast.get() },
+    on_undo=fn() -> Unit { g.restore() },
+    on_dismiss_toast=fn() -> Unit { g.toast.set("") },
+    aria_label="Kanban board",
+    on_key_screen=fn(k : view::Key, root : view::View) -> Bool { g.key_pressed(k, root) },
+    sidebar_top=fn(side : view::View, rail : () -> Bool) -> Unit {
+      shell_rail_part(side, rail, gap=6.0, fades=true, fn(slot : view::View) -> Unit {
+        let _ = slot.padding(view::Live::Is((4.0, 4.0, 4.0, 6.0)))
+        let _ = s_btn(slot, fn() -> String { "New issue" }, fn() -> Unit { g.compose() }, icon="plus", primary=true, full_width=true)
+      })
+    },
+    sidebar_body=fn(inner : view::View, rail : () -> Bool) -> Unit { g.sidebar(inner, rail) },
+    sidebar_footer=fn(side : view::View, rail : () -> Bool) -> Unit { g.cycle_foot(side, rail) },
+    header_center=fn(hdr : view::View) -> Unit { g.header(hdr) },
+    header_actions=fn(acts : view::View) -> Unit {
+      let _ = acts.box(fn(row : view::View) -> Unit {
+        let _ = row.row(view::Live::Is(true)).shrink(view::Live::Is(0.0)).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        let _ = row.pick(fn() -> String { g.copy_icon(fn() -> String { g.scope_link() }) }, fn(slot : view::View, icon : String) -> Unit {
+          let _ = s_btn(slot, fn() -> String { "Share" }, fn() -> Unit { g.copy(acts, signals::untracked(fn() -> String { g.scope_link() })) }, icon=icon)
+        })
+        shell_when_folded(row, 8.0, fn(at : view::View) -> Unit {
+          let _ = s_btn(at, fn() -> String { "New issue" }, fn() -> Unit { g.compose() }, icon="plus", primary=true)
+        })
+      })
+      s_live(acts, fn() -> String { g.told.get() })
+    },
+    main_body=fn(main : view::View) -> Unit { g.main(main) },
+  )
+}
+
+/// `<KanbanBoard />`
+pub fn KanbanBoard(
+  parent : view::View,
+  workspace~ : String = "Larkspur",
+  title~ : String = "",
+  columns? : Array[KanbanColumn],
+  people? : Array[KanbanPerson],
+  projects? : Array[KanbanProject],
+  labels? : Array[KanbanLabel],
+  cards? : Array[KanbanCard],
+  cards_by? : () -> Array[KanbanCard],
+  activity? : Array[KanbanComment],
+  default_project~ : String = "",
+  default_group_by~ : String = "status",
+  current_user~ : String = "emma",
+  today~ : String = "2026-11-12",
+  cycle_name~ : String = "Cycle 24",
+  on_cards_change~ : (Array[KanbanCard]) -> Unit = fn(_xs : Array[KanbanCard]) -> Unit { () },
+  on_card_move~ : (String, String) -> Unit = fn(_id : String, _col : String) -> Unit { () },
+  on_card_create~ : (KanbanCard) -> Unit = fn(_c : KanbanCard) -> Unit { () },
+  on_card_delete~ : (String) -> Unit = fn(_id : String) -> Unit { () },
+  loc~ : String = "",
+) -> view::View {
+  kanban_board_node(parent, workspace=workspace, title=title, columns?=columns, people?=people, projects?=projects, labels?=labels, cards?=cards, cards_by?=cards_by, activity?=activity, default_project=default_project, default_group_by=default_group_by, current_user=current_user, today=today, cycle_name=cycle_name, on_cards_change=on_cards_change, on_card_move=on_card_move, on_card_create=on_card_create, on_card_delete=on_card_delete, loc=loc)
+}

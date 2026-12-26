@@ -76,6 +76,7 @@ own, ours a fixed frame.
 | DNS resolution: each packet leg eases in and out; its tag fades near a node and passes over the nodes' words | Sizes-steady gate (nothing stops dead) and the words-over-words gate. |
 | Mixture of experts reserves two lines for the routing note; the image reveal's step count keeps the width of its last count; the failover's traffic split gives each region an equal half; a node's status chip keeps the width of its widest count | Nothing moves while the diagrams count and their notes change length (sizes-steady gate, checked through each whole loop). |
 | Tooltips and hover tags drawn simpler (one line, no arrow) | The words and placement match; the reference's arrow is decoration. |
+| Live v2 accent parity (`ai-command`, `branch-graph`, `install-snippet`, `referral-card`, `team-switcher`, `upgrade-prompt`) | Active mode/strategy/framework/package tabs, selected command/workspace rows, `referral-card` Send button, and `upgrade-prompt` usage meter aligned to theme `accent` / `accent_foreground` in both light and dark modes. |
 
 ## Commands
 
@@ -86,3 +87,11 @@ python3 scripts/parity_px.py --wave w6b --ref <captures> --cand <out> --out <she
 ARC_SHOTS_SET=w6b ARC_SHOTS_OUT=shots $PIONC run packages/arc_shots         # shots/w6b-light.png, shots/w6b-dark.png
 ```
 
+
+## Live v2 follow-ups (Batch 5)
+
+- `AiCommand`: mode toggle active pill restored to `surface` + `border_subtle` + resting shadow with `accent` text; selected row keeps soft `accent` ground + `accent` icon with `foreground` label ink.
+- `BranchGraph` & `00_parts::tab_list`: active segmented tab indicator restored to `surface_raised` (+ subtle border when ringed/light; `faded(foreground, 0.07)` when unringed) with `accent` text/icon.
+- `SocialProofToast`: `Verified` badge icon switched to `accent`.
+- `LiveVisitors`: `Live` status rendered as soft green pill (`faded(success, 0.12)` + `success` text, breathing alpha, no left dot).
+- `UpgradePrompt`: `Limit reached` status wrapped in soft amber pill (`faded(warning, 0.12)` + subtle amber edge + `warning` ink).

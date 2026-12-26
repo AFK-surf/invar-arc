@@ -1,89 +1,109 @@
-# Arc v2 core components parity (23 components, 46 rest pairs + 4 open captures)
+# Arc v2 components parity (222 / 222, light and dark, `.Blue`)
 
-Re-verification of 23 core and widely reused Arc v2 components in light and dark themes with the default blue accent at 2× against live `uiarc.dev` v2 reference previews (`46/46` `rest` pairs), plus 4 interactive 2× Metal captures (`dialog-open` and `toast-open`, light and dark) exercising real mounted `<arc::Dialog>` and `<arc::Toast>` surfaces opened by clicking their triggers. Heat-map triples are not committed; they are regenerated from the command below and were inspected directly alongside the standalone 2× captures.
+Full-catalogue pixel parity verification of **all 222 Arc v2 components** (`catalog/components.json`) in **both light
+and dark themes** with the default `.Blue` accent at 2× native scale (`444 / 444` rest captures, `0` missing, `444 / 444`
+exact pixel dimension matches, **0 true blank renders**). All 444 component captures and metrics below were rendered
+from commit `1f111eb78fbba63b976cbcccc637bfc9cf31cb64` (`1f111eb`), where **all 222 / 222 showcase previews** are unified onto a single source of
+truth (`arc_showcase::preview_for_slug(slug)`), `v2_components_all.pion` has zero per-slug overrides, and CI enforces
+`scripts/check_showcase_single_source.py` unconditionally (without `--catalog-only`).
 
 ## Method
 
-1. **Reference.** Live Arc v2 blue-accent preview captures (light and dark, 2×) for all 23 slugs (`rest` state). Live v2 blue `dialog-*-open_settled` / `toast-*-open_settled` reference PNGs were not available locally during this pass, so v1 monochrome `open_settled` captures were intentionally not mixed into the v2 blue comparison table.
-2. **Ours.** `packages/arc_shots/src/v2_components.pion` renders all 46 same-canvas 2× `rest` preview cells plus 4 interactive open captures (`dialog-open`, `toast-open`, light and dark) via `ARC_SHOTS_SET=v2-components ARC_SHOTS_OUT=<out> $PIONC run packages/arc_shots` with `accent=.Blue`. The `dialog` and `toast` branches mount real `<arc::Dialog>` and `<arc::Toast>` components; `dialog-open` clicks `Review changes` and `toast-open` clicks `Save a draft`.
-3. **Compare.** `python3 -O scripts/parity_px.py --wave v2-components --ref <captures> --cand <out> --out <diffs> --accent blue` compares all 46 `rest` pairs (`WAVES["v2-components"]`), writes half-size reference | Invar | heat-map triples, and exits `1` if any reference or candidate is missing.
+- **Reference:** Live `https://uiarc.dev/components/<slug>` v2 `.Blue` captures (light and dark, 2×) under
+  `components/<slug>/<theme>/rest.png`.
+- **Invar:** `ARC_SHOTS_SET=v2-components-all` ([`packages/arc_shots/src/v2_components_all.pion`](../../packages/arc_shots/src/v2_components_all.pion))
+  injects the bundled WebP loader via `arc_showcase::set_photo_loader` and routes **222 / 222** slugs through
+  `arc_showcase::preview_for_slug(slug)`, reading `Card.stage_w` for natural stage framing. Any missing showcase entry
+  hard-panics instead of emitting a blank frame.
+- **Compare (whole-canvas & content-region):**
+  - Whole-canvas `diff24`: half-size grayscale `|diff| > 24/255` (BILINEAR downscale to `w//2 × h//2`). All 444 pairs
+    match reference pixel dimensions exactly.
+  - Non-background `content_diff24`: half-size RGB `|diff| > 24` inside union non-background bbox (`bg_tol=6`,
+    `blank_pct=0.3%` with tiny-icon exemption `ref_ink < 2.0% && cand_ink >= 0.2%`). On dark rounded-corner reference
+    cards where corner pixel `(1,0)` samples the outer page matte `(14,14,15)` instead of the card interior
+    `(30,30,31)`, `ref_ink` for the tiny-icon exemption is measured from the interior background `(16,16)`.
 
-Measured `rest` results at 2× (`changed > 24 / 255`, RMSE, and content-box alignment pixel offset `[dx, dy]`):
+## Full-catalogue summary (`1f111eb`, `n = 222`, `.Blue`)
 
-| Component | light `changed>24` | light RMSE | light offset | dark `changed>24` | dark RMSE | dark offset |
-| --- | ---: | ---: | --- | ---: | ---: | --- |
-| `button` | 2.36 % | 24.34 | `[-481, -515]` | 2.44 % | 25.01 | `[-481, -515]` |
-| `segmented-control` | 0.15 % | 4.17 | `[1, -35]` | 0.14 % | 4.68 | `[1, -35]` |
-| `tabs` | 0.61 % | 9.87 | `[1, 16]` | 0.60 % | 9.27 | `[1, 16]` |
-| `badge` | 2.28 % | 16.04 | `[-2, -21]` | 2.39 % | 14.95 | `[-2, -21]` |
-| `switch` | 0.11 % | 4.12 | `[0, -34]` | 0.12 % | 4.70 | `[0, -34]` |
-| `checkbox` | 0.19 % | 5.34 | `[0, -34]` | 0.19 % | 5.57 | `[0, -34]` |
-| `radio-group` | 0.99 % | 10.18 | `[2, -34]` | 0.95 % | 9.36 | `[2, -34]` |
-| `select` | 0.74 % | 6.80 | `[-1, -38]` | 0.48 % | 6.84 | `[-1, -38]` |
-| `slider` | 0.63 % | 8.72 | `[0, 2]` | 0.65 % | 8.56 | `[0, 3]` |
-| `toggle-group` | 1.62 % | 23.52 | `[6, -32]` | 1.76 % | 21.93 | `[6, -32]` |
-| `billing-toggle` | 2.40 % | 23.08 | `[-4, -21]` | 2.33 % | 20.76 | `[-4, -21]` |
-| `accordion` | 0.91 % | 13.93 | `[2, -58]` | 0.90 % | 13.30 | `[2, -58]` |
-| `breadcrumb` | 0.79 % | 13.61 | `[5, -4]` | 0.78 % | 12.71 | `[5, -4]` |
-| `tree-view` | 0.69 % | 10.15 | `[2, -170]` | 0.67 % | 11.25 | `[2, -170]` |
-| `dialog` | 0.20 % | 5.49 | `[-1, -1]` | 0.20 % | 4.82 | `[-1, -1]` |
-| `toast` | 0.23 % | 6.83 | `[4, -114]` | 0.23 % | 7.74 | `[4, -114]` |
-| `model-card` | 5.46 % | 35.03 | `[6, 112]` | 5.52 % | 33.32 | `[6, 112]` |
-| `upgrade-prompt` | 7.71 % | 44.95 | `[-5, 12]` | 7.69 % | 40.15 | `[-5, 12]` |
-| `dot-matrix-loader` | 2.56 % | 16.59 | `[-2, -7]` | 2.51 % | 14.56 | `[-2, -7]` |
-| `kbd` | 2.73 % | 22.33 | `[0, -26]` | 2.27 % | 20.24 | `[0, -26]` |
-| `shortcut-recorder` | 2.34 % | 16.88 | `[3, -28]` | 2.22 % | 15.61 | `[3, -28]` |
-| `orbit-menu` | 16.86 % | 28.53 | `[-2, -37]` | 16.78 % | 24.80 | `[-4, -37]` |
-| `theme-switch` | 0.40 % | 10.65 | `[-5, -2]` | 0.37 % | 9.62 | `[-5, -1]` |
+| Metric | Light (`fa3dba5` → `1f111eb`) | Dark (`fa3dba5` → `1f111eb`) |
+| --- | ---: | ---: |
+| paired / total | **222 / 222** | **222 / 222** |
+| exact pixel size | **222 / 222** | **222 / 222** |
+| `diff24` mean | 5.21% → **5.20%** (−0.01 pts) | 4.94% → **4.91%** (−0.03 pts) |
+| `diff24` median | 2.84% → **2.83%** (−0.01 pts) | 2.74% → **2.71%** (−0.03 pts) |
+| `diff24` p25 / p75 | **1.26% / 5.63%** | **1.17% / 5.11%** |
+| `diff24` p90 | **9.53%** | **8.76%** |
+| `diff24` min / max | **0.05% / 77.51%** | **0.05% / 67.97%** |
+| `< 2%` / `< 4%` / `> 4%` | **84 / 139 / 83** | **89 / 142 / 80** |
+| `> 10%` / `> 15%` / `> 20%` | **22 / 12 / 9** | **19 / 12 / 9** |
+| `content_diff24` mean | 6.04% → **6.00%** | 5.91% → **5.84%** |
+| `content_diff24` median | **3.15%** | **3.10%** |
+| `content_diff24` p90 | **10.64%** | **11.59%** |
+| `content_diff24` min / max | **0.05% / 81.61%** | **0.05% / 77.14%** |
+| `cand_ink_pct` min | **0.280%** (`expanding-search`) | **0.281%** (`expanding-search`) |
+| blank renders (`< 0.3%`, tiny-icon exempt) | **0 / 222** | **0 / 222** |
 
-Unshifted `[0, 0]` measurement for `button` (see Kept on purpose below): `1.26 %` (RMSE `17.30`) light and `1.27 %` (RMSE `16.73`) dark.
+*(Tiny-icon exemption note: `expanding-search` scores `0.280%` L / `0.281%` D ink with interior reference ink `0.923%` L / `0.418%` D, and matches the reference at **`diff24 = 0.05%`** L / **`0.05%`** D. The collapsed trigger is a single centered 44 px circular search button on a `1226×1092` canvas.)*
 
-## Interactive open captures (2× Metal, visually inspected)
+## Single-source architecture & alignment verified at `1f111eb`
 
-| Capture | Action | Visual check |
-| --- | --- | --- |
-| `px-dialog-open-light.png` / `px-dialog-open-dark.png` | `wait 200`, `tap Review changes`, `wait 1200` | Real `<arc::Dialog>` renders centered at 400 pt wide over flat scrim with no blur, no header rule, crisp close button, `Keep editing` outline button, and blue `Publish now` primary button |
-| `px-toast-open-light.png` / `px-toast-open-dark.png` | `wait 200`, `tap Save a draft`, `wait 1200` | Real `<arc::Toast>` renders 360 pt wide below the `Save a draft` button with 20 pt unboxed green check, title/description, dismiss button, and soft elevation shadow |
+- **222 / 222 single-source previews:** `packages/arc_shots/src/v2_components_all.pion` routes 100% of components
+  through `arc_showcase::preview_for_slug(slug)` with zero per-slug overrides. `packages/arc_showcase/src/photos.pion`
+  exposes `set_photo_loader` / `showcase_photo` so both the interactive showcase app and the offscreen capture tool
+  share identical preview code.
+- **Full-width & centered preview stage fixes:** Restored full-width layout on `data-flow`, `glass-magnifier`, and
+  `split-bar` (`width_ratio` / `height_ratio` >= 0.94), and centered the four previews that previously sat left-aligned:
+  `wallet-stack` (`L=249 R=249 asym=0`, `10.06%` L / `12.29%` D),
+  `control-center` (`L=221 R=221 asym=0`, `3.84%` L / `3.42%` D),
+  `now-playing` (`L=245 R=245 asym=0`, `15.28%` L / `15.07%` D), and
+  `date-range-picker` (`L=400 R=400 asym=0`, `0.70%` L / `0.69%` D).
+- **Real showcase page check:** Rendered 16 representative components inside `arc_showcase::showcase_page` at
+  `1440×1100` (16 / 16 ok, `asym <= 2 px`, 0 stray bleed, 0 overflow).
+- **CI enforcement:** `scripts/check_showcase_single_source.py` runs unconditionally on Linux and macOS CI jobs
+  (without `--catalog-only`), confirming 222 / 222 showcase entries and 222 / 222 harness routes with zero overrides.
 
-## Fixed in Arc v2 pass
+## Top 25 differences (`1f111eb`, light & dark)
 
-| Component / file | Before | Now (as the reference) |
-| --- | --- | --- |
-| `arc_actions/src/button.pion` | `Primary` hardcoded `p.foreground` / `p.background`, hover blended toward `p.background` (opposite direction) with hover shadow | `Primary` uses `p.accent` / `p.accent_foreground`; hover mixes 9% in OKLab toward black (light) or white (dark) with no hover shadow; `tracking=0.0` matches `letter-spacing: 0` |
-| `arc_pickers/src/segmented_control.pion` | Active label used `p.foreground`; pill drew resting shadow | Active label uses `p.link_accent`; flat pill (`box-shadow: none`) |
-| `arc_disclosure/src/tabs.pion` | Active trigger blended `text_secondary` to `foreground`; trigger shrank below 36×36 pt on short labels | Active trigger uses `p.link_accent`, flat pill; visual pill stays 32 pt inside a transparent 36 pt min-width/min-height trigger hit box (`tab_min_w=36`, track vertical padding `0`) |
-| `arc_data/src/badge.pion` | 20/24/28 pt heights, neutral tint without soft border, `icon` and `dot` drew together | v2 soft-pill palette (`v2_neutral`/`v2_blue`/`v2_green`/`v2_amber`/`v2_red`), 18/22/26 pt heights, 1 pt border; `icon` takes precedence and suppresses `dot` |
-| `arc_pickers/src/toggle_group.pion` | Pressed fill blended `control_on`; ink used `foreground` | Pressed fill uses `p.accent_soft`; active text/icon uses `p.link_accent` |
-| `arc_inputs/src/select.pion` & `01_list.pion` | Rest border `border`; open/focus `border_strong`; no checked row fill | Rest border `border_strong`; open/focus `link_accent`; checked row `accent_soft` / `accent_soft_hover` and `link_accent` check |
-| `arc_disclosure/src/accordion.pion` | Open chevron blended toward `foreground` | Open chevron blends toward `p.link_accent` |
-| `arc_disclosure/src/breadcrumb.pion` | Current page blended toward `foreground`; hover painted `surface_muted` | Current page uses `p.link_accent`; 8 pt radius, hover changes color only (no fill or underline) |
-| `arc_inputs/src/billing_toggle.pion` | Default accent `p.success`; badge filled with faded accent | Default accent `p.link_accent`; 24 pt badge uses `p.accent_soft` with soft border and `accent(p)` ink |
-| `arc_data/src/tree_view.pion` | Selection filled with `surface_muted`; folder/label used `foreground` | Selection filled with `p.accent_soft`; selected/expanded folder, `.tsx` icon, and selected label use `p.link_accent` |
-| `arc_pickers/src/slider.pion` | Value bubble used `foreground` / `background` | Value bubble uses `p.accent` ground/edge and `p.accent_foreground` ink |
-| `arc_disclosure/src/modal.pion` (`Dialog` / `DialogClose`) | `dialog_max_w=440`, blurred scrim, header divider, monochrome `DialogClose` (and inverted Primary hover), asymmetric `(23, 16, 9, 16)` layer padding | `dialog_max_w=400`, flat `p.scrim` without blur, no header divider, symmetric `(16, 16, 16, 16)` layer padding, `DialogClose` delegates Primary hover to `arc_actions::button_paint` |
-| `arc_feedback/src/announcement_bar.pion` | Inverted bar used `foreground` / `background` | Inverted bar uses `p.accent` / `p.accent_foreground` |
-| `arc_feedback/src/toast.pion` | `toast_max_w=416`, 30 pt boxed check badge | `toast_max_w=360`, 20 pt unboxed green check, compact spacing (`gap=10`, `surface_raised`) |
-| `arc_data/src/kbd.pion` | 5/6/7 pt radii, monochrome pressed state | 8 pt radius across sizes; pressed cap uses `accent_soft`, `accent` edge, `link_accent` ink |
-| `arc_inputs/src/shortcut_recorder.pion` | Monochrome recording dot and text | Focus/recording border, pulsing dot, and `"Press keys"` use `p.link_accent` |
-| `arc_actions/src/theme_switch.pion` | Neutral icon tint | Icon uses `p.link_accent` |
-| `arc_pickers/src/radio_group.pion` | Travelling highlight glide with dead layout-measurement tween | In-place selection with 5% tint; dead position measurement and 270 ms glide tween removed |
-| `arc_surfaces/src/orbit_menu.pion` | Center trigger disc and targeted arc action filled with `p.foreground` / `p.background` | Center trigger disc (closed/done) and targeted non-danger arc action use `p.accent` / `p.accent_foreground` |
-| `arc_ai/src/model_card.pion` | Context/volume bars hardcoded `p.foreground`; default v2 added focus stops on benchmark labels and re-emitted callback on same tab | Both bars use `p.accent`; default v2 renders static benchmark labels (no extra Tab stops); explicit `default_benchmark` / `on_benchmark_change` enables 36 pt min-height switching buttons and only fires when the active benchmark changes |
-| `arc_ai/src/ai_translate.pion` | `model_name` hidden in idle original state and omitted from `Role::Status` | `model_name` displays in idle original state and is included in `Role::Status` semantics |
-| `arc_disclosure/src/scroll_area.pion` & `arc::ScrollArea` | Facade dropped 5 props; defaults `hide_delay=650`, `wheel_to_horizontal=false`; drag release after >160 ms dropped snap; `snap_nearest` missed `Row`-wrapped cards; arrow keys stepped 40 pt with `snap=true` | Facade forwards all 5 props; defaults match spec (`hide_delay=900.0`, `wheel_to_horizontal=true`); drag release cancels timer and snaps immediately; `snap_nearest` unwraps single layout containers (`Row`); arrow keys step adjacent snap stops |
-| `arc::DatePicker` / `arc::DateRangePicker` | Facade hardcoded English `date_short`; `DateRangePicker` lacked `Home`/`End` day navigation and differed from spec default | `DatePicker` forwards optional `format?` so `locale="zh-CN"` stays localized; `DateRangePicker` matches spec default `week_starts_on=0` (Sunday) across facade and micro-package with explicit `0`/`1` overrides and `Home`/`End` day navigation |
-| `arc_shots/src/v2_components.pion` | `dialog` and `toast` rendered standalone trigger buttons only; `kbd` `"save"` rendered blank | `dialog`/`toast` mount real `<arc::Dialog>` and `<arc::Toast>` with `dialog-open`/`toast-open` click captures; `kbd` `"save"` uses `arc_parts::glyph_node` |
+| # | Component | Light `diff24` (`content`) | Dark `diff24` (`content`) | Canvas (px) | Actual cause |
+| --- | --- | ---: | ---: | --- | --- |
+| 1 | `infinite-moodboard` | 77.51% (81.61%) | 67.97% (77.14%) | 1226×1644 | Bundled Apache-2.0 photo collage differs from live web photos |
+| 2 | `image-compare` | 50.49% (58.82%) | 49.75% (58.34%) | 1226×1040 | Bundled `island-rock-sunset` photo differs from live yellow-car coastal photo |
+| 3 | `product-gallery` | 49.18% (51.18%) | 49.28% (51.34%) | 1226×2058 | Bundled Apache-2.0 bedding photos differ from live web subjects |
+| 4 | `cover-flow` | 35.14% (40.26%) | 31.63% (38.15%) | 1226×1320 | Bundled landscape photos differ from live Dolomites photo |
+| 5 | `glass-magnifier` | 33.29% (37.60%) | 33.41% (37.60%) | 1226×1212 | Procedural tram scene + mode pills vs live street photograph |
+| 6 | `cart-fly` | 32.28% (37.57%) | 30.02% (36.87%) | 1226×1734 | Bundled Apache-2.0 product photos differ from live web subjects |
+| 7 | `card-to-article` | 30.73% (78.40%) | 24.10% (65.66%) | 2560×2000 | Bundled photography and vertical placement of the two-card stack vs the bottom-anchored reference |
+| 8 | `scroll-area` | 29.11% (33.68%) | 27.43% (32.45%) | 1226×1040 | Bundled Apache-2.0 room photos differ from live web subjects |
+| 9 | `carousel` | 28.95% (35.45%) | 32.82% (37.51%) | 1226×1040 | Bundled Apache-2.0 product photos differ from live web subjects |
+| 10 | `card` | 19.80% (23.68%) | 18.70% (23.21%) | 1226×1040 | Bundled Apache-2.0 chair photo differs from live web subject |
+| 11 | `orbit-menu` | 18.01% (20.31%) | 17.82% (20.14%) | 1226×1150 | Bundled `island-rock-sunset` photo + procedural portrait avatar vs cabin photo |
+| 12 | `now-playing` | 15.28% (20.73%) | 15.07% (20.64%) | 1226×1044 | Bundled `island-rock-sunset` artwork vs abstract ref artwork |
+| 13 | `provider-status` | 14.07% (15.66%) | 13.76% (14.11%) | 1226×1920 | Status bar cadence & row density |
+| 14 | `chat-thread` | 13.36% (17.81%) | 13.11% (17.75%) | 1226×1292 | Bundled `island-rock-sunset` attachment photo & bubble spacing |
+| 15 | `chord-diagram` | 12.12% (13.22%) | 9.69% (12.65%) | 1226×1506 | Ribbon curve alpha/overlap and Core Text arc label spacing (all 7 teams & legend table present) |
+| 16 | `date-reel` | 11.46% (12.89%) | 11.14% (13.89%) | 1226×1278 | Wheel row spacing, vertical fade, and Core Text line metrics (digits `10/11/12` untruncated, `Schedule` button inside card) |
+| 17 | `agent-cursor` | 11.31% (11.89%) | 10.83% (11.27%) | 1226×1040 | Simulation frame offset at frame 20 |
+| 18 | `waffle-chart` | 11.16% (12.34%) | 10.32% (11.73%) | 1226×1040 | All four country pills (`DE FR UK US`) present; cell spacing, palette, and font metrics differ from the reference |
+| 19 | `code-suggestion` | 11.01% (16.64%) | 8.71% (10.40%) | 1226×1596 | Reference captured mid-generation (`Reading fetch-invoice.ts`, `+0 -0`, `Stop`) vs candidate settled state |
+| 20 | `expandable-text` | 10.18% (10.64%) | 9.94% (10.47%) | 1226×1040 | Paragraph line wrapping metrics |
+| 21 | `activity-heatmap` | 10.10% (10.62%) | 8.76% (10.43%) | 1226×1040 | Cell fill saturation & spacing across Core Text metrics |
+| 22 | `wallet-stack` | 10.06% (11.34%) | 12.29% (12.62%) | 1226×1086 | Metallic shader lighting and peeking card-edge palette/height |
+| 23 | `race-bar-chart` | 9.54% (14.68%) | 7.77% (14.36%) | 1226×1152 | Showcase frame/data phase differs from live reference capture |
+| 24 | `phone-input` | 9.44% (9.52%) | 9.42% (9.52%) | 1226×1092 | Vertical placement & full-width blue `Send code` button contrast |
+| 25 | `keycap-keyboard` | 9.08% (9.20%) | 11.51% (11.62%) | 1226×1040 | Font metrics & colour/layout spacing delta |
 
-## Kept on purpose
+## Kept differences
 
-| Difference | Measured | Why it stays |
-| --- | --- | --- |
-| `button` content-box offset & demo width | aligned `[-481, -515]` (`2.36 %` / `2.44 %`); unshifted `[0, 0]`: `1.26 %` (RMSE `17.30`) / `1.27 %` (RMSE `16.73`); blue pill `125.0 pt` (`250 px`) vs ref `136.0 pt` (`272 px`) | Two separate factors: (1) the live `button` reference PNG contains a small toolbar edge sliver at the top-left corner, pulling `content_box` to `[-481, -515]`; (2) the live `Upload file` demo reserves extra horizontal room (`23.5 pt` measured visual padding per side, `136.0 pt` total) beyond `v2-css-overrides` `padding: 0 16px; gap: 8px; letter-spacing: 0`. By contrast, standard `Md` `Review changes` in `dialog` measures `135.27 pt` vs our `134 pt` (`16 pt` side padding + `1 pt` border), so `button_metrics` keeps `pad=16.0` rather than inflating every `Md` button. |
-| `dialog-open` / `toast-open` pixel diff | Visually verified (no v2 blue `open_settled` ref PNG locally available) | Local `pr39-refs` includes v2 blue `rest` captures only; v1 monochrome `open_settled` captures are not mixed into the v2 blue table. |
-| `orbit-menu` card hero artwork | `16.86 %` / `16.78 %` `changed>24` | No photographs are bundled in the repository; `v2_components.pion` draws a blue vertical gradient in place of the mountain cabin photograph. |
-| `upgrade-prompt` meter bar and badge | `7.71 %` / `7.69 %` `changed>24` | `packages/arc_ai_extras` is outside this change's package boundary; its v2 blue meter bar and soft-pill `Limit reached` badge remain queued for a follow-up pass. |
-| `model-card` layout & copy | `5.46 %` / `5.52 %` `changed>24` | Our `ModelCard` keeps the structured specification rows (with blue context/volume bars and v1-gated `default_benchmark`/`on_benchmark_change` APIs) and sample brand copy rather than the live preview's compact 3-column grid. |
-| `badge` bottom row demo accessories | `2.28 %` / `2.39 %` `changed>24` | The demo wrapper omits the optional inline avatar on `Emma` and remove glyph on `Design`. |
-| `select` closed trigger leading icon | `0.74 %` / `0.48 %` `changed>24` | The demo passes `icon="edit"` on the selected option; the dropdown renders icons while the closed trigger keeps its rolling text label. |
-| `dot-matrix-loader` animation phase | `2.56 %` / `2.51 %` `changed>24` | Live dot-matrix animations were captured at different phase offsets. |
-| Vertical canvas centering offsets | e.g. `segmented-control`/`switch`/`checkbox`/`radio-group` `[0..2, -34]`, `accordion` `[2, -58]`, `toast` `[4, -114]`, `tree-view` `[2, -170]`, `model-card` `[6, 112]` | Live reference captures anchor several previews higher or lower inside the canvas, whereas `v2_components.pion` centers each preview. These offsets are reported unedited above. |
+- **Bundled Apache-2.0 photography (37 WebP files, `assets/photos/NOTICE.md`):** Drives the largest diffs across
+  `infinite-moodboard`, `image-compare`, `product-gallery`, `cover-flow`, `cart-fly`, `scroll-area`, `carousel`,
+  `card`, `orbit-menu`, `now-playing`, and `chat-thread`.
+- **`card-to-article` layout delta:** Two-card stack preview centered vertically inside the `2560×2000` canvas vs
+  reference's taller bottom-anchored card stack, plus bundled photography (`content_diff24` `78.40%` L / `65.66%` D).
+- **`code-suggestion` capture phase:** Live reference screenshot is caught mid-generation (`Reading fetch-invoice.ts`,
+  `+0 -0`, `Stop` button) vs our settled suggestion state.
+- **Procedural artwork / shaders:** `glass-magnifier` (procedural tram scene) and `spoiler-dust` (particle noise).
+- **Iconography, copy & hygiene:** UI icons use `invar_icons` (`IconStyle::Invar`); sample emails/domains use
+  RFC 2606 `.example`; model/provider names are fictional (`Atlas`, `Nimbus`, `Orbit`, `Delta`, `Harbor`,
+  `Fieldnote`, `Tide`).
+- **Core Text vs Chrome text metrics:** Inter renders slightly narrower under Core Text/Metal, shifting wrapped line
+  breaks and table widths slightly on text-dense components (`expandable-text`, `date-reel`, `provider-status`).

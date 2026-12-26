@@ -1,0 +1,1135 @@
+// BillingOverview: what a workspace pays, with what, what it has used of it and what it was charged. The plan's own part
+// opens into a choice of plans with what changing costs today; the card is replaced where it stands; an invoice can be
+// paid and downloaded from its row. Nothing here is really charged.
+
+import "arc_actions"
+import "arc_data"
+import "arc_inputs"
+import "arc_parts"
+import "arc_pickers"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "paint"
+import "signals"
+import "ui"
+import "view"
+
+struct BillingPlan {
+  id : String
+  name : String
+  /// What a month costs, billed by the month and billed by the year.
+  monthly : Int64
+  yearly : Int64
+  seats : Int
+  /// The most calls, as a number and as it is written (`1` and `M` for a million).
+  calls_limit : Int64
+  calls : (Double, String)
+  storage_gb : Double
+}
+
+let billing_used_seats : Int = 12
+let billing_used_calls : Int64 = 912480L
+let billing_used_storage_gb : Double = 38.4
+
+fn billing_plans() -> Array[BillingPlan] {
+  [
+    BillingPlan::{ id: "starter", name: "Starter", monthly: 4900L, yearly: 3900L, seats: 5, calls_limit: 250000L, calls: (250.0, "K"), storage_gb: 20.0 },
+    BillingPlan::{ id: "growth", name: "Growth", monthly: 19900L, yearly: 15900L, seats: 15, calls_limit: 1000000L, calls: (1.0, "M"), storage_gb: 100.0 },
+    BillingPlan::{ id: "scale", name: "Scale", monthly: 49900L, yearly: 39900L, seats: 50, calls_limit: 5000000L, calls: (5.0, "M"), storage_gb: 500.0 },
+  ]
+}
+
+fn find_billing_plan(plans : Array[BillingPlan], id : String) -> BillingPlan {
+  for p in plans {
+    if p.id == id { return p }
+  }
+  plans[1]
+}
+
+fn BillingPlan::room(self : BillingPlan) -> Bool { self.seats >= billing_used_seats }
+
+/// What a month of it costs.
+fn BillingPlan::price(self : BillingPlan, period : String) -> Int64 { if period == "yearly" { self.yearly } else { self.monthly } }
+
+/// What a whole period of it costs.
+fn BillingPlan::whole(self : BillingPlan, period : String) -> Int64 { if period == "yearly" { self.yearly * 12L } else { self.monthly } }
+
+/// What it allows, in a line.
+fn BillingPlan::allows(self : BillingPlan) -> String {
+  "\{self.seats} seats" + mid_dot + "\{self.calls.0.to_int()}\{self.calls.1} API calls" + mid_dot + "\{self.storage_gb.to_int()} GB"
+}
+
+/// What changing plans costs today in cents, less than nothing where it is owed to the customer: within a period the
+/// difference for the days left of it (`left` of `cycle`); to another period, the whole of a new one that starts today
+/// less what is unused of the old.
+fn billing_proration_cents(old_p : BillingPlan, old_period : String, new_p : BillingPlan, new_period : String, left~ : Int64 = 22L, cycle~ : Int64 = 30L) -> Int64 {
+  if old_period == new_period {
+    (new_p.whole(new_period) - old_p.whole(old_period)) * left / cycle
+  } else {
+    new_p.whole(new_period) - old_p.whole(old_period) * left / cycle
+  }
+}
+
+#derive(Eq)
+struct BillingInvoice {
+  id : String
+  date : String
+  title : String
+  subtitle : String
+  cents : Int64
+  status : String
+}
+
+fn initial_invoices() -> Array[BillingInvoice] {
+  [
+    BillingInvoice::{ id: "inv-1", date: "Sep 14, 2026", title: "Growth plan", subtitle: "Sep 14 " + en_dash + " Oct 13", cents: 19900L, status: "Paid" },
+    BillingInvoice::{ id: "inv-2", date: "Sep 3, 2026", title: "Log retention add-on", subtitle: "Card declined by the bank", cents: 3600L, status: "Failed" },
+    BillingInvoice::{ id: "inv-3", date: "Aug 28, 2026", title: "Onboarding workshop", subtitle: "Bank transfer, due Sep 27", cents: 60000L, status: "Due" },
+    BillingInvoice::{ id: "inv-4", date: "Aug 14, 2026", title: "Growth plan", subtitle: "Aug 14 " + en_dash + " Sep 13", cents: 19900L, status: "Paid" },
+  ]
+}
+
+/// The period a plan is paid for: the days left of it, the day it renews and the last day it holds.
+#derive(Eq)
+struct BillingTerm {
+  left : Int64
+  cycle : Int64
+  renews : String
+  ends : String
+}
+
+/// The period that starts today.
+fn billing_term(period : String) -> BillingTerm {
+  if period == "yearly" {
+    BillingTerm::{ left: 365L, cycle: 365L, renews: "Sep 22, 2027", ends: "Sep 21, 2027" }
+  } else {
+    BillingTerm::{ left: 30L, cycle: 30L, renews: "Oct 22, 2026", ends: "Oct 21" }
+  }
+}
+
+/// What the page holds.
+struct BillingDesk {
+  plans : Array[BillingPlan]
+  plan : signals::Signal[String]
+  period : signals::Signal[String]
+  term : signals::Signal[BillingTerm]
+  /// The choice of plans: open or not, what it is on, and whether it is being paid for.
+  picking : signals::Signal[Bool]
+  draft : signals::Signal[String]
+  draft_period : signals::Signal[String]
+  changing : signals::Signal[Bool]
+  plan_note : signals::Signal[String]
+  /// The card: its last figures and when it expires, and the form that replaces it.
+  last4 : signals::Signal[String]
+  expiry : signals::Signal[String]
+  editing : signals::Signal[Bool]
+  saving : signals::Signal[Bool]
+  card_note : signals::Signal[String]
+  number : FormField
+  until : FormField
+  code : FormField
+  invoices : signals::Signal[Array[BillingInvoice]]
+  /// The invoices being paid, being fetched and just fetched.
+  paying : signals::Signal[Array[String]]
+  fetching : signals::Signal[Array[String]]
+  fetched : signals::Signal[Array[String]]
+  told : signals::Signal[String]
+  clock : signals::Ref[Option[view::View]]
+  to_change : signals::Ref[Option[view::View]]
+  to_update : signals::Ref[Option[view::View]]
+  options : signals::Ref[Array[view::View]]
+}
+
+fn BillingDesk::now(self : BillingDesk) -> BillingPlan { find_billing_plan(self.plans, self.plan.get()) }
+
+fn BillingDesk::wanted(self : BillingDesk) -> BillingPlan { find_billing_plan(self.plans, self.draft.get()) }
+
+/// Where the plan chosen stands in the list.
+fn BillingDesk::index(self : BillingDesk) -> Int {
+  let id = self.draft.get()
+  for i in 0..<self.plans.length() {
+    if self.plans[i].id == id { return i }
+  }
+  0
+}
+
+fn BillingDesk::same(self : BillingDesk) -> Bool { self.draft.get() == self.plan.get() && self.draft_period.get() == self.period.get() }
+
+/// Whether nothing dearer is to be had.
+fn BillingDesk::top(self : BillingDesk) -> Bool { self.plan.get() == self.plans[self.plans.length() - 1].id }
+
+fn BillingDesk::due(self : BillingDesk) -> Int64 {
+  let term = self.term.get()
+  billing_proration_cents(self.now(), self.period.get(), self.wanted(), self.draft_period.get(), left=term.left, cycle=term.cycle)
+}
+
+/// What the button that changes the plan says.
+fn BillingDesk::act(self : BillingDesk) -> String {
+  let to = self.wanted()
+  let from = self.now()
+  if self.same() {
+    "Current plan"
+  } else if to.id == from.id {
+    "Switch to " + self.draft_period.get()
+  } else if to.monthly > from.monthly {
+    "Upgrade to " + to.name
+  } else {
+    "Move to " + to.name
+  }
+}
+
+/// What is said of the sum due.
+fn BillingDesk::why(self : BillingDesk) -> String {
+  let term = self.term.get()
+  if self.same() {
+    "This is your current plan"
+  } else if self.period.get() == self.draft_period.get() {
+    "Prorated for \{term.left} days"
+  } else {
+    "Renews " + billing_term(self.draft_period.get()).renews + mid_dot + fmt_cents(self.now().whole(self.period.get()) * term.left / term.cycle) + " credited"
+  }
+}
+
+fn BillingDesk::later(self : BillingDesk, ms : Double, f : () -> Unit) -> Unit {
+  match self.clock.v {
+    Some(v) => { let _ = after(v, ms, f) }
+    None => ()
+  }
+}
+
+fn BillingDesk::focus(self : BillingDesk, to : () -> Option[view::View]) -> Unit {
+  self.later(32.0, fn() -> Unit {
+    match to() { Some(v) => { let _ = v.ask_focus(visible=false) }; None => () }
+  })
+}
+
+/// Open the choice, on the next plan up where there is one.
+fn BillingDesk::pick(self : BillingDesk) -> Unit {
+  let mut to = self.plan.untracked()
+  for i in 0..<self.plans.length() - 1 {
+    if self.plans[i].id == self.plan.untracked() { to = self.plans[i + 1].id }
+  }
+  self.draft.set(to)
+  self.draft_period.set(self.period.untracked())
+  self.picking.set(true)
+  self.focus(fn() -> Option[view::View] {
+    let i = signals::untracked(fn() -> Int { self.index() })
+    if i < self.options.v.length() { Some(self.options.v[i]) } else { None }
+  })
+}
+
+fn BillingDesk::leave(self : BillingDesk) -> Unit {
+  if self.changing.untracked() { return }
+  self.plan_note.set("")
+  self.picking.set(false)
+  self.focus(fn() -> Option[view::View] { self.to_change.v })
+}
+
+/// Change to the plan chosen, and say what it cost.
+fn BillingDesk::confirm(self : BillingDesk) -> Unit {
+  if self.changing.untracked() || signals::untracked(fn() -> Bool { self.same() }) { return }
+  self.changing.set(true)
+  self.later(700.0, fn() -> Unit {
+    signals::untracked(fn() -> Unit {
+      let to = self.wanted()
+      let from = self.now()
+      let due = self.due()
+      let period = self.draft_period.get()
+      let turned = period != self.period.get()
+      let term = if turned { billing_term(period) } else { self.term.get() }
+      let done = if to.id == from.id {
+        "Switched to " + period + " billing. "
+      } else if to.monthly > from.monthly {
+        "Upgraded to " + to.name + ". "
+      } else {
+        "Moved to " + to.name + ". "
+      }
+      let news = done + (if due < 0L { fmt_cents(-due) + " credited to your next invoice." } else { fmt_cents(due) + " charged to card ending " + self.last4.get() + "." })
+      if due > 0L {
+        let kind = if !turned { "Prorated, " } else if period == "yearly" { "Yearly, " } else { "Monthly, " }
+        let n = self.invoices.get().length() + 1
+        let list = [BillingInvoice::{ id: "inv-\{n}", date: "Sep 22, 2026", title: to.name + " plan", subtitle: kind + "Sep 22 " + en_dash + " " + term.ends, cents: due, status: "Paid" }]
+        for it in self.invoices.get() { list.push(it) }
+        self.invoices.set(list)
+      }
+      self.plan.set(to.id)
+      self.period.set(period)
+      self.term.set(term)
+      self.plan_note.set(news)
+      self.told.set(news)
+      self.changing.set(false)
+      self.picking.set(false)
+    })
+    self.focus(fn() -> Option[view::View] { self.to_change.v })
+  })
+}
+
+/// Open the form of a new card.
+fn BillingDesk::edit(self : BillingDesk) -> Unit {
+  for f in [self.number, self.until, self.code] {
+    f.text.set("")
+    f.seen.set(false)
+  }
+  self.editing.set(true)
+  self.later(32.0, fn() -> Unit { self.number.field.focus() })
+}
+
+fn BillingDesk::unedit(self : BillingDesk) -> Unit {
+  if self.saving.untracked() { return }
+  self.card_note.set("")
+  self.editing.set(false)
+  self.focus(fn() -> Option[view::View] { self.to_update.v })
+}
+
+fn BillingDesk::save(self : BillingDesk) -> Unit {
+  if self.saving.untracked() { return }
+  let mut wrong = false
+  for f in [self.number, self.until, self.code] {
+    f.seen.set(true)
+    if (f.wrong)(f.text.untracked()) != "" {
+      if !wrong { f.field.focus() }
+      wrong = true
+    }
+  }
+  if wrong { return }
+  self.saving.set(true)
+  self.later(700.0, fn() -> Unit {
+    let digits = digits_only(self.number.text.untracked(), 19)
+    let last = digits.view(digits.length() - 4, digits.length()).to_string()
+    let news = "Card ending " + last + " saved. Renewals and retries now use it."
+    self.last4.set(last)
+    self.expiry.set(self.until.text.untracked())
+    self.card_note.set(news)
+    self.told.set(news)
+    self.saving.set(false)
+    self.editing.set(false)
+    self.focus(fn() -> Option[view::View] { self.to_update.v })
+  })
+}
+
+fn BillingDesk::pay(self : BillingDesk, it : BillingInvoice) -> Unit {
+  if self.paying.untracked().contains(it.id) { return }
+  self.paying.set(with_one(self.paying.untracked(), it.id))
+  self.later(900.0, fn() -> Unit {
+    let with_card = " with card ending " + self.last4.untracked()
+    let list : Array[BillingInvoice] = []
+    for x in self.invoices.untracked() {
+      list.push(if x.id == it.id { BillingInvoice::{ ..x, status: "Paid", subtitle: "Paid Sep 22" + with_card } } else { x })
+    }
+    self.invoices.set(list)
+    self.paying.set(only(self.paying.untracked(), fn(x : String) -> Bool { x != it.id }))
+    self.told.set(fmt_cents(it.cents) + " invoice from " + it.date + " paid" + with_card + ".")
+  })
+}
+
+fn BillingDesk::fetch(self : BillingDesk, it : BillingInvoice) -> Unit {
+  if self.fetching.untracked().contains(it.id) { return }
+  self.fetching.set(with_one(self.fetching.untracked(), it.id))
+  self.later(700.0, fn() -> Unit {
+    self.fetching.set(only(self.fetching.untracked(), fn(x : String) -> Bool { x != it.id }))
+    self.fetched.set(with_one(self.fetched.untracked(), it.id))
+    self.told.set("Invoice from " + it.date + " downloaded.")
+    self.later(1600.0, fn() -> Unit { self.fetched.set(only(self.fetched.untracked(), fn(x : String) -> Bool { x != it.id })) })
+  })
+}
+
+fn with_one(list : Array[String], id : String) -> Array[String] {
+  let out = [id]
+  for x in list { out.push(x) }
+  out
+}
+
+// ---------------------------------------------------------------- its words
+
+fn billing_words(parent : view::View, words : () -> String, size : Double, ink : () -> Int64, weight~ : Int = 400) -> view::View {
+  txt(parent, words, size, ink, weight=weight, tracking=arc_parts::text_tracking / size, line=size * 1.45)
+}
+
+/// Words that give up room before anything beside them does.
+fn billing_long(parent : view::View, words : () -> String, size : Double, ink : () -> Int64, weight~ : Int = 400) -> view::View {
+  billing_words(parent, words, size, ink, weight=weight).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+}
+
+/// Words that change in place: the old lift away before the new come up.
+fn billing_turning(parent : view::View, words : () -> String, size : Double, ink : () -> Int64, weight~ : Int = 400, right~ : Bool = false, line~ : Double = 0.0) -> view::View {
+  let tall = if line > 0.0 { line } else { size * 1.45 }
+  parent.box(fn(slot : view::View) -> Unit {
+    let _ = slot.height(view::Live::Is(Some(tall))).shrink(view::Live::Is(if right { 0.0 } else { 1.0 })).min_width(view::Live::Is(Some(0.0)))
+    track_turns(slot, words, fn(row : view::View, now : String) -> Unit {
+      let _ = txt(row, fn() -> String { now }, size, ink, weight=weight, tracking=arc_parts::text_tracking / size, line=tall).shrink(view::Live::Is(if right { 0.0 } else { 1.0 })).min_width(view::Live::Is(Some(0.0)))
+    }, right=right)
+  })
+}
+
+/// A part's heading.
+fn billing_head(parent : view::View, words : String) -> view::View {
+  parent.box(fn(h : view::View) -> Unit {
+    let _ = arc_parts::display(h)
+    .words(view::Live::Is(words), look=arc_parts::display_look(13.0, 14.3))
+    .ink(view::Live::By(fg_of(h)))
+    .height(view::Live::Is(Some(14.3)))
+    .offset(view::Live::Is((0.0, -1.0)))
+    .shrink(view::Live::Is(0.0))
+    .says(view::Live::Is(Some(view::said(view::Role::Heading, label=words))))
+  })
+}
+
+/// Figures of one length whose columns turn, each to its own new one; what is not a figure stands still.
+fn billing_figures(parent : view::View, text : () -> String, ink : () -> Int64, weight~ : Int = 400, tracking~ : Double = arc_parts::text_tracking) -> Unit {
+  let n = signals::untracked(text).length()
+  for i in 0..<n {
+    if signals::untracked(text).code_unit_at(i) == 47 {
+      let _ = txt(parent, fn() -> String { "/" }, 12.0, ink, weight=weight, tracking=tracking / 12.0, line=17.4)
+    } else {
+      let figure = fn() -> Double { let s = text(); if i < s.length() { (s.code_unit_at(i) - 48).to_double() } else { 0.0 } }
+      let _ = arc_data::animated_counter_node(parent, figure, size=12.0, weight=weight, ink=ink, tracking=tracking, slides=0.16)
+    }
+  }
+}
+
+fn billing_glide(m : arc_tokens::ArcMotion) -> motion::Spec {
+  if m.reduced { m.snappy } else { motion::motion_spring(0.243) }
+}
+
+/// Where one of a few things stands at a time, as tall as it: `make` draws the one called `key` (nothing at `""`); the
+/// old fades out before the new rises in, and the height springs from one to the other. Standing still, it is as tall
+/// as what it holds, frame by frame.
+fn billing_room(parent : view::View, key : () -> String, make : (view::View, String) -> Unit) -> Unit {
+  let across = view::Live::Is(true)
+  let _ = parent.box(fn(room : view::View) -> Unit {
+    let tall = motion::NodeWay::new(0.0)
+    // (between two of them, and how tall the new one is known to be)
+    let turning = signals::signal(false)
+    let aimed = signals::signal(false)
+    let first = ui::ref_new(true)
+    // (how tall what stands there is)
+    let stood = ui::ref_new(0.0)
+    let to = fn(h : Double) -> Unit {
+      stood.v = h
+      if turning.untracked() && (!aimed.untracked() || (h - tall.target()).abs() > 0.1) {
+        tall.go(room, h, billing_glide(arc_parts::tokens_now(room).motion))
+        aimed.set(true)
+      }
+    }
+    let _ = room
+    .fills_across(across)
+    .shrink(view::Live::Is(0.0))
+    .height(view::Live::By(fn() -> Option[Double] { if turning.get() { Some(arc_parts::dmax(tall.shown(room), 0.0)) } else { None } }))
+    .clips(view::Live::By(fn() -> Bool { turning.get() }))
+    room.reacts(fn() -> Bool { turning.get() && aimed.get() && (tall.shown(room) - tall.target()).abs() < 0.05 }, fn(there : Bool) -> Unit { if there { turning.set(false) } }, at_start=false)
+    arc_parts::words_in_turn(room, key, fn(cell : view::View, name : String, way : arc_parts::WordsWay) -> Unit {
+      if first.v {
+        first.v = false
+      } else {
+        if !turning.untracked() { tall.put(stood.v) }
+        aimed.set(false)
+        turning.set(true)
+      }
+      let _ = cell
+      .fills_across(across)
+      .shrink(view::Live::Is(0.0))
+      .over(view::Live::By(fn() -> Bool { way.passed() }), edges=(Some(0.0), Some(0.0), Some(0.0), None))
+      .points(view::Live::By(fn() -> Bool { !way.passed() }))
+      .offset(view::Live::By(fn() -> (Double, Double) { let k = way.off(); (0.0, if k > 0.0 { 8.0 * k } else { 4.0 * k }) }))
+      if name == "" {
+        to(0.0)
+      } else {
+        let _ = cell.box(fn(body : view::View) -> Unit {
+          let _ = body.fills_across(across).shrink(view::Live::Is(0.0))
+          make(body, name)
+          body.reacts(fn() -> Double { match body.laid_size_told() { Some((_, h)) => h; None => 0.0 } }, fn(h : Double) -> Unit {
+            if h > 0.0 && !signals::untracked(fn() -> Bool { way.passed() }) { to(h) }
+          })
+        })
+      }
+    }, out_ms=70.0, ms=200.0)
+  })
+}
+
+/// What was done, under a line: a mark and the words; `close`, with little room under them.
+fn billing_note(parent : view::View, words : String, close~ : Bool = false) -> Unit {
+  let _ = parent.box(fn(l : view::View) -> Unit {
+    let _ = l.height(view::Live::Is(Some(1.0))).fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0)).margin(view::Live::Is((0.0, 12.0, 0.0, 12.0))).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(l).palette.border_subtle }))
+  })
+  let _ = parent.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).gap(view::Live::Is(8.0)).margin(view::Live::Is((0.0, 0.0, 0.0, if close { -12.4 } else { 0.0 }))).fills_across(view::Live::Is(true)).shrink(view::Live::Is(0.0))
+    let _ = comm_icon(row, "check", 14.0, fn() -> Int64 { arc_tokens::tokens(row).palette.success }, width=1.6).margin(view::Live::Is((0.0, 1.0, 0.0, 0.0)))
+    let _ = txt(row, fn() -> String { words }, 12.0, sec_of(row), wrap=true, tracking=arc_parts::text_tracking / 12.0, line=17.4).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+  })
+}
+
+// ---------------------------------------------------------------- the plan
+
+fn billing_plan_part(part : view::View, d : BillingDesk, phone : () -> Bool) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  let middle = view::Live::Is(Some(view::Along::Middle))
+  let _ = part.box(fn(top : view::View) -> Unit {
+    let _ = top.row(across).lines_up(middle).height(view::Live::Is(Some(24.0))).fills_across(across).shrink(still)
+    let _ = billing_head(top, "Current plan")
+    spacer(top)
+    let _ = billing_turning(top, fn() -> String {
+      if d.period.get() == "yearly" { fmt_cents(d.now().whole("yearly"), show_cents=false) + " billed yearly" } else { "Billed monthly" }
+    }, 12.0, muted_of(top), right=true)
+  })
+  let _ = part.box(fn(row : view::View) -> Unit {
+    let _ = row.row(across).lines_up(middle).height(view::Live::Is(Some(18.0))).margin(view::Live::Is((0.0, 11.0, 0.0, 1.0))).fills_across(across).shrink(still)
+    let _ = billing_turning(row, fn() -> String { d.now().name }, 15.0, fg_of(row), weight=500, line=18.0)
+    spacer(row)
+    let _ = arc_data::animated_counter_node(row, fn() -> Double { (d.now().price(d.period.get()) / 100L).to_double() }, prefix="$", size=15.0, weight=500, ink=fg_of(row), tracking=-0.075, slides=0.16)
+    let _ = stxt(row, "/ month", 13.0, muted_of(row), tracking=arc_parts::text_tracking / 13.0, line=15.6).margin(view::Live::Is((6.0, 1.0, 0.0, 0.0)))
+  })
+  billing_room(part, fn() -> String { if d.picking.get() { "pick" } else { "plan" + d.plan_note.get() } }, fn(body : view::View, face : String) -> Unit {
+    if face == "pick" { billing_picker(body, d, phone) } else { billing_summary(body, d, face.view(4, face.length()).to_string()) }
+  })
+}
+
+fn billing_summary(body : view::View, d : BillingDesk, note : String) -> Unit {
+  let _ = body.padding(view::Live::Is((0.0, 12.0, 0.0, 0.0)))
+  let _ = body.box(fn(row : view::View) -> Unit {
+    let _ = row.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::End))).fills_across(view::Live::Is(true)).height(view::Live::Is(Some(38.2))).shrink(view::Live::Is(0.0))
+    let _ = row.box(fn(col : view::View) -> Unit {
+      let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+      let renews = d.term.untracked().renews
+      let allows = signals::untracked(fn() -> String { d.now().allows() })
+      let _ = billing_long(col, fn() -> String { "Renews " + renews }, 13.0, sec_of(col))
+      let _ = billing_long(col, fn() -> String { allows }, 12.0, muted_of(col))
+    })
+    let top = signals::untracked(fn() -> Bool { d.top() })
+    d.to_change.v = Some(arc_actions::button_node(row, fn() -> String { if top { "Change plan" } else { "Upgrade" } }, fn() -> Unit { d.pick() }, variant=fn() -> arc_actions::ArcButtonVariant { if top { .Secondary } else { .Primary } }, size=.Sm).offset(view::Live::Is((0.0, 1.25))))
+  })
+  if note != "" { billing_note(body, note) }
+}
+
+let billing_row : Double = 52.25
+
+fn billing_picker(body : view::View, d : BillingDesk, phone : () -> Bool) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  let middle = view::Live::Is(Some(view::Along::Middle))
+  let _ = body.padding(view::Live::Is((0.0, 16.0, 0.0, 0.0)))
+  let _ = body.box(fn(l : view::View) -> Unit {
+    let _ = l.height(view::Live::Is(Some(1.0))).fills_across(across).shrink(still).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(l).palette.border_subtle }))
+  })
+  let _ = body.box(fn(head : view::View) -> Unit {
+    let _ = head.row(across).lines_up(middle).height(view::Live::Is(Some(38.0))).margin(view::Live::Is((0.0, 12.0, 0.0, 12.0))).fills_across(across).shrink(still)
+    let _ = head.box(fn(col : view::View) -> Unit {
+      let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).gap(view::Live::Is(2.0))
+      let _ = stxt(col, "Change plan", 13.0, fg_of(col), weight=500, tracking=arc_parts::text_tracking / 13.0, line=14.3).says(view::Live::Is(Some(view::said(view::Role::Heading, label="Change plan"))))
+      let _ = billing_long(col, fn() -> String { "Yearly billing saves 20%" }, 12.0, muted_of(col))
+    })
+    let _ = arc_pickers::segmented_control_node(head, [arc_pickers::ArcSegment::new("monthly", "Monthly"), arc_pickers::ArcSegment::new("yearly", "Yearly")], value=fn() -> String { d.draft_period.get() }, on_value_change=fn(v : String) -> Unit { if !d.changing.untracked() { d.draft_period.set(v) } }, label=fn() -> String { "Billing period" }, pad=4.0, segment_height=30.0, idle=fn(p : arc_tokens::ArcPalette) -> Int64 { p.foreground })
+  })
+  billing_options(body, d)
+  let _ = body.box(fn(foot : view::View) -> Unit {
+    let _ = foot
+    .row(view::Live::By(fn() -> Bool { !phone() }))
+    .lines_up(view::Live::By(fn() -> Option[view::Along] { if phone() { None } else { Some(view::Along::End) } }))
+    .gap(view::Live::Is(16.0))
+    .margin(view::Live::Is((0.0, 12.0, 0.0, 0.0)))
+    .fills_across(across)
+    .shrink(still)
+    let _ = foot.box(fn(col : view::View) -> Unit {
+      let _ = col
+      .grow(view::Live::By(fn() -> Double { if phone() { 0.0 } else { 1.0 } }))
+      .shrink(view::Live::By(fn() -> Double { if phone() { 0.0 } else { 1.0 } }))
+      .min_width(view::Live::Is(Some(0.0)))
+      .gap(view::Live::Is(2.0))
+      .says(view::Live::By(fn() -> Option[view::Said] {
+        let due = d.due()
+        Some(view::said(view::Role::Status, label=(if due < 0L { "Credit to next invoice " + fmt_cents(-due) } else { "Due today " + fmt_cents(due) }) + ". " + d.why()))
+      }))
+      let _ = billing_turning(col, fn() -> String { if d.due() < 0L { "Credit to next invoice" } else { "Due today" } }, 12.0, sec_of(col))
+      let _ = col.box(fn(sum : view::View) -> Unit {
+        let _ = sum.row(across).lines_up(middle).height(view::Live::Is(Some(18.2))).shrink(still)
+        let _ = rolling_cents(sum, fn() -> Int64 { let due = d.due(); if due < 0L { -due } else { due } }, "$", 14.0, fg_of(sum), weight=500)
+      })
+      let _ = billing_turning(col, fn() -> String { d.why() }, 12.0, muted_of(col))
+    })
+    let buttons = fn(wide : Bool) -> Unit {
+      let _ = foot.show(fn() -> Bool { phone() == wide }, fn(row : view::View) -> Unit {
+        let _ = row.row(across).gap(view::Live::Is(8.0)).height(view::Live::Is(Some(32.0))).shrink(still)
+        if wide { let _ = row.fills_across(across) }
+        let at = fn(make : (view::View) -> Unit) -> Unit {
+          if wide {
+            let _ = row.box(fn(half : view::View) -> Unit {
+              let _ = half.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+              make(half)
+            })
+          } else {
+            make(row)
+          }
+        }
+        at(fn(v : view::View) -> Unit {
+          let _ = arc_actions::button_node(v, fn() -> String { "Cancel" }, fn() -> Unit { d.leave() }, variant=fn() -> arc_actions::ArcButtonVariant { .Ghost }, size=.Sm, disabled=fn() -> Bool { d.changing.get() }, full_width=wide)
+        })
+        at(fn(v : view::View) -> Unit {
+          let _ = arc_actions::button_node(v, fn() -> String { d.act() }, fn() -> Unit { d.confirm() }, size=.Sm, loading=fn() -> Bool { d.changing.get() }, disabled=fn() -> Bool { d.same() }, full_width=wide)
+        })
+      })
+    }
+    buttons(false)
+    buttons(true)
+  })
+}
+
+/// The plans, one chosen: its ground glides to it.
+fn billing_options(parent : view::View, d : BillingDesk) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  let middle = view::Live::Is(Some(view::Along::Middle))
+  let _ = parent.box(fn(list : view::View) -> Unit {
+    d.options.v = []
+    let choose = fn(i : Int) -> Unit {
+      d.draft.set(d.plans[i].id)
+      let _ = d.options.v[i].ask_focus(visible=true)
+    }
+    let _ = list
+    .fills_across(across)
+    .shrink(still)
+    .padding(view::Live::Is((3.0, 3.0, 3.0, 3.0)))
+    .gap(view::Live::Is(2.0))
+    .radius(view::Live::Is(8.0))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(list).palette.surface_muted }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(list).palette.border) }))
+    .says(view::Live::Is(Some(view::said(view::Role::RadioGroup, label="Plan"))))
+    .on_key_first(fn(k : view::Key) -> Bool {
+      if !signals::untracked(fn() -> Bool { arc_parts::focus_in(list) }) || d.changing.untracked() || k.mods != 0 { return false }
+      let n = d.plans.length()
+      let at = signals::untracked(fn() -> Int { d.index() })
+      let (start, by) = if k.code == ui::key_code_down || k.code == ui::key_code_right {
+        (at + 1, 1)
+      } else if k.code == ui::key_code_up || k.code == ui::key_code_left {
+        (at + n - 1, n - 1)
+      } else if k.code == ui::key_code_home {
+        (0, 1)
+      } else if k.code == ui::key_code_end {
+        (n - 1, n - 1)
+      } else {
+        return false
+      }
+      // (past the ones too small for the seats in use)
+      let mut i = start % n
+      for _t in 0..<n {
+        if d.plans[i].room() {
+          choose(i)
+          return true
+        }
+        i = (i + by) % n
+      }
+      true
+    })
+    let at = arc_parts::springs(list, fn() -> Double { d.index().to_double() }, billing_glide)
+    let _ = list.box(fn(g : view::View) -> Unit {
+      let _ = g
+      .over(view::Live::Is(true), edges=(Some(3.0), Some(3.0), Some(3.0), None))
+      .height(view::Live::Is(Some(billing_row)))
+      .offset(view::Live::By(fn() -> (Double, Double) { (0.0, at() * (billing_row + 2.0)) }))
+      .radius(view::Live::Is(8.0))
+      .points(view::Live::Is(false))
+      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(g).accent_band() }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(g).palette.border) }))
+    })
+    for pl in d.plans {
+      let ok = pl.room()
+      let on = fn() -> Bool { d.draft.get() == pl.id }
+      let note = if ok { pl.allows() } else { "\{billing_used_seats} seats in use, \{pl.name} allows \{pl.seats}" }
+      d.options.v.push(
+        headless::toggle(list, headless::ToggleKind::Checkbox, fn() -> String { pl.name }, on, fn(_now : Bool) -> Unit { if !d.changing.untracked() { d.draft.set(pl.id) } }, fn(row : view::View, tg : headless::Toggle) -> Unit {
+          let ink = arc_parts::eased_ink(row, fn() -> Int64 { let p = arc_tokens::tokens(row).palette; if on() { p.link_accent } else { p.foreground } })
+          let faint = view::Live::Is(if ok { 1.0 } else { 0.45 })
+          let _ = row
+          .row(across)
+          .lines_up(middle)
+          .gap(view::Live::Is(12.0))
+          .height(view::Live::Is(Some(billing_row)))
+          .padding(view::Live::Is((12.0, 0.0, 12.0, 0.0)))
+          .radius(view::Live::Is(8.0))
+          .fills_across(across)
+          .shrink(still)
+          .cursor(view::Live::Is(if ok { Some(view::Cursor::Hand) } else { None }))
+          let _ = row.box(fn(col : view::View) -> Unit {
+            let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).points(view::Live::Is(false))
+            let _ = col.box(fn(name : view::View) -> Unit {
+              let _ = name.row(across).lines_up(middle).gap(view::Live::Is(10.0)).alpha(faint)
+              let _ = billing_words(name, fn() -> String { pl.name }, 13.0, ink, weight=500)
+              if signals::untracked(fn() -> Bool { d.plan.get() == pl.id }) { let _ = billing_words(name, fn() -> String { "Current" }, 12.0, muted_of(name)) }
+            })
+            let _ = billing_long(col, fn() -> String { note }, 12.0, muted_of(col))
+          })
+          let _ = row.box(fn(col : view::View) -> Unit {
+            let _ = col.shrink(still).lines_up(view::Live::Is(Some(view::Along::End))).points(view::Live::Is(false)).alpha(faint)
+            let _ = col.box(fn(price : view::View) -> Unit {
+              let _ = price.row(across).lines_up(middle).height(view::Live::Is(Some(18.85))).shrink(still)
+              let _ = arc_data::animated_counter_node(price, fn() -> Double { (pl.price(d.draft_period.get()) / 100L).to_double() }, prefix="$", size=13.0, weight=500, ink=ink, slides=0.16)
+              let _ = stxt(price, "/mo", 12.0, muted_of(price), line=17.4).margin(view::Live::Is((2.0, 0.5, 0.0, 0.0)))
+            })
+            let _ = billing_turning(col, fn() -> String { if d.draft_period.get() == "yearly" { fmt_cents(pl.whole("yearly"), show_cents=false) + " a year" } else { "Billed monthly" } }, 12.0, muted_of(col), right=true)
+          })
+          // (on the first line, a little smaller than a checkbox of its own)
+          let _ = row.box(fn(box : view::View) -> Unit {
+            let _ = box.size(16.0, 16.0).center().shrink(still).alpha(faint).offset(view::Live::Is((0.0, -8.6))).scale(view::Live::Is(16.0 / 18.0))
+            let _ = box.box(fn(face : view::View) -> Unit { arc_pickers::check_box_face(face, fn() -> arc_pickers::ArcCheck { if on() { .On } else { .Off } }, tg, clear=true, fine=true) })
+          })
+          arc_parts::focus_outline(row, fn() -> Bool { row.focus_shown() }, fn() -> Double { 8.0 }, inset=true)
+        }, disabled=fn() -> Bool { !ok })
+        // (one of the plans, not a tick of its own)
+        .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Radio, label=pl.name, description=note, check=if on() { view::Check::On } else { view::Check::Off }, disabled=!ok)) })))
+    }
+  })
+}
+
+// ---------------------------------------------------------------- the card
+
+fn billing_card_part(part : view::View, d : BillingDesk, phone : () -> Bool, tiny : () -> Bool) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  let middle = view::Live::Is(Some(view::Along::Middle))
+  let _ = part.box(fn(top : view::View) -> Unit {
+    let _ = top.row(across).lines_up(middle).height(view::Live::Is(Some(24.0))).fills_across(across).shrink(still)
+    let _ = billing_head(top, "Payment method")
+  })
+  let ending = fn(v : view::View) -> Unit { let _ = billing_turning(v, fn() -> String { "Card ending " + d.last4.get() }, 13.0, fg_of(v), weight=500) }
+  let until = fn(v : view::View) -> Unit { let _ = billing_turning(v, fn() -> String { "Expires " + d.expiry.get() }, 12.0, muted_of(v)) }
+  let update = fn(v : view::View) -> Unit {
+    d.to_update.v = Some(arc_actions::button_node(v, fn() -> String { "Update" }, fn() -> Unit { d.edit() }, variant=fn() -> arc_actions::ArcButtonVariant { .Secondary }, size=.Sm, disabled=fn() -> Bool { d.editing.get() }, named=fn() -> String { "Update card" }))
+  }
+  let _ = part.show(fn() -> Bool { !phone() }, fn(row : view::View) -> Unit {
+    let _ = row.row(across).lines_up(middle).gap(view::Live::Is(16.0)).margin(view::Live::Is((0.0, 16.0, 0.0, 0.0))).fills_across(across).shrink(still)
+    billing_card_picture(row, d)
+    let _ = row.box(fn(col : view::View) -> Unit {
+      let _ = col.shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+      let _ = col.offset(view::Live::Is((0.0, 1.0)))
+      ending(col)
+      let _ = col.box(fn(v : view::View) -> Unit { let _ = v.margin(view::Live::Is((0.0, 2.0, 0.0, 10.0))); until(v) })
+      let _ = col.box(fn(v : view::View) -> Unit {
+        let _ = v.offset(view::Live::Is((0.0, -1.5)))
+        update(v)
+      })
+    })
+  })
+  let _ = part.show(phone, fn(row : view::View) -> Unit {
+    let _ = row.row(across).lines_up(middle).gap(view::Live::Is(8.0)).height(view::Live::Is(Some(32.0))).margin(view::Live::Is((0.0, 24.0, 0.0, 0.0))).fills_across(across).shrink(still)
+    ending(row)
+    until(row)
+    update(row)
+  })
+  billing_room(part, fn() -> String { if d.editing.get() { "edit" } else if d.card_note.get() != "" { "note" + d.card_note.get() } else { "" } }, fn(body : view::View, face : String) -> Unit {
+    if face == "edit" { billing_card_form(body, d, phone, tiny) } else { billing_note(body, face.view(4, face.length()).to_string(), close=true) }
+  })
+}
+
+/// The card as it is: its chip, whose it is, its last figures and when it expires.
+fn billing_card_picture(parent : view::View, d : BillingDesk) -> Unit {
+  let across = view::Live::Is(true)
+  let middle = view::Live::Is(Some(view::Along::Middle))
+  let _ = parent.box(fn(card : view::View) -> Unit {
+    let ink = fn(k : Double) -> () -> Int64 { fn() -> Int64 { arc_parts::fade_ink(arc_tokens::tokens(card).palette.background, k) } }
+    let _ = card
+    .size(172.0, 108.4)
+    .shrink(view::Live::Is(0.0))
+    .padding(view::Live::Is((14.0, 12.0, 14.0, 12.0)))
+    .radius(view::Live::Is(8.0))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(card).palette.foreground }))
+    .points(view::Live::Is(false))
+    .hides(view::Live::Is(true))
+    let _ = card.box(fn(top : view::View) -> Unit {
+      let _ = top.row(across).height(view::Live::Is(Some(19.0))).fills_across(across).lines_up(middle)
+      let _ = top.box(fn(chip : view::View) -> Unit {
+        let _ = chip.size(26.0, 19.0).shrink(view::Live::Is(0.0)).radius(view::Live::Is(5.0)).edge(view::Live::By(fn() -> (Double, Int64) { (1.0, ink(0.42)()) })).lines(view::Live::By(fn() -> Array[paint::Line] {
+          let c = ink(0.42)()
+          [
+            paint::line([(1.0, 6.5), (25.0, 6.5)], width=1.0, color=c),
+            paint::line([(1.0, 12.5), (25.0, 12.5)], width=1.0, color=c),
+            paint::line([(9.5, 1.0), (9.5, 18.0)], width=1.0, color=c),
+            paint::line([(16.5, 1.0), (16.5, 18.0)], width=1.0, color=c),
+          ]
+        }))
+      })
+      spacer(top)
+      let _ = stxt(top, "Business", 12.0, ink(0.72), tracking=0.0, line=17.4)
+    })
+    spacer(card)
+    let _ = stxt(card, "Fieldnote Labs", 12.0, ink(0.72), tracking=0.0, line=17.4)
+    let _ = card.box(fn(foot : view::View) -> Unit {
+      let _ = foot.row(across).lines_up(middle).height(view::Live::Is(Some(17.4))).margin(view::Live::Is((0.0, 2.0, 0.0, 0.0))).fills_across(across).shrink(view::Live::Is(0.0))
+      let _ = stxt(foot, "\u{2022}\u{2022}\u{2022}\u{2022}", 12.0, ink(1.0), weight=500, tracking=0.04, line=17.4).margin(view::Live::Is((0.0, 0.0, 6.0, 0.0)))
+      billing_figures(foot, fn() -> String { d.last4.get() }, ink(1.0), weight=500, tracking=0.48)
+      spacer(foot)
+      billing_figures(foot, fn() -> String { d.expiry.get() }, ink(0.8))
+    })
+  })
+}
+
+fn billing_card_form(body : view::View, d : BillingDesk, phone : () -> Bool, tiny : () -> Bool) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  let _ = body.padding(view::Live::Is((0.0, 16.0, 0.0, 0.0)))
+  billing_field(body, d, d.number, phone)
+  let _ = body.box(fn(pair : view::View) -> Unit {
+    let _ = pair.row(view::Live::By(fn() -> Bool { !tiny() })).gap(view::Live::Is(12.0)).margin(view::Live::Is((0.0, 12.0, 0.0, 16.0))).fills_across(across).shrink(still)
+    for f in [d.until, d.code] {
+      let _ = pair.box(fn(half : view::View) -> Unit {
+        let _ = half
+        .grow(view::Live::By(fn() -> Double { if tiny() { 0.0 } else { 1.0 } }))
+        .shrink(view::Live::By(fn() -> Double { if tiny() { 0.0 } else { 1.0 } }))
+        .basis(view::Live::By(fn() -> Option[Double] { if tiny() { None } else { Some(0.0) } }))
+        .min_width(view::Live::Is(Some(0.0)))
+        billing_field(half, d, f, phone)
+      })
+    }
+  })
+  let _ = body.box(fn(row : view::View) -> Unit {
+    let _ = row.row(across).gap(view::Live::Is(8.0)).height(view::Live::Is(Some(32.0))).fills_across(across).shrink(still)
+    spacer(row)
+    let _ = arc_actions::button_node(row, fn() -> String { "Cancel" }, fn() -> Unit { d.unedit() }, variant=fn() -> arc_actions::ArcButtonVariant { .Ghost }, size=.Sm, disabled=fn() -> Bool { d.saving.get() })
+    let _ = arc_actions::button_node(row, fn() -> String { "Save card" }, fn() -> Unit { d.save() }, size=.Sm, loading=fn() -> Bool { d.saving.get() })
+  })
+}
+
+fn billing_field(parent : view::View, d : BillingDesk, f : FormField, phone : () -> Bool) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  let bad = fn() -> Bool { f.said() != "" }
+  let _ = parent.box(fn(col : view::View) -> Unit {
+    let _ = col.fills_across(across).shrink(still)
+    let _ = billing_words(col, fn() -> String { f.label }, 13.0, fg_of(col), weight=500).margin(view::Live::Is((0.0, 0.0, 0.0, 6.0)))
+    let (_, edited) = arc_inputs::text_value(col, f.field, Some(fn() -> String { f.text.get() }), "", fn(s : String) -> Unit { f.text.set((f.shape)(s)) })
+    let _ = col.box(fn(b : view::View) -> Unit {
+      let edge = arc_parts::eased_ink(b, fn() -> Int64 {
+        let p = arc_tokens::tokens(b).palette
+        if bad() { p.danger } else if f.field.focused() { p.accent } else { p.border_strong }
+      })
+      let _ = b
+      .row(across)
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .height(view::Live::Is(Some(38.0)))
+      .fills_across(across)
+      .shrink(still)
+      .padding(view::Live::Is((13.0, 0.0, 13.0, 0.0)))
+      .radius(view::Live::Is(8.0))
+      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(b).palette.surface }))
+      .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, edge()) }))
+      .presses(across)
+      .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Group, label=f.label, description=f.said())) }))
+      .on_press(fn() -> Unit { f.field.focus() })
+      // (larger on a phone, whose keyboard would zoom in on less)
+      let size = if signals::untracked(phone) { 16.0 } else { 13.0 }
+      let ed = arc_inputs::text_slot(b, f.field, size=size, line=size * 1.45, label=f.label, placeholder=fn() -> String { f.placeholder }, edited=edited, submitted=fn(_s : String) -> Unit { d.save() })
+      let _ = ed.focusable(view::Live::By(fn() -> Bool { !d.saving.get() }))
+    })
+    field_note(col, fn() -> String { f.said() }, gap=4.0)
+  })
+}
+
+// ---------------------------------------------------------------- what is used
+
+fn billing_usage_part(part : view::View, d : BillingDesk, stacked : () -> Bool, phone : () -> Bool) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  let _ = part.box(fn(top : view::View) -> Unit {
+    let _ = top.row(across).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(24.0))).fills_across(across).shrink(still)
+    let _ = billing_head(top, "Usage this period")
+    spacer(top)
+    let _ = billing_words(top, fn() -> String { "Sep 14 " + en_dash + " Oct 13" }, 12.0, muted_of(top))
+  })
+  let _ = part.box(fn(meters : view::View) -> Unit {
+    let _ = meters
+    .row(view::Live::By(fn() -> Bool { !stacked() }))
+    .gap(view::Live::By(fn() -> Double { if stacked() { 12.0 } else { 24.0 } }))
+    .margin(view::Live::Is((0.0, 16.0, 0.0, 0.0)))
+    .fills_across(across)
+    .shrink(still)
+    let used = billing_used_seats.to_double()
+    billing_meter(meters, "Seats", used, 0, "", fn() -> (Double, String) { (d.now().seats.to_double(), "") }, fn() -> Double { used / d.now().seats.to_double() }, fn() -> String {
+      let left = d.now().seats - billing_used_seats
+      "\{left} \{if left == 1 { "seat" } else { "seats" }} left"
+    }, stacked, phone)
+    billing_meter(meters, "API calls", billing_used_calls.to_double(), 0, "", fn() -> (Double, String) { d.now().calls }, fn() -> Double { billing_used_calls.to_double() / d.now().calls_limit.to_double() }, fn() -> String { group_i64(d.now().calls_limit - billing_used_calls) + " calls left" }, stacked, phone)
+    billing_meter(meters, "Storage", billing_used_storage_gb, 1, "GB", fn() -> (Double, String) { (d.now().storage_gb, "GB") }, fn() -> Double { billing_used_storage_gb / d.now().storage_gb }, fn() -> String { fmt_fixed(d.now().storage_gb - billing_used_storage_gb) + " GB left" }, stacked, phone)
+  })
+}
+
+/// How much of one thing is used: the figure, the bar, and what is left.
+fn billing_meter(parent : view::View, name : String, used : Double, decimals : Int, unit : String, most : () -> (Double, String), share : () -> Double, left : () -> String, stacked : () -> Bool, phone : () -> Bool) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  let middle = view::Live::Is(Some(view::Along::Middle))
+  let near = fn() -> Bool { share() >= 0.9 }
+  let _ = parent.box(fn(col : view::View) -> Unit {
+    let _ = col
+    .grow(view::Live::By(fn() -> Double { if stacked() { 0.0 } else { 1.0 } }))
+    .shrink(view::Live::By(fn() -> Double { if stacked() { 0.0 } else { 1.0 } }))
+    .basis(view::Live::By(fn() -> Option[Double] { if stacked() { None } else { Some(0.0) } }))
+    .min_width(view::Live::Is(Some(0.0)))
+    .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Group, label=name, description="\{(share() * 100.0).round().to_int()}% used, " + left())) }))
+    let _ = col.box(fn(top : view::View) -> Unit {
+      let _ = top.row(across).lines_up(middle).height(view::Live::Is(Some(22.0))).fills_across(across).shrink(still)
+      let _ = billing_words(top, fn() -> String { name }, 13.0, sec_of(top))
+      spacer(top)
+      let _ = top.show(near, fn(slot : view::View) -> Unit {
+        let seen = arc_parts::presence(slot, enter=fn(m : arc_tokens::ArcMotion) -> motion::Spec { arc_parts::eased(m, m.standard_ms) }, exit_ms=120.0)
+        let _ = slot.shrink(still).alpha(view::Live::By(seen))
+        let _ = arc_data::badge_node(slot, fn() -> String { "Near limit" }, roomy=true, tone=fn() -> arc_data::ArcTone { .Warning }, icon=fn() -> String { "alert-triangle" })
+      }, leave=120.0)
+    })
+    let _ = col.box(fn(row : view::View) -> Unit {
+      let _ = row.row(across).lines_up(middle).height(view::Live::Is(Some(18.2))).margin(view::Live::Is((0.0, 7.0, 0.0, 13.0))).fills_across(across).shrink(still)
+      let _ = arc_data::animated_counter_node(row, fn() -> Double { used }, decimals=decimals, size=14.0, weight=500, ink=fg_of(row), slides=0.16)
+      if unit != "" { let _ = stxt(row, unit, 13.0, fg_of(row), weight=500, tracking=arc_parts::text_tracking / 13.0, line=16.9).margin(view::Live::Is((6.0, 0.7, 0.0, 0.0))) }
+      let _ = stxt(row, "of", 13.0, muted_of(row), tracking=arc_parts::text_tracking / 13.0, line=16.9).width(view::Live::Is(Some(16.5))).margin(view::Live::Is((6.0, 0.7, 0.0, 0.0)))
+      // (another unit is another figure: a thousand never rolls to a million)
+      let _ = arc_data::animated_counter_node(row, fn() -> Double { most().0 }, suffix=signals::untracked(most).1, size=13.0, weight=400, ink=muted_of(row), slides=0.16).margin(view::Live::Is((0.0, 0.7, 0.0, 0.0)))
+    })
+    let _ = col.box(fn(track : view::View) -> Unit {
+      let fill = motion::NodeWay::new(0.0)
+      track.reacts(share, fn(k : Double) -> Unit { fill.go(track, arc_parts::clamp01(k), arc_parts::tokens_now(track).motion.smooth) })
+      let _ = track
+      .height(view::Live::Is(Some(4.0)))
+      .fills_across(across)
+      .shrink(still)
+      .radius(view::Live::Is(2.0))
+      .clips(across)
+      .points(view::Live::Is(false))
+      .ground(view::Live::By(fn() -> Int64 { let p = arc_tokens::tokens(track).palette; if near() { p.surface_muted } else { arc_parts::fade_ink(p.foreground, 0.08) } }))
+      let _ = track.box(fn(bar : view::View) -> Unit {
+        let _ = bar
+        .over(across, edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+        .width(view::Live::By(fn() -> Option[Double] { match track.laid_size_told() { Some((w, _)) => Some(w * arc_parts::clamp01(fill.shown(track))); None => Some(0.0) } }))
+        .radius(view::Live::Is(2.0))
+        .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(bar).palette.accent }))
+      })
+    })
+    let _ = col.show(fn() -> Bool { !phone() }, fn(v : view::View) -> Unit {
+      let _ = v.margin(view::Live::Is((0.0, 8.0, 0.0, 0.0))).fills_across(across).shrink(still)
+      let _ = billing_turning(v, fn() -> String { "\{(share() * 100.0).round().to_int()}% used" + mid_dot + left() }, 12.0, muted_of(v))
+    })
+  })
+}
+
+// ---------------------------------------------------------------- what was charged
+
+fn billing_invoices_part(part : view::View, d : BillingDesk, stacked : () -> Bool, phone : () -> Bool) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  let _ = part.box(fn(top : view::View) -> Unit {
+    let _ = top.row(across).lines_up(view::Live::Is(Some(view::Along::Middle))).height(view::Live::Is(Some(28.0))).margin(view::Live::Is((0.0, -2.0, 0.0, 10.0))).fills_across(across).shrink(still)
+    let _ = billing_head(top, "Invoices")
+    spacer(top)
+    let _ = arc_parts::glass_avatar(top, 28.0, 0)
+    let _ = billing_words(top, fn() -> String { "Emma Collins" }, 12.0, muted_of(top)).margin(view::Live::Is((8.0, 0.0, 0.0, 0.0)))
+  })
+  let _ = part.box(fn(list : view::View) -> Unit {
+    let _ = list.margin(view::Live::By(fn() -> (Double, Double, Double, Double) { let s = if phone() { -8.0 } else { -12.0 }; (s, 0.0, s, 0.0) })).fills_across(across).shrink(still).says(view::Live::Is(Some(view::said(view::Role::List, label="Invoices"))))
+    let made = ui::ref_new(false)
+    let known = arc_parts::moves_by(list, fn() -> Array[BillingInvoice] { d.invoices.get() })
+    list.each(known, fn(it : BillingInvoice) -> String { it.id }, fn(cell : view::View, sig : signals::Signal[BillingInvoice]) -> Unit {
+      sig.set_broadcast(true)
+      let open = motion::NodeWay::new(if made.v { 0.0 } else { 1.0 })
+      let seen = motion::NodeWay::new(if made.v { 0.0 } else { 1.0 })
+      if made.v {
+        open.go(cell, 1.0, billing_glide(arc_parts::tokens_now(cell).motion))
+        seen.go(cell, 1.0, motion::tween_to(duration=180.0, ease=arc_tokens::ease_enter, delay=60.0))
+      }
+      let _ = cell.fills_across(across).shrink(still).alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(seen.shown(cell)) }))
+      arc_parts::uncovers(cell, fn() -> Double { arc_parts::clamp01(open.shown(cell)) }, fn(row : view::View) -> Unit { billing_invoice(row, d, sig, stacked, phone) })
+    }, leave=0.0)
+    made.v = true
+  })
+}
+
+fn billing_invoice(row : view::View, d : BillingDesk, sig : signals::Signal[BillingInvoice], stacked : () -> Bool, phone : () -> Bool) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  let middle = view::Live::Is(Some(view::Along::Middle))
+  let it = sig.untracked()
+  let _ = row.says(view::Live::Is(Some(view::said(view::Role::ListItem, label=it.title))))
+  let _ = row.box(fn(l : view::View) -> Unit {
+    let _ = l.height(view::Live::Is(Some(1.0))).fills_across(across).shrink(still).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(l).palette.border_subtle }))
+  })
+  let what = fn(v : view::View) -> Unit {
+    let _ = v.box(fn(col : view::View) -> Unit {
+      let _ = col.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+      let _ = billing_long(col, fn() -> String { it.title }, 13.0, fg_of(col), weight=500)
+      let _ = billing_turning(col, fn() -> String { sig.get().subtitle }, 12.0, muted_of(col))
+    })
+  }
+  let sum = fn(v : view::View) -> view::View { stxt(v, fmt_cents(it.cents), 13.0, fg_of(v), weight=500, tabular=true, tracking=arc_parts::text_tracking / 13.0, line=18.85) }
+  let when = fn(v : view::View, size : Double, ink : () -> Int64) -> view::View { stxt(v, it.date, size, ink, tabular=true, tracking=arc_parts::text_tracking / size, line=size * 1.45) }
+  let state = fn(v : view::View) -> Unit {
+    let _ = arc_data::badge_node(v, fn() -> String { sig.get().status }, roomy=true, tone=fn() -> arc_data::ArcTone { match sig.get().status { "Failed" => .Danger; "Due" => .Warning; _ => .Success } }, icon=fn() -> String { match sig.get().status { "Failed" => "alert-circle"; "Due" => "clock"; _ => "check" } })
+  }
+  let acts = fn(v : view::View) -> Unit {
+    let _ = v.show(fn() -> Bool { sig.get().status == "Failed" }, fn(slot : view::View) -> Unit {
+      let seen = arc_parts::presence(slot, enter=fn(m : arc_tokens::ArcMotion) -> motion::Spec { arc_parts::eased(m, m.fast_ms) }, exit_ms=120.0)
+      let _ = slot.shrink(still).alpha(view::Live::By(seen)).scale(view::Live::By(fn() -> Double { if arc_tokens::tokens(slot).motion.reduced { 1.0 } else { 0.9 + 0.1 * seen() } }))
+      let _ = arc_actions::button_node(slot, fn() -> String { "Pay now" }, fn() -> Unit { d.pay(it) }, variant=fn() -> arc_actions::ArcButtonVariant { .Secondary }, size=.Sm, loading=fn() -> Bool { d.paying.get().contains(it.id) }, named=fn() -> String { "Pay now, " + it.title })
+    }, leave=120.0)
+    let _ = arc_actions::button_node(v, fn() -> String { "" }, fn() -> Unit { d.fetch(it) }, variant=fn() -> arc_actions::ArcButtonVariant { .Ghost }, size=.Sm, loading=fn() -> Bool { d.fetching.get().contains(it.id) }, named=fn() -> String { "Download invoice from " + it.date }, label_content=fn(slot : view::View, _size : Double, ink : () -> Int64) -> Unit {
+      let _ = slot.size(16.0, 16.0)
+      let got = fn() -> Bool { d.fetched.get().contains(it.id) }
+      let done = arc_parts::eases_to(slot, got, ms=120.0)
+      let _ = comm_icon(slot, "download", 16.0, ink, width=1.6).over(across).alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(1.0 - 2.0 * done()) }))
+      let _ = comm_icon(slot, "check", 16.0, fn() -> Int64 { arc_tokens::tokens(slot).palette.success }, width=1.6).over(across).alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(2.0 * done() - 1.0) }))
+    })
+  }
+  let _ = row.show(fn() -> Bool { !stacked() }, fn(line : view::View) -> Unit {
+    let _ = line.row(across).lines_up(middle).gap(view::Live::Is(16.0)).height(view::Live::Is(Some(52.25))).padding(view::Live::Is((12.0, 0.0, 12.0, 0.0))).fills_across(across).shrink(still)
+    let _ = when(line, 13.0, sec_of(line)).width(view::Live::Is(Some(96.0)))
+    what(line)
+    let _ = line.box(fn(cell : view::View) -> Unit {
+      let _ = cell.row(across).width(view::Live::Is(Some(88.0))).shrink(still)
+      spacer(cell)
+      let _ = sum(cell)
+    })
+    let _ = line.box(fn(end : view::View) -> Unit {
+      let _ = end.row(across).lines_up(middle).gap(view::Live::Is(8.0)).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).min_width(view::Live::Is(Some(0.0)))
+      state(end)
+      spacer(end)
+      acts(end)
+    })
+  })
+  let _ = row.show(stacked, fn(two : view::View) -> Unit {
+    let _ = two.gap(view::Live::Is(8.0)).padding(view::Live::By(fn() -> (Double, Double, Double, Double) { let s = if phone() { 8.0 } else { 12.0 }; (s, 8.0, s, 8.0) })).fills_across(across).shrink(still)
+    let _ = two.box(fn(line : view::View) -> Unit {
+      let _ = line.row(across).lines_up(middle).gap(view::Live::Is(12.0)).height(view::Live::Is(Some(36.25))).fills_across(across).shrink(still)
+      what(line)
+      let _ = sum(line)
+    })
+    let _ = two.box(fn(line : view::View) -> Unit {
+      let _ = line.row(across).lines_up(middle).gap(view::Live::Is(8.0)).height(view::Live::Is(Some(32.0))).fills_across(across).shrink(still)
+      let _ = when(line, 12.0, muted_of(line))
+      state(line)
+      spacer(line)
+      acts(line)
+    })
+  })
+}
+
+// ---------------------------------------------------------------- the page
+
+/// `BillingOverview` in `parent`.
+pub fn billing_overview_node(parent : view::View, loc~ : String = "") -> view::View {
+  let d = BillingDesk::{
+    plans: billing_plans(),
+    plan: signals::signal("growth"),
+    period: signals::signal("monthly"),
+    term: signals::signal(BillingTerm::{ left: 22L, cycle: 30L, renews: "Oct 14, 2026", ends: "Oct 13" }),
+    picking: signals::signal(false),
+    draft: signals::signal("growth"),
+    draft_period: signals::signal("monthly"),
+    changing: signals::signal(false),
+    plan_note: signals::signal(""),
+    last4: signals::signal("7719"),
+    expiry: signals::signal("04/28"),
+    editing: signals::signal(false),
+    saving: signals::signal(false),
+    card_note: signals::signal(""),
+    number: FormField::new("Card number", "", fn(s : String) -> String { if digits_only(s, 19).length() == 16 { "" } else { "Enter all 16 digits" } }, placeholder="1234 1234 1234 1234", shape=fn(s : String) -> String { spaced_card(digits_only(s, 16)) }),
+    until: FormField::new("Expiry", "", fn(s : String) -> String { if valid_expiry_mmyy(s) { "" } else { "Use MM/YY, like 08/29" } }, placeholder="MM/YY", shape=slashed_expiry),
+    code: FormField::new("Security code", "", fn(s : String) -> String { if s.length() >= 3 { "" } else { "Enter 3 or 4 digits" } }, placeholder="123", shape=fn(s : String) -> String { digits_only(s, 4) }),
+    invoices: signals::signal(initial_invoices()),
+    paying: signals::signal([]),
+    fetching: signals::signal([]),
+    fetched: signals::signal([]),
+    told: signals::signal(""),
+    clock: ui::ref_new(None),
+    to_change: ui::ref_new(None),
+    to_update: ui::ref_new(None),
+    options: ui::ref_new([]),
+  }
+  for s in [d.plan, d.period, d.draft, d.draft_period, d.plan_note, d.last4, d.expiry, d.card_note, d.told, d.number.text, d.until.text, d.code.text] { s.set_broadcast(true) }
+  for s in [d.picking, d.changing, d.editing, d.saving, d.number.seen, d.until.seen, d.code.seen] { s.set_broadcast(true) }
+  for s in [d.paying, d.fetching, d.fetched] { s.set_broadcast(true) }
+  d.term.set_broadcast(true)
+  d.invoices.set_broadcast(true)
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  parent.box(loc=loc, fn(card : view::View) -> Unit {
+    d.clock.v = Some(card)
+    let under = fn(w : Double) -> () -> Bool {
+      let now = signals::broadcast_computed(fn(_was : Option[Bool]) -> Bool { is_narrow(card, w) })
+      fn() -> Bool { now.get() }
+    }
+    let single = under(780.0)
+    let stacked = under(700.0)
+    let phone = under(480.0)
+    let tiny = under(340.0)
+    let _ = card
+    .fills_across(across)
+    .padding(view::Live::Is((1.0, 1.0, 1.0, 1.0)))
+    .radius(view::Live::Is(24.0))
+    .clips(across)
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(card).palette.surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(card).palette.border) }))
+    .says(view::Live::Is(Some(view::said(view::Role::Region, label="Billing"))))
+    .on_key_first(fn(k : view::Key) -> Bool {
+      if k.code != ui::key_escape || k.mods != 0 || !signals::untracked(fn() -> Bool { arc_parts::focus_in(card) }) { return false }
+      if d.picking.untracked() {
+        d.leave()
+        true
+      } else if d.editing.untracked() {
+        d.unedit()
+        true
+      } else {
+        false
+      }
+    })
+    let line = fn(v : view::View) -> Unit {
+      let _ = v.box(fn(l : view::View) -> Unit {
+        let _ = l.height(view::Live::Is(Some(1.0))).fills_across(across).shrink(still).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(l).palette.border }))
+      })
+    }
+    let body = fn(v : view::View, foot : Double, make : (view::View) -> Unit) -> view::View {
+      v.box(fn(part : view::View) -> Unit {
+        let _ = part.fills_across(across).shrink(still).padding(view::Live::By(fn() -> (Double, Double, Double, Double) { let s = if phone() { 16.0 } else { 20.0 }; (s, 20.0, s, foot) }))
+        make(part)
+      })
+    }
+    let _ = card.box(fn(top : view::View) -> Unit {
+      let _ = top.row(across).height(view::Live::Is(Some(49.4))).padding(view::Live::Is((20.0, 16.0, 20.0, 0.0))).fills_across(across).shrink(still)
+      let _ = stxt(top, "Billing", 15.0, fg_of(top), weight=500, line=16.5).offset(view::Live::Is((0.0, -1.5))).says(view::Live::Is(Some(view::said(view::Role::Heading, label="Billing"))))
+      spacer(top)
+      let _ = billing_words(top, fn() -> String { "Fieldnote Labs" + mid_dot + "Demo" }, 12.0, muted_of(top)).says(view::Live::Is(Some(view::said(view::Role::Text, label="Fieldnote Labs, demo"))))
+      // What was just done, said aloud where nothing else says it.
+      let _ = top.box(fn(told : view::View) -> Unit {
+        let _ = told.over(across, edges=(Some(0.0), Some(0.0), None, None)).size(1.0, 1.0).points(view::Live::Is(false))
+        .says(view::Live::By(fn() -> Option[view::Said] { let s = d.told.get(); if s == "" { None } else { Some(view::said(view::Role::Status, label=s)) } }))
+      })
+    })
+    line(card)
+    let _ = card.box(fn(band : view::View) -> Unit {
+      let _ = band.row(view::Live::By(fn() -> Bool { !single() })).fills_across(across).shrink(still)
+      let half = fn(make : (view::View) -> Unit) -> Unit {
+        let _ = band.box(fn(v : view::View) -> Unit {
+          let _ = v
+          .grow(view::Live::By(fn() -> Double { if single() { 0.0 } else { 1.0 } }))
+          .shrink(view::Live::By(fn() -> Double { if single() { 0.0 } else { 1.0 } }))
+          .basis(view::Live::By(fn() -> Option[Double] { if single() { None } else { Some(0.0) } }))
+          .min_width(view::Live::Is(Some(0.0)))
+          make(v)
+        })
+      }
+      half(fn(v : view::View) -> Unit { let _ = body(v, 16.0, fn(part : view::View) -> Unit { billing_plan_part(part, d, phone) }) })
+      // (a line under the plan, or beside it)
+      let _ = band.box(fn(l : view::View) -> Unit {
+        let _ = l
+        .width(view::Live::By(fn() -> Option[Double] { if single() { None } else { Some(1.0) } }))
+        .height(view::Live::By(fn() -> Option[Double] { if single() { Some(1.0) } else { None } }))
+        .shrink(still)
+        .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(l).palette.border }))
+      })
+      half(fn(v : view::View) -> Unit { let _ = body(v, 16.0, fn(part : view::View) -> Unit { billing_card_part(part, d, phone, tiny) }) })
+    })
+    line(card)
+    let _ = body(card, 16.0, fn(part : view::View) -> Unit { billing_usage_part(part, d, stacked, phone) })
+    line(card)
+    let _ = body(card, 8.0, fn(part : view::View) -> Unit { billing_invoices_part(part, d, stacked, phone) })
+  })
+}
+
+/// `<BillingOverview />`
+pub fn BillingOverview(parent : view::View, loc~ : String = "") -> view::View {
+  billing_overview_node(parent, loc=loc)
+}

@@ -1,0 +1,1162 @@
+// RolesPermissions: what each role of a workspace may do, a table of permissions by role. A permission is given or taken
+// by its box, a whole group of them by the box in the group's row. A role can be copied and changed before it is saved.
+// What is not saved yet carries a dot, and a bar under the table says whom it touches, saves it or takes it back.
+//
+// The table is one stop of Tab: the arrows, Home and End go about in it. Where it is wider than the card it scrolls
+// sideways under the names of the permissions. Under 540 points of room the names are smaller and the groups' counts and
+// chevrons go. Nothing here is really saved.
+
+import "arc_actions"
+import "arc_parts"
+import "arc_tokens"
+import "headless"
+import "motion"
+import "signals"
+import "ui"
+import "view"
+
+/// A role. `people`: how many have it, `known` those of them there is a name for; `from`: the role an unsaved one was
+/// copied from, "" for one that is saved; `locked`: it may do everything and cannot be changed.
+#derive(Eq)
+struct RpRole {
+  id : String
+  name : String
+  people : Int
+  known : Array[String]
+  from : String
+  locked : Bool
+}
+
+/// A group of permissions, each called by what it says.
+struct RpGroup {
+  name : String
+  icon : String
+  can : Array[String]
+}
+
+let rp_roles : Array[RpRole] = [
+  RpRole::{ id: "owner", name: "Owner", people: 1, known: ["Emma Collins"], from: "", locked: true },
+  RpRole::{ id: "admin", name: "Admin", people: 3, known: ["Jasmine Brooks", "Ava Mitchell"], from: "", locked: false },
+  RpRole::{ id: "editor", name: "Editor", people: 8, known: ["Marcus Johnson"], from: "", locked: false },
+  RpRole::{ id: "viewer", name: "Viewer", people: 14, known: ["Hannah Walsh"], from: "", locked: false },
+  RpRole::{ id: "billing", name: "Billing", people: 2, known: ["Ryan Sullivan"], from: "", locked: false },
+]
+
+let rp_groups : Array[RpGroup] = [
+  RpGroup::{ name: "Projects", icon: "folder", can: ["View projects", "Create projects", "Edit project settings", "Delete projects"] },
+  RpGroup::{ name: "Members", icon: "users", can: ["Invite members", "Change member roles", "Remove members"] },
+  RpGroup::{ name: "Billing", icon: "wallet", can: ["View invoices", "Manage payment methods", "Change plan"] },
+  RpGroup::{ name: "Security", icon: "shield", can: ["Configure single sign-on", "View audit log", "Manage API keys"] },
+]
+
+fn rp_key(role : String, can : String) -> String { role + ":" + can }
+
+fn rp_first_grants() -> Array[String] {
+  let out : Array[String] = []
+  for g in rp_groups { for c in g.can { out.push(rp_key("owner", c)) } }
+  for gi in 0..<2 { for c in rp_groups[gi].can { out.push(rp_key("admin", c)) } }
+  for c in ["View invoices", "View audit log", "Manage API keys"] { out.push(rp_key("admin", c)) }
+  for c in ["View projects", "Create projects", "Edit project settings", "Invite members"] { out.push(rp_key("editor", c)) }
+  out.push(rp_key("viewer", "View projects"))
+  for c in rp_groups[2].can { out.push(rp_key("billing", c)) }
+  out
+}
+
+fn rp_holds(all : Array[String], one : String) -> Bool {
+  for x in all { if x == one { return true } }
+  false
+}
+
+/// "Admin copy, Editor and Billing".
+fn rp_listed(names : Array[String]) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<names.length() {
+    if i > 0 { sb.write_string(if i == names.length() - 1 { " and " } else { ", " }) }
+    sb.write_string(names[i])
+  }
+  sb.to_string()
+}
+
+/// How the save goes.
+#derive(Eq)
+enum RpSave { Idle; Saving; Saved }
+
+/// Where the pointer or the focus is: a row's key ("head", a group's name, a permission) and a role's id, "" for none.
+#derive(Eq)
+struct RpSpot {
+  row : String
+  role : String
+}
+
+/// Where a role's column stands, counted in columns from the first, on its way as the columns change.
+struct RpLane {
+  id : String
+  way : motion::NodeWay
+}
+
+struct RpDesk {
+  root : view::View
+  /// Whether it is as narrow as a phone, and how wide a role's column is.
+  room : signals::Signal[(Bool, Double)]
+  roles : signals::Signal[Array[RpRole]]
+  /// What is given now and what was as it was last saved (a new role's: what the one it was copied from may do).
+  given : signals::Keyed[String]
+  given_now : signals::Ref[Array[String]]
+  base : signals::Keyed[String]
+  base_now : signals::Ref[Array[String]]
+  rev : signals::Signal[Int]
+  closed : signals::Keyed[String]
+  lanes : signals::Ref[Array[RpLane]]
+  /// How many columns there is room for as it is drawn: it glides to how many there are.
+  cols : motion::NodeWay
+  /// The one cell Tab stops on, the one that is to take the focus, the column that is lit and the row the pointer is on.
+  here_now : signals::Ref[RpSpot]
+  here : signals::Keyed[String]
+  here_row : signals::Keyed[String]
+  calls : signals::Keyed[String]
+  lit : signals::Signal[String]
+  /// The row the pointer is on, by which half of it, and whether the focus is in the table.
+  over : signals::Keyed[String]
+  held : signals::Signal[Bool]
+  save : signals::Signal[RpSave]
+  told : signals::Signal[String]
+  made : signals::Ref[Int]
+  turn : signals::Ref[Int]
+  scroll : view::Scroll
+  ready : signals::Ref[Bool]
+}
+
+fn RpDesk::inner(self : RpDesk) -> Double {
+  match self.root.laid_size_told() { Some((w, _)) if w > 2.0 => w - 2.0; _ => 727.8 }
+}
+
+/// How many columns the table is wide for now.
+fn RpDesk::wide_for(self : RpDesk) -> Double {
+  let n = self.roles.get().length().to_double()
+  let now = self.cols.shown(self.root)
+  if arc_tokens::tokens(self.root).motion.reduced { n } else { now }
+}
+
+/// How the columns share the card as it is laid out (told once for all the cells: `room`).
+fn RpDesk::fits(self : RpDesk) -> (Bool, Double) {
+  let w = self.inner()
+  let n = arc_parts::dmax(self.wide_for(), 1.0)
+  if w < 540.0 { (true, 115.5) } else { (false, arc_parts::dmax(108.0, (w - 200.0) / n)) }
+}
+
+fn RpDesk::phone(self : RpDesk) -> Bool { self.room.get().0 }
+
+fn RpDesk::names_w(self : RpDesk) -> Double { if self.phone() { 196.9 } else { 200.0 } }
+
+fn RpDesk::role_w(self : RpDesk) -> Double { self.room.get().1 }
+
+/// The one name a cell goes by.
+fn RpSpot::key(self : RpSpot) -> String { self.row + "/" + self.role }
+
+/// Tab stops at `spot` from now on.
+fn RpDesk::stands(self : RpDesk, spot : RpSpot) -> Unit {
+  self.here_now.v = spot
+  self.here.set([spot.key()])
+  self.here_row.set([spot.row])
+}
+
+fn RpDesk::role(self : RpDesk, id : String) -> Option[RpRole] {
+  for r in self.roles.get() { if r.id == id { return Some(r) } }
+  None
+}
+
+fn RpDesk::index(self : RpDesk, id : String) -> Int {
+  let all = self.roles.untracked()
+  for i in 0..<all.length() { if all[i].id == id { return i } }
+  -1
+}
+
+/// Where role `id`'s column stands now.
+fn RpDesk::lane(self : RpDesk, id : String) -> () -> Double {
+  for l in self.lanes.v { if l.id == id { let way = l.way; return fn() -> Double { way.shown(self.root) } } }
+  let at = self.index(id).to_double()
+  fn() -> Double { at }
+}
+
+/// Take `next` as the columns, the ones that stay gliding to where they are now; a new one sets out from where the one
+/// it was copied from stands.
+fn RpDesk::lines_up(self : RpDesk, next : Array[RpRole]) -> Unit {
+  let smooth = arc_parts::tokens_now(self.root).motion.smooth
+  for i in 0..<next.length() {
+    let mut found : Option[motion::NodeWay] = None
+    for l in self.lanes.v { if l.id == next[i].id { found = Some(l.way) } }
+    let way = match found {
+      Some(w) => w
+      None => {
+        let w = motion::NodeWay::new(if next[i].from != "" && i > 0 { i.to_double() - 1.0 } else { i.to_double() })
+        self.lanes.v.push(RpLane::{ id: next[i].id, way: w })
+        w
+      }
+    }
+    way.go(self.root, i.to_double(), smooth)
+  }
+  self.cols.go(self.root, next.length().to_double(), smooth)
+  self.roles.set(next)
+}
+
+fn RpDesk::gives(self : RpDesk, given : Array[String], base : Array[String]) -> Unit {
+  self.given_now.v = given
+  self.base_now.v = base
+  self.given.set(given)
+  self.base.set(base)
+  self.rev.set(self.rev.untracked() + 1)
+}
+
+fn RpDesk::is_on(self : RpDesk, role : String, can : String) -> Bool { self.given.has(rp_key(role, can)) }
+
+fn RpDesk::differs(self : RpDesk, role : String, can : String) -> Bool {
+  let k = rp_key(role, can)
+  self.given.has(k) != self.base.has(k)
+}
+
+/// How many of a role's permissions are not as they were saved.
+fn RpDesk::changed_in(self : RpDesk, role : String) -> Int {
+  let _ = self.rev.get()
+  let mut n = 0
+  for g in rp_groups {
+    for c in g.can {
+      let k = rp_key(role, c)
+      if rp_holds(self.given_now.v, k) != rp_holds(self.base_now.v, k) { n = n + 1 }
+    }
+  }
+  n
+}
+
+/// The changes there are to save, a new role counting as one.
+fn RpDesk::changes(self : RpDesk) -> Int {
+  let mut n = 0
+  for r in self.roles.get() { n = n + self.changed_in(r.id) + (if r.from != "" { 1 } else { 0 }) }
+  n
+}
+
+/// Whom the changes touch: "Admin copy and Editor · affects 8 people".
+fn RpDesk::touches(self : RpDesk) -> String {
+  let names : Array[String] = []
+  let mut people = 0
+  for r in self.roles.get() {
+    if r.from != "" || self.changed_in(r.id) > 0 {
+      names.push(r.name)
+      people = people + r.people
+    }
+  }
+  rp_listed(names) + " \u{00B7} " + (if people == 0 { "no members yet" } else { "affects " + invite_many(people, "person", "people") })
+}
+
+/// `then` in `ms`, unless something was changed by then.
+fn RpDesk::later(self : RpDesk, ms : Double, then : () -> Unit) -> Unit {
+  let mine = self.turn.v
+  let _ = self.root.at_moment(self.root.cause_at() + ms, fn() -> Unit { if self.turn.v == mine { then() } })
+}
+
+/// Whether anything can be changed now, what was still told of the last save let go of.
+fn RpDesk::may_change(self : RpDesk) -> Bool {
+  if self.save.untracked() == RpSave::Saving { return false }
+  self.turn.v = self.turn.v + 1
+  self.save.set(RpSave::Idle)
+  true
+}
+
+/// Give role `r` all of `cans`, or take them.
+fn RpDesk::puts(self : RpDesk, r : RpRole, cans : Array[String], on : Bool) -> Unit {
+  let out : Array[String] = []
+  for k in self.given_now.v {
+    let mut mine = false
+    for c in cans { if k == rp_key(r.id, c) { mine = true } }
+    if !mine { out.push(k) }
+  }
+  if on { for c in cans { out.push(rp_key(r.id, c)) } }
+  self.gives(out, self.base_now.v)
+}
+
+fn RpDesk::flips(self : RpDesk, id : String, can : String) -> Unit {
+  guard signals::untracked(fn() -> Option[RpRole] { self.role(id) }) is Some(r) else { return }
+  if r.locked { self.told.set(r.name + " always has every permission"); return }
+  if !self.may_change() { return }
+  let on = !rp_holds(self.given_now.v, rp_key(id, can))
+  self.puts(r, [can], on)
+  self.told.set(r.name + (if on { " can now " } else { " can no longer " }) + lower(can.view(0, 1).to_string()) + can.view(1, can.length()).to_string())
+}
+
+/// 1: the role has all of a group, 2: some of it, 0: none.
+fn RpDesk::share(self : RpDesk, id : String, g : RpGroup) -> Int {
+  let mut n = 0
+  for c in g.can { if self.is_on(id, c) { n = n + 1 } }
+  if n == 0 { 0 } else if n == g.can.length() { 1 } else { 2 }
+}
+
+fn RpDesk::flips_all(self : RpDesk, id : String, g : RpGroup) -> Unit {
+  guard signals::untracked(fn() -> Option[RpRole] { self.role(id) }) is Some(r) else { return }
+  if r.locked { self.told.set(r.name + " always has every permission"); return }
+  if !self.may_change() { return }
+  let on = signals::untracked(fn() -> Int { self.share(id, g) }) != 1
+  self.puts(r, g.can, on)
+  self.told.set((if on { "Turned on all " } else { "Turned off all " }) + lower(g.name) + " permissions for " + r.name)
+}
+
+/// The grants of `all` but role `id`'s.
+fn rp_without(all : Array[String], id : String) -> Array[String] {
+  let out : Array[String] = []
+  for k in all { if !k.starts_with(id + ":") { out.push(k) } }
+  out
+}
+
+fn RpDesk::copies(self : RpDesk, r : RpRole) -> Unit {
+  if !self.may_change() { return }
+  let all = self.roles.untracked()
+  let mut name = r.name + " copy"
+  let mut n = 2
+  while rp_named(all, name) {
+    name = r.name + " copy " + n.to_string()
+    n = n + 1
+  }
+  self.made.v = self.made.v + 1
+  let id = "new-" + self.made.v.to_string()
+  let next : Array[RpRole] = []
+  for x in all {
+    next.push(x)
+    if x.id == r.id { next.push(RpRole::{ id: id, name: name, people: 0, known: [], from: r.id, locked: false }) }
+  }
+  let given = self.given_now.v.copy()
+  let base = self.base_now.v.copy()
+  for g in rp_groups {
+    for c in g.can {
+      if rp_holds(self.given_now.v, rp_key(r.id, c)) {
+        given.push(rp_key(id, c))
+        base.push(rp_key(id, c))
+      }
+    }
+  }
+  self.gives(given, base)
+  self.lines_up(next)
+  self.told.set("Duplicated " + r.name + " as " + name + ", not saved yet")
+  self.goes_to(RpSpot::{ row: "head", role: id })
+  // (once more as the table has grown to its width, where it is too wide for the card)
+  let _ = self.root.at_moment(self.root.cause_at() + 280.0, fn() -> Unit { if self.here_now.v.role == id { self.brings_in(self.index(id)) } })
+}
+
+fn rp_named(all : Array[RpRole], name : String) -> Bool {
+  for r in all { if r.name == name { return true } }
+  false
+}
+
+fn RpDesk::drops(self : RpDesk, r : RpRole) -> Unit {
+  if !self.may_change() { return }
+  let i = self.index(r.id)
+  let next : Array[RpRole] = []
+  for x in self.roles.untracked() { if x.id != r.id { next.push(x) } }
+  self.lines_up(next)
+  self.gives(rp_without(self.given_now.v, r.id), rp_without(self.base_now.v, r.id))
+  self.told.set("Removed " + r.name)
+  self.goes_to(RpSpot::{ row: "head", role: next[arc_parts::imax(i - 1, 0)].id })
+}
+
+fn RpDesk::reverts(self : RpDesk, r : RpRole) -> Unit {
+  if !self.may_change() { return }
+  let out = rp_without(self.given_now.v, r.id)
+  for k in self.base_now.v { if k.starts_with(r.id + ":") { out.push(k) } }
+  self.gives(out, self.base_now.v)
+  self.told.set("Reverted changes to " + r.name)
+  self.goes_to(RpSpot::{ row: "head", role: r.id })
+}
+
+fn RpDesk::discards(self : RpDesk) -> Unit {
+  if self.save.untracked() != RpSave::Idle { return }
+  let n = signals::untracked(fn() -> Int { self.changes() })
+  if n == 0 { return }
+  self.turn.v = self.turn.v + 1
+  let kept : Array[RpRole] = []
+  let mut base = self.base_now.v
+  for r in self.roles.untracked() { if r.from == "" { kept.push(r) } else { base = rp_without(base, r.id) } }
+  self.lines_up(kept)
+  self.gives(base.copy(), base)
+  if self.index(self.here_now.v.role) < 0 { self.stands(RpSpot::{ row: "head", role: "owner" }) }
+  self.told.set("Discarded " + invite_many(n, "unsaved change", "unsaved changes"))
+}
+
+fn RpDesk::saves(self : RpDesk) -> Unit {
+  if self.save.untracked() != RpSave::Idle { return }
+  let n = signals::untracked(fn() -> Int { self.changes() })
+  if n == 0 { return }
+  self.turn.v = self.turn.v + 1
+  self.save.set(RpSave::Saving)
+  self.told.set("Saving " + invite_many(n, "change", "changes"))
+  self.later(850.0, fn() -> Unit {
+    let out : Array[RpRole] = []
+    for r in self.roles.untracked() { out.push(if r.from == "" { r } else { RpRole::{ ..r, from: "" } }) }
+    self.save.set(RpSave::Saved)
+    self.roles.set(out)
+    self.gives(self.given_now.v, self.given_now.v.copy())
+    self.told.set("Saved " + invite_many(n, "change", "changes") + ".")
+    self.later(1720.0, fn() -> Unit { self.save.set(RpSave::Idle) })
+  })
+}
+
+// ---------------------------------------------------------------- going about in it
+
+/// The rows there are to go to, from the top.
+fn RpDesk::rows(self : RpDesk) -> Array[String] {
+  let out : Array[String] = ["head"]
+  for g in rp_groups {
+    out.push(rp_group_row(g))
+    if !self.closed.peek(g.name) { for c in g.can { out.push(c) } }
+  }
+  out
+}
+
+/// A group's row, told from a permission's.
+fn rp_group_row(g : RpGroup) -> String { "all " + g.name }
+
+fn rp_is_group(row : String) -> Bool { row.starts_with("all ") }
+
+fn RpDesk::goes_to(self : RpDesk, to : RpSpot) -> Unit {
+  self.stands(to)
+  self.calls.set([to.key()])
+  let i = self.index(to.role)
+  if i < 0 { return }
+  let _ = self.root.at_moment(self.root.cause_at(), fn() -> Unit { self.brings_in(i) })
+}
+
+/// Scroll column `i` into sight.
+fn RpDesk::brings_in(self : RpDesk, i : Int) -> Unit {
+  let (w, room) = signals::untracked(fn() -> (Double, Double) { (self.role_w(), self.inner() - self.names_w()) })
+  let now = signals::untracked(fn() -> Double { self.scroll.drawn_now() })
+  let left = i.to_double() * w
+  let mut to = now
+  if left + w - now > room { to = left + w - room }
+  if left < to { to = left }
+  if to != now { self.scroll.spring_to(to) }
+}
+
+fn RpDesk::takes_key(self : RpDesk, k : view::Key) -> Bool {
+  let ends = k.mods == ui::mod_ctrl || k.mods == ui::mod_cmd
+  if k.mods != 0 && !ends { return false }
+  let rows = self.rows()
+  let roles = self.roles.untracked()
+  let at = self.here_now.v
+  let mut r = 0
+  for i in 0..<rows.length() { if rows[i] == at.row { r = i } }
+  let mut c = self.index(at.role)
+  let last = roles.length() - 1
+  if ends {
+    if k.code == ui::key_code_home { r = 0; c = 0 } else if k.code == ui::key_code_end { r = rows.length() - 1; c = last } else { return false }
+  } else if k.code == ui::key_code_left {
+    c = c - 1
+  } else if k.code == ui::key_code_right {
+    c = c + 1
+  } else if k.code == ui::key_code_up {
+    r = arc_parts::imax(r - 1, 0)
+  } else if k.code == ui::key_code_down {
+    r = if r + 1 < rows.length() { r + 1 } else { r }
+  } else if k.code == ui::key_code_home {
+    c = -1
+  } else if k.code == ui::key_code_end {
+    c = last
+  } else {
+    return false
+  }
+  // (a group's row begins with the button that folds it)
+  let first = if rp_is_group(rows[r]) { -1 } else { 0 }
+  if c < first { c = first }
+  if c > last { c = last }
+  self.goes_to(RpSpot::{ row: rows[r], role: if c < 0 { "" } else { roles[c].id } })
+  true
+}
+
+/// `v` as the cell at `spot`: Tab stops on it while it is the one, it takes the focus as it is called, and its column is
+/// lit under the pointer or the focus.
+fn RpDesk::settles(self : RpDesk, v : view::View, spot : RpSpot) -> Unit {
+  let _ = v.tab_stop(view::Live::By(fn() -> Bool { self.here.has(spot.key()) }))
+  v.reacts(fn() -> Bool { self.calls.has(spot.key()) }, fn(on : Bool) -> Unit {
+    if on {
+      self.calls.set([])
+      let _ = v.at_moment(v.cause_at(), fn() -> Unit { let _ = v.ask_focus(visible=true) })
+    }
+  }, at_start=true)
+  v.reacts(fn() -> Bool { v.focused() }, fn(on : Bool) -> Unit {
+    if on {
+      self.stands(spot)
+      self.lit.set(spot.role)
+    } else if self.lit.untracked() == spot.role {
+      self.lit.set("")
+    }
+  }, at_start=false)
+  self.lights(v, spot.role)
+}
+
+fn RpDesk::lights(self : RpDesk, v : view::View, role : String) -> Unit {
+  if role == "" { return }
+  v.reacts(fn() -> Bool { v.pointed_in() }, fn(on : Bool) -> Unit {
+    if on { self.lit.set(role) } else if self.lit.untracked() == role { self.lit.set("") }
+  }, at_start=false)
+}
+
+// ---------------------------------------------------------------- the table
+
+let rp_head_h : Double = 56.0
+
+/// How tall a permission's row is, the line over it with it: its name runs to two lines where it finds no room.
+fn RpDesk::row_h(self : RpDesk, can : String) -> Double {
+  if !self.phone() && arc_parts::text_w(can, 13.0, weight=400, tracking=-0.065) > 140.0 { 50.8 } else { 40.0 }
+}
+
+/// A cell of its row, `h` tall, in the column of role `id`.
+fn RpDesk::cell(self : RpDesk, row : view::View, h : () -> Double, make : (view::View, RpRole) -> Unit) -> Unit {
+  row.each(fn() -> Array[RpRole] { self.roles.get() }, fn(r : RpRole) -> String { r.id }, fn(cell : view::View, sig : signals::Signal[RpRole]) -> Unit {
+    let r = sig.untracked()
+    let at = self.lane(r.id)
+    let seen = if self.ready.v && !arc_parts::tokens_now(cell).motion.reduced {
+      arc_parts::presence(cell, enter=fn(m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween_to(duration=140.0, ease=arc_tokens::ease_enter, delay=if m.reduced { 0.0 } else { 110.0 }) }, exit_ms=90.0)
+    } else {
+      // (a new column shows once it is clear of the one it came from, and is gone before another stands in its place)
+      fn() -> Double { 1.0 }
+    }
+    let _ = cell
+    .over(view::Live::Is(true), edges=(Some(0.0), None, None, Some(0.0)))
+    .width(view::Live::By(fn() -> Option[Double] { Some(self.role_w()) }))
+    .height(view::Live::By(fn() -> Option[Double] { Some(h()) }))
+    .offset(view::Live::By(fn() -> (Double, Double) { (at() * self.role_w(), 0.0) }))
+    .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(seen()) }))
+    make(cell, r)
+  }, leave=90.0)
+}
+
+/// The name of a row, `h` tall, at the row's foot.
+fn RpDesk::name_cell(self : RpDesk, row : view::View, h : () -> Double, make : (view::View) -> Unit) -> Unit {
+  let _ = row.box(fn(name : view::View) -> Unit {
+    let _ = name
+    .over(view::Live::Is(true), edges=(Some(0.0), None, Some(0.0), Some(0.0)))
+    .height(view::Live::By(fn() -> Option[Double] { Some(h()) }))
+    make(name)
+  })
+}
+
+/// Half a row of the table with the line over it: its name (`side` "n") or its cells ("c"), both lit while the pointer
+/// or the focus is in either. The line goes where it or the row over it is lit. `before`: the row over it, "" for none.
+fn RpDesk::row(self : RpDesk, half : view::View, side : String, key : String, before : String, tall : () -> Double, strong : Bool, make : (view::View) -> Unit) -> Unit {
+  let _ = half.box(fn(row : view::View) -> Unit {
+    let under = fn(k : String) -> Bool { self.over.has("n " + k) || self.over.has("c " + k) }
+    let lit = fn() -> Bool { under(key) || (self.here_row.has(key) && self.held.get() && self.lit.get() != "") }
+    row.reacts(fn() -> Bool { row.pointed_in() }, fn(on : Bool) -> Unit { if on { self.over.add(side + " " + key) } else { self.over.remove(side + " " + key) } }, at_start=false)
+    let ground = arc_parts::eased_ink(row, fn() -> Int64 {
+      let p = arc_tokens::tokens(row).palette
+      if lit() { arc_tokens::mix(p.surface_muted, 0.7, p.surface) } else { p.surface }
+    })
+    let line = arc_parts::eased_ink(row, fn() -> Int64 {
+      let p = arc_tokens::tokens(row).palette
+      let c = if strong { p.border } else { p.border_subtle }
+      if lit() || (before != "" && under(before)) { arc_tokens::faded(c, 0.0) } else { c }
+    })
+    let _ = row
+    .fills_across(view::Live::Is(true))
+    .shrink(view::Live::Is(0.0))
+    .height(view::Live::By(fn() -> Option[Double] { Some(tall()) }))
+    .ground(view::Live::By(ground))
+    if side == "c" { let _ = row.says(view::Live::Is(Some(view::said(view::Role::Row, label=if rp_is_group(key) { key.view(4, key.length()).to_string() } else { key })))) }
+    let _ = row.box(fn(l : view::View) -> Unit {
+      let _ = l.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(view::Live::Is(Some(1.0))).points(view::Live::Is(false)).ground(view::Live::By(line))
+    })
+    make(row)
+  })
+}
+
+/// The box of a permission or of a whole group: 0 off, 1 on, 2 some of them.
+fn rp_box(cell : view::View, state : () -> Int, locked : Bool, over : () -> Bool) -> view::View {
+  cell.box(fn(b : view::View) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(b).palette }
+    let shade = fn(c : Int64) -> Int64 { if over() { arc_tokens::mix(p().foreground, 0.12, c) } else { c } }
+    let ground = arc_parts::eased_ink(b, fn() -> Int64 {
+      let q = p()
+      match state() {
+        1 => if locked { arc_tokens::mix(q.accent, 0.4, q.surface) } else { shade(q.accent) }
+        2 => arc_tokens::mix(q.accent, if over() { 0.18 } else { 0.12 }, q.surface)
+        _ => if over() { arc_tokens::mix(q.foreground, 0.03, q.surface) } else { q.surface }
+      }
+    })
+    let edge = arc_parts::eased_ink(b, fn() -> Int64 {
+      let q = p()
+      match state() {
+        1 => if locked { arc_tokens::mix(q.accent, 0.4, q.surface) } else { shade(q.accent) }
+        2 => q.accent
+        _ => if over() { q.text_muted } else { arc_tokens::mix(q.text_muted, 0.492, q.border) }
+      }
+    })
+    let _ = b
+    .size(16.0, 16.0)
+    .shrink(view::Live::Is(0.0))
+    .center()
+    .radius(view::Live::Is(5.0))
+    .points(view::Live::Is(false))
+    .ground(view::Live::By(ground))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, edge()) }))
+    let mark = fn(which : Int, make : (view::View, () -> Int64) -> Unit) -> Unit {
+      let seen = arc_parts::follows(b, fn() -> Bool { state() == which }, fn(_m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween(80.0, ease=ui::Ease::Out) })
+      let _ = b.box(fn(m : view::View) -> Unit {
+        let _ = m.over(view::Live::Is(true)).center().points(view::Live::Is(false)).alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(seen()) }))
+        make(m, fn() -> Int64 { if which == 1 { p().accent_foreground } else { p().accent } })
+      })
+    }
+    // (a lit edge along the top of a box that is on)
+    if !locked {
+      mark(1, fn(m : view::View, _ink : () -> Int64) -> Unit {
+        let _ = m.box(fn(l : view::View) -> Unit {
+          let _ = l.over(view::Live::Is(true), edges=(Some(4.0), Some(1.0), Some(4.0), None)).height(view::Live::Is(Some(1.0))).points(view::Live::Is(false)).ground(view::Live::Is(0xFFFFFF24L))
+        })
+      })
+    }
+    mark(1, fn(m : view::View, ink : () -> Int64) -> Unit { let _ = arc_parts::glyph_node(m, "check", 16.0, ink, stroke=1.6) })
+    mark(2, fn(m : view::View, ink : () -> Int64) -> Unit { let _ = arc_parts::glyph_node(m, "minus", 16.0, ink, stroke=1.6) })
+  })
+}
+
+/// The mark of what is not saved, 5 across; it swells a little as it comes.
+fn rp_dot(at : view::View, on : () -> Bool, edges : (Option[Double], Option[Double], Option[Double], Option[Double])) -> Unit {
+  let _ = at.box(fn(d : view::View) -> Unit {
+    let k = arc_parts::follows(d, on, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+    let _ = d
+    .over(view::Live::Is(true), edges=edges)
+    .size(5.0, 5.0)
+    .radius(view::Live::Is(2.5))
+    .points(view::Live::Is(false))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(d).palette.warning }))
+    .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(k()) }))
+    .scale(view::Live::By(fn() -> Double { 0.7 + 0.3 * arc_parts::clamp01(k()) }))
+  })
+}
+
+/// A box in its cell, pressed anywhere in it.
+fn RpDesk::switch(self : RpDesk, cell : view::View, r : RpRole, row : String, role : view::Role, name : String, state : () -> Int, press : () -> Unit, changed? : () -> Bool) -> Unit {
+  let _ = cell.box(fn(b : view::View) -> Unit {
+    let _ = b
+    .over(view::Live::Is(true))
+    .center()
+    .presses(view::Live::Is(true))
+    .focusable(view::Live::Is(true))
+    .on_press(press)
+    .says(view::Live::By(fn() -> Option[view::Said] {
+      Some(view::said(role, label=r.name + ": " + name + (if r.locked { ", always on" } else { "" }), check=match state() { 1 => view::Check::On; 2 => view::Check::Mixed; _ => view::Check::Off }, disabled=r.locked))
+    }))
+    let face = rp_box(b, state, r.locked, fn() -> Bool { !r.locked && b.pointed_in() })
+    arc_parts::focus_outline(face, fn() -> Bool { b.focus_shown() }, fn() -> Double { 5.0 })
+    match changed { Some(on) => rp_dot(face, on, (Some(21.0), Some(5.5), None, None)); None => () }
+    self.settles(b, RpSpot::{ row: row, role: r.id })
+  })
+}
+
+/// Words 12 points tall in a line of 17.4.
+fn rp_small(parent : view::View, words : () -> String, ink : (arc_tokens::ArcPalette) -> Int64, weight~ : Int = 400) -> view::View {
+  split_words(parent, words, ink, size=12.0, line=17.4, weight=weight, tracking=-0.065)
+}
+
+/// A role at the head of its column: its name and how many have it, and the menu that copies it.
+fn RpDesk::head_cell(self : RpDesk, cell : view::View, r : RpRole) -> Unit {
+  let id = r.id
+  let still = view::Live::Is(0.0)
+  let now = signals::computed(fn(was : Option[RpRole]) -> RpRole { match self.role(id) { Some(x) => x; None => was.unwrap_or(r) } })
+  let fresh = fn() -> Bool { now.get().from != "" }
+  let count = fn() -> String { let x = now.get(); if x.from != "" { "New role" } else if x.people == 0 { "No members" } else { invite_many(x.people, "person", "people") } }
+  let dirty = fn() -> Bool { fresh() || self.changed_in(id) > 0 }
+  let open = signals::signal(false)
+  let host = arc_parts::top_host(cell)
+  let pop = headless::Popover::new(fn() -> Bool { open.get() }, fn(on : Bool) -> Unit {
+    // (the column's shade goes while its menu is there)
+    if on { self.lit.set("") }
+    view::transition(fn() -> Unit { open.set(on) }, within=host)
+  })
+  let _ = cell.box(fn(slot : view::View) -> Unit {
+    let _ = slot.over(view::Live::Is(true), edges=(Some(3.0), Some(6.0), Some(3.0), Some(6.0)))
+    let opens = pop.trigger(slot, fn() -> String { r.name + ", " + count() + (if r.locked { ", permissions are fixed" } else if dirty() { ", unsaved changes" } else { "" }) }, fn(b : view::View, hb : headless::Disclosure) -> Unit {
+      let ground = arc_parts::eased_ink(b, fn() -> Int64 { let c = arc_tokens::tokens(b).palette.surface_muted; if hb.open() || hb.hovered() { c } else { arc_tokens::faded(c, 0.0) } })
+      let _ = b.over(view::Live::Is(true)).justify(view::Lies::Middle).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(1.0)).radius(view::Live::Is(10.0)).ground(view::Live::By(ground))
+      let muted = fn() -> Int64 { arc_tokens::tokens(b).palette.text_muted }
+      let _ = b.box(fn(line : view::View) -> Unit {
+        let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(4.0)).shrink(still).points(view::Live::Is(false))
+        // (room for the chevron's twin before the name, which keeps the name in the middle; the owner's lock stands there)
+        let _ = line.show(fn() -> Bool { !self.phone() }, at_once=true, fn(side : view::View) -> Unit {
+          let _ = side.size(14.0, 14.0).shrink(still)
+          if r.locked { let _ = arc_parts::glyph_node(side, "lock", 14.0, muted, stroke=1.6) }
+        })
+        let _ = line.pick(fn() -> Bool { self.phone() }, fn(name : view::View, small : Bool) -> Unit {
+          let wide = if small { 98.0 } else { 60.0 }
+          let _ = name.max_width(view::Live::Is(Some(wide))).shrink(still)
+          let _ = split_words(name, fn() -> String { r.name }, split_fg, size=if small { 12.0 } else { 13.0 }, line=if small { 17.4 } else { 18.85 }, weight=500, tracking=-0.065).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+        }, at_once=true)
+        let _ = line.show(fn() -> Bool { !self.phone() }, at_once=true, fn(side : view::View) -> Unit {
+          let _ = side.size(14.0, 14.0).shrink(still).margin(view::Live::Is((0.0, 1.0, 0.0, 0.0)))
+          let turned = arc_parts::eases_to(side, fn() -> Bool { hb.open() }, ms=240.0)
+          let _ = arc_parts::glyph_node(side, "chevron-down", 14.0, muted, stroke=1.6)
+          .turn(view::Live::By(fn() -> Double { (if arc_tokens::tokens(side).motion.reduced { if hb.open() { 1.0 } else { 0.0 } } else { turned() }) * arc_parts::tau * 0.5 }))
+        })
+      })
+      let _ = b.box(fn(line : view::View) -> Unit {
+        let _ = line.shrink(still).points(view::Live::Is(false))
+        let _ = cancel_turning(line, count, split_muted, size=12.0, line=17.4)
+        rp_dot(line, dirty, (Some(-10.0), None, None, Some(6.2)))
+      })
+      arc_parts::focus_outline(b, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 10.0 }, inset=true)
+    })
+    self.settles(opens, RpSpot::{ row: "head", role: id })
+    pop.layer(host, fn() -> String { r.name }, fn(panel : view::View, opener : Option[view::View]) -> Unit {
+      arc_parts::carry_tokens(panel, self.root)
+      let _ = panel.float_beside(opener, side=view::Side::Bottom, along=view::Along::Middle, offset=4.0, padding=8.0)
+      let k = arc_parts::presence(panel, enter=fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy }, exit_ms=140.0)
+      arc_parts::floating_surface(panel, fn() -> Double { 14.0 })
+      let _ = panel
+      .min_width(view::Live::Is(Some(208.0)))
+      .padding(view::Live::Is((6.0, 6.0, 6.0, 6.0)))
+      .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(k()) }))
+      .scale(view::Live::By(fn() -> Double { if arc_tokens::tokens(panel).motion.reduced { 1.0 } else { 0.97 + 0.03 * k() } }))
+      let _ = panel.box(fn(top : view::View) -> Unit {
+        let _ = top.padding(view::Live::Is((11.0, 7.0, 11.0, 8.0))).gap(view::Live::Is(1.0)).shrink(still)
+        let _ = rp_small(top, fn() -> String { r.name }, split_fg, weight=500)
+        let _ = rp_small(top, fn() -> String { rp_who(now.get()) }, split_muted)
+      })
+      let changed = signals::untracked(fn() -> Bool { self.changed_in(id) > 0 })
+      let is_new = signals::untracked(fresh)
+      let x = signals::untracked(fn() -> RpRole { now.get() })
+      let _ = headless::menu(panel, fn(list : view::View, menu : headless::Menu) -> Unit {
+        let _ = list.fills_across(view::Live::Is(true))
+        rp_item(list, menu, "Duplicate role", "copy", false, fn() -> Unit { pop.close(); self.copies(x) })
+        if changed { rp_item(list, menu, "Revert changes", "rotate-ccw", false, fn() -> Unit { pop.close(); self.reverts(x) }) }
+        if is_new {
+          let _ = list.box(fn(l : view::View) -> Unit {
+            let _ = l.height(view::Live::Is(Some(1.0))).shrink(still).fills_across(view::Live::Is(true)).margin(view::Live::Is((-5.0, 4.0, -5.0, 4.0))).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(l).palette.border_subtle }))
+          })
+          rp_item(list, menu, "Delete role", "trash", true, fn() -> Unit { pop.close(); self.drops(x) })
+        }
+      }, label=fn() -> String { r.name }, on_close=fn() -> Unit { pop.close() }, takes_focus=true)
+    }, leave=140.0)
+  })
+}
+
+/// Who has a role: "Jasmine Brooks, Ava Mitchell and 1 other".
+fn rp_who(r : RpRole) -> String {
+  if r.from != "" { return "Not saved yet" }
+  if r.people == 0 { return "No members" }
+  let more = r.people - r.known.length()
+  if more <= 0 { rp_listed(r.known) } else {
+    let sb = StringBuilder::new()
+    for i in 0..<r.known.length() { sb.write_string((if i > 0 { ", " } else { "" }) + r.known[i]) }
+    sb.to_string() + " and " + invite_many(more, "other", "others")
+  }
+}
+
+fn rp_item(list : view::View, menu : headless::Menu, name : String, icon : String, danger : Bool, act : () -> Unit) -> Unit {
+  let _ = menu.item(list, fn() -> String { name }, fn(_v : view::View) -> Unit { act() }, fn(row : view::View, it : headless::MenuItem) -> Unit {
+    let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(row).palette }
+    let _ = row
+    .row(view::Live::Is(true))
+    .lines_up(view::Live::Is(Some(view::Along::Middle)))
+    .fills_across(view::Live::Is(true))
+    .height(view::Live::Is(Some(32.0)))
+    .shrink(view::Live::Is(0.0))
+    .gap(view::Live::Is(10.0))
+    .padding(view::Live::Is((10.0, 0.0, 10.0, 0.0)))
+    .radius(view::Live::Is(9.0))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(if danger { p().danger } else { p().foreground }, if it.hovered() || it.focused() { 0.06 } else { 0.0 }) }))
+    let _ = arc_parts::glyph_node(row, icon, 16.0, fn() -> Int64 { if danger { p().danger } else { p().text_secondary } }, stroke=1.6)
+    let _ = rp_small(row, fn() -> String { name }, fn(q : arc_tokens::ArcPalette) -> Int64 { if danger { q.danger } else { q.foreground } })
+  })
+}
+
+/// A group's name, which folds and unfolds it.
+fn RpDesk::group_name(self : RpDesk, face : view::View, g : RpGroup) -> Unit {
+  let open = fn() -> Bool { !self.closed.has(g.name) }
+  let _ = headless::button(face, fn() -> String { g.name + ", " + g.can.length().to_string() + " permissions" }, fn(_v : view::View) -> Unit {
+    let shut = !self.closed.peek(g.name)
+    if shut { self.closed.add(g.name) } else { self.closed.remove(g.name) }
+    // (what Tab stops on is never folded away)
+    if shut && rp_holds(g.can, self.here_now.v.row) { self.stands(RpSpot::{ row: rp_group_row(g), role: self.here_now.v.role }) }
+  }, fn(b : view::View, hb : headless::Button) -> Unit {
+    let _ = b
+    .over(view::Live::Is(true), edges=(None, Some(0.0), None, Some(0.0)))
+    .margin(view::Live::By(fn() -> (Double, Double, Double, Double) { (if self.phone() { 4.0 } else { 14.0 }, 0.0, 0.0, 0.0) }))
+    .justify(view::Lies::Middle)
+    let _ = b.box(fn(pill : view::View) -> Unit {
+      let ground = arc_parts::quiet_ground(pill, fn() -> Bool { hb.hovered() })
+      let ink = fn() -> Int64 { arc_tokens::tokens(pill).palette.text_secondary }
+      let _ = pill
+      .row(view::Live::Is(true))
+      .lines_up(view::Live::Is(Some(view::Along::Middle)))
+      .height(view::Live::Is(Some(32.0)))
+      .shrink(view::Live::Is(0.0))
+      .gap(view::Live::Is(8.0))
+      .padding(view::Live::Is((7.0, 0.0, 7.0, 0.0)))
+      .radius(view::Live::Is(13.0))
+      .ground(view::Live::By(ground))
+      .points(view::Live::Is(false))
+      let _ = pill.pick(fn() -> Bool { self.phone() }, fn(line : view::View, small : Bool) -> Unit {
+        let _ = line.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(8.0)).shrink(view::Live::Is(0.0))
+        if !small {
+          let turned = arc_parts::follows(line, fn() -> Bool { !open() }, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.snappy })
+          let _ = arc_parts::glyph_node(line, "chevron-down", 16.0, ink, stroke=1.6).turn(view::Live::By(fn() -> Double { turned() * arc_parts::tau * -0.25 }))
+        }
+        let _ = arc_parts::glyph_node(line, g.icon, 16.0, ink, stroke=1.6)
+        let size = if small { 12.0 } else { 13.0 }
+        let _ = split_words(line, fn() -> String { g.name }, split_2nd, size=size, line=size * 1.45, weight=500, tracking=0.0)
+        if !small { let _ = split_words(line, fn() -> String { g.can.length().to_string() }, split_muted, tracking=0.0, tabular=true) }
+      }, at_once=true)
+      arc_parts::focus_outline(pill, fn() -> Bool { hb.focus_shown() }, fn() -> Double { 13.0 }, inset=true)
+    })
+  }).says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Button, label=g.name + ", " + g.can.length().to_string() + " permissions", expanded=open())) }))
+  |> fn(b : view::View) -> Unit { self.settles(b, RpSpot::{ row: rp_group_row(g), role: "" }) }
+}
+
+/// The table: the names at the left, which stay, and the roles beside them, which scroll sideways where they are wider
+/// than the room there is.
+fn RpDesk::table(self : RpDesk, grid : view::View) -> Unit {
+  let across = view::Live::Is(true)
+  let still = view::Live::Is(0.0)
+  grid.reacts(fn() -> Bool { arc_parts::focus_in(grid) }, fn(on : Bool) -> Unit { self.held.set(on) }, at_start=false)
+  let _ = grid.row(across).lines_up(view::Live::Is(Some(view::Along::Start))).fills_across(across)
+  let _ = grid.box(fn(names : view::View) -> Unit {
+    let _ = names.width(view::Live::By(fn() -> Option[Double] { Some(self.names_w()) })).shrink(still)
+    let _ = names.box(fn(row : view::View) -> Unit {
+      let _ = row.fills_across(across).shrink(still).height(view::Live::Is(Some(rp_head_h)))
+      let _ = row.justify(view::Lies::End).padding(view::Live::By(fn() -> (Double, Double, Double, Double) { (if self.phone() { 10.0 } else { 20.0 }, 0.0, 0.0, 11.0) }))
+      let _ = split_words(row, fn() -> String { "Permission" }, split_muted, size=12.0, line=15.6, tracking=-0.065)
+    })
+    self.rows_of(
+      names,
+      "n",
+      fn(row : view::View, g : RpGroup) -> Unit { self.name_cell(row, fn() -> Double { 40.0 }, fn(face : view::View) -> Unit { self.group_name(face, g) }) },
+      fn(row : view::View, _g : RpGroup, can : String) -> Unit {
+        self.name_cell(row, fn() -> Double { self.row_h(can) - 1.0 }, fn(face : view::View) -> Unit {
+          let _ = face.justify(view::Lies::Middle).says(view::Live::Is(Some(view::said(view::Role::RowHeader, label=can))))
+          let _ = face.pick(fn() -> Bool { self.phone() }, fn(slot : view::View, small : Bool) -> Unit {
+            let _ = slot.padding(view::Live::Is(if small { (22.0, 0.0, 8.0, 0.0) } else { (44.0, 0.0, 16.0, 0.0) })).shrink(still)
+            let size = if small { 12.0 } else { 13.0 }
+            let _ = split_words(slot, fn() -> String { can }, split_fg, size=size, line=size * 1.3, tracking=-0.065, wraps=!small).says(view::Live::Is(None))
+          }, at_once=true)
+        })
+      },
+    )
+    // (a line where the roles go under them)
+    let _ = names.show(fn() -> Bool { self.scroll.drawn_now() > 0.5 }, fn(l : view::View) -> Unit {
+      let _ = l
+      .over(across, edges=(None, Some(0.0), Some(0.0), Some(0.0)))
+      .width(view::Live::Is(Some(1.0)))
+      .points(view::Live::Is(false))
+      .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(l).palette.border }))
+    })
+  })
+  let _ = grid.box(fn(port : view::View) -> Unit {
+    let _ = port.grow(view::Live::Is(1.0)).basis(view::Live::Is(Some(0.0))).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).scrolls(self.scroll, fn(table : view::View) -> Unit {
+      let _ = table.width(view::Live::By(fn() -> Option[Double] { Some(arc_parts::dmax(self.wide_for() * self.role_w(), self.inner() - self.names_w())) })).shrink(still)
+      let _ = table.box(fn(row : view::View) -> Unit {
+        let _ = row.fills_across(across).shrink(still).height(view::Live::Is(Some(rp_head_h))).says(view::Live::Is(Some(view::said(view::Role::Row, label="Roles"))))
+        self.cell(row, fn() -> Double { rp_head_h }, fn(cell : view::View, r : RpRole) -> Unit {
+          let _ = cell.says(view::Live::Is(Some(view::said(view::Role::ColumnHeader, label=r.name))))
+          self.head_cell(cell, r)
+          self.lights(cell, r.id)
+        })
+      })
+      self.rows_of(
+        table,
+        "c",
+        fn(row : view::View, g : RpGroup) -> Unit {
+          self.cell(row, fn() -> Double { 40.0 }, fn(cell : view::View, r : RpRole) -> Unit {
+            self.switch(cell, r, rp_group_row(g), view::Role::Checkbox, "all " + lower(g.name) + " permissions", fn() -> Int { self.share(r.id, g) }, fn() -> Unit { self.flips_all(r.id, g) })
+          })
+        },
+        fn(row : view::View, _g : RpGroup, can : String) -> Unit {
+          self.cell(row, fn() -> Double { self.row_h(can) - 1.0 }, fn(cell : view::View, r : RpRole) -> Unit {
+            self.switch(cell, r, can, view::Role::Switch, can, fn() -> Int { if self.is_on(r.id, can) { 1 } else { 0 } }, fn() -> Unit { self.flips(r.id, can) }, changed=fn() -> Bool { self.differs(r.id, can) })
+          })
+        },
+      )
+      self.band(table)
+    })
+  })
+}
+
+/// One half of the groups' rows and their permissions' under them, which fold with their group.
+fn RpDesk::rows_of(self : RpDesk, half : view::View, side : String, group : (view::View, RpGroup) -> Unit, one : (view::View, RpGroup, String) -> Unit) -> Unit {
+  let mut before = ""
+  for gi in 0..<rp_groups.length() {
+    let g = rp_groups[gi]
+    let key = rp_group_row(g)
+    self.row(half, side, key, before, fn() -> Double { 41.0 }, true, fn(row : view::View) -> Unit { group(row, g) })
+    before = key
+    // The permissions of the group, which stay where they are as it folds: what is under it comes up over them.
+    let _ = half.box(fn(room : view::View) -> Unit {
+      let open = fn() -> Bool { !self.closed.has(g.name) }
+      let k = arc_parts::follows(room, open, fn(m : arc_tokens::ArcMotion) -> motion::Spec { m.smooth })
+      let seen = arc_parts::follows(room, open, fn(m : arc_tokens::ArcMotion) -> motion::Spec { arc_parts::eased(m, 180.0) })
+      let tall = fn() -> Double { let mut h = 0.0; for c in g.can { h = h + self.row_h(c) }; h }
+      let _ = room
+      .fills_across(view::Live::Is(true))
+      .shrink(view::Live::Is(0.0))
+      .height(view::Live::By(fn() -> Option[Double] { Some(arc_parts::dmax(k(), 0.0) * tall()) }))
+      .clips(view::Live::By(fn() -> Bool { (k() - 1.0).abs() > 0.0005 }))
+      .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(seen()) }))
+      .laid_nowhere(view::Live::By(fn() -> Bool { !open() && k() <= 0.002 }))
+      for can in g.can {
+        self.row(room, side, can, before, fn() -> Double { self.row_h(can) }, false, fn(row : view::View) -> Unit { one(row, g, can) })
+        before = can
+      }
+    })
+  }
+}
+
+/// The shade over the column the pointer or the focus is in, gliding from one to the next.
+fn RpDesk::band(self : RpDesk, table : view::View) -> Unit {
+  let _ = table.box(fn(band : view::View) -> Unit {
+    let at = motion::NodeWay::new(0.0)
+    let seen = motion::NodeWay::new(0.0)
+    band.reacts(fn() -> String { self.lit.get() }, fn(id : String) -> Unit {
+      let m = arc_parts::tokens_now(band).motion
+      let i = self.index(id)
+      if i < 0 {
+        seen.go(band, 0.0, arc_parts::eased(m, 140.0))
+      } else {
+        // (it stands there at once where there was none)
+        if signals::untracked(fn() -> Double { seen.shown(band) }) < 0.05 { at.put(i.to_double()) } else { at.go(band, i.to_double(), m.snappy) }
+        seen.go(band, 1.0, arc_parts::eased(m, 140.0))
+      }
+    }, at_start=false)
+    let _ = band
+    .over(view::Live::Is(true), edges=(Some(0.0), Some(4.0), None, Some(4.0)))
+    .width(view::Live::By(fn() -> Option[Double] { Some(self.role_w()) }))
+    .offset(view::Live::By(fn() -> (Double, Double) { (at.shown(band) * self.role_w(), 0.0) }))
+    .radius(view::Live::Is(10.0))
+    .points(view::Live::Is(false))
+    .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(seen.shown(band)) }))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::faded(arc_tokens::tokens(band).palette.foreground, 0.035) }))
+  })
+}
+
+// ---------------------------------------------------------------- over and under it
+
+fn RpDesk::title(self : RpDesk, card : view::View) -> Unit {
+  let still = view::Live::Is(0.0)
+  let middle = view::Live::Is(Some(view::Along::Middle))
+  let _ = card.box(fn(head : view::View) -> Unit {
+    let _ = head
+    .row(view::Live::Is(true))
+    .lines_up(middle)
+    .justify(view::Lies::Between)
+    .fills_across(view::Live::Is(true))
+    .shrink(still)
+    .height(view::Live::Is(Some(67.9)))
+    .padding(view::Live::By(fn() -> (Double, Double, Double, Double) { let x = if self.phone() { 10.0 } else { 20.0 }; (x, 0.0, x, 0.0) }))
+    let _ = head.box(fn(col : view::View) -> Unit {
+      let _ = col.gap(view::Live::Is(2.0)).shrink(still)
+      let _ = split_words(col, fn() -> String { "Roles and permissions" }, split_fg, size=15.0, line=16.5, weight=500, tracking=-0.15, display=true)
+      let _ = col.box(fn(line : view::View) -> Unit {
+        let _ = line.row(view::Live::Is(true)).height(view::Live::Is(Some(17.4))).lines_up(middle).shrink(still)
+        .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Text, label="Kestrel Analytics, 28 members across \{self.roles.get().length()} roles")) }))
+        let part = fn(w : String, ink : (arc_tokens::ArcPalette) -> Int64, weight : Int) -> Unit { let _ = rp_small(line, fn() -> String { w }, ink, weight=weight).says(view::Live::Is(None)) }
+        part("Kestrel Analytics \u{00B7} ", split_2nd, 400)
+        part("28", split_fg, 500)
+        part(" members across ", split_2nd, 400)
+        let _ = invite_count(line, fn() -> Int { self.roles.get().length() }, fn() -> Int64 { arc_tokens::tokens(line).palette.foreground }, tracking=-0.065)
+        part(" roles", split_2nd, 400)
+      })
+    })
+    let faces = ["Emma Collins", "Jasmine Brooks", "Ava Mitchell", "Marcus Johnson"]
+    let _ = head.box(fn(group : view::View) -> Unit {
+      let _ = group.row(view::Live::Is(true)).shrink(still).padding(view::Live::Is((2.0, 7.0, 2.0, 0.0))).says(view::Live::Is(Some(view::said(view::Role::Group, label="Workspace members"))))
+      for i in 0..=faces.length() {
+        // (each lies over the one before it, the card's ground round it)
+        let _ = group.box(fn(face : view::View) -> Unit {
+          let name = if i < faces.length() { faces[i] } else { "24 more workspace members" }
+          let _ = face
+          .size(24.0, 24.0)
+          .shrink(still)
+          .center()
+          .margin(view::Live::Is((if i > 0 { -2.0 } else { 0.0 }, 0.0, 0.0, 0.0)))
+          .says(view::Live::Is(Some(view::said(view::Role::Image, label=name))))
+          let _ = face.box(fn(disc : view::View) -> Unit {
+            let _ = disc.size(24.0, 24.0).center().radius(view::Live::Is(12.0)).ring(view::Live::By(fn() -> (Double, Double, Int64) { (2.0, 0.0, arc_tokens::tokens(disc).palette.surface) }))
+            if i < faces.length() {
+              let _ = arc_parts::portrait_avatar(disc, 24.0, arc_parts::portrait_for_key(name))
+            } else {
+              let _ = disc.ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(disc).palette.surface_muted }))
+              let _ = split_words(disc, fn() -> String { "+24" }, split_2nd, size=10.0, line=14.5, weight=500, tracking=-0.065, tabular=true).says(view::Live::Is(None))
+            }
+          })
+        })
+      }
+    })
+  })
+}
+
+/// What the marks mean.
+fn RpDesk::legend(self : RpDesk, card : view::View) -> Unit {
+  let still = view::Live::Is(0.0)
+  let middle = view::Live::Is(Some(view::Along::Middle))
+  cancel_line(card)
+  let _ = card.box(fn(foot : view::View) -> Unit {
+    let _ = foot
+    .row(view::Live::Is(true))
+    .lines_up(middle)
+    .gap(view::Live::Is(20.0))
+    .height(view::Live::Is(Some(41.4)))
+    .fills_across(view::Live::Is(true))
+    .shrink(still)
+    .padding(view::Live::By(fn() -> (Double, Double, Double, Double) { let x = if self.phone() { 10.0 } else { 20.0 }; (x, 0.0, x, 0.0) }))
+    let _ = foot.box(fn(one : view::View) -> Unit {
+      let _ = one.row(view::Live::Is(true)).lines_up(middle).gap(view::Live::Is(6.0)).shrink(still)
+      let _ = arc_parts::glyph_node(one, "lock", 14.0, fn() -> Int64 { arc_tokens::tokens(one).palette.text_muted }, stroke=1.6)
+      let _ = rp_small(one, fn() -> String { "Owners always have every permission" }, split_muted)
+    })
+    let _ = foot.box(fn(one : view::View) -> Unit {
+      let _ = one.row(view::Live::Is(true)).lines_up(middle).gap(view::Live::Is(6.0)).shrink(still)
+      let _ = one.box(fn(d : view::View) -> Unit { let _ = d.size(5.0, 5.0).shrink(still).radius(view::Live::Is(2.5)).ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(d).palette.warning })) })
+      let _ = rp_small(one, fn() -> String { "Unsaved change" }, split_muted)
+    })
+  })
+}
+
+/// The bar that saves the changes or takes them back, there while there are any. It rises out of the card's foot, its
+/// words as they were as it goes.
+fn RpDesk::review(self : RpDesk, card : view::View) -> Unit {
+  let still = view::Live::Is(0.0)
+  let across = view::Live::Is(true)
+  let on = fn() -> Bool { self.changes() > 0 || self.save.get() != RpSave::Idle }
+  let _ = card.box(fn(room : view::View) -> Unit {
+    // (the card grows by a short even move where motion is reduced too: what stands under it is not to jump)
+    let k = arc_parts::follows(room, on, fn(m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween_to(duration=if m.reduced { 100.0 } else { 180.0 }, ease=arc_tokens::ease_standard) })
+    let _ = room.fills_across(across).shrink(still).height(view::Live::By(fn() -> Option[Double] { Some(76.0 * arc_parts::clamp01(k())) }))
+    .laid_nowhere(view::Live::By(fn() -> Bool { !on() && k() <= 0.002 }))
+    let coming = arc_parts::moves_by(room, on)
+    let _ = room.show(coming, leave=180.0, fn(rise : view::View) -> Unit {
+      let seen = arc_parts::presence(rise, enter=fn(_m : arc_tokens::ArcMotion) -> motion::Spec { motion::tween_to(duration=140.0, ease=arc_tokens::ease_enter) }, exit_ms=180.0)
+      let _ = rise
+      .over(across, edges=(Some(12.0), None, Some(12.0), Some(16.0)))
+      .row(across)
+      .justify(view::Lies::Middle)
+      .alpha(view::Live::By(fn() -> Double { arc_parts::clamp01(seen()) }))
+      let _ = rise.box(fn(bar : view::View) -> Unit { self.bar(bar) })
+    })
+  })
+}
+
+fn RpDesk::bar(self : RpDesk, bar : view::View) -> Unit {
+  let still = view::Live::Is(0.0)
+  let across = view::Live::Is(true)
+  let p = fn() -> arc_tokens::ArcPalette { arc_tokens::tokens(bar).palette }
+  let _ = bar
+  .row(across)
+  .lines_up(view::Live::Is(Some(view::Along::Middle)))
+  .justify(view::Lies::Between)
+  .grow(view::Live::Is(1.0))
+  .shrink(view::Live::Is(1.0))
+  .min_width(view::Live::Is(Some(0.0)))
+  .max_width(view::Live::Is(Some(600.0)))
+  .height(view::Live::Is(Some(55.2)))
+  .padding(view::Live::Is((17.0, 0.0, 7.6, 0.0)))
+  .radius(view::Live::Is(14.0))
+  .ground(view::Live::By(fn() -> Int64 { p().surface }))
+  .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, p().border) }))
+  .shadow_outside(across)
+  .shadow(view::Live::By(fn() -> (Double, Double, Int64) { (16.0, 26.0, arc_tokens::faded(0x000000FFL, if arc_tokens::tokens(bar).dark() { 0.4 } else { 0.12 })) }))
+  .says(view::Live::Is(Some(view::said(view::Role::Region, label="Unsaved changes"))))
+  // (each holds what it said last as the bar goes)
+  let saved = signals::computed(fn(was : Option[Bool]) -> Bool { if self.changes() > 0 { false } else if self.save.get() == RpSave::Saved { true } else { was.unwrap_or(false) } })
+  let count = signals::computed(fn(was : Option[Int]) -> Int { let n = self.changes(); if n > 0 { n } else { was.unwrap_or(1) } })
+  let under = signals::computed(fn(was : Option[String]) -> String {
+    match self.save.get() {
+      RpSave::Saving => "Saving"
+      RpSave::Saved => "Saved"
+      RpSave::Idle => if self.changes() > 0 { self.touches() } else { was.unwrap_or("") }
+    }
+  })
+  let _ = bar.box(fn(col : view::View) -> Unit {
+    let _ = col.gap(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0))).grow(view::Live::Is(1.0))
+    let _ = col.box(fn(line : view::View) -> Unit {
+      let _ = line.height(view::Live::Is(Some(18.85))).shrink(still).fills_across(across)
+      cancel_turns(line, fn() -> String { if saved.get() { "saved" } else { "count" } }, fn(cell : view::View, now : String) -> Unit {
+        if now == "saved" {
+          let _ = split_words(cell, fn() -> String { "Permissions saved" }, split_fg, weight=500, tracking=-0.065)
+          return
+        }
+        let _ = cell.row(across).lines_up(view::Live::Is(Some(view::Along::Middle)))
+        .says(view::Live::By(fn() -> Option[view::Said] { Some(view::said(view::Role::Text, label=invite_many(count.get(), "unsaved change", "unsaved changes"))) }))
+        let _ = invite_count(cell, fn() -> Int { count.get() }, fn() -> Int64 { p().foreground }, size=13.0, tracking=-0.065)
+        let _ = split_words(cell, fn() -> String { (if self.phone() { " change" } else { " unsaved change" }) + (if count.get() == 1 { "" } else { "s" }) }, split_fg, weight=500, tracking=-0.065).says(view::Live::Is(None))
+      })
+    })
+    let _ = cancel_turning(col, fn() -> String { under.get() }, split_muted, size=12.0, line=17.4)
+  })
+  let _ = bar.box(fn(acts : view::View) -> Unit {
+    let _ = acts.row(across).gap(view::Live::Is(2.0)).shrink(still)
+    let button = fn(label : () -> String, press : () -> Unit, variant : arc_actions::ArcButtonVariant, icon : () -> String, loading : () -> Bool, off : () -> Bool) -> Unit {
+      let _ = acts.box(fn(cell : view::View) -> Unit {
+        let _ = cell.height(view::Live::Is(Some(32.0))).shrink(still).center()
+        let _ = arc_actions::button_node(cell, label, press, variant=fn() -> arc_actions::ArcButtonVariant { variant }, size=.Sm, side_pad=13.0, glyph_size=16.0, leading_by=icon, loading=loading, disabled=off)
+      })
+    }
+    button(fn() -> String { "Discard" }, fn() -> Unit { self.discards() }, arc_actions::ArcButtonVariant::Ghost, fn() -> String { "" }, fn() -> Bool { false }, fn() -> Bool { self.save.get() != RpSave::Idle })
+    button(fn() -> String { if saved.get() { "Saved" } else { "Save changes" } }, fn() -> Unit { self.saves() }, arc_actions::ArcButtonVariant::Primary, fn() -> String { if saved.get() { "check" } else { "" } }, fn() -> Bool { self.save.get() == RpSave::Saving }, fn() -> Bool { false })
+  })
+}
+
+/// The roles of a workspace and what they may do, in `parent`.
+pub fn roles_permissions_node(parent : view::View, loc~ : String = "") -> view::View {
+  let first = rp_first_grants()
+  let given : signals::Keyed[String] = signals::keyed()
+  let base : signals::Keyed[String] = signals::keyed()
+  given.set(first)
+  base.set(first)
+  parent.box(loc=loc, fn(card : view::View) -> Unit {
+    let d = RpDesk::{
+      root: card,
+      room: signals::broadcast_signal((false, 108.0)),
+      roles: signals::signal(rp_roles),
+      given: given,
+      given_now: ui::ref_new(first),
+      base: base,
+      base_now: ui::ref_new(first),
+      rev: signals::signal(0),
+      closed: signals::keyed(),
+      lanes: ui::ref_new([]),
+      cols: motion::NodeWay::new(rp_roles.length().to_double()),
+      here_now: ui::ref_new(RpSpot::{ row: "head", role: "owner" }),
+      here: signals::keyed(),
+      here_row: signals::keyed(),
+      calls: signals::keyed(),
+      lit: signals::signal(""),
+      over: signals::keyed(),
+      held: signals::signal(false),
+      save: signals::signal(RpSave::Idle),
+      told: signals::signal(""),
+      made: ui::ref_new(0),
+      turn: ui::ref_new(0),
+      scroll: view::Scroll::across(),
+      ready: ui::ref_new(false),
+    }
+    for i in 0..<rp_roles.length() { d.lanes.v.push(RpLane::{ id: rp_roles[i].id, way: motion::NodeWay::new(i.to_double()) }) }
+    d.stands(RpSpot::{ row: "head", role: "owner" })
+    card.reacts(fn() -> (Bool, Double) { d.fits() }, fn(now : (Bool, Double)) -> Unit { d.room.set(now) }, at_start=true)
+    let _ = card
+    .fills_across(view::Live::Is(true))
+    .min_width(view::Live::Is(Some(0.0)))
+    .radius(view::Live::Is(24.0))
+    .ground(view::Live::By(fn() -> Int64 { arc_tokens::tokens(card).palette.surface }))
+    .edge(view::Live::By(fn() -> (Double, Int64) { (1.0, arc_tokens::tokens(card).palette.border) }))
+    status_region(card, fn() -> String { d.told.get() })
+    d.title(card)
+    cancel_line(card)
+    let _ = card.box(fn(port : view::View) -> Unit {
+      let _ = port
+      .shrink(view::Live::Is(0.0))
+      .says(view::Live::Is(Some(view::said(view::Role::Grid, label="Permissions by role"))))
+      .on_key(fn(k : view::Key) -> Bool { arc_parts::focus_in(port) && d.takes_key(k) })
+      d.table(port)
+    })
+    d.legend(card)
+    d.review(card)
+    d.ready.v = true
+  })
+}
+
+/// `<RolesPermissions />`
+pub fn RolesPermissions(parent : view::View, loc~ : String = "") -> view::View {
+  roles_permissions_node(parent, loc=loc)
+}
