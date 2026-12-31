@@ -89,8 +89,9 @@ on Invar. Read this before adding or changing a component.
   cases). Sample model display names used in public `uiarc.dev` AI demo components (e.g. `ModelPicker` / `AiChat`
   default data) are intentional demo content and are distinct from internal model names.
 - `AFK-surf/invar` is pinned to one revision in `pion.toml` (`[workspace.dependencies]`),
-  `packages/arc_shots/pion.toml` and `packages/arc_showcase_app/pion.toml`; bump all three together and keep
-  `PION_SHA` in CI on the Pion revision that invar revision is built with.
+  `packages/arc_shots/pion.toml` and `packages/arc_showcase_app/pion.toml`; bump all three together, their
+  `[workspace.overrides]` too (`invar_icons` pins an invar revision of its own), and keep `PION_SHA` in CI on the Pion
+  revision that invar revision is built with.
 - CI: two workspace-layer shards per OS (`components` and `blocks`, established in PR #41), each capped at
   `timeout-minutes: 3` and aiming at 60 s. The workflow validates that `COMPONENTS_PKGS` + `BLOCKS_PKGS` exactly
   partition `[workspace].members` in `pion.toml` (no duplicates, no omissions); do not split jobs arbitrarily to
